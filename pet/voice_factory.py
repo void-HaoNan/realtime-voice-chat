@@ -314,6 +314,8 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
         if platform == "douyin":
             danmaku_cfg["live_id"] = room_id
 
+    raw_danmaku_speak = config.get("voice_chat_danmaku_speak", True)
+    danmaku_speak = True if raw_danmaku_speak is None else bool(raw_danmaku_speak)
     base_dir = getattr(config, "dir", None)
     history_path = (context_file_path(config) if base_dir else None)
     svc = VoiceChatService(
@@ -327,6 +329,7 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
         arbiter=arbiter, danmaku_source=danmaku_source, danmaku_cfg=danmaku_cfg,
         danmaku_service_manager=danmaku_service_manager,
         history_path=history_path,
+        danmaku_speak=danmaku_speak,
         log=log,
         scheduler=QtScheduler(),
         connect_chat=qt_connect_chat,

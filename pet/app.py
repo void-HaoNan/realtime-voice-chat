@@ -1959,6 +1959,34 @@ class AppShell:
         if hasattr(service, "on_done"):
             # 说完就收（参考直播控制台调度层）：自然播完才回调，打断走 on_interrupt
             service.on_done = self._voice_chat_hide_bubble
+        if hasattr(service, "on_error"):
+            # 服务错误可见（ASR/LLM/TTS/采集失败不再只进日志）：通知带「去设置」出路
+            service.on_error = self._voice_chat_error_notify
+
+    def _voice_chat_error_notify(self, source: str, message: str) -> None:
+        """服务错误友好通知：来源标签 + 主句 + 「去设置」点击出路（复用 on_click）。"""
+        labels = {"asr": "语音识别", "llm": "语音回复", "tts": "语音合成", "danmaku": "弹幕接入"}
+        label = labels.get(source, "语音对话")
+        notify = getattr(self, "system_notify", None)
+        if callable(notify) and bool(self.config.get("system_notifications_enabled", True)):
+            try:
+                notify(f"{label}出问题", str(message or "请检查语音设置"),
+                       on_click=self._open_voice_chat_settings)
+            except Exception:
+                logging.exception("语音服务错误通知失败")
+        logging.warning("[voice-error/%s] %s", source, message)
+
+    def _open_voice_chat_settings(self) -> None:
+        """通知点击出路：打开桌宠设置并跳到语音对话域（失败兜底只打开设置）。"""
+        try:
+            opener = getattr(self, "open_modern_settings", None)
+            if callable(opener):
+                try:
+                    opener(initial_page="voice_chat")
+                except TypeError:
+                    opener()
+        except Exception:
+            logging.exception("打开语音设置失败")
 
     def _voice_chat_bubble_targets(self):
         """气泡落点（overlay 壳优先，其次主窗；与 slot0 降级提示同口径）。"""
@@ -1977,9 +2005,17 @@ class AppShell:
         重置隐藏定时器，on_done 播干即收兜底。非 sticky 使分页可用且被既有 sticky
         提醒拦截（不覆盖提醒）。审批/问题气泡占位或飞行期跳过（蓝图 §12 坑 6）。
         """
+        # 来源区分（S2）：载荷可能是 {"text","source"} dict 或纯字符串（旧契约）。
+        # 弹幕回复加「【弹幕】」前缀，麦克风回复原样——用户一眼分清谁在说。
+        source = ""
+        if isinstance(text, dict):
+            source = str(text.get("source") or "")
+            text = text.get("text", "")
         text = str(text or "").strip()
         if not text:
             return False
+        if source == "danmaku":
+            text = "【弹幕】" + text
         if not bool(self.config.get("voice_chat_bubble_enabled", True)):
             return False
         ttl_ms = min(12000, max(3000, len(text) * 180 + 1200))

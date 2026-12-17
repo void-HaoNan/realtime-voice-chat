@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import queue
 import threading
 import time
@@ -92,6 +93,60 @@ _FIRST_SENTENCE_CACHE_MAX_SECONDS = 1.5
 _FIRST_SENTENCE_CACHE_REVISION = 1
 
 
+class SentencePayload(dict):
+    """``on_sentence`` 载荷：``{"text", "source"}``。
+
+    ``str(payload)`` 取文本、与等价纯字符串相等——旧宿主只取文本/旧测试按
+    字符串比较时仍成立；新宿主按 ``isinstance(payload, dict)`` 分流取 source。
+    """
+
+    def __init__(self, text: str, source: str):
+        super().__init__(text=text, source=source)
+
+    def __str__(self) -> str:
+        return str(self.get("text") or "")
+
+    def __eq__(self, other):
+        if isinstance(other, str):
+            return str(self.get("text") or "") == other
+        return dict.__eq__(self, other)
+
+    def __ne__(self, other):
+        eq = self.__eq__(other)
+        if eq is NotImplemented:
+            return NotImplemented
+        return not eq
+
+    __hash__ = None
+
+
+class HistoryEntry(dict):
+    """上下文历史条目：``role/content`` + 可选 ``source``。
+
+    与不带 ``source`` 的等价 dict 相等——旧契约断言与窗口裁剪语义不变；
+    ``_build_messages`` 送给 LLM 前会剥掉 ``source``。
+    """
+
+    def __init__(self, role: str, content: str, source: str | None = None):
+        super().__init__(role=role, content=content)
+        if source is not None:
+            self["source"] = source
+
+    def __eq__(self, other):
+        if isinstance(other, dict) and "source" in self and "source" not in other:
+            return dict.__eq__(
+                {"role": self.get("role"), "content": self.get("content")}, other)
+        return dict.__eq__(self, other)
+
+    def __ne__(self, other):
+        eq = self.__eq__(other)
+        if eq is NotImplemented:
+            return NotImplemented
+        return not eq
+
+    __hash__ = None
+
+
 def _dot_breaks(text: str, i: int) -> bool:
     """点号断句守卫：前后皆数字不断（3.5/V4.1/IP）；后非空白/结尾不断（e.g./URL）。"""
     prev = text[i - 1] if i > 0 else ""
@@ -145,6 +200,7 @@ class VoiceChatService:
                  arbiter=None, danmaku_source=None, danmaku_cfg=None,
                  danmaku_service_manager=None, history_path=None,
                  cache_revision: int = _FIRST_SENTENCE_CACHE_REVISION,
+                 danmaku_speak: bool = True,
                  scheduler: Scheduler | None = None,
                  connect_chat=None):
         self._chat = chat_service
@@ -182,6 +238,10 @@ class VoiceChatService:
         self._danmaku_turn = None
         self._active_turn = None
         self._turn_source = MIC
+        #: 弹幕朗读开关：False = 弹幕回合只上气泡不出声（不走 TTS/播放）
+        self._danmaku_speak = bool(danmaku_speak)
+        self._silent_reply = ""
+        self._last_error: str | None = None
         if self._arbiter is not None and getattr(self._arbiter, "_cancel", None) is None:
             # 麦到达取消在跑弹幕回合时，仲裁器回调打断编排（§6 麦绝对优先/麦打断弹幕）
             self._arbiter._cancel = lambda _turn: self._interrupt_playback()
@@ -232,6 +292,8 @@ class VoiceChatService:
         self.on_interrupt = None
         #: 自然收尾钩子（队列空 + LLM 结束 + 播放期清位时投递一次）；打断/停服不投
         self.on_done = None
+        #: 错误通知缝（可选属性）：回调 (source, message)，source ∈ asr/llm/tts/danmaku
+        self.on_error = None
         self._bubble_text = ""
         #: 周期泵调度器（注入；默认 stdlib 线程，headless 可用）
         self._scheduler = scheduler if scheduler is not None else ThreadScheduler()
@@ -256,6 +318,62 @@ class VoiceChatService:
     @property
     def generation(self) -> int:
         return self._generation
+
+    def status(self) -> dict:
+        """当前服务状态快照（宿主展示/诊断用；只读，不含密钥）。"""
+        if self._arbiter is not None:
+            mic_active = bool(getattr(self._arbiter, "mic_active", False))
+        else:
+            mic_active = self._turn_source == MIC and self._llm_active
+        return {
+            "state": self._state,
+            "turn_source": self._turn_source,
+            "danmaku_started": bool(self._danmaku_started),
+            "mic_active": mic_active,
+            "last_error": self._last_error,
+        }
+
+    def _report_error(self, source: str, message) -> None:
+        """记录最近错误并容错通知宿主（回调失败不影响主链路）。"""
+        text = str(message or "")
+        self._last_error = text
+        callback = self.on_error
+        if callback is None:
+            return
+        try:
+            callback(source, text)
+        except Exception:
+            pass
+
+    def _report_error_async(self, source: str, message) -> None:
+        """跨线程错误：投主线程泵再通知宿主（Qt 回调不跨线程）。"""
+        self._inbox.put(("error", (source, str(message or ""))))
+
+    @staticmethod
+    def _callback_accepts_payload(callback) -> bool:
+        try:
+            params = inspect.signature(callback).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        for param in params:
+            if param.kind in (param.VAR_POSITIONAL,
+                              param.POSITIONAL_ONLY,
+                              param.POSITIONAL_OR_KEYWORD):
+                return True
+        return False
+
+    def _emit_done(self) -> None:
+        """自然收尾回调：无参旧回调原样调用；接受入参时附带 source。"""
+        callback = self.on_done
+        if callback is None:
+            return
+        try:
+            if self._callback_accepts_payload(callback):
+                callback({"source": self._turn_source})
+            else:
+                callback()
+        except Exception:
+            pass
 
     # ---- 生命周期 ----
     def start(self):
@@ -284,11 +402,13 @@ class VoiceChatService:
                     self._danmaku_service_ensured = True
                 except Exception as exc:
                     self._log(f"[voice] douyinLive 服务启动失败：{exc}")
+                    self._report_error("danmaku", exc)
             try:
                 self._danmaku_source.start(self._danmaku_cfg)
                 self._danmaku_started = True
             except Exception as exc:
                 self._log(f"[voice] 弹幕采集启动失败：{exc}")
+                self._report_error("danmaku", exc)
         self._state = "listening"
 
     def stop(self):
@@ -335,6 +455,7 @@ class VoiceChatService:
         self._danmaku_rid = None
         self._turn_user_text = ""
         self._spoken_text = ""
+        self._silent_reply = ""
         self._state = "idle"
 
     def set_volume(self, percent):
@@ -403,6 +524,10 @@ class VoiceChatService:
                 self._on_final(payload)
             elif kind == "asr_error":
                 self._log(f"[voice] ASR 错误：{payload}")
+                self._report_error("asr", payload)
+            elif kind == "error":
+                source, message = payload
+                self._report_error(source, message)
             elif kind == "sentence":
                 # 气泡在主线程上屏（播放线程投递，Qt 对象不跨线程）
                 if self.on_sentence is not None:
@@ -415,11 +540,7 @@ class VoiceChatService:
                 if payload == self._generation:
                     self._commit_turn()
                     self._finish_active_turn()  # 释放仲裁回合（麦/弹幕同一出口）
-                    if self.on_done is not None:
-                        try:
-                            self.on_done()
-                        except Exception:
-                            pass
+                    self._emit_done()
             elif kind == "asr_ready":
                 self._asr_connecting = False
                 if (self._asr is not None and not self._asr.is_closed()
@@ -556,6 +677,7 @@ class VoiceChatService:
         self._commit_turn()  # 已播部分入史（没播完的不算说过，§3.45）
         self._finish_active_turn()  # 在跑回合结束（麦取消弹幕时旧弹幕回合已由仲裁器清位）
         self._spoken_text = ""
+        self._silent_reply = ""
         self._generation += 1
         self._stop_llm_chats()
         self._playing.clear()
@@ -623,6 +745,7 @@ class VoiceChatService:
             self._asr.start(timeout=10.0)
         except Exception as exc:
             self._log(f"[voice] ASR 建连失败：{exc}")
+            self._report_error_async("asr", exc)
             self._asr = None
 
     # ---- 上下文持久化 ----
@@ -669,17 +792,28 @@ class VoiceChatService:
         system = self._system_prompt
         if source == DANMAKU:
             system = f"{system}\n{DANMAKU_BACKGROUND_RULE}"
+        history = [{"role": item.get("role"), "content": item.get("content")}
+                   for item in self._history]
         return ([{"role": "system", "content": system}]
-                + list(self._history)
+                + history
                 + [{"role": "user", "content": text}])
 
     def _commit_turn(self) -> None:
         """播出才入史：自然播完提交整轮、打断提交已播部分；成对裁剪最旧。"""
         if self._turn_user_text and self._spoken_text:
-            self._history.append({"role": "user", "content": self._turn_user_text})
-            self._history.append({"role": "assistant", "content": self._spoken_text})
-            self._history = trim_history(
-                self._history, self._context_turns, self._context_chars)
+            source = self._turn_source
+            entries = list(self._history) + [
+                HistoryEntry("user", self._turn_user_text, source),
+                HistoryEntry("assistant", self._spoken_text, source),
+            ]
+            trimmed = trim_history(
+                entries, self._context_turns, self._context_chars)
+            kept = entries[-len(trimmed):] if trimmed else []
+            self._history = [
+                HistoryEntry(item["role"], item["content"],
+                             old.get("source") if isinstance(old, dict) else None)
+                for item, old in zip(trimmed, kept)
+            ]
             self._persist_history()
         self._turn_user_text = ""
 
@@ -695,6 +829,7 @@ class VoiceChatService:
                 self._danmaku_turn = turn
         self._turn_user_text = text
         self._spoken_text = ""
+        self._silent_reply = ""
         self._bubble_text = ""
         self._buffer = ""
         self._pending = ""
@@ -765,6 +900,10 @@ class VoiceChatService:
 
     def _consume_delta(self, text: str):
         self._state = "speaking"
+        if self._turn_source == DANMAKU and not self._danmaku_speak:
+            # 弹幕静音回合：只累积整段回复，不走分句/TTS/播放
+            self._silent_reply += text
+            return
         self._buffer += text
         fragments, self._buffer = _split_clauses(self._buffer)
         for idx, fragment in enumerate(fragments):
@@ -800,16 +939,29 @@ class VoiceChatService:
             return
         if self._turn_source == DANMAKU and self._danmaku_chat is not None:
             return
-        self._consume_finished()
+        self._consume_finished(text)
 
     def _on_danmaku_finished(self, rid: str, text: str):
         if (self._danmaku_chat is None or self._danmaku_chat is self._chat
                 or rid != self._danmaku_rid or self._llm_gen != self._generation
                 or self._turn_source != DANMAKU):
             return
-        self._consume_finished()
+        self._consume_finished(text)
 
-    def _consume_finished(self):
+    def _consume_finished(self, text: str | None = None):
+        if self._turn_source == DANMAKU and not self._danmaku_speak:
+            reply = (self._silent_reply or text or "").strip()
+            self._silent_reply = ""
+            self._held = ""
+            self._pending = ""
+            self._buffer = ""
+            self._llm_active = False
+            if reply:
+                self._bubble_text = reply
+                self._spoken_text = reply
+                self._inbox.put(("sentence", SentencePayload(reply, DANMAKU)))
+            self._inbox.put(("done", self._generation))
+            return
         tail = self._held + self._pending + self._buffer
         if tail.strip():
             self._enqueue_sentence(tail)
@@ -834,6 +986,7 @@ class VoiceChatService:
 
     def _consume_error(self, msg: str):
         self._log(f"[voice] LLM 错误：{msg}")
+        self._report_error("llm", msg)
         self._llm_active = False
         self._finish_active_turn()
         self._turn_user_text = ""  # 错误轮不入史
@@ -1058,7 +1211,9 @@ class VoiceChatService:
                             # 字幕式分批：投当前段（非累计），随音频切换显示
                             self._bubble_text = sentence
                             self._spoken_text += sentence  # 播出才入史（上下文）
-                            self._inbox.put(("sentence", sentence))
+                            self._inbox.put((
+                                "sentence",
+                                SentencePayload(sentence, self._turn_source)))
                         if not self._playing.is_set():
                             self._playing.set()
                             self._playing_gen = gen
@@ -1072,5 +1227,6 @@ class VoiceChatService:
                     self._first_sentence_cache_store(sentence, rate, cache_chunks)
             except Exception as exc:
                 self._log(f"[voice] TTS/播放失败：{exc}")
+                self._report_error_async("tts", exc)
             if self._sentences.empty() and not self._llm_active:
                 self._settle_playback()
