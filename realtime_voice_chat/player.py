@@ -9,6 +9,7 @@ from __future__ import annotations
 import array
 import logging
 import math
+import threading
 
 log = logging.getLogger("realtime_voice_chat.player")
 
@@ -91,6 +92,10 @@ class StreamPlayer:
         self._rate = 0
         self._volume = clamp_percent(volume)
         self._device_id = _normalize_device_id(device_id)
+        # 串行化所有 winmm 调用：waveOutReset（GUI 线程停服/打断）与 waveOutWrite
+        # （播放线程）并发会触发 winmm 内部死锁（Reset 等 Write、Write 等缓冲）。
+        # write 非阻塞 ~0.2ms，锁持有极短；RLock 因 open→close、close→reset 重入。
+        self._lock = threading.RLock()
 
     @property
     def device_id(self) -> int:
@@ -117,62 +122,69 @@ class StreamPlayer:
 
     def open(self, sample_rate: int, channels: int = 1, bits: int = 16,
              device_id: int | None = None) -> None:
-        if device_id is not None:
-            self._device_id = _normalize_device_id(device_id)
-        if self._handle is not None:
-            self.close()
-        try:
-            if self._device_id >= 0:
-                self._handle = self._api.open(
-                    channels=channels, sample_rate=sample_rate, bits=bits,
-                    device_id=self._device_id)
-            else:
-                self._handle = self._api.open(
-                    channels=channels, sample_rate=sample_rate, bits=bits)
-        except Exception as exc:
-            self._handle = None
-            raise PlayerError(f"waveOut 打开失败：{exc}") from exc
-        self._rate = sample_rate
+        with self._lock:
+            if device_id is not None:
+                self._device_id = _normalize_device_id(device_id)
+            if self._handle is not None:
+                self.close()
+            try:
+                if self._device_id >= 0:
+                    self._handle = self._api.open(
+                        channels=channels, sample_rate=sample_rate, bits=bits,
+                        device_id=self._device_id)
+                else:
+                    self._handle = self._api.open(
+                        channels=channels, sample_rate=sample_rate, bits=bits)
+            except Exception as exc:
+                self._handle = None
+                raise PlayerError(f"waveOut 打开失败：{exc}") from exc
+            self._rate = sample_rate
 
     def write(self, pcm: bytes) -> None:
-        if self._handle is None:
-            raise PlayerError("未 open 就 write")
-        if pcm:
-            if self._volume <= 0:
-                return  # 静音：不写（句柄保留，打断/reset 语义不变）
-            if self._volume < 100:
-                from .winmm import scale_pcm16
+        with self._lock:
+            if self._handle is None:
+                raise PlayerError("未 open 就 write")
+            if pcm:
+                if self._volume <= 0:
+                    return  # 静音：不写（句柄保留，打断/reset 语义不变）
+                if self._volume < 100:
+                    from .winmm import scale_pcm16
 
-                pcm = scale_pcm16(pcm, self._volume / 100.0)
-            self._api.write(self._handle, pcm)
+                    pcm = scale_pcm16(pcm, self._volume / 100.0)
+                self._api.write(self._handle, pcm)
 
     def reset(self) -> None:
-        """立即截断（打断）；设备未开时安全空操作。"""
-        if self._handle is not None:
-            self._api.reset(self._handle)
+        """立即截断（打断）；设备未开时安全空操作。与 write 串行（防 winmm 死锁）。"""
+        with self._lock:
+            if self._handle is not None:
+                self._api.reset(self._handle)
 
     def busy(self) -> bool:
-        if self._handle is None:
-            return False
-        return self._api.pending_count(self._handle) > 0
+        with self._lock:
+            if self._handle is None:
+                return False
+            return self._api.pending_count(self._handle) > 0
 
     def pending_count(self) -> int:
         """设备在飞的 buffer 数（未 open 时为 0）。背压按它判断是否该等。"""
-        if self._handle is None:
-            return 0
-        return int(self._api.pending_count(self._handle))
+        with self._lock:
+            if self._handle is None:
+                return 0
+            return int(self._api.pending_count(self._handle))
 
     def reap(self) -> int:
         """回收已播完的 buffer（未 open 时为 0）。不回收就会只增不减。"""
-        if self._handle is None:
-            return 0
-        return int(self._api.reap(self._handle))
+        with self._lock:
+            if self._handle is None:
+                return 0
+            return int(self._api.reap(self._handle))
 
     def close(self) -> None:
-        if self._handle is not None:
-            try:
-                self._api.reset(self._handle)
-                self._api.close(self._handle)
-            finally:
-                self._handle = None
-                self._rate = 0
+        with self._lock:
+            if self._handle is not None:
+                try:
+                    self._api.reset(self._handle)
+                    self._api.close(self._handle)
+                finally:
+                    self._handle = None
+                    self._rate = 0

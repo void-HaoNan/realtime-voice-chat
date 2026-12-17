@@ -126,3 +126,52 @@ def test_open_failure_raises_player_error():
 
 # 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
 pytestmark = pytest.mark.core
+
+
+def test_write_reset_serialized_no_winmm_deadlock():
+    """回归：waveOutWrite（播放线程）与 waveOutReset（停服/打断）必须串行，
+    并发会触发 winmm 内部死锁（关闭语音服务卡死的根因）。"""
+    import threading
+    from realtime_voice_chat.player import StreamPlayer
+
+    class ConcurrentApi:
+        def __init__(self):
+            self.inside = 0
+            self.overlap = 0
+            self.lock = threading.Lock()
+            self.calls = 0
+        def _enter(self):
+            with self.lock:
+                self.inside += 1
+                if self.inside > 1:
+                    self.overlap += 1
+                self.calls += 1
+            time.sleep(0.001)  # 放大竞态窗口
+            with self.lock:
+                self.inside -= 1
+        def open(self, **k): return 1
+        def write(self, h, pcm): self._enter()
+        def reset(self, h): self._enter()
+        def close(self, h): self._enter()
+        def pending_count(self, h): return 0
+        def reap(self, h): return 0
+
+    import time
+    api = ConcurrentApi()
+    p = StreamPlayer(api=api)
+    p.open(32000)
+    errors = []
+    def writer():
+        for _ in range(200):
+            try: p.write(b"\x00\x01" * 160)
+            except Exception as e: errors.append(e)
+    def resetter():
+        for _ in range(200):
+            p.reset()
+    threads = [threading.Thread(target=writer) for _ in range(3)] + \
+              [threading.Thread(target=resetter) for _ in range(2)]
+    for t in threads: t.start()
+    for t in threads: t.join(10)
+    assert not any(t.is_alive() for t in threads), "并发 write/reset 死锁卡死"
+    assert api.overlap == 0, f"winmm 调用重叠 {api.overlap} 次（应串行）"
+    assert not errors
