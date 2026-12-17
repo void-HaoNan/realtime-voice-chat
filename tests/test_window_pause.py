@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QObject, QRect, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication
 
@@ -277,3 +277,140 @@ def test_fullscreen_geometry_hit_requires_borderless(app, tmp_path):
 
     win.close()
     app.processEvents()
+
+
+def test_hide_closes_bubble_without_reviving_sticky_alert(app, tmp_path):
+    lib = FakeLibrary()
+    win = PetWindow(lib, Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        win.show_alert(
+            "审批等待", buttons=[("同意", lambda: None)], sticky=True,
+            alert_id="a1", alert_type="approval", priority=0,
+        )
+        assert win._alert_current is not None
+        assert win._alert_current["id"] == "a1"
+        assert win._speech_bubble.isVisible()
+
+        win.hide()
+        app.processEvents()
+        assert not win._speech_bubble.isVisible(), "隐藏后气泡不得被 hidden 链路重挂回屏幕"
+        assert win._alert_current is not None
+        assert win._alert_current["id"] == "a1"
+
+        win.show()
+        app.processEvents()
+        assert win._speech_bubble.isVisible()
+        assert win._alert_current is not None
+        assert win._alert_current["id"] == "a1"
+        assert win._speech_bubble._raw_text == "审批等待"
+        assert win._speech_bubble._interactive_active is True
+        assert [b.text() for b in win._speech_bubble._interactive_buttons] == ["同意"]
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_hide_timed_alert_resumes_queue_on_show(app, tmp_path):
+    lib = FakeLibrary()
+    win = PetWindow(lib, Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        win.show_alert("限时一", duration_ms=6000, sticky=False, alert_id="t1")
+        win.show_alert("下一条", duration_ms=6000, sticky=False, alert_id="t2")
+        assert win._alert_current is not None
+        assert win._alert_current["id"] == "t1"
+
+        win.hide()
+        app.processEvents()
+        assert not win._speech_bubble.isVisible()
+        assert win._alert_current is not None
+        assert win._alert_current["id"] == "t1", "隐藏期间不得推进/吞掉当前提醒"
+        assert len(win._alert_queue) == 1
+
+        win.show()
+        app.processEvents()
+        assert win._alert_current is not None
+        assert win._alert_current["id"] == "t2", "恢复显示后队列必须继续推进"
+        assert win._speech_bubble.isVisible()
+        assert win._speech_bubble._raw_text == "下一条"
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_hide_settles_physics_state_and_timers(app, tmp_path):
+    lib = FakeLibrary()
+    win = PetWindow(lib, Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        win._interaction_state = "THROWN"
+        win._physics_mode = "throw"
+        win._phys_vel[:] = [300.0, -200.0]
+        win._physics_timer.start(1000)
+        win._move_timer.start(1000)
+        win._squash_timer.start(1000)
+
+        win.hide()
+        app.processEvents()
+        assert win._physics_mode is None
+        assert win._interaction_state == "IDLE"
+        assert not win._physics_timer.isActive()
+        assert not win._move_timer.isActive()
+        assert not win._squash_timer.isActive()
+        assert list(win._phys_vel) == [0.0, 0.0]
+
+        win.show()
+        app.processEvents()
+        assert win._hidden_paused is False
+        assert win._physics_mode is None
+        assert win._interaction_state == "IDLE"
+        assert win.movie is not None and win.movie._running is True
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_native_hide_event_settles_physics_and_alert_bubble(app, tmp_path):
+    lib = FakeLibrary()
+    win = PetWindow(lib, Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        win.show_alert("审批等待", sticky=True, alert_id="a1",
+                       alert_type="approval", priority=0)
+        win._interaction_state = "DRAGGING"
+        win._physics_mode = "drag"
+        win._dragging = True
+        win._press_global = QPoint(10, 10)
+        win._physics_timer.start(1000)
+        win._self_talk_timer.start(1000)
+        assert win._speech_bubble.isVisible()
+
+        win.setVisible(False)
+        app.processEvents()
+        assert win._hidden_paused is True
+        assert win._physics_mode is None
+        assert win._interaction_state == "IDLE"
+        assert win._dragging is False
+        assert win._press_global is None
+        assert not win._physics_timer.isActive()
+        assert not win._self_talk_timer.isActive()
+        assert not win._speech_bubble.isVisible()
+        assert win._alert_current is not None
+        assert win._alert_current["id"] == "a1"
+
+        win.setVisible(True)
+        app.processEvents()
+        assert win._hidden_paused is False
+        assert win._physics_mode is None
+        assert win._interaction_state == "IDLE"
+        assert win._speech_bubble.isVisible()
+        assert win._alert_current is not None
+        assert win._alert_current["id"] == "a1"
+    finally:
+        win.close()
+        app.processEvents()

@@ -949,6 +949,8 @@ class ShellOverlayWindow(OverlayWindow):
 #: QApplication 上漂到进程退出，就是全量套件/macOS CI 漂移段错误的累积源。
 _LIVE_OVERLAY_SHELLS: "weakref.WeakSet" = weakref.WeakSet()
 
+_COMMAND_SIG_UNSET = object()
+
 #: 图片解码串行锁（插件首用竞态防线）：Qt 的图片格式插件（dyld 装载 +
 #: QFactoryLoader 缓存）在多线程并发首用下会原生崩溃（mac CI 实锤）；后台
 #: 预热路径统一过它。GUI 线程的同步解码（首帧/跳帧）是既有路径不套它——
@@ -1070,6 +1072,7 @@ class OverlayShell(QObject):
         self._session_watcher = None
         # D12 指令通道（overlay 拓扑：独立设置进程 → 主进程）；未装时为惰性空转
         self._command_watcher = None
+        self._command_file_sig = _COMMAND_SIG_UNSET
         self._command_timer = QTimer(self)
         # 4.2b 子肥鱼登记：sprite 顺序 = spawn 顺序 = 活跃宠清单顺序
         self._spawned: list = []
@@ -3953,9 +3956,9 @@ class OverlayShell(QObject):
         self._run_exit_step('持久化窗口位置', self.save_position)
         self._run_exit_step('持久化子宠位置', self.save_spawned_positions)
         self._run_exit_step('停 overlay 驱动', self._stop_all_hosts)
-        # 主库显式 shutdown（缺陷 14）：shutdown 内部已含 pause_warm 与在飞供给
-        # 取消；无 shutdown 面的库退回只停预热（旧行为）。
-        self._shutdown_library(getattr(self, "lib", None), "主肥鱼")
+        # 主库与子宠库显式 shutdown（缺陷 14）：shutdown 内部已含 pause_warm 与
+        # 在飞供给取消；无 shutdown 面的库退回只停预热（旧行为）。
+        self._shutdown_libraries()
         # 首跑供给线程不是预热线程：``pause_warm`` 管不到它，而它自己派生转换
         # ffmpeg（issue #111 的关机/退出窗口里最不该有的派生），库随本壳销毁时
         # 活线程还会被一起析构（Qt fatal）。逐库显式取消（口径同 _on_session_end
@@ -5940,6 +5943,13 @@ class OverlayShell(QObject):
         self._consume_settings_command()
         self._refresh_slot_settings_if_changed()
 
+    def _command_file_signature(self, config_dir):
+        try:
+            stat = overlay_settings_command.command_path(config_dir).stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
     def _consume_settings_command(self) -> None:
         """消费一条设置进程指令（幂等；无指令 = 空转）。
 
@@ -5951,8 +5961,13 @@ class OverlayShell(QObject):
         config_dir = self._spawn_config_dir()
         if not config_dir:
             return
+        signature = self._command_file_signature(config_dir)
+        if signature == getattr(self, "_command_file_sig", _COMMAND_SIG_UNSET):
+            return
+        self._command_file_sig = signature
         command = overlay_settings_command.claim_command(config_dir)
         if command is None:
+            self._command_file_sig = self._command_file_signature(config_dir)
             return
         retry = False
         try:

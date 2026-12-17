@@ -190,3 +190,61 @@ def test_assembly_latency_microsecond_scale(qapp):
         svc._build_messages("新一轮问题")
     us = (time.perf_counter() - t0) / n * 1e6
     assert us < 100, f"上下文组装 {us:.1f}µs 超预算"
+
+
+def test_trim_history_single_over_budget_message_fits():
+    from realtime_voice_chat.context import trim_history
+
+    trimmed = trim_history([{"role": "assistant", "content": "字" * 50}], 10, 10)
+    assert sum(len(m["content"]) for m in trimmed) <= 10
+    assert trimmed == [{"role": "assistant", "content": "字" * 10}]
+
+    assert trim_history([{"role": "user", "content": "字" * 50}], 10, 0) == []
+    assert trim_history([{"role": "user", "content": "字"}], 0, 100) == []
+
+
+def test_history_writer_flush_reports_write_failure(tmp_path, monkeypatch):
+    from realtime_voice_chat import context
+
+    def boom(_path, _history):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(context, "write_history", boom)
+    writer = context.HistoryWriter(tmp_path / context.CONTEXT_FILE_NAME)
+    try:
+        assert writer.submit([{"role": "user", "content": "问"}]) is True
+        assert writer.flush(timeout=3.0) is False
+        assert isinstance(writer.last_error, OSError)
+    finally:
+        writer.close(timeout=3.0)
+
+
+def test_history_writer_close_joins_writer_thread(tmp_path, monkeypatch):
+    from realtime_voice_chat import context
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_write = context.write_history
+
+    def slow_write(path, history):
+        entered.set()
+        assert release.wait(5.0)
+        orig_write(path, history)
+
+    monkeypatch.setattr(context, "write_history", slow_write)
+    writer = context.HistoryWriter(tmp_path / context.CONTEXT_FILE_NAME)
+    assert writer.submit([{"role": "user", "content": "问"},
+                          {"role": "assistant", "content": "答"}]) is True
+    assert entered.wait(3.0)
+    thread = writer._thread
+    result = []
+    closer = threading.Thread(target=lambda: result.append(writer.close(timeout=3.0)))
+    closer.start()
+    release.set()
+    closer.join(5.0)
+    assert result == [True]
+    assert thread is not None and not thread.is_alive(), "close 必须等后台线程真正退出"
+    assert context.load_history(writer.path, max_turns=10, max_chars=100) == [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "content": "答"},
+    ]

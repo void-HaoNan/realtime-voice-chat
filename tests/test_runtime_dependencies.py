@@ -10,14 +10,15 @@
 
 判定规则：
 * 标准库、本仓库内的包（pet / packaging / integrations）跳过；
-* 当前环境导不进来的模块跳过（平台条件依赖：非目标平台上本来就装不了，
-  它们由目标平台的 CI 覆盖，不能在这里要求"能导入"）；
+* 当前环境找不到的模块跳过（只探测 spec、不导入模块本体，避免第三方顶层副作用；
+  平台条件依赖在非目标平台上本来就装不了，由目标平台的 CI 覆盖）；
 * 显式列在白名单里的传递依赖跳过（写着它由谁带进来，换依赖时会来改这里）。
 """
 from __future__ import annotations
 
 import ast
 import importlib.metadata as md
+import importlib.util
 import re
 import sys
 from pathlib import Path
@@ -102,6 +103,14 @@ def _distributions_for(module: str) -> list[str]:
     return hits
 
 
+def _module_spec_available(module: str) -> bool:
+    """只探测模块 spec，不执行模块代码（避免导入任意第三方模块的副作用）。"""
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
 def test_pet_third_party_imports_are_declared():
     """pet/ 里 import 的第三方包，必须能在 requirements.txt 里找到（或列入白名单）。"""
     declared = _declared_requirement_names()
@@ -109,10 +118,8 @@ def test_pet_third_party_imports_are_declared():
     for module, users in sorted(_pet_third_party_imports().items()):
         if module in TRANSITIVE_ALLOWED:
             continue
-        try:  # 平台条件依赖在别的平台上装不上：跳过，由目标平台 CI 覆盖
-            __import__(module)
-        except Exception:  # noqa: BLE001 - 导入失败即视为当前平台不可用
-            continue
+        if not _module_spec_available(module):
+            continue  # 平台条件依赖在别的平台上装不上：跳过，由目标平台 CI 覆盖
         dists = _distributions_for(module)
         if not dists:
             continue  # 解析不出归属（例如仓库内相对路径注入的模块）
@@ -126,3 +133,19 @@ def test_pet_third_party_imports_are_declared():
         "所以这种缺失在测试里看不出来。请加进 requirements.txt，"
         "并在需要时给构建脚本加 --collect-all：\n  " + "\n  ".join(undeclared)
     )
+
+
+def test_module_probe_does_not_execute_module_code(tmp_path, monkeypatch):
+    """可用性探测不得 import 模块本体（顶层代码可能联网/落盘/拉起进程）。"""
+    module_name = "_wp12_runtime_dep_probe"
+    (tmp_path / f"{module_name}.py").write_text(
+        "from pathlib import Path\n"
+        "Path(__file__).with_suffix('.ran').write_text('x', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    assert _module_spec_available(module_name) is True
+    assert not (tmp_path / f"{module_name}.ran").exists(), "探测过程执行了模块顶层代码"
+    assert module_name not in sys.modules
+    assert _module_spec_available("_wp12_runtime_dep_missing") is False

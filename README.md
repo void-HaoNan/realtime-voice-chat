@@ -81,9 +81,9 @@ from realtime_voice_chat.service import VoiceChatService
 svc = VoiceChatService(
     chat_service=chat, provider_config=cfg, tts=tts, player=player,
     asr_key="<豆包云 key>", mic_device=1,
-    on_sentence=lambda text: print(text),   # 逐句字幕/日志
     log=print,
 )
+svc.on_sentence = lambda payload: print(str(payload))   # 逐句字幕/日志（载荷含 text/source）
 svc.start()
 # …… 运行至 Ctrl+C / 宿主退出时调用 svc.stop()
 ```
@@ -110,7 +110,7 @@ python -m pet
 | **ASR** | 豆包云流式 ASR | `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel`，PCM 16k/16bit/mono；`end_window_size=800` 约 0.31s 出终句；无人说话时关闭会话控计费 |
 | **LLM** | DeepSeek（`deepseek-flash`） | OpenAI 兼容流式；首 token 快；可换任意兼容端点（`pet.chat` provider 配置） |
 | **TTS（本地优先）** | GPT-SoVITS `api_v2` | HTTP 流式 WAV→PCM16，吐字可调；服务随桌宠启停，**已运行的外部服务只当客户端绝不接管/不杀** |
-| **TTS（云端兜底）** | 豆包云 TTS 3.0 / 2.0 | SSE 流式 PCM；首包约 0.5s；无显卡或未配参考音频时默认 |
+| **TTS（云端兜底）** | 豆包云 TTS 3.0 | HTTP JSONL 流式 PCM；首包约 0.5s；无显卡或未配参考音频时默认 |
 | **B站弹幕** | 内置轻量客户端 | aiohttp + zlib，匿名 WS；`bit` CLI 可选扫码登录（cookie 入 keyring） |
 | **抖音弹幕** | 本机 `douyinLive` 外部服务 | WS `127.0.0.1:1088`；同样只读、绝不杀外部进程 |
 

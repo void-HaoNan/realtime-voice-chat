@@ -431,6 +431,35 @@ def test_claim_lease_recovers_without_removing_other_pending(tmp_path):
     assert recovered["id"] == first["id"] and recovered["claim"] != first["claim"]
 
 
+def test_claim_and_consume_do_not_rewrite_when_nothing_changes(tmp_path):
+    now = _now()
+    assert cmd.write_command(tmp_path, cmd.CMD_PROFILE_RESET, target=1, now=now)
+    first = cmd.claim_command(tmp_path, now=now)
+    assert first is not None
+    path = cmd.command_path(tmp_path)
+    before = path.read_bytes()
+    before_stat = path.stat().st_mtime_ns
+    assert cmd.claim_command(tmp_path, now=now + 1) is None
+    assert cmd.consume_command(tmp_path, now=now + 1) is None
+    assert path.read_bytes() == before
+    assert path.stat().st_mtime_ns == before_stat
+
+
+def test_future_issued_at_is_treated_as_invalid(tmp_path, caplog):
+    cmd.command_path(tmp_path).write_text(json.dumps(
+        {"version": 1, "command": cmd.CMD_EXIT_SPAWNED_PETS,
+         "issued_at": _now() + cmd.DEFAULT_MAX_AGE_S + 10.0}), encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        assert cmd.consume_command(tmp_path, now=_now()) is None
+    assert not cmd.command_path(tmp_path).exists()
+    assert any("未来" in r.getMessage() for r in caplog.records)
+
+
+def test_slight_future_clock_skew_within_window_is_accepted(tmp_path):
+    cmd.write_command(tmp_path, cmd.CMD_EXIT_SPAWNED_PETS, now=_now() + 1.0)
+    assert cmd.consume_command(tmp_path, now=_now()) is not None
+
+
 def test_same_slot_reset_does_not_replace_exit(tmp_path):
     for name in (cmd.CMD_PROFILE_RESET, cmd.CMD_EXIT_SPAWNED_PETS, cmd.CMD_PROFILE_RESET):
         assert cmd.write_command(tmp_path, name, target=1, now=_now())

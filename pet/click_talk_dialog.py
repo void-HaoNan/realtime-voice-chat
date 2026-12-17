@@ -84,11 +84,27 @@ class ClickTalkBindingsDialog(QDialog):
         buttons.addWidget(save)
         layout.addLayout(buttons)
 
+        self._current_row = -1
         self.list.currentRowChanged.connect(self._load_selected)
         if self.click_names:
             self.list.setCurrentRow(0)
 
+    def _commit_row(self, row: int | None = None) -> None:
+        if row is None:
+            row = self._current_row
+        if row is None or row < 0 or row >= len(self.click_names):
+            return
+        action_id = self.click_names[row]
+        texts = [line.strip() for line in self.text_edit.toPlainText().splitlines() if line.strip()]
+        if texts:
+            self.bindings[action_id] = texts[:50]
+        else:
+            self.bindings.pop(action_id, None)
+
     def _load_selected(self, row: int) -> None:
+        if row != self._current_row:
+            self._commit_row(self._current_row)
+        self._current_row = row
         if row < 0 or row >= len(self.click_names):
             self.text_edit.setPlainText("")
             return
@@ -96,13 +112,6 @@ class ClickTalkBindingsDialog(QDialog):
         self.text_edit.setPlainText("\n".join(self.bindings.get(action_id, [])))
 
     def _save(self) -> None:
-        row = self.list.currentRow()
-        if 0 <= row < len(self.click_names):
-            action_id = self.click_names[row]
-            texts = [line.strip() for line in self.text_edit.toPlainText().splitlines() if line.strip()]
-            if texts:
-                self.bindings[action_id] = texts[:50]
-            else:
-                self.bindings.pop(action_id, None)
+        self._commit_row()
         self.config.set_click_talk_bindings(self.character_id, self.bindings)
         self.accept()

@@ -26,6 +26,8 @@ from urllib.parse import urlparse
 _STATES = ("starting", "running", "stopped", "failed")
 #: 终止子进程时先礼后兵的等待秒数
 _TERMINATE_WAIT_S = 5.0
+#: stop_owned 等待启动线程退出的有界秒数
+_STOP_JOIN_TIMEOUT_S = 0.5
 
 
 def _default_popen(cmd, **kwargs):
@@ -80,6 +82,7 @@ class GptSovitsServiceManager:
 
         self._lock = threading.RLock()
         self._cancel = threading.Event()
+        self._gen = 0
         self._thread: threading.Thread | None = None
         # 本进程自拉起的子进程（只有它允许被 terminate）
         self._proc = None
@@ -120,29 +123,50 @@ class GptSovitsServiceManager:
                     self._transition_locked("failed", owned=False, pid=None, reason=problem)
                     self._log(f"GPT-SoVITS 服务不可用：{problem}")
                 return
-            self._cancel.clear()
+            self._gen += 1
+            gen = self._gen
+            cancel = threading.Event()
+            self._cancel = cancel
             self._transition_locked("starting", owned=False, pid=None, reason="")
-            thread = threading.Thread(target=self._start_worker, name="gpt-sovits-service", daemon=True)
+            thread = threading.Thread(
+                target=self._start_worker, args=(gen, cancel),
+                name="gpt-sovits-service", daemon=True)
             self._thread = thread
             thread.start()
 
     def stop_owned(self) -> None:
         """仅终止本进程拉起的服务；外部/未知来源的进程一律 no-op。"""
         with self._lock:
+            self._gen += 1
+            self._cancel.set()
+            thread = self._thread
             if self._state == "starting" and self._proc is None:
                 # 启动线程还没产出句柄：取消本次启动（线程见 cancel 会就地收拾自己 Popen 的孩子）
-                self._cancel.set()
                 self._transition_locked("stopped", owned=False, pid=None, reason="")
-                return
-            proc = self._proc if self._owned else None
-            if proc is None:
-                return
-            self._cancel.set()
-            self._proc = None
-            self._transition_locked("stopped", owned=False, pid=None, reason="")
-        self._terminate(proc)
+                proc = None
+            elif self._owned and self._proc is not None:
+                proc = self._proc
+                self._proc = None
+                self._transition_locked("stopped", owned=False, pid=None, reason="")
+            else:
+                proc = None
+        if proc is not None:
+            self._terminate(proc)
+        self._join_thread(thread)
+
+    def _join_thread(self, thread) -> None:
+        if thread is None or thread is threading.current_thread():
+            return
+        try:
+            thread.join(_STOP_JOIN_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - 边界线程已结束时忽略
+            pass
+        with self._lock:
+            if self._thread is thread:
+                self._thread = None
 
     def status(self) -> dict:
+        """只读内存快照（不做 TCP 探测/磁盘扫描，调用方不会被网络阻塞）。"""
         with self._lock:
             return {
                 "state": self._state,
@@ -192,16 +216,16 @@ class GptSovitsServiceManager:
         name = "python.exe" if os.name == "nt" else "python"
         return os.path.join(self._service_dir, "runtime", name)
 
-    def _start_worker(self) -> None:
+    def _start_worker(self, gen: int, cancel: threading.Event) -> None:
         """守护线程：Popen → 轮询就绪 → running；超时/异常/早退 → failed。"""
         try:
             proc = self._spawn()
         except Exception as exc:  # 启动失败只降级，绝不冒泡
-            self._fail(f"启动失败：{type(exc).__name__}: {exc}")
+            self._fail(gen, cancel, f"启动失败：{type(exc).__name__}: {exc}")
             return
 
         with self._lock:
-            if self._cancel.is_set():
+            if cancel.is_set() or gen != self._gen:
                 orphan = proc
             else:
                 orphan = None
@@ -216,24 +240,26 @@ class GptSovitsServiceManager:
         pid = self._pid
         deadline = time.monotonic() + self._ready_timeout_s
         while True:
-            if self._cancel.is_set():
+            if cancel.is_set() or gen != self._gen:
                 return  # 子进程由 stop_owned 负责终止
             if self.probe():
                 with self._lock:
-                    if self._cancel.is_set():
+                    if cancel.is_set() or gen != self._gen:
                         return
                     self._transition_locked("running", owned=True, pid=pid, reason="")
                 self._log(f"GPT-SoVITS 服务就绪：{self._url}（pid {pid}）")
                 return
             exit_code = _poll_exit(proc)
             if exit_code is not None:
-                self._fail(f"进程已退出（退出码 {exit_code}），未监听 {self._url}")
+                self._fail(gen, cancel, f"进程已退出（退出码 {exit_code}），未监听 {self._url}")
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                self._fail(f"启动超时（{self._ready_timeout_s:g}s 内未监听 {self._url}）", proc=proc)
+                self._fail(gen, cancel,
+                            f"启动超时（{self._ready_timeout_s:g}s 内未监听 {self._url}）",
+                            proc=proc)
                 return
-            if self._cancel.wait(min(self._poll_interval_s, remaining)):
+            if cancel.wait(min(self._poll_interval_s, remaining)):
                 return  # 同上：stop_owned 终止
 
     def _spawn(self):
@@ -244,10 +270,10 @@ class GptSovitsServiceManager:
         self._log(f"启动 GPT-SoVITS 服务：{' '.join(cmd)}（cwd={self._service_dir}）")
         return self._popen(cmd, **kwargs)
 
-    def _fail(self, reason: str, proc=None) -> None:
-        """进入 failed（若已被 stop_owned 取消则保持 stopped）。"""
+    def _fail(self, gen: int, cancel: threading.Event, reason: str, proc=None) -> None:
+        """进入 failed（若已被 stop_owned 取消/代次过期则保持现状）。"""
         with self._lock:
-            if self._cancel.is_set():
+            if cancel.is_set() or gen != self._gen:
                 return
             self._proc = None
             self._transition_locked("failed", owned=False, pid=None, reason=reason)

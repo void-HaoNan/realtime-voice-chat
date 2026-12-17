@@ -201,6 +201,7 @@ class EdgeProbeController:
             # 重新评估是否应进入探头（例如把宠物从别处拖到边缘再松手）。
             if self.active:
                 self.cancel("drag_away", restore=False)
+            self._cancel_reentry()
             self._maybe_enter()
         # 非拖拽点击走窗口 _on_click -> _effects_consume_click -> on_clicked
 
@@ -341,6 +342,7 @@ class EdgeProbeController:
     def _maybe_enter(self) -> None:
         if not self.enabled or self._hidden or self.active:
             return
+        self._cancel_reentry()
         scr = self.win.screen_available()
         avail = scr.availableGeometry() if scr is not None else None
         if avail is None:

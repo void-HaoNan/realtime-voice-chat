@@ -285,6 +285,7 @@ def test_danmaku_speak_false_bubble_only_no_audio(qapp):
         assert seen[0]["text"] == "弹幕回答。"
         assert seen[0]["source"] == DANMAKU
         assert done == [1]
+        assert svc.state == "listening"
         assert player.writes == []
         assert tts.asked == []
         assert svc._sentences.empty()
@@ -498,3 +499,70 @@ def test_history_source_survives_window_trim(qapp):
         svc._commit_turn()
     assert [m["content"] for m in svc._history] == ["问1", "答1", "问2", "答2"]
     assert [m["source"] for m in svc._history] == [DANMAKU] * 4
+
+
+def test_same_instance_danmaku_chat_not_dropped_both_ways(qapp):
+    clock = FakeClock()
+    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=clock)
+    chat = FakeChat()
+    svc = VoiceChatService(
+        chat_service=chat, danmaku_chat=chat, provider_config=object(),
+        tts=FakeTts(), player=RecPlayer(), asr_key="", arbiter=arb)
+    assert svc._danmaku_chat is None
+    svc._danmaku_queue.put(_evt("甲", "在吗？"))
+    svc._pump()
+    assert len(chat.sent) == 1
+    rid = chat.sent[-1][0]
+    svc._on_delta(rid, "在的。")
+    svc._on_finished(rid, "在的。")
+    got = []
+    while True:
+        try:
+            got.append(svc._sentences.get_nowait())
+        except Exception:
+            break
+    assert got == [(svc.generation, "在的。")]
+
+
+def test_zero_audio_danmaku_turn_releases_arbiter_without_history(qapp):
+    tts = FakeTts(fail=True)
+    svc, _chat, _dchat, tts, player, arb, rid = _make_danmaku_service(tts=tts)
+    thread = _start_loop(svc)
+    try:
+        svc._on_danmaku_delta(rid, "回答。")
+        svc._on_danmaku_finished(rid, "回答。")
+        deadline = time.monotonic() + 3.0
+        while arb.danmaku_active and time.monotonic() < deadline:
+            svc._pump()
+            time.sleep(0.005)
+        assert arb.danmaku_active is False
+        assert svc.state == "listening"
+        assert svc._history == []
+        assert svc._spoken_text == ""
+        assert svc._bubble_text == ""
+        assert player.writes == []
+        assert tts.asked == ["回答。"]
+    finally:
+        _stop_loop(svc, thread)
+
+
+def test_zero_audio_cleaned_empty_mic_turn_releases_arbiter(qapp):
+    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=FakeClock())
+    svc, chat, _dchat, tts, player = make_service(arbiter=arb)
+    thread = _start_loop(svc)
+    try:
+        svc._on_final("你好")
+        rid = chat.sent[-1][0]
+        svc._on_delta(rid, "<br>")
+        svc._on_finished(rid, "<br>")
+        deadline = time.monotonic() + 3.0
+        while arb.mic_active and time.monotonic() < deadline:
+            svc._pump()
+            time.sleep(0.005)
+        assert arb.mic_active is False
+        assert svc.state == "listening"
+        assert tts.asked == []
+        assert player.writes == []
+        assert svc._history == []
+    finally:
+        _stop_loop(svc, thread)

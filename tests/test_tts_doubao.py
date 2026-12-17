@@ -38,6 +38,26 @@ def test_pitch_shift_hides_console_window(monkeypatch, tmp_path) -> None:
     assert out.read_bytes() == b"ID3shifted"
 
 
+def test_pitch_shift_declares_mp3_format_for_part_suffix(monkeypatch, tmp_path) -> None:
+    """输出路径带 ``.part`` 后缀时 ffmpeg 推断不出格式，必须显式 ``-f mp3``；
+    否则变调失败会静默回退成原音。"""
+    commands: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        commands.append(list(args))
+        index = args.index("-f")
+        assert args[index + 1] == "mp3"
+        Path(args[-1]).write_bytes(b"ID3shifted")
+
+    monkeypatch.setattr(doubao.subprocess, "run", fake_run)
+    monkeypatch.setattr(doubao, "_ffmpeg", lambda: "ffmpeg")
+    out = tmp_path / "voice.mp3.part"
+    doubao._write_with_pitch(b"ID3raw", 15, out)
+
+    assert commands, "变调没有起子进程"
+    assert out.read_bytes() == b"ID3shifted"
+
+
 def test_zero_pitch_never_spawns_a_process(monkeypatch, tmp_path) -> None:
     """音调 0 时直接写原音，不应有任何子进程（避免无意义的窗口/开销）。"""
     called = []

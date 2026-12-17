@@ -312,6 +312,21 @@ def test_parse_part_filename():
         assert _parse_part_filename(_P(bad)) is None, bad
 
 
+def test_repo_packs_index_app_min_compatible_with_current_app():
+    """仓库根 packs-index.json 的每个包都必须满足当前应用版本（否则永久置灰）。"""
+    from pet import character_packs_page as page
+    from pet.updater import APP_VERSION
+
+    repo_root = Path(__file__).resolve().parents[1]
+    doc = json.loads((repo_root / "packs-index.json").read_text(encoding="utf-8"))
+    packs = doc.get("packs") or []
+    assert packs
+    for pack in packs:
+        app_min = str(pack.get("app_min") or "0")
+        assert page.app_supports(app_min), (
+            f"{pack.get('id')} app_min={app_min} 不兼容当前应用版本 {APP_VERSION}")
+
+
 def test_registry_falls_through_on_structurally_invalid_json(monkeypatch):
     """第一个源返回合法 JSON 但清单结构不合法 → 必须继续试下一个源（P2）。"""
     from pet import character_packs_page as page

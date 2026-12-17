@@ -991,6 +991,8 @@ def _terminate_process_tree(pid: int, proc=None) -> bool:
 # 收口单飞标记（终审修复）：并发收口合并为一个执行体，见
 # ``stop_self_launched_harness`` docstring 的「单飞」节。
 _STOP_INFLIGHT = False
+_STOP_COND = threading.Condition(_OWNERSHIP_LOCK)
+_STOP_FLIGHT: dict | None = None
 
 
 def is_running_pid(pid: int) -> bool:
@@ -1103,21 +1105,43 @@ def stop_self_launched_harness() -> list[int]:
     与命令行复核），无确认路径上绝不追杀孤儿。
 
     单飞（终审修复）：并发收口（联动关闭线程 / 退出主线程 / 自动拉起补偿）
-    由 ``_STOP_INFLIGHT`` 合并——后到者直接返回空表。没有它，两条收口会共享
-    一份过期快照：一方已终止并回收，另一方仍凭旧检查结果向**数字 pid** 发信号
-    （POSIX 下 pid 可能已被复用 → 误杀，astra 终审 P1）。
+    由 ``_STOP_INFLIGHT`` 合并——没有它，两条收口会共享一份过期快照：一方已
+    终止并回收，另一方仍凭旧检查结果向**数字 pid** 发信号（POSIX 下 pid 可能
+    已被复用 → 误杀，astra 终审 P1）。后到者等待在途收口完成，并返回同一次
+    收口的终止结果（退出路径必须等收口真正完成才返回，不能拿空表漏收）。
     """
-    global _STOP_INFLIGHT
-    with _OWNERSHIP_LOCK:
-        if _STOP_INFLIGHT:
-            logging.info("已有收口在进行，本次合并跳过（单飞）")
-            return []
-        _STOP_INFLIGHT = True
+    global _STOP_INFLIGHT, _STOP_FLIGHT
+    with _STOP_COND:
+        if _STOP_INFLIGHT and _STOP_FLIGHT is not None:
+            flight = _STOP_FLIGHT
+            owner = False
+            logging.info("已有收口在进行，等待其完成后返回（单飞）")
+        else:
+            flight = {"done": False, "result": [], "error": None}
+            _STOP_FLIGHT = flight
+            _STOP_INFLIGHT = True
+            owner = True
+    if not owner:
+        with _STOP_COND:
+            while not flight["done"]:
+                _STOP_COND.wait()
+        if flight["error"] is not None:
+            logging.warning("在途收口失败，后到收口重试：%s", flight["error"])
+            return stop_self_launched_harness()
+        return list(flight["result"])
     try:
-        return _stop_self_launched_harness_inner()
+        flight["result"] = _stop_self_launched_harness_inner()
+    except BaseException as exc:
+        flight["error"] = exc
+        raise
     finally:
-        with _OWNERSHIP_LOCK:
+        with _STOP_COND:
+            flight["done"] = True
             _STOP_INFLIGHT = False
+            if _STOP_FLIGHT is flight:
+                _STOP_FLIGHT = None
+            _STOP_COND.notify_all()
+    return list(flight["result"])
 
 
 def _stop_self_launched_harness_inner() -> list[int]:

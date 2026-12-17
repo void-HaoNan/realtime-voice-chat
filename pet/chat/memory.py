@@ -685,7 +685,7 @@ class ChatMemory:
         ``layer`` 缺省时从 ``RememberCommand`` 或完整「记住…：」文本里取；再缺省
         按 ``fact``。返回 ``(entry, created)``：``created=False`` 表示同一文本已
         在记忆里（去重：updated_at 刷新 + hits+1，不新增条目）。返回 None：文本
-        为空、读失败或拿不到跨进程锁——后两种情况盘上**一个字节都没动**。
+        为空、读失败、拿不到跨进程锁或写盘失败——后三种情况盘上**一个字节都没动**。
         """
         layer_hint = layer or getattr(text, "layer", None)
         raw = str(text or "").strip()
@@ -732,7 +732,8 @@ class ChatMemory:
                         # v2f L5：去重刷新也要走限额，否则盘上超预算的老条目
                         # 会一直停在超限状态（旧实现直接 return 跳过了淘汰）。
                         self._enforce_limits(entries, protected=(entry,))
-                        self._write(entries)
+                        if not self._write(entries):
+                            return None
                         return entry, False
                 entry_layer = explicit_layer or DEFAULT_LAYER
                 entry = {
@@ -749,7 +750,8 @@ class ChatMemory:
                     entry["last_hit_at"] = now
                 entries.insert(0, entry)
                 self._enforce_limits(entries, protected=(entry,))
-                self._write(entries)
+                if not self._write(entries):
+                    return None
                 return entry, True
             finally:
                 qlock.unlock()

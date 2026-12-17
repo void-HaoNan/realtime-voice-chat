@@ -581,6 +581,30 @@ def test_grab_hdr_sdr_returns_none_on_a_non_windows_platform(monkeypatch):
 # ------------------------------------------------- 会话内部：全零首帧
 
 
+def test_grab_rgb8_maps_the_full_pitched_buffer(monkeypatch):
+    """RowPitch 带填充时映射缓冲必须按 RowPitch*height 取（行尾填充也算在内），
+    否则 fp16_scrgb_to_srgb8 按 row_pitch*height 读会越界抛 ValueError。"""
+    width, height, row_pitch = 3, 2, 64      # row_pitch > width*8（24）
+    row = _rgb8((1.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0),
+                row_pitch=row_pitch)
+    raw = ctypes.create_string_buffer(row * height, row_pitch * height)
+    mapped = hdr_capture._MAPPED_SUBRESOURCE()
+    mapped.pData = ctypes.cast(raw, ctypes.c_void_p).value
+    mapped.RowPitch = row_pitch
+    mapped.DepthPitch = row_pitch * height
+    session = hdr_capture._Session(key="k", output=0, device=0, context=0,
+                                   width=width, height=height)
+    monkeypatch.setattr(session, "_acquire", lambda timeout_ms, poll_ms: (0, mapped))
+    monkeypatch.setattr(hdr_capture, "_com_call", lambda *a, **k: 0)
+
+    out = session._grab_rgb8(10, 10, 1.0)
+
+    expected = [[255, 0, 0], [0, 255, 0], [0, 0, 255]]
+    assert out.shape == (2, 3, 3)
+    assert out[0].tolist() == expected
+    assert out[1].tolist() == expected
+
+
 class _RiggedSession(hdr_capture._Session):
     """把"抓一帧"换成从列表里取，专门验全零首帧的重试策略。"""
 

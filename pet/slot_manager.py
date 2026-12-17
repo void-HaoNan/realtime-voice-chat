@@ -314,9 +314,10 @@ def migrate_legacy_spawns(config_dir: Path | str) -> bool:
             success_all = False
 
     try:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-    except Exception:
-        pass
+        staging_dir.rmdir()
+    except OSError:
+        if staging_dir.is_dir():
+            logging.warning("迁移 staging 目录仍有待恢复文件，保留不删: %s", staging_dir)
 
     if success_all:
         try:

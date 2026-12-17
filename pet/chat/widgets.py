@@ -2094,6 +2094,7 @@ class ChatWindow(QDialog):
         self._refresh_sessions()
 
     def new_session(self) -> None:
+        self._flush_pending_reply()
         if self.service.busy:
             self._active_request_id = None
             self.service.stop()
@@ -2101,11 +2102,13 @@ class ChatWindow(QDialog):
         self._clear_message_rows()
         self._set_empty_state(True)
         self._refresh_sessions()
+        self._clear_last_user_turn()
         self._reset()
 
     def select_session(self, session_id: str) -> None:
         if not session_id or session_id == self.session.session_id:
             return
+        self._flush_pending_reply()
         if self.service.busy:
             self._active_request_id = None
             self.service.stop()
@@ -2116,6 +2119,7 @@ class ChatWindow(QDialog):
         self.session = session
         self._load()
         self._refresh_sessions()
+        self._clear_last_user_turn()
         self._reset()
 
     def delete_current_session(self) -> None:
@@ -2147,6 +2151,7 @@ class ChatWindow(QDialog):
             # 幻影消息防护（审查 DS-M6）：删除当前会话前先停打字机并丢弃
             # 未排空的输出——否则残活的逐字排空会把上轮回复写进新加载的会话
             self._reset()
+            self._clear_last_user_turn()
             remaining = self.store.list(self.character_id)
             self.session = remaining[0] if remaining else self._new_session()
             self._load()
@@ -2158,6 +2163,7 @@ class ChatWindow(QDialog):
         return True
 
     def clear_session(self) -> None:
+        self._flush_pending_reply()
         if self.service.busy:
             self._active_request_id = None
             self.service.stop()
@@ -2165,6 +2171,7 @@ class ChatWindow(QDialog):
         self._clear_message_rows()
         self._set_empty_state(True)
         self._refresh_sessions()
+        self._clear_last_user_turn()
         self._reset()
 
     def append_look_sync(self, user_text: str, reply: str) -> None:
@@ -2202,6 +2209,7 @@ class ChatWindow(QDialog):
     def switch_character(self, character_id: str) -> None:
         if not character_id or character_id == self.character_id:
             return
+        self._flush_pending_reply()
         if self.service.busy:
             self._active_request_id = None
             self.service.stop()
@@ -2211,6 +2219,7 @@ class ChatWindow(QDialog):
         self._refresh_sessions()
         self._load()
         self._style()
+        self._clear_last_user_turn()
         self._reset()
 
     def send_message(self) -> None:
@@ -2241,12 +2250,13 @@ class ChatWindow(QDialog):
         self.composer.clear_attachments()
         # 陈旧快照防护（DS-M7 → R3 P1 硬修）：原子「读-追加-提交」，
         # 另一前端在本窗打开期间的写入不会被覆盖
+        user_message = ChatMessage("user", display_text)
         synced, absorbed = self.store.append_message(
-            self.session, ChatMessage("user", display_text)
+            self.session, user_message
         )
         if synced is None:
             # 会话已被并发删除等边界：本地兜底（保持旧行为）
-            self.session.messages.append(ChatMessage("user", display_text))
+            self.session.messages.append(user_message)
         else:
             self.session = synced
             if absorbed:
@@ -2254,7 +2264,11 @@ class ChatWindow(QDialog):
                 self._refresh_sessions()
         self._add("user", display_text)
         self._last_user_text = request_text
-        self._begin_generation(request_text, image_payloads=image_payloads)
+        self._begin_generation(
+            request_text,
+            image_payloads=image_payloads,
+            user_message_id=user_message.message_id,
+        )
 
     def _chat_memory(self) -> ChatMemory:
         """当前角色的对话全局记忆（与会话文件同目录；按需构造——实例很轻，锁按路径共享）。"""
@@ -2284,7 +2298,7 @@ class ChatWindow(QDialog):
         if command:
             result = self._chat_memory().add(command)
             if result is None:
-                reply = "这条我没存下来（记忆文件正被占用），稍后再试一次？"
+                reply = "这条我没存下来（记忆文件写入失败或被占用），稍后再试一次？"
             else:
                 _entry, created = result
                 reply = f"好，我记住了：{command}" if created else f"这条我本来就记得：{command}"
@@ -2313,13 +2327,18 @@ class ChatWindow(QDialog):
             return
         result = self._chat_memory().add(text, source="manual")
         if result is None:
-            self.composer._flash_notice("这条没钉上（记忆文件正被占用），稍后再试")
+            self.composer._flash_notice("这条没钉上（记忆文件写入失败或被占用），稍后再试")
         else:
             _entry, created = result
             self.composer._flash_notice("已钉为记忆" if created else "这条已在记忆里")
 
     def retry_last(self) -> None:
         if self.service.busy:
+            return
+        bubble = self._bubble
+        if (bubble is not None and getattr(bubble, "state", "") == "error"
+                and getattr(bubble, "_retry_text", "")):
+            self._retry_bubble(bubble)
             return
         text = self._last_user_text or next((m.content for m in reversed(self.session.messages) if m.role == "user"), "")
         if not text:
@@ -2333,14 +2352,52 @@ class ChatWindow(QDialog):
             ]
         self._begin_generation(text, image_payloads=image_payloads)
 
-    def _begin_generation(self, text: str, *, image_payloads: list[dict] | None = None) -> None:
+    def _retry_bubble(self, bubble: MessageBubble) -> None:
+        if self.service.busy or bubble is None:
+            return
+        text = str(getattr(bubble, "_retry_text", "") or "")
+        if not text:
+            return
+        payload = getattr(bubble, "_retry_payload", None)
+        user_message_id = getattr(bubble, "_retry_user_message_id", None)
+        self._remove_bubble(bubble)
+        self._begin_generation(
+            text,
+            image_payloads=payload,
+            user_message_id=user_message_id,
+        )
+
+    def _clear_last_user_turn(self) -> None:
+        self._last_user_text = ""
+        self._last_user_payload = None
+
+    def _flush_pending_reply(self) -> None:
+        if self._pending_finish_text is None:
+            return
+        final_text = self._pending_finish_text
+        self._typewriter_timer.stop()
+        self._pending_output = ""
+        self._pending_finish_text = None
+        self._complete_finished(final_text)
+
+    def _begin_generation(
+        self,
+        text: str,
+        *,
+        image_payloads: list[dict] | None = None,
+        user_message_id: str | None = None,
+    ) -> None:
         self._typewriter_timer.stop()
         self._pending_output = ""
         self._pending_finish_text = None
         self._stream_follow_output = True
-        self._bubble = self._add("assistant", "")
-        self._bubble.set_state("streaming")
-        self._bubble.retry_requested.connect(self.retry_last)
+        bubble = self._add("assistant", "")
+        self._bubble = bubble
+        bubble.set_state("streaming")
+        bubble._retry_text = text
+        bubble._retry_payload = list(image_payloads) if image_payloads else None
+        bubble._retry_user_message_id = user_message_id
+        bubble.retry_requested.connect(lambda b=bubble: self._retry_bubble(b))
         self._text = ""
         # 整会话冗余 save：send_message 已经过 append_message 原子落盘，
         # 这里是「会话被并发删除后本地兜底 append」路径的复活机制
@@ -2349,10 +2406,16 @@ class ChatWindow(QDialog):
         self.store.save(self.session)
         config = self.settings.active_config
         config.api_key = self.config.resolve_api_key(config)
+        history = self.session.messages[:-1]
+        if user_message_id:
+            for index, message in enumerate(self.session.messages):
+                if message.role == "user" and message.message_id == user_message_id:
+                    history = self.session.messages[:index]
+                    break
         messages = self.prompt_builder.build_messages(
             self.settings,
             self.character_id,
-            self.session.messages[:-1],
+            history,
             text,
             memory_payload=self._memory_injection(),
             # 每宠键：config 可能是 slot 路由视图，必须从 get 逐键读（chat_settings()
@@ -2782,8 +2845,7 @@ class ChatWindow(QDialog):
         # 不取消任何东西也不会补发 stopped 信号，而定时器一停 _pending_finish_text
         # 就再没有落库机会——回复丢失、重开后按钮仍卡在「停止」。故先按完成路径
         # 落库并复位（_complete_finished 内含 _reset），再走原有关窗流程。
-        if self._pending_finish_text is not None:
-            self._complete_finished(self._pending_finish_text)
+        self._flush_pending_reply()
         self._typewriter_timer.stop()
         self.service.stop()
         self.set_pet_window(None)

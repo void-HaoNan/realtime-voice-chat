@@ -48,6 +48,8 @@ _HEALTH_TIMEOUT_S = 1.5
 _STATES = ("starting", "running", "stopped", "failed")
 #: 终止子进程时先礼后兵的等待秒数
 _TERMINATE_WAIT_S = 5.0
+#: stop_owned 等待启动线程退出的有界秒数
+_STOP_JOIN_TIMEOUT_S = 0.5
 
 
 def _exe_name() -> str:
@@ -287,6 +289,7 @@ class DouyinLiveServiceManager:
 
         self._lock = threading.RLock()
         self._cancel = threading.Event()
+        self._gen = 0
         self._thread: threading.Thread | None = None
         self._proc = None
         self._pid: int | None = None
@@ -330,6 +333,8 @@ class DouyinLiveServiceManager:
         with self._lock:
             if self._busy():
                 return
+            if self._state == "running" and self._owned and not self._owned_proc_alive_locked():
+                self._proc = None
             if alive:
                 self._transition_locked("running", owned=False, pid=None, reason="")
                 return
@@ -339,24 +344,26 @@ class DouyinLiveServiceManager:
                     self._transition_locked("failed", owned=False, pid=None, reason=problem)
                     self._log(f"douyinLive 服务不可用：{problem}")
                 return
-            self._cancel.clear()
+            self._gen += 1
+            gen = self._gen
+            cancel = threading.Event()
+            self._cancel = cancel
             self._transition_locked("starting", owned=False, pid=None, reason="")
             thread = threading.Thread(
-                target=self._start_worker, name="douyinlive-service", daemon=True)
+                target=self._start_worker, args=(gen, cancel),
+                name="douyinlive-service", daemon=True)
             self._thread = thread
             thread.start()
 
     def ensure_ready(self, *, timeout_s: float = 15.0, poll_interval_s: float = 0.1,
                      clock=time.monotonic, sleeper=time.sleep) -> bool:
-        """阻塞确认服务就绪：外部已跑直接真；未跑先 ensure_running 再等状态迁移。"""
-        if self.probe():
-            self.ensure_running()
-            return self.status()["state"] == "running"
+        """阻塞确认服务就绪：ensure_running 探测一次后轮询内部状态（不重复扫描/探测）。"""
         self.ensure_running()
         deadline = clock() + max(0.0, float(timeout_s))
         interval = max(0.01, float(poll_interval_s))
         while True:
-            state = self.status()["state"]
+            with self._lock:
+                state = self._state
             if state == "running":
                 return True
             if state == "failed":
@@ -485,30 +492,52 @@ class DouyinLiveServiceManager:
     def stop_owned(self) -> None:
         """仅终止本进程拉起的服务；外部/未知来源的进程一律 no-op。"""
         with self._lock:
-            if self._state == "starting" and self._proc is None:
-                self._cancel.set()
-                self._transition_locked("stopped", owned=False, pid=None, reason="")
-                return
-            proc = self._proc if self._owned else None
-            if proc is None:
-                return
+            self._gen += 1
             self._cancel.set()
-            self._proc = None
-            self._transition_locked("stopped", owned=False, pid=None, reason="")
-        self._terminate(proc)
+            thread = self._thread
+            if self._state == "starting" and self._proc is None:
+                self._transition_locked("stopped", owned=False, pid=None, reason="")
+                proc = None
+            elif self._owned and self._proc is not None:
+                proc = self._proc
+                self._proc = None
+                self._transition_locked("stopped", owned=False, pid=None, reason="")
+            else:
+                proc = None
+        if proc is not None:
+            self._terminate(proc)
+        self._join_thread(thread)
+
+    def _join_thread(self, thread) -> None:
+        if thread is None or thread is threading.current_thread():
+            return
+        try:
+            thread.join(_STOP_JOIN_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - 边界线程已结束时忽略
+            pass
+        with self._lock:
+            if self._thread is thread:
+                self._thread = None
 
     def status(self) -> dict:
         """服务与账号友好状态：状态机字段 + ``installed/running/version/error/hint``。
 
-        ``running`` 以 ``/health`` 探测为准；``error`` 为中文主句、``hint`` 为动作，
-        原始 ``reason`` 留作诊断/日志。
+        同步 API：最多做一次有界 ``/health`` 探测（``_HEALTH_TIMEOUT_S``）与一次
+        可执行文件解析；``running`` 以探测为准，已退出的自有子进程按未运行报告。
+        ``error`` 为中文主句、``hint`` 为动作，原始 ``reason`` 留作诊断/日志。
         """
         with self._lock:
             state = self._state
+            owned = self._owned
+            pid = self._pid
+            if state == "running" and owned and not self._owned_proc_alive_locked():
+                state = "stopped"
+                owned = False
+                pid = None
             base = {
-                "state": self._state,
-                "pid": self._pid,
-                "owned": self._owned,
+                "state": state,
+                "pid": pid,
+                "owned": owned,
                 "url": self._url,
                 "reason": self._reason,
                 "updated_at": self._updated_at,
@@ -558,7 +587,8 @@ class DouyinLiveServiceManager:
             private_exe = cli_install.managed_exe("douyinLive", env=self._env)
             if os.path.normcase(os.path.abspath(exe)) == os.path.normcase(
                     os.path.abspath(private_exe)):
-                version = cli_install.managed_version("douyinLive", env=self._env)
+                version = cli_install.managed_version(
+                    "douyinLive", env=self._env, exe=exe)
                 return str(version or cli_install.PINNED_VERSIONS["douyinLive"])
         except Exception:  # noqa: BLE001 - 版本推断失败返回空串
             pass
@@ -595,19 +625,25 @@ class DouyinLiveServiceManager:
         if self._secrets is None:
             hint = "未接入系统钥匙串：桌宠侧账号标识未能清除"
         else:
-            try:
-                clear_fn = getattr(self._secrets, "clear", None)
-                if callable(clear_fn):
-                    clear_fn(DOUYIN_ACCOUNT_REF)
-                elif hasattr(self._secrets, "set"):
-                    self._secrets.set(DOUYIN_ACCOUNT_REF, "")
-                cleared = True
-            except Exception as exc:  # noqa: BLE001 - 钥匙串边界异常降级
+            clear_fn = getattr(self._secrets, "clear", None)
+            set_fn = getattr(self._secrets, "set", None)
+            if not callable(clear_fn) and not callable(set_fn):
+                hint = "系统钥匙串不支持清除：桌宠侧账号标识未能清除"
+            else:
                 try:
-                    self._log(f"清除桌宠侧抖音账号标识失败：{type(exc).__name__}: {exc}")
-                except Exception:  # noqa: BLE001
-                    pass
-                hint = "清除桌宠侧账号标识失败：系统钥匙串不可用"
+                    if callable(clear_fn):
+                        outcome = clear_fn(DOUYIN_ACCOUNT_REF)
+                    else:
+                        outcome = set_fn(DOUYIN_ACCOUNT_REF, "")
+                    cleared = outcome is not False
+                    if not cleared:
+                        hint = "清除桌宠侧账号标识失败：系统钥匙串不可用"
+                except Exception as exc:  # noqa: BLE001 - 钥匙串边界异常降级
+                    try:
+                        self._log(f"清除桌宠侧抖音账号标识失败：{type(exc).__name__}: {exc}")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    hint = "清除桌宠侧账号标识失败：系统钥匙串不可用"
         return {
             "ok": cleared,
             "cleared": cleared,
@@ -643,7 +679,17 @@ class DouyinLiveServiceManager:
 
     def _busy(self) -> bool:
         with self._lock:
-            return self._state == "starting" or (self._state == "running" and self._owned)
+            if self._state == "starting":
+                return True
+            if self._state == "running" and self._owned:
+                return self._owned_proc_alive_locked()
+            return False
+
+    def _owned_proc_alive_locked(self) -> bool:
+        proc = self._proc
+        if proc is None:
+            return False
+        return _poll_exit(proc) is None
 
     def _blocker_locked(self) -> str:
         if not self._host or not self._port:
@@ -655,15 +701,15 @@ class DouyinLiveServiceManager:
         self._exe = exe
         return ""
 
-    def _start_worker(self) -> None:
+    def _start_worker(self, gen: int, cancel: threading.Event) -> None:
         try:
             proc = self._spawn()
         except Exception as exc:  # 启动失败只降级，绝不冒泡
-            self._fail(f"启动失败：{type(exc).__name__}: {exc}")
+            self._fail(gen, cancel, f"启动失败：{type(exc).__name__}: {exc}")
             return
 
         with self._lock:
-            if self._cancel.is_set():
+            if cancel.is_set() or gen != self._gen:
                 orphan = proc
             else:
                 orphan = None
@@ -677,24 +723,26 @@ class DouyinLiveServiceManager:
         pid = self._pid
         deadline = time.monotonic() + self._ready_timeout_s
         while True:
-            if self._cancel.is_set():
+            if cancel.is_set() or gen != self._gen:
                 return
             if self.probe():
                 with self._lock:
-                    if self._cancel.is_set():
+                    if cancel.is_set() or gen != self._gen:
                         return
                     self._transition_locked("running", owned=True, pid=pid, reason="")
                 self._log(f"douyinLive 服务就绪：{self._url}（pid {pid}）")
                 return
             exit_code = _poll_exit(proc)
             if exit_code is not None:
-                self._fail(f"进程已退出（退出码 {exit_code}），未监听 {self._url}")
+                self._fail(gen, cancel, f"进程已退出（退出码 {exit_code}），未监听 {self._url}")
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                self._fail(f"启动超时（{self._ready_timeout_s:g}s 内未通过 /health）", proc=proc)
+                self._fail(gen, cancel,
+                            f"启动超时（{self._ready_timeout_s:g}s 内未通过 /health）",
+                            proc=proc)
                 return
-            if self._cancel.wait(min(self._poll_interval_s, remaining)):
+            if cancel.wait(min(self._poll_interval_s, remaining)):
                 return
 
     def _spawn(self):
@@ -709,9 +757,9 @@ class DouyinLiveServiceManager:
         self._log(f"启动 douyinLive 服务：{exe}（cwd={cwd}）")
         return self._popen([exe], **kwargs)
 
-    def _fail(self, reason: str, proc=None) -> None:
+    def _fail(self, gen: int, cancel: threading.Event, reason: str, proc=None) -> None:
         with self._lock:
-            if self._cancel.is_set():
+            if cancel.is_set() or gen != self._gen:
                 return
             self._proc = None
             self._transition_locked("failed", owned=False, pid=None, reason=reason)

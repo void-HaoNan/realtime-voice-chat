@@ -202,6 +202,7 @@ def _load_android_exporter():
     return module
 
 
+@pytest.mark.skipif(not ANDROID_GRADLE.is_file() or not ANDROID_NOTICE.is_file(), reason="android tree not present in this repository snapshot")
 def test_android_export_carries_the_notices_into_the_apk_assets(tmp_path):
     """APK 资产里要有声明文件本体，且 MIT 正文真的在资产里（不是一句链接）。"""
     module = _load_android_exporter()
@@ -221,6 +222,7 @@ def test_android_export_carries_the_notices_into_the_apk_assets(tmp_path):
     assert "THE SOFTWARE IS PROVIDED \"AS IS\"" in exported, "MIT 正文不完整"
 
 
+@pytest.mark.skipif(not ANDROID_GRADLE.is_file() or not ANDROID_NOTICE.is_file(), reason="android tree not present in this repository snapshot")
 def test_android_notice_points_at_a_file_that_ships_inside_the_apk():
     """NOTICE.txt 里那段 MIT 说明不许再指向"源码仓库"（用户手里只有 APK）。"""
     text = ANDROID_NOTICE.read_text(encoding="utf-8")
@@ -233,6 +235,7 @@ def test_android_notice_points_at_a_file_that_ships_inside_the_apk():
     )
 
 
+@pytest.mark.skipif(not ANDROID_GRADLE.is_file() or not ANDROID_NOTICE.is_file(), reason="android tree not present in this repository snapshot")
 def test_android_gradle_tracks_the_notice_input():
     """Gradle 的输入清单要含声明文件，否则改了声明不会触发资产重导出。"""
     text = ANDROID_GRADLE.read_text(encoding="utf-8")

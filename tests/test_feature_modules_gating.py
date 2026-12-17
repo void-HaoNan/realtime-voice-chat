@@ -1723,6 +1723,109 @@ def test_voice_chat_never_written_back(tmp_path, monkeypatch):
         app.processEvents()
 
 
+def test_voice_chat_persona_save_not_overwritten_by_ai_page(tmp_path, monkeypatch):
+    """语音页改人设、AI 页未改：保存后人设必须是语音页的新值。"""
+    import pet.modern_settings_dialog as settings_mod
+    from pet.config import Config
+
+    _freeze_with_voice_chat()
+    app = _qapp()
+    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    cfg = Config(tmp_path)
+    chat = dict(cfg.get("chat") or {})
+    chat["default_system_prompt"] = "旧人设"
+    cfg.set("chat", chat)
+    assert cfg.save()
+    dlg = settings_mod.ModernSettingsDialog(cfg, include_ai=True)
+    try:
+        dlg.voice_chat_page.persona_edit.setPlainText("语音页新人设")
+        assert dlg._write_config()
+        assert dlg.config.chat_settings().default_system_prompt == "语音页新人设"
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
+def test_ai_page_persona_edit_persists_when_voice_untouched(tmp_path, monkeypatch):
+    """AI 页改人设、语音页未改：保存后 AI 页的新值生效。"""
+    import pet.modern_settings_dialog as settings_mod
+    from pet.config import Config
+
+    _freeze_with_voice_chat()
+    app = _qapp()
+    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    cfg = Config(tmp_path)
+    dlg = settings_mod.ModernSettingsDialog(cfg, include_ai=True)
+    try:
+        dlg.ai_page.prompt.setPlainText("AI 页新人设")
+        assert dlg._write_config()
+        assert dlg.config.chat_settings().default_system_prompt == "AI 页新人设"
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
+def test_ai_page_delete_provider_clears_keyring_and_never_reuses_id(tmp_path, monkeypatch):
+    from pet.chat import models
+    from pet.chat.ai_settings_page import _AiSettingsPage
+    from pet.config import Config
+
+    _qapp()
+    cleared: list[str] = []
+
+    class _Store:
+        def get(self, ref):
+            return ""
+
+        def set(self, ref, value):
+            return True
+
+        def clear(self, ref):
+            cleared.append(ref)
+
+    monkeypatch.setattr(models, "SecretStore", _Store)
+    cfg = Config(tmp_path)
+    page = _AiSettingsPage(cfg)
+    page._add_provider()
+    pid = page.settings.active_provider
+    page.save()
+    page2 = _AiSettingsPage(cfg)
+    assert pid in page2.settings.providers
+    page2.provider_combo.setCurrentData(pid)
+    page2._delete_provider()
+    assert f"provider/{pid}" in cleared
+    assert f"provider/{pid}/vision" in cleared
+    page2.save()
+    page3 = _AiSettingsPage(cfg)
+    assert pid not in page3.settings.providers
+    page3._add_provider()
+    assert page3.settings.active_provider != pid
+
+
+def test_standalone_ensure_audio_channel_applies_config(monkeypatch):
+    from pet import settings_standalone as standalone_mod
+
+    events: list[str] = []
+
+    class _Chime:
+        def __init__(self, _host):
+            events.append("init")
+
+        def apply_config(self):
+            events.append("apply")
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(standalone_mod, "_standalone_chime_class", lambda: _Chime)
+    host = standalone_mod._StandaloneHost(_cfg_obj())
+    channel = host.ensure_audio_channel()
+    assert isinstance(channel, _Chime)
+    assert events == ["init", "apply"]
+    host.ensure_audio_channel()
+    assert events == ["init", "apply", "apply"]
+
+
 # ------------------------------------------------ 语音对话独立侧栏域（2026-12-17 改版）
 # 用户指令：功能页开一次 + 「语音」域翻找一次太繁琐 → 一步直达的独立侧栏域，
 # 兼作未来新模块的范式（新模块 = 独立侧栏域 + 薄装配模块，对话框只接线）。
@@ -1751,12 +1854,13 @@ def _voice_chat_domain_keys(dlg) -> list[str]:
 
 
 def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypatch):
-    """激活态：32 行整组落在「语音对话」域（含人设行、桌宠音量行）（紧随「语音」），「语音」域恢复原貌。
+    """激活态：38 行整组落在「语音对话」域（含人设行、桌宠音量行）（紧随「语音」），「语音」域恢复原貌。
     2026-12-17 服务生命周期批 +2 行（autostart/service_dir）；主音量批 +1 行（pet_volume）；
     直播弹幕批 +6 行（5 个配置键行 + cookie 行）；扫码登录批 +2 行（登录行 UI-only +
     登录工具路径行）；抖音 douyinLive 批 +1 行（douyinLive 目录行）；
     扫码一键配置批 +1 行（顶部一键按钮 + 摘要行 UI-only）；
-    C7/§13 上下文持久化批 +1 行（清空对话记忆按钮 UI-only）。"""
+    C7/§13 上下文持久化批 +1 行（清空对话记忆按钮 UI-only）；
+    模型密钥 + 弹幕朗读批 +2 行（LLM API Key 钥匙串行 / voice_chat_danmaku_speak）。"""
     _freeze_with_voice_chat()
     app, dlg = _build_dialog(tmp_path, monkeypatch)
     try:
@@ -1767,7 +1871,7 @@ def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypa
         page = _domain_page(dlg, "语音对话")
         voice_page = _domain_page(dlg, "语音")
         rows = _voice_chat_domain_rows(dlg)
-        assert len(rows) == 36, [row.objectName() for row in rows]
+        assert len(rows) == 38, [row.objectName() for row in rows]
         for row in rows:
             assert page.isAncestorOf(row), row.objectName()
             assert not voice_page.isAncestorOf(row), row.objectName()

@@ -971,6 +971,31 @@ def test_pool_device_check_is_rate_limited(tmp_path, monkeypatch):
         pool.close()
 
 
+def test_play_clip_follows_default_device_change(monkeypatch):
+    """play_clip 与 play 同口径：默认设备切换后整池关闭并在新设备重建。"""
+    import pet.sound_winmm as sm
+
+    api = FakeWinmmApi()
+    pool = sm.WinmmSoundPool(api=api)
+    device = {"id": "{DEV-A}"}
+    monkeypatch.setattr(sm, "_default_render_device_id", lambda: device["id"])
+    clip = sm.WavClip(b"\x00\x10" * 8, 1, 22050)
+    try:
+        assert pool.play_clip(clip) is True
+        handles_a = list(api.opened)
+        assert pool._device_id == "{DEV-A}"
+
+        device["id"] = "{DEV-B}"
+        real_now = sm.time.monotonic()
+        monkeypatch.setattr(sm.time, "monotonic", lambda: real_now + 100.0)
+        assert pool.play_clip(clip) is True
+        assert pool._device_id == "{DEV-B}"
+        assert api.closed == [h for (h, _c, _r) in handles_a], "旧句柄必须全部关闭"
+        assert len(api.opened) > len(handles_a), "新设备上要按需重开句柄"
+    finally:
+        pool.close()
+
+
 # ---------------------------------------------------------------------------
 # COM 计数配平：CoInitializeEx 只在真正初始化成功时才配平 CoUninitialize
 # ---------------------------------------------------------------------------

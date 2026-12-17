@@ -1,7 +1,7 @@
 # 交接文档 — realtime-voice-chat（唯一接管入口）
 
 > 给接手智能体：读完本文即可无缝接管。本文是状态唯一入口，每次改动后回写。
-> 最后更新：2026-12-18 05:30（交接时 S1/S2 完善批进行中）。
+> 最后更新：2026-12-18 06:35（集群审计修复批进行中，未提交）。
 
 ## 一、项目定位（用户定稿，不得擅改）
 
@@ -41,13 +41,17 @@ pet/                   桌宠输出适配器（PySide6）
 - `6279853` 测试分层（快门禁 `pytest -m core` 158 例 6s）+ 验证流程改用户实测先行。
 - `045b668` **关闭语音服务卡死根治**：waveOutReset(GUI) 与 waveOutWrite(播放线程) 并发死锁 → StreamPlayer RLock 串行化。
 
-### 进行中（S1/S2 完善批，未提交）
-- **S1**：pet/startup_orchestrator.py 启动服务编排器 + 右下角状态弹窗（逐项进度/全就绪自动消失/仅首启 voice_chat_startup_dialog_seen）+ 缺服务提示带「去设置」on_click + desktop_notify 常驻/进度扩展 + config 键(startup_dialog_seen/danmaku_speak)。
-- **S2**：service.py on_sentence 载荷带来源(mic/danmaku) + danmaku_speak 开关(关=弹幕只气泡不朗读) + status()/on_error 回调缝 + voice_factory 传参。
-- **主代理待接**：app.py  wiring（start() 挂编排器弹窗、_voice_chat_show_bubble 按来源加「【弹幕】」前缀/副标题、通知 on_click→打开语音设置、on_error→通知）。
+### 上一批（S1/S2，已提交 `825b7f2`/`8aa9d76`/`ae34faf`）
+- S1 启动编排器 + 右下角状态弹窗、S2 来源区分/danmaku_speak/status/on_error 缝、app.py wiring 均已完成并提交；旧交接文中「未提交/主代理待接」为历史记录。
+- 2026-12-18 集群审计（123 子代理逐行审查全仓）发现的核心缺陷与修复批：见 `docs/PR-REPORT-CLUSTER-AUDIT-FIX-2026-12-18.md`（工作区修改，未提交）。
+
+### 进行中（集群审计修复批，未提交）
+- 已修：核心语音（ASR 异步建连/会话令牌、打断关闭播放期屏蔽、状态回落、零音频收尾、预录去重、播放线程停启、TTS 流关闭、HistoryWriter 收口）；设置/启动（LLM 密钥入口、danmaku_speak 行、人设单真源、B站换号/logout 语义、异步状态查询、启动编排器语义、签名补齐、自动本地 TTS/预热）；外部服务/安装安全（代次 token、checksum 不信镜像、zip 路径段校验）；桌宠窗口/气泡/提醒/指令通道/槽迁移/HDR/变调/主动识屏/harness/chat 生命周期/agent_link 安全；测试治理与 packs-index 更新。
+- 已验证：ruff 全绿；JS 桥接 8/8；全量 Python 4 个独立进程分块 8010 passed / 82 skipped / 0 failed（单进程跑到 84% 触发既有 Qt 0xc0000374，已按已知环境性处理）；PR 报告已写入 docs/PR-REPORT-CLUSTER-AUDIT-FIX-2026-12-18.md。
+- 待收口：用户本人实测验收 → 时序族×3 与构建发版（沿用下方收口序列）。
 
 ### 待办（收口序列）
-1. S1/S2 完成 → 主代理接 app.py → 聚焦验证。
+1. 集群审计修复批：全量门禁通过 + 用户本人实测确认。
 2. **用户本人实测验收**（流程硬要求：实测先行，避免返工）。
 3. 验收 OK → 统一全量门禁（GC 已永久关 + test_chat_themes 隔离单跑）+ 族×3（空载，勿与门禁并发）+ ruff。
 4. 构建 onedir + 便携 zip（frameseq 门需先 `tools/convert_frameseq.py --character shenshen --include random,events`；PyInstaller 6.22.3 已装旧 venv）。

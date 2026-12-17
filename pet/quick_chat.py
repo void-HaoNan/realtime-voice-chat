@@ -31,6 +31,7 @@ from .chat.memory_extract import schedule_extraction
 from .chat.prompt import PromptBuilder
 from .chat.service import ChatService
 from .chat.session_store import SessionStore
+from .chat.lifecycle import detach_and_wait_service, rearm_service
 
 _PAGE_SIZE = 500
 
@@ -369,6 +370,7 @@ class QuickChatBubble(QFrame):
     def show_for_pet(self, pet_window=None) -> None:
         if pet_window is not None:
             self.pet_window = pet_window
+        rearm_service(self.service)
         self.position_near_pet()
         self.show()
         self.raise_()
@@ -383,6 +385,7 @@ class QuickChatBubble(QFrame):
         text = self.input.text().strip()
         if not text:
             return
+        rearm_service(self.service)
         self.input.clear()
         # 陈旧快照防护（DS-M7 → R3 P1 硬修）：原子「读-追加-提交」
         synced, _absorbed = self.store.append_message(
@@ -563,8 +566,9 @@ class QuickChatBubble(QFrame):
             self.close()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self.service.busy:
-            self.service.stop()
+        self._active_request_id = None
+        self.hint_label.setText("")
+        detach_and_wait_service(self.service)
         if self._capture_compat and self._capture_host is not None:
             setter = getattr(self._capture_host, "set_capture_headroom", None)
             if setter is not None:

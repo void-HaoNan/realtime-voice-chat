@@ -2,6 +2,11 @@
 """PyInstaller entry for the desktop-pet build without the AI chat feature."""
 import sys
 
+# 同 pet_entry.py：Qt 插件路径消毒必须最早（issue #323）
+from pet.qt_plugin_sanitizer import sanitize_plugin_path as _sanitize_plugin_path
+
+_sanitize_plugin_path()
+
 from pet.runtime_cleanup import mark_frozen_runtime_dir
 
 # 同 pet_entry.py：onefile 运行目录归属标记 + 卸载清理分流都必须在

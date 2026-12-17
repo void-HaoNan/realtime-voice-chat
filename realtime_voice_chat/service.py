@@ -204,7 +204,8 @@ class VoiceChatService:
                  scheduler: Scheduler | None = None,
                  connect_chat=None):
         self._chat = chat_service
-        self._danmaku_chat = danmaku_chat
+        self._danmaku_chat = (
+            None if danmaku_chat is chat_service else danmaku_chat)
         self._config = provider_config
         self._tts = tts
         self._player = player
@@ -218,6 +219,10 @@ class VoiceChatService:
         self._asr: DoubaoCloudAsr | None = None
         self._asr_connecting = False
         self._asr_pending: list[bytes] = []
+        self._asr_token = 0
+        self._asr_connect_token = 0
+        self._asr_connect_reason = ""
+        self._asr_speech_pending = False
         self._generation = 0
         self._state = "idle"
         self._inbox: queue.Queue = queue.Queue()
@@ -260,6 +265,7 @@ class VoiceChatService:
         self._history_writer = (
             HistoryWriter(self._history_path, log=self._log)
             if self._history_path is not None else None)
+        self._history_writer_closed = False
         self._first_fragment_chars = int(first_fragment_chars)
         self._min_fragment_chars = int(min_fragment_chars)
         #: 奈飞字幕口径上限（中文两行×16字≈32）：无标点长子句到顶也发射，
@@ -280,6 +286,10 @@ class VoiceChatService:
         self._playing = threading.Event()
         #: 本回合真正写出过声音的 gen（done 投递时带上，主线程据此丢弃过期收尾）
         self._playing_gen = 0
+        #: 回合已结束但播放线程可能还没走完（含零音频回合的收尾标记）
+        self._settle_pending = False
+        #: 播放线程已取出一句、尚未收尾（零音频即时收尾时避免抢跑）
+        self._play_inflight = False
         self._llm_active = False
         self._llm_gen = 0
         self._barge = BargeInDetector(rms_threshold=rms_threshold,
@@ -349,6 +359,15 @@ class VoiceChatService:
         """跨线程错误：投主线程泵再通知宿主（Qt 回调不跨线程）。"""
         self._inbox.put(("error", (source, str(message or ""))))
 
+    def _asr_event_value(self, payload):
+        """解开 ASR 回调载荷并校验会话令牌；过期会话事件直接丢弃。"""
+        if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], int):
+            token, value = payload
+            if token != self._asr_token:
+                return False, None
+            return True, value
+        return True, payload
+
     @staticmethod
     def _callback_accepts_payload(callback) -> bool:
         try:
@@ -382,6 +401,13 @@ class VoiceChatService:
         self._scheduler.start(15, self._pump)
 
     def _begin(self):
+        old_thread = self._play_thread
+        if old_thread is not None and old_thread.is_alive():
+            old_event = self._play_stop
+            old_event.set()
+            self._sentences.put(None)
+            old_thread.join(timeout=3.0)
+            self._drain_queue(self._sentences)
         self._load_history()
         self._mic.start(device_id=self._mic_device)
         try:
@@ -391,9 +417,13 @@ class VoiceChatService:
         warm = getattr(self._tts, "warmup", None)
         if callable(warm):
             threading.Thread(target=warm, name="voice-warmup", daemon=True).start()
-        self._play_stop.clear()
-        self._play_thread = threading.Thread(target=self._play_loop,
-                                             name="voice-play", daemon=True)
+        self._settle_pending = False
+        self._playing.clear()
+        self._playing_gen = 0
+        self._play_stop = threading.Event()
+        self._play_thread = threading.Thread(
+            target=self._play_loop, args=(self._play_stop,),
+            name="voice-play", daemon=True)
         self._play_thread.start()
         if self._danmaku_source is not None:
             if self._danmaku_service_manager is not None:
@@ -413,6 +443,12 @@ class VoiceChatService:
 
     def stop(self):
         self._generation += 1
+        self._asr_token += 1
+        self._asr_connect_token += 1
+        self._asr_connecting = False
+        self._asr_pending = []
+        self._asr_connect_reason = ""
+        self._asr_speech_pending = False
         try:
             self._scheduler.stop()
         except Exception:
@@ -433,23 +469,34 @@ class VoiceChatService:
         self._finish_active_turn()
         self._danmaku_turn = None
         self._stop_llm_chats()
-        if self._asr is not None:
-            self._asr.stop()
-            self._asr = None
-        self._asr_connecting = False
-        self._asr_pending = []
+        asr = self._asr
+        self._asr = None
+        if asr is not None:
+            try:
+                asr.stop()
+            except Exception:
+                pass
         self._mic.stop()
         self._player.reset()
         self._playing.clear()
+        self._playing_gen = 0
+        self._settle_pending = False
         self._llm_active = False
+        self._spec_text = None
+        self._speculative = False
+        self._turn_gate.set()
         self._play_stop.set()
-        self._sentences.put(None)
+        thread = self._play_thread
+        if thread is not None and thread.is_alive():
+            self._sentences.put(None)
+            thread.join(timeout=3.0)
+        self._play_thread = None
         self._drain_queue(self._sentences)
         self._drain_queue(self._inbox)
         self._drain_queue(self._danmaku_queue)
         self._buffer = ""
         self._bubble_text = ""
-        self.flush_history(timeout=2.0)  # 先把已提交快照落盘
+        self._close_history_writer(timeout=2.0)
         self._history = []  # 会话级窗口随停服清空（盘上保留，重启续聊）
         self._llm_rid = None
         self._danmaku_rid = None
@@ -500,13 +547,14 @@ class VoiceChatService:
             if frame is None:
                 continue
             # 播放期：barge-in 检测先行；guarding（播放中/尾 guard）屏蔽常规端点/ASR，
-            # 防宠物自声开 ASR/触发投机 LLM（自激）
-            if self._barge_enabled and self._barge.feed(
-                    frame, playback_active=self._playing.is_set()):
+            # 防宠物自声开 ASR/触发投机 LLM（自激）。关闭打断只关触发，不关屏蔽。
+            triggered = self._barge.feed(
+                frame, playback_active=self._playing.is_set())
+            if triggered and self._barge_enabled:
                 self._interrupt_playback()
-            if not self._barge_enabled or not self._barge.guarding:
+            if not self._barge.guarding:
                 for event in self._det.feed(frame):
-                    self._on_endpoint(event)
+                    self._on_endpoint(event, frame=frame)
                 if self._asr_connecting:
                     if len(self._asr_pending) < 150:  # 建连期帧序缓存（≤15s），就绪后按序补喂
                         self._asr_pending.append(frame)
@@ -519,12 +567,18 @@ class VoiceChatService:
             except queue.Empty:
                 break
             if kind == "partial":
-                self._latest_partial = payload
+                ok, value = self._asr_event_value(payload)
+                if ok:
+                    self._latest_partial = value
             elif kind == "final":
-                self._on_final(payload)
+                ok, value = self._asr_event_value(payload)
+                if ok:
+                    self._on_final(value)
             elif kind == "asr_error":
-                self._log(f"[voice] ASR 错误：{payload}")
-                self._report_error("asr", payload)
+                ok, value = self._asr_event_value(payload)
+                if ok:
+                    self._log(f"[voice] ASR 错误：{value}")
+                    self._report_error("asr", value)
             elif kind == "error":
                 source, message = payload
                 self._report_error(source, message)
@@ -540,11 +594,19 @@ class VoiceChatService:
                 if payload == self._generation:
                     self._commit_turn()
                     self._finish_active_turn()  # 释放仲裁回合（麦/弹幕同一出口）
+                    self._state = "listening"
                     self._emit_done()
             elif kind == "asr_ready":
+                if payload is not None and payload != self._asr_connect_token:
+                    continue
                 self._asr_connecting = False
-                if (self._asr is not None and not self._asr.is_closed()
-                        and self._det._speaking and self._state != "idle"):
+                reason = self._asr_connect_reason
+                self._asr_connect_reason = ""
+                if reason == "speech_start":
+                    keep = self._asr_speech_pending
+                else:
+                    keep = bool(self._det._speaking) and self._state != "idle"
+                if (self._asr is not None and not self._asr.is_closed() and keep):
                     for f in self._asr_pending:
                         self._asr.feed(f)
                 elif self._asr is not None:
@@ -552,6 +614,7 @@ class VoiceChatService:
                     if not self._asr.is_closed():
                         self._asr.stop()
                     self._asr = None
+                    self._asr_token += 1
                 self._asr_pending = []
         # 弹幕事件 → 仲裁器 → 批回合（主线程消费；on_event 只在采集线程 put 队列）
         self._drain_danmaku_events()
@@ -641,20 +704,30 @@ class VoiceChatService:
         if turn is not None and turn is self._danmaku_turn:
             self._danmaku_turn = None
 
-    def _on_endpoint(self, event: str):
+    def _on_endpoint(self, event: str, frame: bytes | None = None):
         if event == SPEECH_START:
             self._latest_partial = ""
             self._spec_text = None
-            self._open_asr()
-            if self._asr is not None and not self._asr_connecting:
-                self._asr.feed(self._mic.preroll())
+            self._asr_speech_pending = True
+            if self._asr_connecting:
+                return
+            preroll = self._overlap_trimmed_preroll(frame)
+            if self._asr is not None and not self._asr.is_closed():
+                for f in preroll:
+                    self._asr.feed(f)
+                return
+            self._start_asr_connect(reason="speech_start", pending=preroll)
         elif event == PROBABLE_END:
             if self._latest_partial and self._spec_text is None:
                 self._spec_text = self._latest_partial
                 self._send_llm(self._spec_text, speculative=True)
         elif event == DEFINITE_END:
+            self._asr_speech_pending = False
             if self._asr is not None:
-                self._asr.stop()
+                try:
+                    self._asr.stop()
+                except Exception:
+                    pass
         elif event == SPEECH_RESUME:
             # 说话恢复：作废未确认的投机轮（Amadeus invalidate 同思路），重新武装
             if self._speculative and self._spec_text is not None:
@@ -681,6 +754,8 @@ class VoiceChatService:
         self._generation += 1
         self._stop_llm_chats()
         self._playing.clear()
+        self._playing_gen = 0
+        self._settle_pending = False
         try:
             self._player.reset()
         except Exception:
@@ -708,23 +783,51 @@ class VoiceChatService:
                 pass
         self._log("[voice] barge-in：已打断播放，转听")
 
-    def _rearm_asr_async(self):
-        # 预录环快照去掉与麦队列重叠的尾帧（队列里未泵出的帧随后按序补入），无丢帧无重复
-        pending = list(self._mic._ring._frames)
+    def _overlap_trimmed_preroll(self, frame: bytes | None = None) -> list[bytes]:
+        # 预录环快照去掉与麦队列重叠的尾帧（队列里未泵出的帧随后按序补入），无丢帧无重复；
+        # 由泵帧触发时当前帧随后由泵循环补入，预录里也不重复带它。
+        frames = list(self._mic._ring._frames)
         k = self._mic._queue.qsize()
         if k > 0:
-            pending = pending[:-k] if k < len(pending) else []
-        self._asr_pending = pending
+            frames = frames[:-k] if k < len(frames) else []
+        if frame is not None and frames and frames[-1] == frame:
+            frames = frames[:-1]
+        return frames
+
+    def _start_asr_connect(self, *, reason: str, pending: list[bytes]):
+        self._asr_connect_token += 1
+        conn_token = self._asr_connect_token
+        self._asr_connect_reason = reason
+        self._asr_pending = list(pending)
         self._asr_connecting = True
 
         def worker():
             self._open_asr(force=True)
-            if self._state == "idle" and self._asr is not None:
-                self._asr.stop()
-                self._asr = None
-            self._inbox.put(("asr_ready", None))
+            asr = self._asr
+            if conn_token != self._asr_connect_token and asr is not None:
+                if asr is self._asr:
+                    self._asr = None
+                    self._asr_token += 1
+                try:
+                    asr.stop()
+                except Exception:
+                    pass
+            self._inbox.put(("asr_ready", conn_token))
 
-        threading.Thread(target=worker, name="voice-asr-rearm", daemon=True).start()
+        threading.Thread(target=worker, name="voice-asr-connect", daemon=True).start()
+
+    def _rearm_asr_async(self):
+        asr = self._asr
+        self._asr = None
+        self._asr_token += 1
+        if asr is not None:
+            try:
+                asr.stop()
+            except Exception:
+                pass
+        self._asr_speech_pending = False
+        pending = self._overlap_trimmed_preroll()
+        self._start_asr_connect(reason="rearm", pending=pending)
 
     def _open_asr(self, force: bool = False):
         if self._asr_connecting and not force:
@@ -734,19 +837,33 @@ class VoiceChatService:
         if not self._asr_key:
             self._log("[voice] 无 ASR key，跳过建连")
             return
+        token = self._asr_token + 1
+        self._asr_token = token
+        asr = None
         try:
-            self._asr = DoubaoCloudAsr(
+            asr = DoubaoCloudAsr(
                 api_key=self._asr_key,
-                on_partial=lambda t: self._inbox.put(("partial", t)),
-                on_final=lambda t: self._inbox.put(("final", t)),
-                on_error=lambda e: self._inbox.put(("asr_error", str(e))),
+                on_partial=lambda t, _tok=token: self._inbox.put(
+                    ("partial", (_tok, t))),
+                on_final=lambda t, _tok=token: self._inbox.put(
+                    ("final", (_tok, t))),
+                on_error=lambda e, _tok=token: self._inbox.put(
+                    ("asr_error", (_tok, str(e)))),
                 log=self._log,
             )
-            self._asr.start(timeout=10.0)
+            self._asr = asr
+            asr.start(timeout=10.0)
         except Exception as exc:
             self._log(f"[voice] ASR 建连失败：{exc}")
             self._report_error_async("asr", exc)
-            self._asr = None
+            if asr is None or self._asr is asr:
+                self._asr = None
+            if asr is not None:
+                try:
+                    asr.stop()
+                except Exception:
+                    pass
+            self._asr_token += 1
 
     # ---- 上下文持久化 ----
     def _load_history(self) -> None:
@@ -762,14 +879,35 @@ class VoiceChatService:
             self._log(f"[voice] 上下文加载失败：{exc}")
             self._history = []
 
+    def _ensure_history_writer(self):
+        if self._history_path is None:
+            return None
+        if self._history_writer is None or self._history_writer_closed:
+            self._history_writer = HistoryWriter(self._history_path, log=self._log)
+            self._history_writer_closed = False
+        return self._history_writer
+
     def _persist_history(self) -> None:
-        writer = self._history_writer
+        writer = self._ensure_history_writer()
         if writer is None:
             return
         try:
             writer.submit(self._history)
         except Exception as exc:
             self._log(f"[voice] 上下文落盘提交失败：{exc}")
+
+    def _close_history_writer(self, timeout: float = 2.0) -> bool:
+        writer = self._history_writer
+        if writer is None:
+            return True
+        self._history_writer_closed = True
+        close = getattr(writer, "close", None)
+        if callable(close):
+            try:
+                return bool(close(timeout=timeout))
+            except Exception:
+                return False
+        return self.flush_history(timeout=timeout)
 
     def flush_history(self, timeout: float = 2.0) -> bool:
         """等待已提交的上下文写盘完成（无持久化路径视为成功）。"""
@@ -836,6 +974,9 @@ class VoiceChatService:
         self._held = ""
         self._frag_count = 0
         self._state = "thinking"
+        self._playing.clear()
+        self._playing_gen = 0
+        self._settle_pending = False
         # pending 轮门控：投机请求扣住播放，端点全等才放行（Amadeus speculative_turn 同思路）
         self._speculative = speculative
         if speculative:
@@ -955,6 +1096,7 @@ class VoiceChatService:
             self._held = ""
             self._pending = ""
             self._buffer = ""
+            self._settle_pending = False
             self._llm_active = False
             if reply:
                 self._bubble_text = reply
@@ -968,7 +1110,11 @@ class VoiceChatService:
         self._held = ""
         self._pending = ""
         self._buffer = ""
+        self._settle_pending = True
         self._llm_active = False
+        if (self._sentences.empty() and not self._playing.is_set()
+                and not self._play_inflight):
+            self._settle_playback()
 
     def _on_error(self, rid: str, msg: str):
         if rid != self._llm_rid or self._llm_gen != self._generation:
@@ -987,10 +1133,21 @@ class VoiceChatService:
     def _consume_error(self, msg: str):
         self._log(f"[voice] LLM 错误：{msg}")
         self._report_error("llm", msg)
+        was_speculative = self._speculative or self._spec_text is not None
         self._llm_active = False
         self._finish_active_turn()
         self._turn_user_text = ""  # 错误轮不入史
         self._spoken_text = ""
+        self._spec_text = None
+        self._speculative = False
+        self._turn_gate.set()
+        self._settle_pending = False
+        if was_speculative:
+            self._generation += 1
+            self._drain_queue(self._sentences)
+            self._buffer = ""
+            self._pending = ""
+            self._held = ""
         self._state = "listening"
 
     def _enqueue_sentence(self, sentence: str):
@@ -998,41 +1155,48 @@ class VoiceChatService:
         if cleaned:
             self._sentences.put((self._generation, cleaned))
 
-    def _settle_playback(self) -> None:
+    def _is_stopped(self, stop_event=None) -> bool:
+        return (stop_event if stop_event is not None else self._play_stop).is_set()
+
+    def _settle_playback(self, stop_event=None) -> None:
         """播放期收尾（队列空 + LLM 结束）：清 _playing 并向主线程投一次 done。
 
-        只在**真的写出过声音**时投（_playing 只由首片 PCM 置位）：打断走
-        _interrupt_playback 清位、停服走 _play_stop，两者都不经过这里；空回合
-        （TTS 失败/全静音）也不投，免得宿主把没出声的回合当成结束来收气泡。
+        零音频回合（TTS 失败/全静音/清洗为空）同样投 done 以释放仲裁回合并回落
+        listening，但不上屏、不写未播历史（_spoken_text 只在首片 PCM 写出前累计）。
+        打断走 _interrupt_playback 清位、停服走 _play_stop，两者都不经过这里。
         **写完≠播完**：waveOut 非阻塞写入，收尾时设备仍有积压——等播干再投 done，
         否则气泡比声音早收最多一个背压窗口（声画同步，2026-12-17 用户实测反馈）。
         """
-        if not self._playing.is_set():
+        if not self._playing.is_set() and not self._settle_pending:
             return
-        gen = self._playing_gen
-        deadline = time.monotonic() + 5.0
-        while self._player_pending() > 0:
-            if gen != self._generation or self._play_stop.is_set():
+        if self._playing.is_set():
+            gen = self._playing_gen
+            deadline = time.monotonic() + 5.0
+            while self._player_pending() > 0:
+                if gen != self._generation or self._is_stopped(stop_event):
+                    return
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(_PLAYBACK_WAIT_POLL_S)
+                self._reap_player()
+            if not self._playing.is_set():
                 return
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(_PLAYBACK_WAIT_POLL_S)
-            self._reap_player()
-        if not self._playing.is_set():
-            return
-        self._playing.clear()
+            self._playing.clear()
+        else:
+            gen = self._generation
+        self._settle_pending = False
         self._inbox.put(("done", gen))
 
-    def _await_catchup(self, gen: int) -> bool:
+    def _await_catchup(self, gen: int, stop_event=None) -> bool:
         """气泡投递前等音频追上（积压 ≤2 片 ≈0.2s）：气泡不领先声音。
 
         返回 False = gen 前进/停服，调用方放弃本句。上限 3s 防呆（宁领先不卡死）。
         """
-        if gen != self._generation or self._play_stop.is_set():
+        if gen != self._generation or self._is_stopped(stop_event):
             return False
         deadline = time.monotonic() + _PLAYBACK_WAIT_BUDGET_S
         while self._player_pending() > _PLAYBACK_ANNOUNCE_LEAD:
-            if gen != self._generation or self._play_stop.is_set():
+            if gen != self._generation or self._is_stopped(stop_event):
                 return False
             if time.monotonic() >= deadline:
                 return True
@@ -1059,20 +1223,20 @@ class VoiceChatService:
         except Exception:
             return 0
 
-    def _await_player_room(self, gen: int) -> bool:
+    def _await_player_room(self, gen: int, stop_event=None) -> bool:
         """写入前等设备消化积压（>8 片，一片 ≈100ms）。
 
         返回 False = 本句已作废（gen 前进）或已停服，调用方直接丢弃。轮询
         0.05s、最长 3s：上限到点仍继续写——宁可在设备端排队，也不让整段
         语音卡死（防呆上限只约束等待，不丢音）。
         """
-        if gen != self._generation or self._play_stop.is_set():
+        if gen != self._generation or self._is_stopped(stop_event):
             return False
         if self._player_pending() <= _PLAYBACK_PENDING_LIMIT:
             return True
         deadline = time.monotonic() + _PLAYBACK_WAIT_BUDGET_S
         while self._player_pending() > _PLAYBACK_PENDING_LIMIT:
-            if gen != self._generation or self._play_stop.is_set():
+            if gen != self._generation or self._is_stopped(stop_event):
                 return False
             if time.monotonic() >= deadline:
                 return True
@@ -1133,27 +1297,44 @@ class VoiceChatService:
             self._first_sentence_cache.popitem(last=False)
 
     # ---- 播放线程 ----
-    def _play_loop(self):
-        while not self._play_stop.is_set():
+    @staticmethod
+    def _close_tts_resources(stream, pcm_iter) -> None:
+        for obj in (pcm_iter, stream):
+            close = getattr(obj, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    def _play_loop(self, stop_event=None):
+        stop_event = stop_event if stop_event is not None else self._play_stop
+        while not self._is_stopped(stop_event):
             try:
                 item = self._sentences.get(timeout=0.2)
             except queue.Empty:
                 if self._sentences.empty() and not self._llm_active:
-                    self._settle_playback()  # LLM 已结束且无排队句：播放期收尾
+                    self._settle_playback(stop_event)  # LLM 已结束且无排队句：播放期收尾
                 continue
             if item is None:
                 return
+            self._play_inflight = True
             gen, sentence = item
             if gen != self._generation:
+                self._play_inflight = False
                 continue
             # pending 轮门控：投机句扣住等端点确认；gen 前进（作废）即丢弃
-            while self._speculative and gen == self._generation and not self._play_stop.is_set():
+            while self._speculative and gen == self._generation and not self._is_stopped(stop_event):
                 if self._turn_gate.wait(timeout=0.1):
                     break
-            if gen != self._generation or self._play_stop.is_set():
+            if gen != self._generation or self._is_stopped(stop_event):
+                self._play_inflight = False
                 continue
+            self._settle_pending = True
             is_first = gen != self._last_play_gen
             self._last_play_gen = gen
+            stream = None
+            pcm_iter = None
             try:
                 self._reap_player()  # 每句开始回收：pending 只增不减会让背压形同虚设
                 cached = (self._first_sentence_cache_lookup(sentence)
@@ -1166,7 +1347,7 @@ class VoiceChatService:
                     rate = int(key[2])
                     if self._player.sample_rate != rate:
                         self._player.open(rate, 1, 16)
-                    if not self._await_player_room(gen):
+                    if not self._await_player_room(gen, stop_event):
                         continue
                     pcm_iter = iter(chunks)
                 else:
@@ -1174,7 +1355,7 @@ class VoiceChatService:
                     rate = stream.format.sample_rate
                     if self._player.sample_rate != rate:
                         self._player.open(rate, stream.format.channels, stream.format.bits)
-                    if not self._await_player_room(gen):
+                    if not self._await_player_room(gen, stop_event):
                         continue
                     # 只缓存本回合首句、且 ≤1.5s 的 PCM16 单声道短句
                     cache_collect = bool(
@@ -1200,12 +1381,12 @@ class VoiceChatService:
                 announced = False
                 for pcm in pcm_iter:
                     for off in range(0, len(pcm), step):
-                        if gen != self._generation or self._play_stop.is_set():
+                        if gen != self._generation or self._is_stopped(stop_event):
                             break
                         if not announced:
                             # 气泡=实际播出的累计文本，首块有声 PCM 写出前才投递：
                             # TTS 失败/全静音不上屏；再等音频追上（≤0.2s 领先）
-                            if not self._await_catchup(gen):
+                            if not self._await_catchup(gen, stop_event):
                                 break
                             announced = True
                             # 字幕式分批：投当前段（非累计），随音频切换显示
@@ -1220,13 +1401,16 @@ class VoiceChatService:
                         if self.first_audio_at is None:
                             self.first_audio_at = time.perf_counter()
                         self._player.write(pcm[off:off + step])
-                    if gen != self._generation or self._play_stop.is_set():
+                    if gen != self._generation or self._is_stopped(stop_event):
                         break
                 if (cache_collect and cache_chunks
-                        and gen == self._generation and not self._play_stop.is_set()):
+                        and gen == self._generation and not self._is_stopped(stop_event)):
                     self._first_sentence_cache_store(sentence, rate, cache_chunks)
             except Exception as exc:
                 self._log(f"[voice] TTS/播放失败：{exc}")
                 self._report_error_async("tts", exc)
+            finally:
+                self._close_tts_resources(stream, pcm_iter)
+                self._play_inflight = False
             if self._sentences.empty() and not self._llm_active:
-                self._settle_playback()
+                self._settle_playback(stop_event)

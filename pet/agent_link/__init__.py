@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, Callable
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
 from PySide6.QtWidgets import QMessageBox
@@ -444,11 +444,8 @@ def _npm_cli() -> str | None:
     return None
 
 
-def _pnpm_cli() -> str | None:
-    """定位 pnpm 的 JS CLI；缺失时尝试通过 npm 全局安装一次。"""
-    cli = _find_pnpm_cli()
-    if cli:
-        return cli
+def _install_pnpm_globally() -> str | None:
+    """安装路径专用：npm 全局安装一次 pnpm，成功返回重新发现的 CLI 入口。"""
     node = _which("node")
     npm_cli = _npm_cli()
     if not node or not npm_cli:
@@ -467,13 +464,23 @@ def _pnpm_cli() -> str | None:
     return _find_pnpm_cli()
 
 
-def _pnpm_command() -> list[str] | None:
+def _pnpm_cli(*, auto_install: bool = False) -> str | None:
+    """定位 pnpm 的 JS CLI；默认不自动安装，只有安装路径传 auto_install=True。"""
+    cli = _find_pnpm_cli()
+    if cli:
+        return cli
+    if auto_install:
+        return _install_pnpm_globally()
+    return None
+
+
+def _pnpm_command(*, auto_install: bool = False) -> list[str] | None:
     """pnpm 的可执行命令前缀（JS 入口经 node 直调；独立可执行直接跑）。
 
     Windows 上 `.cmd/.bat` 必须经 cmd 启动（与 harness_launcher._wrap_cmd 同款
     实测结论）；`.exe`（pnpm 独立安装）自带运行时，不能再拼 node。
     """
-    cli = _pnpm_cli()
+    cli = _pnpm_cli(auto_install=True) if auto_install else _pnpm_cli()
     if not cli:
         return None
     path = Path(cli)
@@ -2202,6 +2209,9 @@ class DshMonitor(BaseAgentMonitor):
     #: 活跃写者存活探活的低频节拍：1.5s × 40 ≈ 60s 一次。写者死掉后最长一分钟回正，
     #: 又不至于把进程探活（每次 3 次系统调用）摊到每拍。
     _DEAD_WRITER_PROBE_EVERY_N_POLLS = 40
+    #: 桥接安装/卸载的全局互斥锁：pnpm 会改同一批 profile 的 package.json，
+    #: 两个实例/两个后台线程并发执行会互相覆盖；串行化在类级别统一兜底。
+    _BRIDGE_OP_LOCK = threading.Lock()
     #: 单轮最多探活几个写者（与陈旧文件清理同口径：不砸盘、不每拍全量体检）。
     _DEAD_WRITER_PROBE_LIMIT = 8
 
@@ -2227,6 +2237,10 @@ class DshMonitor(BaseAgentMonitor):
         self._turn_tracker = TurnCompletionTracker()
         # 写者 → 最近一次写盘文件（确认写者死亡时反查 pid；有界 FIFO）
         self._owner_files: OrderedDict[str, str] = OrderedDict()
+        # 写者 → (pid, 最近写盘文件, 登记代次)：同 pid 出现新 boot UUID 时
+        # 据此识别「同进程插件重载」，退役上一代遗留的忙态 scope。
+        self._owner_meta: dict[str, tuple[int | None, str, int]] = {}
+        self._owner_gen_seq = 0
         # None = 未探测过；False 时收敛器不消费事件（离线态优先）
         self._online: bool | None = None
         self._probe_tick = 0
@@ -2242,6 +2256,8 @@ class DshMonitor(BaseAgentMonitor):
         # 新代次 = 新的写者表；收尾会话表随代次清空（全局计数不回收，见其文档）。
         self._turn_tracker.reset()
         self._owner_files.clear()
+        self._owner_meta.clear()
+        self._owner_gen_seq = 0
         self._online = None
         self._probe_tick = 0
         self._dead_probe_tick = 0
@@ -2274,15 +2290,60 @@ class DshMonitor(BaseAgentMonitor):
             path_key = str(cursor[0])
             self._owner_files[key] = path_key
             self._owner_files.move_to_end(key)
+            if key not in self._owner_meta:
+                self._owner_gen_seq += 1
+                self._owner_meta[key] = (
+                    self._writer_pid_from_path(path_key), path_key, self._owner_gen_seq,
+                )
+            else:
+                old_pid, _old_path, old_seq = self._owner_meta[key]
+                self._owner_meta[key] = (old_pid, path_key, old_seq)
             if len(self._owner_files) > self._OWNER_FILE_MAX:
                 self._trim_owner_files()
         return key
+
+    @staticmethod
+    def _writer_pid_from_path(path_key: str) -> int | None:
+        match = _BRIDGE_INSTANCE_FILE_RE.match(Path(path_key).name)
+        return int(match.group(1)) if match else None
+
+    def _retire_superseded_same_pid_scopes(self, new_owner: str) -> None:
+        """同进程插件重载：同 pid 出现新 boot UUID 归属时退役上一代忙态 scope。
+
+        进程还活着时旧代次的 THINKING/WORKING scope 不会被死亡探活回收，会
+        把桌宠永久钉在忙态；新归属已接管同一 pid，旧忙态不再有意义。只在
+        旧 scope 既非忙态又无阻塞锁存时才保留（待处理交互仍按原归属收口）。
+        """
+        if not new_owner.startswith("inst:"):
+            return
+        new_meta = self._owner_meta.get(new_owner)
+        if new_meta is None or new_meta[0] is None:
+            return
+        pid, _path, new_seq = new_meta
+        for old_owner, (old_pid, _old_path, old_seq) in list(self._owner_meta.items()):
+            if old_owner == new_owner or old_pid != pid or old_seq >= new_seq:
+                continue
+            if not old_owner.startswith("inst:"):
+                continue
+            scope = self._converger._scopes.get(old_owner)
+            if scope is None:
+                continue
+            if scope.pending_approval or scope.pending_question:
+                continue
+            if scope.state not in (DshState.THINKING, DshState.WORKING):
+                continue
+            self._retire_owner(
+                old_owner,
+                reason="同进程插件重载（同 pid 出现新 boot 写者），退役旧忙态",
+            )
 
     def _trim_owner_files(self) -> None:
         """映射超容量时淘汰**非活跃**写者（见 :func:`_evict_inactive_owner_files`）。"""
         evicted = _evict_inactive_owner_files(
             self._owner_files, set(self._converger.owners_needing_liveness()),
             max_entries=self._OWNER_FILE_MAX)
+        for owner in evicted:
+            self._owner_meta.pop(owner, None)
         if evicted:
             log.debug("写者文件映射超容量(%s)，淘汰非活跃写者 %s 条（活跃写者的映射一律保留）",
                       self._OWNER_FILE_MAX, len(evicted))
@@ -2314,6 +2375,7 @@ class DshMonitor(BaseAgentMonitor):
     def _retire_owner(self, owner: str, *, reason: str) -> None:
         """退役一个写者：撤它的状态分片与交互归属，**不报完成**。"""
         self._owner_files.pop(owner, None)
+        self._owner_meta.pop(owner, None)
         self._emit_converged(self._converger.retire_scope(owner))
         log.info("%s，退役其状态与交互归属: %s", reason, owner[:120])
         self._emit(self.dsh_scope_retired, (owner, self._emit_gen))
@@ -2395,6 +2457,8 @@ class DshMonitor(BaseAgentMonitor):
             # DSH 整体离线：写者文件镜像随实例一起作废。留着它，新 DSH 重启后的
             # 存活探活会拿旧路径去探（探活对象错了），也可能把新写者判成旧写者。
             self._owner_files.clear()
+            self._owner_meta.clear()
+            self._owner_gen_seq = 0
             # 镜像表没了，上一代次的轮转位置也就没有意义（游标只对当前候选集有效）
             self._dead_probe_cursor = 0
         self._emit_converged(self._converger.set_online(online))
@@ -2422,6 +2486,7 @@ class DshMonitor(BaseAgentMonitor):
                 },
             ))
         self._emit_converged(self._converger.handle_record(data, owner=owner))
+        self._retire_superseded_same_pid_scopes(owner)
         # live 回合收尾身份**在收敛器之后**推（投递顺序 = 发出顺序）：完整观测到
         # 一个回合时先让既有的 busy→success 边沿排定确认，本通道再看到 pending 就
         # 不动它；收敛器看不到的四种来向（中途挂载 / 聚合 idle 基线先到 / 已停在
@@ -2620,6 +2685,11 @@ class DshMonitor(BaseAgentMonitor):
 
     @classmethod
     def install_bridge(cls) -> tuple[bool, str]:
+        with cls._BRIDGE_OP_LOCK:
+            return cls._install_bridge_locked()
+
+    @classmethod
+    def _install_bridge_locked(cls) -> tuple[bool, str]:
         """一键安装桥接插件到所有真实存在的 dsh profile。
 
         直接调 pnpm（node 直调，见模块头部注释）并维护 profile 的 bundles 层，
@@ -2633,7 +2703,8 @@ class DshMonitor(BaseAgentMonitor):
         if _which("node") is None and _pnpm_command() is None:
             return False, "找不到 node，请先安装 Node.js（需包含 npm）"
         if _pnpm_command() is None:
-            return False, _PNPM_MISSING_HINT
+            if _install_pnpm_globally() is None:
+                return False, _PNPM_MISSING_HINT
 
         profiles = _real_profiles()
         if not profiles:
@@ -2711,12 +2782,18 @@ class DshMonitor(BaseAgentMonitor):
 
     @classmethod
     def uninstall_bridge(cls) -> bool:
+        with cls._BRIDGE_OP_LOCK:
+            return cls._uninstall_bridge_locked()
+
+    @classmethod
+    def _uninstall_bridge_locked(cls) -> bool:
         """关闭联动时卸载桥接插件。返回是否全部成功（失败记日志）。
 
         幂等：未安装的 profile 直接视为成功；不再依赖 dsh CLI（同 install_bridge）。
         没有 pnpm 时不能直接报成功：manifest 里的 `link:` 条目还指着即将被删除的
         程序目录（2026-09 dsh 事故同型），改为纯 JSON 手改卸载——备份 package.json、
         删依赖条目与 dsh.profile.bundles 登记、尽力删 profile 内的插件链接。
+        卸载路径绝不触发 npm 全局安装（只探测，缺 pnpm 直接走无 pnpm 卸载）。
         """
         has_pnpm = _pnpm_command() is not None
         ok = True
@@ -3196,6 +3273,7 @@ class AgentLinkManager(QObject):
     """
 
     install_finished = Signal(str, bool, str, int)  # (agent_key, ok, message, install_token)
+    uninstall_finished = Signal(str, bool, int)     # (agent_key, ok, uninstall_token)
     # DSH 收敛器输出（转发自 DshMonitor，供 AppShell 驱动灵动岛/收尾）：
     # (from_state, to_state)；from_state 为 "" 表示首个状态。监视器侧的队列投递
     # 代次已在 ``_on_dsh_converged_state`` / ``_on_dsh_converged_user_message``
@@ -3273,6 +3351,14 @@ class AgentLinkManager(QObject):
         _LIVE_AGENT_LINK_MANAGERS.add(self)
         self._install_token = 0
         self._install_pending: dict[str, int] = {}
+        self._uninstall_token = 0
+        self._uninstall_pending: dict[str, int] = {}
+        # DSH 桥接安装/卸载串行队列：同一进程里 pnpm 操作必须按调用顺序互斥执行，
+        # 且一律在后台线程跑（GUI 线程绝不同步等 pnpm）。
+        self._bridge_op_cond = threading.Condition()
+        self._bridge_op_exec_lock = threading.Lock()
+        self._bridge_op_issued = 0
+        self._bridge_op_turn = 0
         # 状态节流：同一 Agent 相同状态去抖；同 Agent 两次动作切换最小间隔
         # （Cursor 等 transcript 密集写入时防止动画"抽搐"）
         self._min_interval = float(min_interval)
@@ -3416,6 +3502,7 @@ class AgentLinkManager(QObject):
         self._llm_error_cache: dict[str, dict] = {}
         self._llm_error_timers: dict[str, QTimer] = {}
         self.install_finished.connect(self._on_install_finished)
+        self.uninstall_finished.connect(self._on_uninstall_finished)
         # 联动动作链：一次性动作播完后若仍有 Agent 在忙，由 window 回调取下一个动作
         if hasattr(self.win, "set_link_next_provider"):
             self.win.set_link_next_provider(self._next_busy_anim)
@@ -3488,6 +3575,27 @@ class AgentLinkManager(QObject):
                     # 与常驻交互气泡一并收口，与"探测到 DSH 离线"同一路径。
                     self._on_dsh_converged_state("", "offline", "link-disabled")
 
+    def _spawn_bridge_op(self, name: str, target) -> None:
+        """把桥接 pnpm 操作排入后台串行队列（保序 + 互斥，绝不阻塞 GUI）。"""
+        with self._bridge_op_cond:
+            ticket = self._bridge_op_issued
+            self._bridge_op_issued += 1
+
+        def runner() -> None:
+            with self._bridge_op_cond:
+                while ticket != self._bridge_op_turn:
+                    self._bridge_op_cond.wait()
+            with self._bridge_op_exec_lock:
+                try:
+                    if not self._shutdown:
+                        target()
+                finally:
+                    with self._bridge_op_cond:
+                        self._bridge_op_turn += 1
+                        self._bridge_op_cond.notify_all()
+
+        threading.Thread(target=runner, daemon=True, name=name).start()
+
     def _install_dsh_worker(self, token: int) -> None:
         """后台线程：安装 DSH 桥接插件，完成后信号回主线程。"""
         ok, msg = DshMonitor.install_bridge()
@@ -3498,6 +3606,17 @@ class AgentLinkManager(QObject):
             self.install_finished.emit("dsh", ok, msg, token)
         except RuntimeError:
             log.debug("DSH 桥接安装完成但管理器已销毁，丢弃结果")
+
+    def _uninstall_dsh_worker(self, token: int) -> None:
+        """后台线程：卸载 DSH 桥接插件，完成后信号回主线程。"""
+        ok = bool(DshMonitor.uninstall_bridge())
+        if token != self._uninstall_token:
+            log.info("DSH 桥接卸载结果已过期，丢弃")
+            return
+        try:
+            self.uninstall_finished.emit("dsh", ok, token)
+        except RuntimeError:
+            log.debug("DSH 桥接卸载完成但管理器已销毁，丢弃结果")
 
     def _warn_if_agent_absent(self, agent_key: str) -> None:
         """开启了联动但本机没装对应 Agent 时给用户提示（不然勾了永远没反应）。"""
@@ -3551,6 +3670,21 @@ class AgentLinkManager(QObject):
                 name = self.AGENT_NAMES.get(agent_key, agent_key)
                 self.win.show_bubble(self._dialogue("bridge.install.failed", f"DSH 桥接插件安装失败：{msg}", name=name, detail=msg), duration_ms=6000)
 
+    def _on_uninstall_finished(self, agent_key: str, ok: bool,
+                               token: int | None = None) -> None:
+        if self._shutdown:
+            return
+        if token is not None and self._uninstall_pending.get(agent_key) != token:
+            log.info("卸载完成回调已过期，丢弃: %s", agent_key)
+            return
+        if token is not None:
+            self._uninstall_pending.pop(agent_key, None)
+        if not ok:
+            log.warning("DSH 桥接插件卸载未完全成功（配置已关闭，插件可能残留）")
+            if hasattr(self.win, "show_bubble"):
+                name = self.AGENT_NAMES.get(agent_key, agent_key)
+                self.win.show_bubble(self._dialogue("bridge.uninstall.failed", "DSH 桥接插件卸载未完全成功", name=name), duration_ms=6000)
+
     def _other_instances_enabled(self, agent_key: str) -> bool:
         """其他多开实例（含默认实例）是否也开着该 Agent 联动。
         hooks/桥接插件是全局状态，别的实例还在用就不能卸。"""
@@ -3599,14 +3733,15 @@ class AgentLinkManager(QObject):
                 self._install_token += 1
                 token = self._install_token
                 self._install_pending["dsh"] = token
+                self._uninstall_token += 1
+                self._uninstall_pending.pop("dsh", None)
                 if hasattr(self.win, "show_bubble"):
                     name = self.AGENT_NAMES.get(agent_key, agent_key)
                     self.win.show_bubble(self._dialogue("bridge.install.pending", "正在安装 DSH 桥接插件…", name=name), duration_ms=4000)
-                import threading
-                threading.Thread(
-                    target=self._install_dsh_worker, args=(token,), daemon=True,
-                    name="dsh-bridge-install",
-                ).start()
+                self._spawn_bridge_op(
+                    "dsh-bridge-install",
+                    lambda token=token: self._install_dsh_worker(token),
+                )
                 return False
         else:
             if agent_key == "dsh":
@@ -3623,13 +3758,17 @@ class AgentLinkManager(QObject):
                         name = self.AGENT_NAMES.get(agent_key, agent_key)
                         self.win.show_bubble(self._dialogue("bridge.uninstall.failed", "Claude hooks 卸载未完全成功，可手动检查 ~/.claude/settings.json", name=name), duration_ms=6000)
             elif agent_key == "dsh":
+                self._uninstall_pending.pop("dsh", None)
+                self._uninstall_token += 1
                 if self._other_instances_enabled("dsh"):
                     log.info("其他实例仍在使用 DSH 联动，保留桥接插件")
-                elif not DshMonitor.uninstall_bridge():
-                    log.warning("DSH 桥接插件卸载未完全成功（配置已关闭，插件可能残留）")
-                    if hasattr(self.win, "show_bubble"):
-                        name = self.AGENT_NAMES.get(agent_key, agent_key)
-                        self.win.show_bubble(self._dialogue("bridge.uninstall.failed", "DSH 桥接插件卸载未完全成功", name=name), duration_ms=6000)
+                else:
+                    uninstall_token = self._uninstall_token
+                    self._uninstall_pending["dsh"] = uninstall_token
+                    self._spawn_bridge_op(
+                        "dsh-bridge-uninstall",
+                        lambda token=uninstall_token: self._uninstall_dsh_worker(token),
+                    )
 
         ag_cfg = dict(self.cfg.get("agent_link", {}))
         ag_cfg[agent_key] = bool(enabled)
@@ -3666,6 +3805,8 @@ class AgentLinkManager(QObject):
         self._shutdown = True
         self._install_pending.clear()
         self._install_token += 1
+        self._uninstall_pending.clear()
+        self._uninstall_token += 1
         for mon in self.monitors.values():
             mon.begin_stop()
         active = [
@@ -5539,8 +5680,15 @@ class AgentLinkManager(QObject):
             provider = settings.active_config
         except Exception:
             return None
-        base = str(getattr(provider, "base_url", "") or "")
-        if "deepseek.com" not in base:
+        base = str(getattr(provider, "base_url", "") or "").strip()
+        try:
+            parsed = urlparse(base)
+        except ValueError:
+            return None
+        if parsed.scheme.lower() != "https":
+            return None
+        host = (parsed.hostname or "").lower()
+        if host != "deepseek.com" and not host.endswith(".deepseek.com"):
             return None
         return provider
 

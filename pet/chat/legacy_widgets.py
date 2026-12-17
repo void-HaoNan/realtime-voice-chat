@@ -939,6 +939,7 @@ class ChatWindow(QDialog):
         self._clear_message_rows()
         self._set_empty_state(True)
         self._refresh_sessions()
+        self._clear_last_user_turn()
         self._reset()
 
     def rename_current_session(self) -> None:
@@ -965,6 +966,7 @@ class ChatWindow(QDialog):
         self.session = session
         self._load()
         self._refresh_sessions()
+        self._clear_last_user_turn()
         self._reset()
 
     def delete_current_session(self) -> None:
@@ -974,6 +976,7 @@ class ChatWindow(QDialog):
         self.store.delete(self.session)
         # 幻影消息防护（审查 DS-M6）：停打字机丢弃未排空输出，再加载新会话
         self._reset()
+        self._clear_last_user_turn()
         sessions = self.store.list(self.character_id)
         self.session = sessions[0] if sessions else self._new_session()
         self._load()
@@ -987,6 +990,7 @@ class ChatWindow(QDialog):
         self._clear_message_rows()
         self._set_empty_state(True)
         self._refresh_sessions()
+        self._clear_last_user_turn()
         self._reset()
 
     def append_look_sync(self, user_text: str, reply: str) -> None:
@@ -1032,6 +1036,7 @@ class ChatWindow(QDialog):
         self._refresh_sessions()
         self._load()
         self._style()
+        self._clear_last_user_turn()
         self._reset()
 
     def send_message(self) -> None:
@@ -1050,11 +1055,12 @@ class ChatWindow(QDialog):
             return
         self.input.clear()
         # 陈旧快照防护（DS-M7 → R3 P1 硬修）：原子「读-追加-提交」
+        user_message = ChatMessage("user", text)
         synced, absorbed = self.store.append_message(
-            self.session, ChatMessage("user", text)
+            self.session, user_message
         )
         if synced is None:
-            self.session.messages.append(ChatMessage("user", text))
+            self.session.messages.append(user_message)
         else:
             self.session = synced
             if absorbed:
@@ -1062,7 +1068,7 @@ class ChatWindow(QDialog):
                 self._refresh_sessions()
         self._add("user", text)
         self._last_user_text = text
-        self._begin_generation(text)
+        self._begin_generation(text, user_message_id=user_message.message_id)
 
     def _chat_memory(self) -> ChatMemory:
         """当前角色的对话全局记忆（与会话文件同目录；按需构造——实例很轻，锁按路径共享）。"""
@@ -1092,7 +1098,7 @@ class ChatWindow(QDialog):
         if command:
             result = self._chat_memory().add(command)
             if result is None:
-                reply = "这条我没存下来（记忆文件正被占用），稍后再试一次？"
+                reply = "这条我没存下来（记忆文件写入失败或被占用），稍后再试一次？"
             else:
                 _entry, created = result
                 reply = f"好，我记住了：{command}" if created else f"这条我本来就记得：{command}"
@@ -1121,7 +1127,7 @@ class ChatWindow(QDialog):
             return
         result = self._chat_memory().add(text, source="manual")
         if result is None:
-            self.composer._flash_hint("这条没钉上（记忆文件正被占用），稍后再试")
+            self.composer._flash_hint("这条没钉上（记忆文件写入失败或被占用），稍后再试")
         else:
             _entry, created = result
             self.composer._flash_hint("已钉为记忆" if created else "这条已在记忆里")
@@ -1129,24 +1135,51 @@ class ChatWindow(QDialog):
     def retry_last(self) -> None:
         if self.service.busy:
             return
+        bubble = self._bubble
+        if (bubble is not None and getattr(bubble, "state", "") == "error"
+                and getattr(bubble, "_retry_text", "")):
+            self._retry_bubble(bubble)
+            return
         text = self._last_user_text or next((m.content for m in reversed(self.session.messages) if m.role == "user"), "")
         if not text:
             return
         self._remove_bubble(self._bubble)
         self._begin_generation(text)
 
-    def _begin_generation(self, text: str) -> None:
-        self._bubble = self._add("assistant", "")
-        self._bubble.set_state("streaming")
-        self._bubble.retry_requested.connect(self.retry_last)
+    def _retry_bubble(self, bubble: MessageBubble) -> None:
+        if self.service.busy or bubble is None:
+            return
+        text = str(getattr(bubble, "_retry_text", "") or "")
+        if not text:
+            return
+        user_message_id = getattr(bubble, "_retry_user_message_id", None)
+        self._remove_bubble(bubble)
+        self._begin_generation(text, user_message_id=user_message_id)
+
+    def _clear_last_user_turn(self) -> None:
+        self._last_user_text = ""
+
+    def _begin_generation(self, text: str, *, user_message_id: str | None = None) -> None:
+        bubble = self._add("assistant", "")
+        self._bubble = bubble
+        bubble.set_state("streaming")
+        bubble._retry_text = text
+        bubble._retry_user_message_id = user_message_id
+        bubble.retry_requested.connect(lambda b=bubble: self._retry_bubble(b))
         self._text = ""
         # 整会话冗余 save：与 widgets.py 同款——append_message 已原子落盘，
         # 此处仅作「会话被并发删除后本地兜底」的复活机制（R3 复审：保留）。
         self.store.save(self.session)
         config = self.settings.active_config
         config.api_key = self.config.resolve_api_key(config)
+        history = self.session.messages[:-1]
+        if user_message_id:
+            for index, message in enumerate(self.session.messages):
+                if message.role == "user" and message.message_id == user_message_id:
+                    history = self.session.messages[:index]
+                    break
         messages = self.prompt_builder.build_messages(
-            self.settings, self.character_id, self.session.messages[:-1], text,
+            self.settings, self.character_id, history, text,
             memory_payload=self._memory_injection(),
             # 每宠键：config 可能是 slot 路由视图，必须从 get 逐键读（chat_settings()
             # 转发主配置，读不到这只宠的场景卡）。与 widgets.py / quick_chat.py 同口径。

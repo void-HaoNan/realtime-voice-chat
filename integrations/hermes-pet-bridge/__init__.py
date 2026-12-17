@@ -228,11 +228,15 @@ def _on_session_end(**kwargs: Any) -> None:
 
 
 def _on_human_input_request(**kwargs: Any) -> None:
+    if _is_api_server_session(kwargs):
+        return
     if str(kwargs.get("kind") or "").lower() == "approval":
         _append_human_input_event("approval/request", kwargs)
 
 
 def _on_human_input_resolved(**kwargs: Any) -> None:
+    if _is_api_server_session(kwargs):
+        return
     if str(kwargs.get("kind") or "").lower() == "approval":
         _append_human_input_event("approval/resolved", kwargs)
 

@@ -360,3 +360,100 @@ def test_esc_close_also_runs_full_cleanup(tmp_path, kind):
         assert inst.modern_chat_window is None and inst.legacy_chat_window is None
     finally:
         _pump_deferred()
+
+
+def test_release_window_waits_for_all_running_workers():
+    """多个在飞 worker：必须等全部退出才释放窗口，不能第一个 finished 就删。"""
+    from PySide6.QtCore import QObject, Signal
+
+    from pet.chat.lifecycle import release_window_when_idle
+
+    class _FakeWorker(QObject):
+        finished = Signal()
+
+        def __init__(self):
+            super().__init__()
+            self._running = True
+
+        def isRunning(self):  # noqa: N802
+            return self._running
+
+        def finish(self):
+            self._running = False
+            self.finished.emit()
+
+    class _FakeService:
+        def __init__(self, workers):
+            self._workers = set(workers)
+            self.detach_calls = 0
+
+        def has_running_workers(self):
+            return any(worker.isRunning() for worker in self._workers)
+
+        def detach(self):
+            self.detach_calls += 1
+
+    window = QWidget()
+    first, second = _FakeWorker(), _FakeWorker()
+    service = _FakeService([first, second])
+
+    release_window_when_idle(window, service)
+    app.processEvents()
+    assert shiboken6.isValid(window), "还有 worker 在跑，窗口不得提前释放"
+    assert service.detach_calls == 0
+
+    first.finish()
+    app.processEvents()
+    assert shiboken6.isValid(window), "第二个 worker 仍在运行，窗口不得提前释放"
+    assert service.detach_calls == 0
+
+    second.finish()
+    _pump_deferred()
+    assert not shiboken6.isValid(window), "全部 worker 退出后窗口仍未释放"
+    assert service.detach_calls == 1
+    first.deleteLater()
+    second.deleteLater()
+    _pump_deferred()
+
+
+def test_detach_and_wait_service_isolates_uninterruptible_worker():
+    """超时仍未退出的 worker 被摘出服务并模块级保活，避免随宿主销毁崩溃。"""
+    from PySide6.QtCore import QObject, Signal
+
+    from pet.chat import lifecycle
+
+    class _StuckWorker(QObject):
+        finished = Signal()
+
+        def isRunning(self):  # noqa: N802
+            return True
+
+        def wait(self, _msecs=0):
+            return False
+
+    class _FakeService:
+        def __init__(self, worker):
+            self._workers = {worker}
+            self._worker = worker
+            self._cancel = object()
+            self._detached = False
+            self._request_id = "rid"
+
+        def has_running_workers(self):
+            return bool(self._workers)
+
+        def detach(self):
+            self._detached = True
+
+    worker = _StuckWorker()
+    service = _FakeService(worker)
+    assert lifecycle.detach_and_wait_service(service, timeout_ms=10) is False
+    assert service._detached is True
+    assert worker not in service._workers
+    assert service._worker is None
+    assert worker in lifecycle._ISOLATED_WORKERS
+    worker.finished.emit()
+    _pump_deferred()
+    assert worker not in lifecycle._ISOLATED_WORKERS
+    worker.deleteLater()
+    _pump_deferred()

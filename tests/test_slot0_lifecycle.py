@@ -542,6 +542,45 @@ def test_active_set_write_failure_is_visible_and_not_faked(tmp_path, monkeypatch
         shell.stop()
 
 
+def test_about_to_quit_shuts_down_spawned_libraries(tmp_path):
+    shell, _ = _make_persistent_shell(tmp_path)
+    try:
+        shell.spawn_pet()
+        assert shell._spawned
+        main_lib = shell.lib
+        child_libs = list(shell._spawned_libs.values())
+        assert main_lib is not None and child_libs
+        calls = []
+        libs = [("main", main_lib)] + [
+            (f"child{i}", lib) for i, lib in enumerate(child_libs)]
+        for label, lib in libs:
+            lib.shutdown = lambda label=label: calls.append(label)
+        shell._on_about_to_quit()
+        assert "main" in calls
+        assert all(f"child{i}" in calls for i in range(len(child_libs)))
+    finally:
+        shell.stop()
+
+
+def test_command_watcher_skips_unchanged_command_signature(tmp_path, monkeypatch):
+    from pet import overlay_settings_command as cmd
+
+    shell, _ = _make_persistent_shell(tmp_path)
+    try:
+        directory = shell._spawn_config_dir()
+        calls = []
+        real_claim = cmd.claim_command
+        monkeypatch.setattr(cmd, "claim_command",
+                            lambda *a, **kw: calls.append(1) or real_claim(*a, **kw))
+        shell._on_settings_command_dir_changed(str(directory))
+        assert calls == [], "目录噪声事件（指令文件未变）不得触发指令领取"
+        assert cmd.write_command(directory, cmd.CMD_EXIT_SPAWNED_PETS, target=2)
+        shell._on_settings_command_dir_changed(str(directory))
+        assert len(calls) == 1
+    finally:
+        shell.stop()
+
+
 # ---------------------------------------------------------------- ops D2-新（2026-10-10 终审复核）
 def _broken_slot0_shell(base, *, active):
     """真 OverlayShell + 坏 ``config-slot-0.json``（原文件保留、其它槽照常）。"""

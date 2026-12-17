@@ -42,14 +42,34 @@ def parse_wav_header(header: bytes) -> StreamFormat:
 
 
 class TtsStream:
-    """一次流式合成：format 先就绪，迭代产 PCM16 块。"""
+    """一次流式合成：format 先就绪，迭代产 PCM16 块；close 释放底层响应。"""
 
-    def __init__(self, fmt: StreamFormat, chunks):
+    def __init__(self, fmt: StreamFormat, chunks, *, closer=None):
         self.format = fmt
         self._chunks = chunks
+        self._closer = closer
+        self._closed = False
 
     def __iter__(self):
         return iter(self._chunks)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        chunks = self._chunks
+        close_chunks = getattr(chunks, "close", None)
+        if callable(close_chunks):
+            try:
+                close_chunks()
+            except Exception:
+                pass
+        closer, self._closer = self._closer, None
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
 
 
 class GptSovitsLocalTts:
@@ -134,7 +154,7 @@ class GptSovitsLocalTts:
             finally:
                 resp.close()
 
-        return TtsStream(fmt, _chunks())
+        return TtsStream(fmt, _chunks(), closer=resp.close)
 
 
 class DoubaoCloudTts:
@@ -211,4 +231,4 @@ class DoubaoCloudTts:
             finally:
                 resp.close()
 
-        return TtsStream(StreamFormat(sample_rate=rate), _chunks())
+        return TtsStream(StreamFormat(sample_rate=rate), _chunks(), closer=resp.close)

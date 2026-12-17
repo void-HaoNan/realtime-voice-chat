@@ -95,14 +95,88 @@ def test_build_local_sovits_and_device(qapp, keys, fake_player):
     assert svc._barge_enabled is False
 
 
-def test_barge_disabled_keeps_endpoint_live_during_playback(qapp, keys, fake_player):
+def test_barge_disabled_masks_endpoint_during_playback(qapp, keys, fake_player):
     svc = factory.build_voice_chat_service(StubConfig({"voice_chat_interrupt_enabled": False}))
+    opened = []
+    svc._open_asr = lambda force=False: opened.append(force)
     svc._playing.set()
     from tests.test_voice_chat_barge_in import VOICE
     svc._mic._queue.put(VOICE)
     svc._mic._queue.put(VOICE)
     svc._pump()
-    assert svc._det._speaking is True  # 关闭打断→播放期端点照常（无门控）
+    assert svc._det._speaking is False  # 关闭打断时播放期端点同样屏蔽（防自声触发）
+    assert opened == []
+
+
+def test_zero_endpoint_settings_are_preserved(qapp, keys, fake_player):
+    svc = factory.build_voice_chat_service(StubConfig({
+        "voice_chat_endpoint_rms": 0,
+        "voice_chat_endpoint_short_ms": 0,
+        "voice_chat_endpoint_long_ms": 0,
+    }))
+    assert svc._det._threshold == 0.0
+    assert svc._det._short_ms == 0
+    assert svc._det._long_ms == 0
+
+
+def test_invalid_endpoint_and_device_settings_fall_back(qapp, keys, monkeypatch):
+    captured = {}
+
+    class P:
+        sample_rate = 0
+
+        def __init__(self, device_id=None):
+            captured["device_id"] = device_id
+
+        def open(self, *a, **k):
+            pass
+
+        def write(self, pcm):
+            pass
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(factory, "StreamPlayer", P)
+    svc = factory.build_voice_chat_service(StubConfig({
+        "voice_chat_endpoint_rms": "abc",
+        "voice_chat_endpoint_short_ms": "oops",
+        "voice_chat_endpoint_long_ms": None,
+        "voice_chat_input_device": "mic",
+        "voice_chat_output_device": "speaker",
+    }))
+    assert svc._det._threshold == 300.0
+    assert svc._det._short_ms == 160
+    assert svc._det._long_ms == 450
+    assert svc._mic_device is None
+    assert captured["device_id"] == -1
+
+
+def test_zero_device_ids_are_preserved(qapp, keys, monkeypatch):
+    captured = {}
+
+    class P:
+        sample_rate = 0
+
+        def __init__(self, device_id=None):
+            captured["device_id"] = device_id
+
+        def open(self, *a, **k):
+            pass
+
+        def write(self, pcm):
+            pass
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(factory, "StreamPlayer", P)
+    svc = factory.build_voice_chat_service(StubConfig({
+        "voice_chat_input_device": 0,
+        "voice_chat_output_device": 0,
+    }))
+    assert svc._mic_device == 0
+    assert captured["device_id"] == 0
 
 
 class FakeTts:
@@ -290,6 +364,41 @@ def test_danmaku_source_and_arbiter_built_from_config(qapp, keys, fake_player, m
            "user_id": "1", "native_id": "n1", "priority": 3}
     made["on_event"](evt)
     assert svc._danmaku_queue.get_nowait() == evt
+
+
+def test_invalid_danmaku_numeric_settings_fall_back(qapp, keys, fake_player):
+    svc = factory.build_voice_chat_service(_danmaku_cfg(
+        voice_chat_danmaku_batch_window_ms="bad",
+        voice_chat_danmaku_cooldown_ms=None,
+    ))
+    assert svc._arbiter._batch_window_ms == 2000.0
+    assert svc._arbiter._cooldown_ms == 3000.0
+
+
+def test_factory_applies_pet_volume_including_zero(qapp, keys, monkeypatch):
+    volumes = []
+
+    class P:
+        sample_rate = 0
+
+        def __init__(self, device_id=None):
+            pass
+
+        def open(self, *a, **k):
+            pass
+
+        def write(self, pcm):
+            pass
+
+        def reset(self):
+            pass
+
+        def set_volume(self, value):
+            volumes.append(value)
+
+    monkeypatch.setattr(factory, "StreamPlayer", P)
+    factory.build_voice_chat_service(StubConfig({"pet_volume": 0}))
+    assert volumes == [0]
 
 
 @pytest.mark.parametrize("overrides", [

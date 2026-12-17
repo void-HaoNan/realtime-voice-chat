@@ -1346,12 +1346,8 @@ def test_streaming_reply_uses_typewriter_and_finishes_after_buffer_drains(tmp_pa
 
 
 def test_session_switch_during_typewriter_drain_does_not_cross_write(tmp_path: Path):
-    """模型已完成、打字机仍在排空时切换会话：不得把上一轮回复写进新会话。
-
-    回归背景：_reset 此前不停止 _typewriter_timer、不清 _pending_output /
-    _pending_finish_text，切会话后迟到的 tick 会把旧回复 append+save 到
-    新会话（原会话丢回复、新会话多幻影消息）。
-    """
+    """模型已完成、打字机仍在排空时切换会话：先把待落库回复写回旧会话，
+    不得把上一轮回复写进新会话。"""
     import time
     from PySide6.QtWidgets import QApplication
     from pet.chat.widgets import ChatWindow
@@ -1366,7 +1362,10 @@ def test_session_switch_during_typewriter_drain_does_not_cross_write(tmp_path: P
     window._pending_finish_text = "完整的旧回复"
     window._typewriter_timer.start()
     window.session.messages.append(ChatMessage("user", "旧提问"))
+    window.store.save(window.session)
+    window.store.flush()
     old_session = window.session
+    old_session_id = old_session.session_id
 
     window.new_session()
 
@@ -1375,6 +1374,8 @@ def test_session_switch_during_typewriter_drain_does_not_cross_write(tmp_path: P
     assert window._pending_finish_text is None
     assert window.session is not old_session
     assert all(m.role != "assistant" for m in window.session.messages)
+    saved = window.store.load(old_session_id, "shenshen")
+    assert [m.content for m in saved.messages] == ["旧提问", "完整的旧回复"]
     # 事件循环再转一会儿，确认没有迟到的 tick 把旧回复写进新会话
     deadline = time.time() + 0.5
     while time.time() < deadline:
@@ -1383,6 +1384,236 @@ def test_session_switch_during_typewriter_drain_does_not_cross_write(tmp_path: P
     assert all(m.role != "assistant" for m in window.session.messages)
     window.close()
     app.processEvents()
+
+
+def test_typewriter_pending_reply_flushed_before_session_switch_or_character(tmp_path: Path, monkeypatch):
+    """切换/新建/清空会话/换角色前，打字机待落库回复先完成落库。"""
+    from PySide6.QtWidgets import QApplication
+    from pet.chat.widgets import ChatWindow
+    from pet.chat.models import ChatMessage
+    from pet.config import Config
+
+    app = QApplication.instance() or QApplication([])
+
+    def _prepare(sub: str):
+        window = ChatWindow(Config(tmp_path / sub), "shenshen")
+        window.session.messages.append(ChatMessage("user", "旧提问"))
+        window.store.save(window.session)
+        window.store.flush()
+        window._active_request_id = "request"
+        window._pending_output = "残文"
+        window._pending_finish_text = "完整回复"
+        window._typewriter_timer.start()
+        return window
+
+    # 切换会话
+    window = _prepare("switch")
+    old_id = window.session.session_id
+    other = window._new_session()
+    window.select_session(other.session_id)
+    saved = window.store.load(old_id, "shenshen")
+    assert [m.content for m in saved.messages] == ["旧提问", "完整回复"]
+    assert window._pending_finish_text is None
+    assert window._last_user_text == ""
+    assert window._last_user_payload is None
+    window.close()
+    app.processEvents()
+
+    # 新建会话
+    window = _prepare("new")
+    old_id = window.session.session_id
+    window.new_session()
+    saved = window.store.load(old_id, "shenshen")
+    assert [m.content for m in saved.messages] == ["旧提问", "完整回复"]
+    window.close()
+    app.processEvents()
+
+    # 换角色
+    window = _prepare("character")
+    old_id = window.session.session_id
+    window.switch_character("nova")
+    saved = window.store.load(old_id, "shenshen")
+    assert [m.content for m in saved.messages] == ["旧提问", "完整回复"]
+    window.close()
+    app.processEvents()
+
+    # 清空会话：先完成落库再清空
+    window = _prepare("clear")
+    seen = []
+    original_clear = window.store.clear
+
+    def spy_clear(session):
+        seen.append([m.content for m in session.messages])
+        return original_clear(session)
+
+    monkeypatch.setattr(window.store, "clear", spy_clear)
+    window.clear_session()
+    assert seen == [["旧提问", "完整回复"]]
+    assert window.session.messages == []
+    assert window._pending_finish_text is None
+    window.close()
+    app.processEvents()
+
+
+def test_old_error_bubble_retry_keeps_latest_reply_and_uses_own_context(tmp_path: Path, monkeypatch):
+    """旧错误气泡重试绑定自己的 user 文本/图片/气泡，不删最新回复、不拼错上下文。"""
+    from PySide6.QtWidgets import QApplication
+    from pet.chat.widgets import ChatWindow
+    from pet.config import Config
+
+    app = QApplication.instance() or QApplication([])
+    window = ChatWindow(Config(tmp_path), "shenshen")
+    sent = []
+
+    def fake_send(messages, config, request_id=None):
+        sent.append(messages)
+        return request_id
+
+    monkeypatch.setattr(window.service, "send", fake_send)
+    try:
+        image = tmp_path / "pic.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+        window.composer.add_attachments([str(image)])
+        window.input.setPlainText("第一问")
+        window.send_message()
+        first_request_id = window._active_request_id
+        error_bubble = window._bubble
+        window._error(first_request_id, "网络错误")
+        assert error_bubble.state == "error"
+
+        window.input.setPlainText("第二问")
+        window.send_message()
+        second_request_id = window._active_request_id
+        window._finished(second_request_id, "第二回答")
+        _drain_typewriter(window)
+        latest_bubble = window._bubble
+        assert latest_bubble.content == "第二回答"
+
+        error_bubble.retry_button.click()
+        assert error_bubble not in window._bubbles
+        assert latest_bubble in window._bubbles
+        assert latest_bubble.content == "第二回答"
+        assert len(sent) == 3
+        retried = sent[-1]
+        user_payload = retried[-1]["content"]
+        assert isinstance(user_payload, list)
+        assert user_payload[0]["type"] == "text"
+        assert "第一问" in user_payload[0]["text"]
+        assert user_payload[1]["type"] == "image_url"
+        history_text = " ".join(str(m.get("content", "")) for m in retried[:-1])
+        assert "第二问" not in history_text
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_old_error_bubble_retry_legacy_keeps_latest_reply_and_context(tmp_path: Path, monkeypatch):
+    """legacy 同类缺陷：旧错误气泡重试不删最新回复，用绑定文本与正确历史。"""
+    from PySide6.QtWidgets import QApplication
+    from pet.chat.legacy_widgets import ChatWindow as LegacyChatWindow
+    from pet.config import Config
+
+    app = QApplication.instance() or QApplication([])
+    window = LegacyChatWindow(Config(tmp_path), "shenshen")
+    sent = []
+
+    def fake_send(messages, config, request_id=None):
+        sent.append(messages)
+        return request_id
+
+    monkeypatch.setattr(window.service, "send", fake_send)
+    try:
+        window.input.setPlainText("第一问")
+        window.send_message()
+        first_request_id = window._active_request_id
+        error_bubble = window._bubble
+        window._error(first_request_id, "网络错误")
+        assert error_bubble.state == "error"
+
+        window.input.setPlainText("第二问")
+        window.send_message()
+        second_request_id = window._active_request_id
+        window._finished(second_request_id, "第二回答")
+        latest_bubble = window._bubble
+        assert latest_bubble.content == "第二回答"
+
+        error_bubble.retry_button.click()
+        assert error_bubble not in window._bubbles
+        assert latest_bubble in window._bubbles
+        assert latest_bubble.content == "第二回答"
+        assert len(sent) == 3
+        retried = sent[-1]
+        assert retried[-1]["content"] == "第一问"
+        history_text = " ".join(str(m.get("content", "")) for m in retried[:-1])
+        assert "第二问" not in history_text
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_session_switch_clears_last_user_turn_state(tmp_path: Path):
+    """会话/角色切换清空 _last_user_text / _last_user_payload。"""
+    from PySide6.QtWidgets import QApplication
+    from pet.chat.widgets import ChatWindow
+    from pet.config import Config
+
+    app = QApplication.instance() or QApplication([])
+    window = ChatWindow(Config(tmp_path), "shenshen")
+    try:
+        other = window._new_session()
+        payload = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+        window._last_user_text = "旧文本"
+        window._last_user_payload = payload
+        window.select_session(other.session_id)
+        assert window._last_user_text == ""
+        assert window._last_user_payload is None
+
+        window._last_user_text = "旧文本"
+        window._last_user_payload = payload
+        window.new_session()
+        assert window._last_user_text == ""
+        assert window._last_user_payload is None
+
+        window._last_user_text = "旧文本"
+        window._last_user_payload = payload
+        window.clear_session()
+        assert window._last_user_text == ""
+        assert window._last_user_payload is None
+
+        window._last_user_text = "旧文本"
+        window._last_user_payload = payload
+        window.switch_character("nova")
+        assert window._last_user_text == ""
+        assert window._last_user_payload is None
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_legacy_session_switch_clears_last_user_text(tmp_path: Path):
+    from PySide6.QtWidgets import QApplication
+    from pet.chat.legacy_widgets import ChatWindow as LegacyChatWindow
+    from pet.config import Config
+
+    app = QApplication.instance() or QApplication([])
+    window = LegacyChatWindow(Config(tmp_path), "shenshen")
+    try:
+        other = window._new_session()
+        window._last_user_text = "旧文本"
+        window.select_session(other.session_id)
+        assert window._last_user_text == ""
+        window._last_user_text = "旧文本"
+        window.new_session()
+        assert window._last_user_text == ""
+        window._last_user_text = "旧文本"
+        window.clear_session()
+        assert window._last_user_text == ""
+        window._last_user_text = "旧文本"
+        window.switch_character("nova")
+        assert window._last_user_text == ""
+    finally:
+        window.close()
+        app.processEvents()
 
 
 def test_image_payloads_skips_deleted_attachments(tmp_path: Path):

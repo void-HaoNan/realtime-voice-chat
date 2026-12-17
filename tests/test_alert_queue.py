@@ -421,3 +421,109 @@ def test_unsuppress_reshows_surviving_nonsticky_current(win):
     win._on_speech_bubble_hidden()
     assert win._alert_current is not None
     assert win._alert_current["text"] == "下一条"
+
+
+class SignalBubble(FakeBubble):
+    """hide()/dismiss() 会同步发出 hidden_signal 的假气泡。"""
+
+    def __init__(self):
+        super().__init__()
+        self.visible = False
+        self._interactive_active = False
+
+    def show_text(self, text, anchor, duration_ms, *, pet_scale=None,
+                  subtitle="", sticky=False, buttons=None,
+                  title_first=False, width_locked=False):
+        super().show_text(
+            text, anchor, duration_ms, pet_scale=pet_scale,
+            subtitle=subtitle, sticky=sticky, buttons=buttons,
+            title_first=title_first, width_locked=width_locked,
+        )
+        self.visible = True
+        self._interactive_active = bool(buttons)
+
+    def hide(self):
+        if self.visible:
+            self.visible = False
+            self.hidden_signal.emit()
+
+    def dismiss(self):
+        super().dismiss()
+        if self.visible:
+            self.visible = False
+            self.hidden_signal.emit()
+
+
+def _install_signal_bubble(win):
+    bubble = SignalBubble()
+    bubble.hidden_signal.connect(win._on_speech_bubble_hidden)
+    win._speech_bubble = bubble
+    return bubble
+
+
+def test_context_menu_hide_suppresses_sticky_alert_revive(win, monkeypatch):
+    import pet.window as window_mod
+    from PySide6.QtCore import QPoint
+
+    bubble = _install_signal_bubble(win)
+    win.show_alert(
+        "审批", buttons=[("同意", lambda: None)], sticky=True,
+        alert_id="approval-1", alert_type="approval", priority=0,
+    )
+    shown_before = len(bubble.shown)
+    during = {}
+
+    monkeypatch.setattr(window_mod, "_populate_context_menu", lambda menu, pet: None)
+
+    def fake_exec(self, menu, pos):
+        during["current"] = win._alert_current
+        during["shown"] = len(bubble.shown)
+        during["visible"] = bubble.visible
+
+    monkeypatch.setattr(PetWindow, "_exec_context_menu", fake_exec)
+
+    win._show_context_menu(QPoint(100, 100))
+
+    assert during["current"] is not None
+    assert during["current"]["id"] == "approval-1"
+    assert during["shown"] == shown_before, "菜单期间隐藏气泡不得触发提醒复活"
+    assert during["visible"] is False
+    assert win._context_menu_bubble_suppressed is False
+    assert win._alert_current is not None
+    assert win._alert_current["id"] == "approval-1"
+    assert len(bubble.shown) == shown_before + 1, "菜单结束后应恢复重挂 sticky 提醒"
+    assert bubble.shown[-1]["text"] == "审批"
+    assert bubble.shown[-1]["buttons"] is not None
+    assert bubble.visible is True
+
+
+def test_context_menu_hide_does_not_swallow_timed_alert_during_menu(win, monkeypatch):
+    import pet.window as window_mod
+    from PySide6.QtCore import QPoint
+
+    bubble = _install_signal_bubble(win)
+    win.show_alert("限时一", duration_ms=6000, sticky=False, alert_id="t1")
+    win.show_alert("下一条", duration_ms=6000, sticky=False, alert_id="t2")
+    shown_before = len(bubble.shown)
+    during = {}
+
+    monkeypatch.setattr(window_mod, "_populate_context_menu", lambda menu, pet: None)
+
+    def fake_exec(self, menu, pos):
+        during["current"] = win._alert_current
+        during["shown"] = len(bubble.shown)
+        during["visible"] = bubble.visible
+
+    monkeypatch.setattr(PetWindow, "_exec_context_menu", fake_exec)
+
+    win._show_context_menu(QPoint(100, 100))
+
+    assert during["current"] is not None
+    assert during["current"]["id"] == "t1", "菜单期间不得提前吞掉当前限时提醒"
+    assert during["shown"] == shown_before, "菜单期间不得弹出下一条"
+    assert during["visible"] is False
+    assert win._context_menu_bubble_suppressed is False
+    assert win._alert_current is not None
+    assert win._alert_current["id"] == "t2", "菜单结束后应统一推进提醒队列"
+    assert bubble.shown[-1]["text"] == "下一条"
+    assert bubble.visible is True

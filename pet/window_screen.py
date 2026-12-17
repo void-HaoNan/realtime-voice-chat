@@ -164,7 +164,6 @@ def on_fullscreen_changed(host, hit: bool) -> None:
     if hit:
         if not host._auto_hidden and host.isVisible():
             host._auto_hidden = True
-            host._speech_bubble.hide()
             host.hide(notify=False)  # 自动隐藏是内部语义，不弹"桌宠已隐藏"托盘通知
     elif host._auto_hidden:
         host._auto_hidden = False

@@ -10,12 +10,12 @@
     voice_chat_endpoint_short_ms / _endpoint_long_ms / _endpoint_rms
     voice_chat_danmaku_enabled / _danmaku_platform / _danmaku_bili_room_id /
     _danmaku_douyin_live_id / _danmaku_cli_path / _danmaku_douyinlive_dir /
-    _danmaku_batch_window_ms / _danmaku_cooldown_ms
+    _danmaku_batch_window_ms / _danmaku_cooldown_ms / _danmaku_speak
     （旧 ``voice_chat_danmaku_room_id`` 保留为当前平台兼容镜像，读到旧值迁移到平台键）
 
-云密钥不进 config：走 ``pet.tts_secrets``（secret_ref ``voice_chat/doubao_key``，
-钥匙串 service ``dsh-pet-standalone``）。输入框只做一次性投递，保存后立即清空、
-从不回显已存的密钥；行提示只说「已保存 / 还没设置 / 没能保存上」。
+云密钥不进 config：走 ``pet.tts_secrets``（secret_ref ``voice_chat/doubao_key`` 与
+``voice_chat/llm_key``，钥匙串 service ``dsh-pet-standalone``）。输入框只做一次性投递，
+保存后立即清空、从不回显已存的密钥；行提示只说「已保存 / 还没设置 / 没能保存上」。
 弹幕登录凭据全部走后台：B站 cookie 在钥匙串 ``voice_chat/danmaku_cookie``，抖音账号在
 钥匙串 ``voice_chat/douyin_account_id``，UI 里没有手动粘贴 cookie 的行。
 
@@ -41,6 +41,7 @@ import os
 import queue
 import re
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, Signal
@@ -69,8 +70,16 @@ from realtime_voice_chat.douyinlive_service import DOUYIN_ACCOUNT_REF
 
 #: 豆包云密钥的钥匙串引用（蓝图 §5.1；与 config 键无关，明文不落配置文件）
 DOUBAO_KEY_REF = "voice_chat/doubao_key"
+#: 语音对话 LLM 密钥的钥匙串引用（与 voice_factory 消费的 ref 一致）
+LLM_KEY_REF = "voice_chat/llm_key"
+LLM_API_KEY_REF = LLM_KEY_REF
 #: 弹幕登录 cookie 的钥匙串引用（只在后台读写，不再有手动粘贴行）
 DANMAKU_COOKIE_REF = "voice_chat/danmaku_cookie"
+#: 弹幕回复是否语音朗读（config 键）
+DANMAKU_SPEAK_KEY = "voice_chat_danmaku_speak"
+DEFAULT_DANMAKU_SPEAK = True
+#: 账号/服务状态查询结果缓存时长（秒）
+STATUS_CACHE_TTL_S = 10.0
 #: 弹幕账号区行键（UI-only，不是 config 键）
 DANMAKU_LOGIN_ROW_KEY = "voice_chat_danmaku_login"
 DANMAKU_ACCOUNT_ROW_KEY = DANMAKU_LOGIN_ROW_KEY
@@ -135,6 +144,7 @@ TTS_LANGUAGES = (
 )
 
 SECRET_HINT = "只存系统凭据库，不写进设置文件"
+LLM_SECRET_HINT = "语音对话调用模型用的 API Key；只存系统凭据库，不写进设置文件"
 #: 平台/房间提示（按当前平台动态替换）
 BILI_ROOM_HINT = "B站直播间号（短号亦可）；匿名就能连。"
 DOUYIN_ROOM_HINT = "抖音直播间号。"
@@ -628,6 +638,7 @@ class VoiceChatSettingsPage(QWidget):
 
         self._current_platform = DEFAULT_DANMAKU_PLATFORM
         self._account_status: dict = {}
+        self._account_platform = ""
         self._account_logged_in = False
         self._account_busy = False
         self._install_busy = False
@@ -637,6 +648,16 @@ class VoiceChatSettingsPage(QWidget):
         self._install_timer = QTimer(self)
         self._install_timer.setInterval(60)
         self._install_timer.timeout.connect(self._poll_install)
+        self._status_cache: dict[str, tuple[float, dict]] = {}
+        self._status_generation = 0
+        self._status_inflight = 0
+        self._status_pending_platform = ""
+        self._status_queue: queue.Queue = queue.Queue()
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(30)
+        self._status_timer.timeout.connect(self._poll_account_status)
+        self._force_relogin = False
+        self._persona_initial = ""
 
         # ---- 基础设置 ----
         self.enabled_check = ToggleSwitch(self)
@@ -718,6 +739,23 @@ class VoiceChatSettingsPage(QWidget):
         secret_layout.addWidget(self.secret_edit)
         secret_layout.addWidget(self.secret_clear_btn)
 
+        # ---- 语音对话 LLM 密钥（只进钥匙串）----
+        self.llm_key_edit = QLineEdit(self)
+        self.llm_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.llm_key_edit.setPlaceholderText("粘贴模型 API Key（留空不变）")
+        self.llm_key_clear_btn = QPushButton("清除", self)
+        self.llm_key_clear_btn.setObjectName("voiceChatLlmKeyClear")
+        self.llm_key_clear_btn.setToolTip("清除已保存的模型密钥")
+        self.llm_key_clear_btn.clicked.connect(self._on_llm_key_clear)
+        llm_secret_box = QWidget(self)
+        llm_secret_layout = QHBoxLayout(llm_secret_box)
+        llm_secret_layout.setContentsMargins(0, 0, 0, 0)
+        llm_secret_layout.setSpacing(8)
+        llm_secret_layout.addWidget(self.llm_key_edit)
+        llm_secret_layout.addWidget(self.llm_key_clear_btn)
+        self.llm_secret_edit = self.llm_key_edit
+        self.llm_secret_clear_btn = self.llm_key_clear_btn
+
         # ---- 设备 ----
         self.input_device_select = ModernSelect(self, width=280)
         self.output_device_select = ModernSelect(self, width=280)
@@ -770,6 +808,7 @@ class VoiceChatSettingsPage(QWidget):
         self.danmaku_cooldown_ms_spin.setRange(*DANMAKU_COOLDOWN_RANGE)
         self.danmaku_cooldown_ms_spin.setSuffix(" 毫秒")
         self.danmaku_cooldown_ms_spin.setToolTip("两段弹幕回复之间至少隔这么久，防止刷屏")
+        self.danmaku_speak_check = ToggleSwitch(self)
 
         # 账号区（单平台一个，替换旧双按钮 + 手动 cookie 行）
         self.danmaku_account_badge = QLabel("", self)
@@ -850,7 +889,7 @@ class VoiceChatSettingsPage(QWidget):
         install_layout.addWidget(self.danmaku_install_progress)
 
         self.danmaku_enabled_check.toggled.connect(
-            lambda *_args: self._refresh_danmaku_summary())
+            lambda *_args: self._on_danmaku_enabled_toggled())
 
         self.danmaku_cli_path_edit = QLineEdit(self)
         self.danmaku_cli_path_edit.setPlaceholderText(
@@ -878,12 +917,13 @@ class VoiceChatSettingsPage(QWidget):
         self._root.setContentsMargins(0, 0, 0, 0)
         self._root.setSpacing(14)
         self._assemble_layout(
-            hw_box, clear_context_box, secret_box, account_box, install_box)
+            hw_box, clear_context_box, secret_box, llm_secret_box,
+            account_box, install_box)
 
         self.refresh_from_config()
 
     # ------------------------------------------------------------ 布局装配
-    def _assemble_layout(self, hw_box, clear_context_box, secret_box,
+    def _assemble_layout(self, hw_box, clear_context_box, secret_box, llm_secret_box,
                          account_box, install_box) -> None:
         self._mount(self._row(
             HW_RECOMMEND_ROW_KEY,
@@ -950,6 +990,8 @@ class VoiceChatSettingsPage(QWidget):
                       "中文就用中文参考音频 + 中文。", self.tts_language_select),
             self._row("voice_chat_doubao_api_key", "豆包 API Key",
                       SECRET_HINT, secret_box),
+            self._row("voice_chat_llm_api_key", "模型 API Key",
+                      LLM_SECRET_HINT, llm_secret_box),
         ):
             self._mount(row)
 
@@ -1001,6 +1043,10 @@ class VoiceChatSettingsPage(QWidget):
         self._mount(self._row(
             "voice_chat_danmaku_cooldown_ms", "回复冷却",
             "两段弹幕回复之间至少隔这么久，防止刷屏。", self.danmaku_cooldown_ms_spin))
+        self._mount(self._row(
+            DANMAKU_SPEAK_KEY, "朗读弹幕回复",
+            "关闭后弹幕回复只显示气泡、不朗读；麦克风对话不受影响。",
+            self.danmaku_speak_check))
 
         self._section("断句与灵敏度")
         for row in (
@@ -1137,6 +1183,7 @@ class VoiceChatSettingsPage(QWidget):
         platform = clean_choice(
             self.danmaku_platform_select.currentData(), DANMAKU_PLATFORMS,
             DEFAULT_DANMAKU_PLATFORM)
+        changed = platform != self._current_platform
         self._current_platform = platform
         active = platform in ("bili", "douyin")
         self.danmaku_room_id_edit = self._room_edit(platform) if active else self.danmaku_bili_room_edit
@@ -1148,14 +1195,34 @@ class VoiceChatSettingsPage(QWidget):
         self._set_row_visible(DOUYIN_LIVE_KEY, platform == "douyin")
         self._set_row_visible("voice_chat_danmaku_batch_window_ms", active)
         self._set_row_visible("voice_chat_danmaku_cooldown_ms", active)
+        self._refresh_speak_row_visibility()
         self.danmaku_shared_title.setVisible(active)
         # 路径覆盖收在高级折叠里，按平台显示各自那一项
         self._set_row_visible(DANMAKU_CLI_PATH_KEY, platform == "bili")
         self._set_row_visible(DOUYINLIVE_DIR_KEY, platform == "douyin")
         if active:
             self._update_account_row_text(platform)
-        self._refresh_account_area(query=active)
+        self._refresh_account_area(
+            query=active and self._status_pending_platform != platform and (
+                changed or self._account_platform != platform
+                or platform not in self._status_cache),
+            force=changed,
+        )
         self._refresh_install_visibility(platform)
+
+    def _refresh_speak_row_visibility(self) -> None:
+        platform = clean_choice(
+            self.danmaku_platform_select.currentData(), DANMAKU_PLATFORMS,
+            DEFAULT_DANMAKU_PLATFORM)
+        active = platform in ("bili", "douyin")
+        self._set_row_visible(
+            DANMAKU_SPEAK_KEY,
+            active and self.danmaku_enabled_check.isChecked(),
+        )
+
+    def _on_danmaku_enabled_toggled(self) -> None:
+        self._refresh_speak_row_visibility()
+        self._refresh_danmaku_summary()
 
     def _update_account_row_text(self, platform: str) -> None:
         row = self.rows.get(DANMAKU_ACCOUNT_ROW_KEY)
@@ -1176,30 +1243,111 @@ class VoiceChatSettingsPage(QWidget):
             row.setVisible(visible)
 
     def _refresh_secret_state(self) -> None:
-        row = self.rows.get("voice_chat_doubao_api_key")
-        if row is not None:
-            row.hint_label.setText(f"{SECRET_HINT} · {self._secret_state()}")
+        for key, ref, base_hint in (
+            ("voice_chat_doubao_api_key", DOUBAO_KEY_REF, SECRET_HINT),
+            ("voice_chat_llm_api_key", LLM_KEY_REF, LLM_SECRET_HINT),
+        ):
+            row = self.rows.get(key)
+            if row is not None:
+                row.hint_label.setText(f"{base_hint} · {self._secret_state(ref)}")
         self._refresh_danmaku_summary()
 
     def _refresh_account_logged_flag(self, platform: str, status: dict) -> bool:
         if platform == "bili":
-            return bool(status.get("logged_in")) or bool(
-                tts_secrets.get(DANMAKU_COOKIE_REF))
+            return bool(tts_secrets.get(DANMAKU_COOKIE_REF))
         if platform == "douyin":
-            return bool(status.get("logged_in")) or bool(
-                tts_secrets.get(DOUYIN_ACCOUNT_REF))
+            return bool(tts_secrets.get(DOUYIN_ACCOUNT_REF))
         return False
 
-    def _refresh_account_area(self, *, query: bool = True) -> None:
+    def _fresh_cached_status(self, platform: str) -> dict | None:
+        entry = self._status_cache.get(platform)
+        if not entry:
+            return None
+        timestamp, status = entry
+        if time.monotonic() - timestamp > STATUS_CACHE_TTL_S:
+            return None
+        return dict(status)
+
+    def _request_account_status(self, platform: str, *, force: bool = False) -> None:
+        if not force:
+            if self._status_pending_platform == platform:
+                return
+            cached = self._fresh_cached_status(platform)
+            if cached is not None:
+                self._account_status = cached
+                self._account_platform = platform
+                self._render_account_area(platform)
+                return
+        self._status_generation += 1
+        generation = self._status_generation
+        seam = _query_bili_status if platform == "bili" else _query_douyin_status
+        accepts_config = _accepts_config(seam)
+        config = self.config
+        out = self._status_queue
+
+        def worker() -> None:
+            try:
+                data = seam(config) if accepts_config else seam()
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception as exc:  # noqa: BLE001 - 后台查询失败降级为空状态
+                logger.debug("查询弹幕账号状态失败：%s", exc)
+                data = {}
+            out.put((generation, platform, data))
+
+        self._status_inflight += 1
+        self._status_pending_platform = platform
+        threading.Thread(
+            target=worker, name="voice-chat-account-status", daemon=True).start()
+        if not self._status_timer.isActive():
+            self._status_timer.start()
+
+    def _poll_account_status(self) -> None:
+        while True:
+            try:
+                generation, platform, status = self._status_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._status_inflight = max(0, self._status_inflight - 1)
+            if generation != self._status_generation:
+                continue
+            if platform != self._current_platform:
+                continue
+            self._status_pending_platform = ""
+            self._account_status = dict(status or {})
+            self._account_platform = platform
+            self._status_cache[platform] = (
+                time.monotonic(), dict(self._account_status))
+            self._render_account_area(platform)
+        if self._status_inflight <= 0:
+            self._status_timer.stop()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        if self._status_inflight > 0 and not self._status_timer.isActive():
+            self._status_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._status_timer.stop()
+        super().hideEvent(event)
+
+    def _refresh_account_area(self, *, query: bool = True, force: bool = False) -> None:
         platform = self._current_platform
         if platform not in ("bili", "douyin"):
             self._account_status = {}
+            self._account_platform = ""
             self._account_logged_in = False
             self._refresh_danmaku_summary()
             return
+        if self._account_platform != platform:
+            cached = self._fresh_cached_status(platform)
+            self._account_status = dict(cached) if cached is not None else {}
+            self._account_platform = platform
+        self._render_account_area(platform)
         if query:
-            seam = _query_bili_status if platform == "bili" else _query_douyin_status
-            self._account_status = seam(self.config) if _accepts_config(seam) else seam()
+            self._request_account_status(platform, force=force)
+
+    def _render_account_area(self, platform: str) -> None:
         status = dict(self._account_status or {})
         installed = bool(status.get("installed"))
         logged_in = self._refresh_account_logged_flag(platform, status)
@@ -1333,8 +1481,8 @@ class VoiceChatSettingsPage(QWidget):
         get = self.config.get
 
         chat_section = get("chat", {}) or {}
-        self.persona_edit.setPlainText(
-            clean_text(chat_section.get("default_system_prompt", "")))
+        self._persona_initial = clean_text(chat_section.get("default_system_prompt", ""))
+        self.persona_edit.setPlainText(self._persona_initial)
         self.enabled_check.setChecked(clean_flag(get("voice_chat_enabled", False), False))
         self.interrupt_check.setChecked(
             clean_flag(get("voice_chat_interrupt_enabled", DEFAULT_INTERRUPT), DEFAULT_INTERRUPT))
@@ -1386,6 +1534,9 @@ class VoiceChatSettingsPage(QWidget):
         self.danmaku_enabled_check.setChecked(
             clean_flag(get("voice_chat_danmaku_enabled", DEFAULT_DANMAKU_ENABLED),
                        DEFAULT_DANMAKU_ENABLED))
+        self.danmaku_speak_check.setChecked(
+            clean_flag(get(DANMAKU_SPEAK_KEY, DEFAULT_DANMAKU_SPEAK),
+                       DEFAULT_DANMAKU_SPEAK))
         platform = clean_choice(
             get("voice_chat_danmaku_platform", DEFAULT_DANMAKU_PLATFORM),
             DANMAKU_PLATFORMS, DEFAULT_DANMAKU_PLATFORM)
@@ -1419,6 +1570,7 @@ class VoiceChatSettingsPage(QWidget):
         self.danmaku_douyinlive_dir_edit.setText(clean_text(get(DOUYINLIVE_DIR_KEY, "")))
 
         self.secret_edit.clear()
+        self.llm_key_edit.clear()
         self._set_danmaku_status(self._default_account_status_text(platform))
         self._refresh_dependencies()
         self._refresh_hw_recommendation()
@@ -1429,9 +1581,12 @@ class VoiceChatSettingsPage(QWidget):
             return
         set_value = self.config.set
 
-        chat_section = dict(self.config.get("chat", {}) or {})
-        chat_section["default_system_prompt"] = self.persona_edit.toPlainText().strip()
-        set_value("chat", chat_section)
+        persona = self.persona_edit.toPlainText().strip()
+        if persona != self._persona_initial:
+            chat_section = dict(self.config.get("chat", {}) or {})
+            chat_section["default_system_prompt"] = persona
+            set_value("chat", chat_section)
+            self._persona_initial = persona
         set_value("voice_chat_enabled", self.enabled_check.isChecked())
         set_value("voice_chat_interrupt_enabled", self.interrupt_check.isChecked())
         set_value("voice_chat_bubble_enabled", self.bubble_check.isChecked())
@@ -1479,30 +1634,43 @@ class VoiceChatSettingsPage(QWidget):
             set_value(LEGACY_ROOM_KEY, bili_room)
         set_value("voice_chat_danmaku_batch_window_ms", self.danmaku_batch_ms_spin.value())
         set_value("voice_chat_danmaku_cooldown_ms", self.danmaku_cooldown_ms_spin.value())
+        set_value(DANMAKU_SPEAK_KEY, self.danmaku_speak_check.isChecked())
         set_value(DANMAKU_CLI_PATH_KEY, self.danmaku_cli_path_edit.text().strip())
         set_value(DOUYINLIVE_DIR_KEY, self.danmaku_douyinlive_dir_edit.text().strip())
 
         self._apply_secret()
+        self._apply_llm_secret()
 
     # ------------------------------------------------------------ 凭据
-    def _apply_secret(self) -> None:
-        text = self.secret_edit.text().strip()
+    def _apply_secret_field(self, edit: QLineEdit, ref: str, title: str) -> None:
+        text = edit.text().strip()
         if not text:
             self._refresh_secret_state()
             return
-        if not tts_secrets.set(DOUBAO_KEY_REF, text):
+        if not tts_secrets.set(ref, text):
             QMessageBox.warning(
                 self,
-                "密钥没能保存上",
+                title,
                 "系统钥匙串不可用：这个密钥只留在本进程内存里——重启就没了，"
                 "桌宠本体也读不到它。",
             )
-        self.secret_edit.clear()
+        edit.clear()
         self._refresh_secret_state()
+
+    def _apply_secret(self) -> None:
+        self._apply_secret_field(self.secret_edit, DOUBAO_KEY_REF, "密钥没能保存上")
+
+    def _apply_llm_secret(self) -> None:
+        self._apply_secret_field(self.llm_key_edit, LLM_KEY_REF, "密钥没能保存上")
 
     def _on_secret_clear(self) -> None:
         tts_secrets.clear(DOUBAO_KEY_REF)
         self.secret_edit.clear()
+        self._refresh_secret_state()
+
+    def _on_llm_key_clear(self) -> None:
+        tts_secrets.clear(LLM_KEY_REF)
+        self.llm_key_edit.clear()
         self._refresh_secret_state()
 
     # ------------------------------------------------------------ 账号区动作
@@ -1532,27 +1700,33 @@ class VoiceChatSettingsPage(QWidget):
 
     def _on_scan_login(self) -> None:
         if self._account_busy or self._install_busy:
+            self._force_relogin = False
             return
         platform = self._current_platform
         if platform not in ("bili", "douyin"):
+            self._force_relogin = False
             return
+        force_relogin = self._force_relogin
+        self._force_relogin = False
         self._set_account_busy_flag(True)
         try:
             if platform == "bili":
-                self._run_bili_login()
+                self._run_bili_login(force_relogin=force_relogin)
             else:
                 self._run_douyin_login()
         finally:
             self._account_busy = False
-            self._refresh_account_area(query=True)
+            self._refresh_account_area(query=True, force=True)
 
-    def _run_bili_login(self) -> None:
+    def _run_bili_login(self, *, force_relogin: bool = False) -> None:
         from realtime_voice_chat.danmaku_login import auto_config
         from .danmaku_login_dialog import DanmakuLoginDialog
 
         override = self.danmaku_cli_path_edit.text().strip()
         manager = _make_danmaku_login_manager(self.config, override)
-        dialog = DanmakuLoginDialog(manager, self, poll_interval_s=LOGIN_POLL_INTERVAL_S)
+        dialog = DanmakuLoginDialog(
+            manager, self, poll_interval_s=LOGIN_POLL_INTERVAL_S,
+            reuse=not force_relogin)
         dialog.exec()
         if dialog.result() == QDialog.DialogCode.Accepted:
             result = auto_config(
@@ -1595,7 +1769,8 @@ class VoiceChatSettingsPage(QWidget):
             _logout_bili()
         elif platform == "douyin":
             _logout_douyin()
-        self._account_status = {}
+        self._status_cache.pop(platform, None)
+        self._status_pending_platform = ""
         self._account_logged_in = False
 
     def _on_change_account(self) -> None:
@@ -1608,6 +1783,7 @@ class VoiceChatSettingsPage(QWidget):
         if not self._confirm(f"更换{label}账号", self._confirm_change_text(platform)):
             return
         self._perform_logout(platform)
+        self._force_relogin = platform == "bili"
         self._on_scan_login()
 
     def _on_logout_account(self) -> None:
@@ -1621,7 +1797,7 @@ class VoiceChatSettingsPage(QWidget):
             return
         self._perform_logout(platform)
         self._set_danmaku_status(f"已退出{label}账号")
-        self._refresh_account_area(query=True)
+        self._refresh_account_area(query=True, force=True)
 
     # ------------------------------------------------------------ 扫码一键配置
     def _apply_oneclick_result(self, result: dict, platform: str | None = None) -> None:
@@ -1668,6 +1844,8 @@ class VoiceChatSettingsPage(QWidget):
             message = (message + " " if message else "") + (
                 f"已自动切换到{PLATFORM_LABELS.get(new_platform, '新平台')}并填好相关设置。")
         self._set_danmaku_status(message)
+        self._status_cache.pop(new_platform, None)
+        self._status_pending_platform = ""
         self._refresh_dependencies()
         self._highlight_room_row(new_platform, bool(result.get("room_id_missing")))
         self._refresh_danmaku_summary()
@@ -1767,7 +1945,7 @@ class VoiceChatSettingsPage(QWidget):
         if self._install_state.get("state") == "done":
             self._set_danmaku_status("安装完成，可以扫码登录了。")
         self._render_install_state()
-        self._refresh_account_area(query=True)
+        self._refresh_account_area(query=True, force=True)
 
     def _render_install_state(self) -> None:
         state = clean_text((self._install_state or {}).get("state")).lower()

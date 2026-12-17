@@ -300,6 +300,152 @@ def test_begin_qr_pending_without_new_qr_then_poll_reads_late_qr(tmp_path):
     manager.cancel()
 
 
+def test_begin_qr_reuse_false_skips_reuse_even_if_bit_logged_in(tmp_path):
+    qr_path = tmp_path / "appdata" / "bit" / "qrcode.png"
+    qr_path.parent.mkdir(parents=True)
+    qr_path.write_bytes(b"old")
+    png = b"\x89PNG\r\n\x1a\nNEW"
+
+    def write_new_qr():
+        qr_path.write_bytes(png)
+        return FakeProc()
+
+    runner = FakeRunner([_status_json({"is_login": True, "uid": "42", "uname": "旧号"})])
+    spawner = FakeSpawner(write_new_qr)
+    clock = FakeClock()
+    manager = _manager(
+        tmp_path, runner=runner, spawner=spawner, clock=clock,
+        sleeper=lambda dt: clock.advance(dt), qr_wait_s=1.0, qr_poll_interval_s=0.1,
+    )
+
+    result = manager.begin_qr(reuse=False)
+
+    assert result["state"] == "pending"
+    assert result["reuse"] is False
+    assert len(spawner.calls) == 1
+    assert runner.calls == [], "不复用时不需要先跑 status"
+    manager.cancel()
+
+
+def test_concurrent_begin_qr_same_manager_spawns_single_process(tmp_path):
+    import threading
+
+    spawn_entered = threading.Event()
+    release_spawn = threading.Event()
+    second_status = threading.Event()
+    status_calls = {"count": 0}
+
+    class _Runner:
+        def __call__(self, argv, timeout=None):
+            status_calls["count"] += 1
+            if status_calls["count"] > 1:
+                second_status.set()
+            return _status_json({"is_login": False})
+
+    class _Spawner:
+        def __init__(self):
+            self.calls = []
+            self.procs = []
+
+        def __call__(self, argv, **kwargs):
+            self.calls.append(argv)
+            if len(self.calls) == 1:
+                spawn_entered.set()
+                release_spawn.wait(2.0)
+            proc = FakeProc()
+            self.procs.append(proc)
+            return proc
+
+    spawner = _Spawner()
+    clock = FakeClock()
+    manager = _manager(
+        tmp_path, runner=_Runner(), spawner=spawner, clock=clock,
+        sleeper=lambda dt: clock.advance(dt), qr_wait_s=0.0,
+    )
+    results: list[dict] = []
+
+    def call():
+        results.append(manager.begin_qr())
+
+    t1 = threading.Thread(target=call)
+    t1.start()
+    assert spawn_entered.wait(2.0)
+    t2 = threading.Thread(target=call)
+    t2.start()
+    second_status.wait(0.2)
+    release_spawn.set()
+    t1.join(2.0)
+    t2.join(2.0)
+
+    assert len(spawner.calls) == 1, "同一管理器并发 begin 不得起第二个 login 进程"
+    assert sorted(item["state"] for item in results) == ["pending", "pending"]
+    manager.cancel()
+
+
+def test_cancel_during_spawn_terminates_child_and_releases_lock(tmp_path):
+    import threading
+    import time
+
+    spawn_entered = threading.Event()
+    release_spawn = threading.Event()
+
+    class _Spawner:
+        def __init__(self):
+            self.calls = []
+            self.procs = []
+
+        def __call__(self, argv, **kwargs):
+            self.calls.append(argv)
+            spawn_entered.set()
+            release_spawn.wait(2.0)
+            proc = FakeProc()
+            self.procs.append(proc)
+            return proc
+
+    spawner = _Spawner()
+    clock = FakeClock()
+    manager = _manager(
+        tmp_path, runner=FakeRunner([_status_json({"is_login": False})]),
+        spawner=spawner, clock=clock,
+        sleeper=lambda dt: (time.sleep(0.01), clock.advance(dt)),
+        qr_wait_s=5.0, qr_poll_interval_s=0.1,
+    )
+    result: dict = {}
+    worker = threading.Thread(target=lambda: result.update(manager.begin_qr()))
+    worker.start()
+    assert spawn_entered.wait(2.0)
+    canceller = threading.Thread(target=manager.cancel)
+    canceller.start()
+    time.sleep(0.05)
+    release_spawn.set()
+    worker.join(2.0)
+    canceller.join(2.0)
+
+    assert result.get("state") == "expired"
+    assert spawner.procs and spawner.procs[0].terminated is True
+    lock = tmp_path / "localappdata" / "dsh-pet-standalone" / "bit-login.lock"
+    assert not lock.exists()
+
+
+def test_begin_qr_evicts_stale_lock_with_dead_pid(tmp_path):
+    lock = tmp_path / "localappdata" / "dsh-pet-standalone" / "bit-login.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text("99999999", encoding="utf-8")
+    clock = FakeClock()
+    spawner = FakeSpawner()
+    manager = _manager(
+        tmp_path, runner=FakeRunner([_status_json({"is_login": False})]),
+        spawner=spawner, clock=clock, sleeper=lambda dt: clock.advance(dt),
+        qr_wait_s=0.0,
+    )
+
+    result = manager.begin_qr()
+
+    assert result["state"] == "pending"
+    assert len(spawner.calls) == 1
+    manager.cancel()
+
+
 def test_login_lock_is_mutually_exclusive_and_released_on_cancel(tmp_path):
     clock = FakeClock()
     runner1 = FakeRunner([_status_json({"is_login": False})])
@@ -711,7 +857,13 @@ def _new_page(data=None):
     cfg = _StubConfig(data)
     page = VoiceChatSettingsPage(cfg)
     page.show()
+    import time
     from PySide6.QtWidgets import QApplication
+    QApplication.processEvents()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and getattr(page, "_status_inflight", 0) > 0:
+        QApplication.processEvents()
+        time.sleep(0.01)
     QApplication.processEvents()
     return page, cfg
 
@@ -813,3 +965,100 @@ def test_login_dialog_shows_qr_and_cancel_stops_manager(ui_env):
     finally:
         dialog.close()
     assert fake.cancelled is True
+
+
+def test_login_dialog_passes_reuse_false_to_manager(qapp):
+    import time
+    from pet.voice_chat.danmaku_login_dialog import DanmakuLoginDialog
+    from PySide6.QtWidgets import QApplication
+
+    class _Manager:
+        def __init__(self):
+            self.reuse_args: list[bool] = []
+            self.cancelled = False
+
+        def begin_qr(self, reuse=True):
+            self.reuse_args.append(reuse)
+            return {"state": "pending", "qr_png": None}
+
+        def poll_once(self):
+            return {"state": "pending", "qr_png": None}
+
+        def cancel(self):
+            self.cancelled = True
+
+        def read_cookie_header(self):
+            return ""
+
+    manager = _Manager()
+    dialog = DanmakuLoginDialog(manager, poll_interval_s=0.05, reuse=False)
+    dialog.show()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not manager.reuse_args:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert manager.reuse_args == [False]
+    finally:
+        dialog.reject()
+        dialog.close()
+
+
+def test_login_dialog_retry_waits_old_worker_before_new_begin(qapp):
+    import threading
+    import time
+    from pet.voice_chat.danmaku_login_dialog import DanmakuLoginDialog
+    from PySide6.QtWidgets import QApplication
+
+    release_first = threading.Event()
+    first_started = threading.Event()
+    state = {"active": 0, "max_active": 0, "begins": 0}
+
+    class _SlowManager:
+        def begin_qr(self):
+            state["begins"] += 1
+            call_no = state["begins"]
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+            try:
+                if call_no == 1:
+                    first_started.set()
+                    release_first.wait(2.0)
+                    return {"state": "expired",
+                            "detail": "二维码已过期，请重新获取二维码"}
+                return {"state": "pending", "qr_png": None}
+            finally:
+                state["active"] -= 1
+
+        def poll_once(self):
+            return {"state": "pending", "qr_png": None}
+
+        def cancel(self):
+            pass
+
+        def read_cookie_header(self):
+            return ""
+
+    dialog = DanmakuLoginDialog(_SlowManager(), poll_interval_s=0.05)
+    dialog.show()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not first_started.is_set():
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert first_started.is_set()
+        dialog._restart_login()
+        QApplication.processEvents()
+        time.sleep(0.05)
+        assert state["begins"] == 1, "旧 worker 未退出前不得启动新一轮 begin_qr"
+        release_first.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and state["begins"] < 2:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert state["begins"] == 2
+        assert state["max_active"] == 1
+    finally:
+        release_first.set()
+        dialog.reject()
+        dialog.close()

@@ -5,8 +5,9 @@
 - CLI 发现序与 AIVideoStudio 提取台同一套：显式覆盖 → 受控副本
   ``%LOCALAPPDATA%\\AIVideoStudio\\external-cli\\bit\\bit.exe`` → PATH →
   winget Links → ``~/.cargo/bin``。
-- 登录态以 ``bit auth status --json`` 为准；已登录时 ``begin_qr`` 直接复用
-  （返回 ``reuse=True``），绝不起第二个 ``bit auth login`` 子进程。
+- 登录态以 ``bit auth status --json`` 为准；已登录时 ``begin_qr`` 默认复用
+  （返回 ``reuse=True``，``reuse=False`` 跳过复用强制重新扫码），绝不起第二个
+  ``bit auth login`` 子进程。
 - 未登录时后台隐藏启动 ``bit auth login --method qr``（stdio 全 DEVNULL +
   Windows CREATE_NO_WINDOW）：不挂 PIPE（不读会在管道写满后把 bit 阻塞死），
   二维码 PNG 由 bit 写到 ``%APPDATA%\\bit\\qrcode.png``，这里记录基线
@@ -168,6 +169,37 @@ def login_lock_path(env=None) -> str:
     return os.path.join(
         _local_appdata(os.environ if env is None else env),
         "dsh-pet-standalone", "bit-login.lock")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001 - 探测失败按不存活处理
+            return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _truthy(value) -> bool:
@@ -468,6 +500,7 @@ class DanmakuLoginManager:
         self._lock_max_age_s = float(lock_max_age_s)
 
         self._lock = threading.RLock()
+        self._begin_lock = threading.Lock()
         self._status_lock = threading.Lock()
         self._poll_lock = threading.Lock()
         self._lock_owned = False
@@ -626,8 +659,8 @@ class DanmakuLoginManager:
 
     # ------------------------------------------------------------------ 扫码登录
 
-    def begin_qr(self) -> dict:
-        """开始扫码登录（或复用已有登录态）。
+    def begin_qr(self, reuse: bool = True) -> dict:
+        """开始扫码登录（默认可复用已有登录态；``reuse=False`` 强制重新扫码）。
 
         返回 dict：``state`` ∈ reuse/pending/busy/not_installed/error，
         附带 ``reuse`` / ``qr_png`` / ``qr_path`` / ``expires_at`` / ``detail``。
@@ -640,60 +673,69 @@ class DanmakuLoginManager:
             return self._payload("not_installed", detail=f"{primary}（bit）",
                                  hint=hint)
 
-        st = self.status()
-        if st["logged_in"]:
-            return {
-                "state": "reuse", "reuse": True, "logged_in": True,
-                "qr_png": None, "qr_path": self._qr_path,
-                "uid": st.get("uid", ""), "uname": st.get("uname", ""),
-                "expires_at": 0.0,
-                "detail": "沿用提取台已登录账号",
-            }
-
-        old_proc = None
-        with self._lock:
-            if self._session_active:
-                if self._proc is not None and _poll_exit(self._proc) is None:
+        with self._begin_lock:
+            with self._lock:
+                if (self._session_active and self._proc is not None
+                        and _poll_exit(self._proc) is None):
                     # 同一管理器的重复点击：沿用当前会话，不再起第二个 login
                     return self._pending_payload_locked("等待扫码确认（二维码见上方）")
-                old_proc = self._cleanup_session_locked()
-        if old_proc is not None:
-            self._terminate(old_proc)
-        if not self._acquire_lock():
-            return self._payload("busy", detail="已有一次扫码登录正在进行，请先完成或取消",
-                                 hint="先完成或取消当前扫码二维码")
 
-        baseline = _qr_snapshot(self._qr_path)
-        try:
-            proc = self._spawner([exe, "auth", "login", "--method", LOGIN_METHOD])
-        except Exception as exc:  # noqa: BLE001 - 启动失败释放锁
-            self._release_lock()
-            from .cli_install import error_pair
+            if reuse:
+                st = self.status()
+                if st["logged_in"]:
+                    return {
+                        "state": "reuse", "reuse": True, "logged_in": True,
+                        "qr_png": None, "qr_path": self._qr_path,
+                        "uid": st.get("uid", ""), "uname": st.get("uname", ""),
+                        "expires_at": 0.0,
+                        "detail": "沿用提取台已登录账号",
+                    }
 
-            primary, hint = error_pair("login_spawn_failed")
-            technical = f"{type(exc).__name__}: {exc}"
-            self._log_detail(f"启动 B站登录进程失败：{technical}")
-            return self._payload(
-                "error",
-                detail=f"{primary}（bit）",
-                hint=hint,
-                tooltip=technical,
-            )
-        with self._lock:
-            self._proc = proc
-            self._baseline = baseline
-            self._deadline = self._clock() + self._timeout_s
-            self._session_active = True
+            old_proc = None
+            with self._lock:
+                if self._session_active:
+                    old_proc = self._cleanup_session_locked()
+            if old_proc is not None:
+                self._terminate(old_proc)
 
-        end = self._clock() + self._qr_wait_s
-        while self._clock() < end:
-            if _qr_changed(self._qr_path, baseline):
-                break
-            self._sleep(self._qr_poll_interval_s)
-        with self._lock:
-            if not self._session_active:
-                return self._payload("expired", detail="登录会话已取消，请重新获取二维码")
-            return self._pending_payload_locked(None)
+            with self._lock:
+                if not self._acquire_lock():
+                    return self._payload("busy", detail="已有一次扫码登录正在进行，请先完成或取消",
+                                         hint="先完成或取消当前扫码二维码")
+
+                baseline = _qr_snapshot(self._qr_path)
+                try:
+                    proc = self._spawner([exe, "auth", "login", "--method", LOGIN_METHOD])
+                except Exception as exc:  # noqa: BLE001 - 启动失败释放锁
+                    self._release_lock_locked()
+                    from .cli_install import error_pair
+
+                    primary, hint = error_pair("login_spawn_failed")
+                    technical = f"{type(exc).__name__}: {exc}"
+                    self._log_detail(f"启动 B站登录进程失败：{technical}")
+                    return self._payload(
+                        "error",
+                        detail=f"{primary}（bit）",
+                        hint=hint,
+                        tooltip=technical,
+                    )
+                self._proc = proc
+                self._baseline = baseline
+                self._deadline = self._clock() + self._timeout_s
+                self._session_active = True
+
+            end = self._clock() + self._qr_wait_s
+            while self._clock() < end:
+                with self._lock:
+                    if not self._session_active:
+                        return self._payload("expired", detail="登录会话已取消，请重新获取二维码")
+                if _qr_changed(self._qr_path, baseline):
+                    break
+                self._sleep(self._qr_poll_interval_s)
+            with self._lock:
+                if not self._session_active:
+                    return self._payload("expired", detail="登录会话已取消，请重新获取二维码")
+                return self._pending_payload_locked(None)
 
     def poll_once(self) -> dict:
         """查询一次扫码结果：串行 ``auth status``，180s 超时，自拉子进程随会话收尾。"""
@@ -836,10 +878,26 @@ class DanmakuLoginManager:
             return True
 
     def _evict_stale_lock(self, path: str) -> None:
-        """陈年锁（上次进程崩溃残留）超过上限才移除；活跃会话不误伤。"""
+        """残留锁：写着的 pid 已死就移除；无 pid 时才按陈年上限兜底。"""
         try:
             age = time.time() - os.path.getmtime(path)
         except OSError:
+            return
+        pid = 0
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+                raw = handle.read().strip()
+            if raw:
+                pid = int(raw.split()[0])
+        except (OSError, ValueError):
+            pid = 0
+        if pid > 0:
+            if _pid_alive(pid):
+                return
+            try:
+                os.remove(path)
+            except OSError:
+                pass
             return
         if age > self._lock_max_age_s:
             try:

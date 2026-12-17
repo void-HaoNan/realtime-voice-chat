@@ -328,6 +328,32 @@ class TestResolveDependencies:
         )
 
 
+def test_voice_chat_feature_config_keys_match_config_defaults():
+    """voice_chat 模块的配置键与 Config 默认值双向一致（漏登记/孤儿键立即红）。"""
+    from pet.config import Config
+
+    defaults = {key for key in Config._initial_data() if key.startswith("voice_chat_")}
+    declared = {
+        key for key in FEATURES["voice_chat"].config_keys if key.startswith("voice_chat_")
+    }
+    assert declared == defaults
+    assert "hotkey_voice_chat" in FEATURES["voice_chat"].config_keys
+    assert "hotkey_voice_chat" in Config._initial_data()
+
+
+def test_feature_top_level_config_keys_exist_in_config_defaults():
+    from pet.config import Config
+
+    defaults = set(Config._initial_data())
+    missing = [
+        (spec.id, key)
+        for spec in FEATURES.values()
+        for key in spec.config_keys
+        if "." not in key and key not in defaults
+    ]
+    assert missing == []
+
+
 # ---------------------------------------------------------------- 零 Qt 与轻量
 def test_import_does_not_pull_in_qt():
     """启动早期就要 import：这个模块连间接拉进 Qt 都不允许。"""
@@ -345,3 +371,41 @@ def test_import_does_not_pull_in_qt():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == ""
+
+
+def test_no_chat_entry_sanitizes_qt_plugin_path_before_startup(monkeypatch, tmp_path):
+    """无聊天打包入口与 pet_entry.py 一致：启动最前面消毒 Qt 插件路径。"""
+    import os
+    import runpy
+    import types
+
+    import pet
+
+    source = (REPO_ROOT / "packaging" / "pet_entry_no_chat.py").read_text(encoding="utf-8")
+    sanitize_at = source.index("sanitize_plugin_path")
+    mark_at = source.index("mark_frozen_runtime_dir()")
+    app_at = source.index("from pet.app import main")
+    assert sanitize_at < mark_at < app_at
+    assert "_sanitize_plugin_path()" in source
+
+    called = []
+    runtime_cleanup = types.ModuleType("pet.runtime_cleanup")
+    runtime_cleanup.mark_frozen_runtime_dir = lambda: called.append("mark")
+    uninstall = types.ModuleType("pet.uninstall_cleanup")
+    uninstall.main = lambda: called.append("cleanup") or 0
+    monkeypatch.setitem(sys.modules, "pet.runtime_cleanup", runtime_cleanup)
+    monkeypatch.setitem(sys.modules, "pet.uninstall_cleanup", uninstall)
+    monkeypatch.setattr(pet, "runtime_cleanup", runtime_cleanup, raising=False)
+    monkeypatch.setattr(pet, "uninstall_cleanup", uninstall, raising=False)
+    monkeypatch.setenv("QT_PLUGIN_PATH", str(tmp_path / "plugins"))
+    monkeypatch.setenv("QT_QPA_PLATFORM_PLUGIN_PATH", str(tmp_path / "platforms"))
+    monkeypatch.setattr(sys, "argv", ["dsh-pet-standalone", "--uninstall-cleanup"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        runpy.run_path(
+            str(REPO_ROOT / "packaging" / "pet_entry_no_chat.py"), run_name="__main__")
+
+    assert excinfo.value.code == 0
+    assert "QT_PLUGIN_PATH" not in os.environ
+    assert "QT_QPA_PLATFORM_PLUGIN_PATH" not in os.environ
+    assert called == ["mark", "cleanup"]

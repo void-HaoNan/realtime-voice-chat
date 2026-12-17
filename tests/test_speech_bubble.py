@@ -1087,3 +1087,94 @@ def test_word_joiner_does_not_change_budget_or_normalization():
     dwell = "字" * 50
     assert page_dwell_ms(_WORD_JOINER.join(dwell)) == page_dwell_ms(dwell)
     assert page_dwell_ms("字\n字") == page_dwell_ms("字字")
+
+
+def test_show_image_does_not_override_interactive_bubble():
+    from PySide6.QtGui import QPixmap
+
+    _get_app()
+    bubble = PetSpeechBubble()
+    try:
+        bubble.show_text(
+            "审批中", QRect(100, 100, 120, 120), 0, sticky=True,
+            buttons=[("同意", lambda: None)],
+        )
+        before_text = bubble.label.text()
+        pixmap = QPixmap(40, 30)
+        assert bubble.show_image(
+            "ignored.png", QRect(100, 100, 120, 120), 1000, pixmap=pixmap,
+        ) is False
+        assert bubble._content_kind == "text"
+        assert bubble._interactive_active is True
+        assert len(bubble._interactive_buttons) == 1
+        assert bubble.label.text() == before_text
+        assert bubble._hide_timer.isActive() is False
+    finally:
+        bubble.dismiss()
+
+
+def test_title_first_does_not_pollute_following_subtitle_bubble():
+    _get_app()
+    bubble = PetSpeechBubble()
+    normal = PetSpeechBubble()
+    anchor = QRect(100, 100, 120, 120)
+    subtitle = "这是一段需要换行的普通副标题" * 3
+    try:
+        bubble.show_text("歌词正文", anchor, 5000, subtitle="歌名", title_first=True)
+        assert bubble._subtitle_label.wordWrap() is False
+
+        bubble.show_text("普通提醒", anchor, 5000, subtitle=subtitle)
+        normal.show_text("普通提醒", anchor, 5000, subtitle=subtitle)
+        bubble._subtitle_label.ensurePolished()
+        normal._subtitle_label.ensurePolished()
+        assert bubble._subtitle_label.wordWrap() is True
+        assert (
+            bubble._subtitle_label.font().pixelSize()
+            == normal._subtitle_label.font().pixelSize()
+        )
+    finally:
+        bubble.dismiss()
+        normal.dismiss()
+
+
+def test_internal_window_changes_keep_interactive_bubble():
+    _get_app()
+    bubble = PetSpeechBubble()
+    host = QWidget()
+    hidden_events = []
+    clicked = []
+    bubble.hidden_signal.connect(lambda: hidden_events.append(True))
+    try:
+        bubble.show_text(
+            "审批中", QRect(100, 100, 120, 120), 0, sticky=True,
+            buttons=[("同意", lambda: clicked.append(True))],
+        )
+        button = bubble._interactive_buttons[0]
+        assert bubble.isVisible()
+
+        bubble.set_host_on_top(False)
+        assert bubble.isVisible()
+        assert bubble._interactive_active is True
+        assert bubble._interactive_buttons == [button]
+        bubble.set_host_on_top(True)
+        assert bubble.isVisible()
+        assert bubble._interactive_active is True
+        assert bubble._interactive_buttons == [button]
+
+        host.resize(320, 320)
+        host.show()
+        bubble.set_capture_compat(True, host)
+        assert bubble._interactive_active is True
+        assert bubble._interactive_buttons == [button]
+        bubble.set_capture_compat(False)
+        assert bubble._interactive_active is True
+        assert bubble._interactive_buttons == [button]
+
+        assert hidden_events == []
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        assert clicked == [True]
+    finally:
+        bubble.set_capture_compat(False)
+        bubble.dismiss()
+        host.close()
+        host.deleteLater()

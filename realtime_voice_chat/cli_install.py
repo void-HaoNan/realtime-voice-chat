@@ -11,8 +11,9 @@
 
 安全边界（参考提取台 ``app/cli_install.py``）：
 - 下载后必须用 SHA256 校验和核对；校验和缺失或不匹配都**失败关闭**；
+- 校验和只从 GitHub 官方/API 获取，ghproxy 镜像仅用于回退下载 zip；
 - 只替换受控目录，失败时旧副本保持原样；
-- zip 在内存中解包到临时目录，再原子替换目标目录；忽略越界路径。
+- zip 在内存中解包到临时目录，再原子替换目标目录；越界路径忽略并做 commonpath 复核。
 
 状态机：``idle → downloading → installing → done``，任何失败进入 ``error``（中文
 主句 + 下一步动作提示，技术细节只进 ``detail``/日志，不抛原始异常）。
@@ -34,6 +35,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import urllib.request
 import uuid
 import zipfile
@@ -52,6 +54,9 @@ PROGRESS_STATES = ("idle", "downloading", "installing", "done", "error", "busy")
 PINNED_VERSIONS = {"bit": "1.0.4", "douyinLive": "v2.4.1"}
 PLATFORMS = ("bit", "douyinLive")
 
+#: 锁定安装包 SHA256 校验来源（仅 GitHub 官方/API；ghproxy 镜像只用于下载 zip）
+_MANIFEST_WRITE_ATTEMPTS = 5
+_MANIFEST_RETRY_DELAY_S = 0.05
 _BIT_ZIP = "bit-v1.0.4-windows-amd64.zip"
 _BIT_RELEASE = ("https://github.com/qwerprog/bili-tools/releases/download/"
                 "v1.0.4/")
@@ -230,7 +235,7 @@ def checksum_urls(key: str) -> tuple[str, ...]:
 
 
 def download_urls(key: str) -> tuple[str, ...]:
-    """下载顺序：GitHub 直连 → ghproxy 镜像（校验和仍强制，镜像不能绕过校验）。"""
+    """下载顺序：GitHub 直连 → ghproxy 镜像（校验和只取官方来源，镜像不能绕过校验）。"""
     spec = _spec(key)
     urls = [spec.zip_url]
     if spec.zip_url.startswith("https://github.com/"):
@@ -242,8 +247,6 @@ def _checksum_attempts(key: str):
     spec = _spec(key)
     for url, kind in spec.checksum:
         yield url, kind
-        if url.startswith("https://github.com/"):
-            yield GH_PROXY_PREFIX + url, kind
 
 
 # ------------------------------------------------------------------ 受控目录
@@ -296,10 +299,11 @@ def _read_manifest(env=None, base=None) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def managed_version(key: str, env=None, base=None):
+def managed_version(key: str, env=None, base=None, *, exe=None):
     """受控副本已记录的版本；没有可执行文件或没有记录时返回 None。"""
     _spec(key)
-    if not os.path.isfile(managed_exe(key, env=env, base=base)):
+    path = str(exe) if exe else managed_exe(key, env=env, base=base)
+    if not os.path.isfile(path):
         return None
     entry = _read_manifest(env=env, base=base).get(key)
     if not isinstance(entry, dict):
@@ -558,14 +562,31 @@ def _expected_digest(key: str, fetcher) -> str:
 
 # ------------------------------------------------------------------ 解包与原子替换
 def _safe_member_path(name):
-    """归一 zip 成员路径；绝对路径、盘符与 ``..`` 越界成员返回空字符串。"""
+    """归一 zip 成员路径；绝对路径、盘符、冒号与任意含 ``..`` 的段返回空字符串。"""
     text = str(name or "").replace("\\", "/").strip()
-    if not text or text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+    if not text or text.startswith("/") or "\x00" in text:
         return ""
-    parts = [part for part in text.split("/") if part not in ("", ".")]
-    if not parts or any(part == ".." for part in parts):
+    parts = []
+    for part in text.split("/"):
+        if part in ("", "."):
+            continue
+        if ":" in part or ".." in part or re.match(r"^[A-Za-z]:", part):
+            return ""
+        parts.append(part)
+    if not parts:
         return ""
     return "/".join(parts)
+
+
+def _path_within_target(target: str, destination: str) -> bool:
+    """commonpath 复核目标路径未越出解包目录。"""
+    try:
+        root = os.path.abspath(target)
+        dest = os.path.abspath(destination)
+        common = os.path.commonpath([root, dest])
+    except (OSError, ValueError):
+        return False
+    return os.path.normcase(common) == os.path.normcase(root)
 
 
 def _find_executable(archive, spec):
@@ -615,6 +636,11 @@ def _extract(key: str, data: bytes, target: str) -> None:
                 members.append((info, relative))
         for info, relative in members:
             destination = os.path.join(target, *relative.split("/"))
+            if not _path_within_target(target, destination):
+                raise InstallError(
+                    "%s：安装包包含越界路径" % error_pair("install_failed")[0],
+                    code="install_failed",
+                    detail="unsafe member path: %s" % _safe_text(relative))
             os.makedirs(os.path.dirname(destination), exist_ok=True)
             with archive.open(info) as source, open(destination, "wb") as output:
                 shutil.copyfileobj(source, output)
@@ -679,22 +705,29 @@ def _record_managed(key: str, env, base, digest: str) -> None:
         payload = _read_manifest(env=env, base=base)
         payload[key] = record
         path = _manifest_path(env=env, base=base)
-        temp = "%s.%d.tmp" % (path, threading.get_ident())
-        try:
-            with open(temp, "w", encoding="utf-8") as file:
-                json.dump(payload, file, ensure_ascii=False, indent=2)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temp, path)
-        except OSError as exc:
+        last_exc = None
+        for attempt in range(_MANIFEST_WRITE_ATTEMPTS):
+            temp = "%s.%d.%d.tmp" % (path, threading.get_ident(), attempt)
+            try:
+                with open(temp, "w", encoding="utf-8") as file:
+                    json.dump(payload, file, ensure_ascii=False, indent=2)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(temp, path)
+                last_exc = None
+                break
+            except OSError as exc:
+                last_exc = exc
+                try:
+                    os.remove(temp)
+                except OSError:
+                    pass
+                if attempt + 1 < _MANIFEST_WRITE_ATTEMPTS:
+                    time.sleep(_MANIFEST_RETRY_DELAY_S * (attempt + 1))
+        if last_exc is not None:
             raise InstallError(
                 "%s：写入安装记录失败" % error_pair("install_failed")[0],
-                code="install_failed", detail=_safe_text(exc))
-        finally:
-            try:
-                os.remove(temp)
-            except OSError:
-                pass
+                code="install_failed", detail=_safe_text(last_exc))
 
 
 # ------------------------------------------------------------------ 安装后自检

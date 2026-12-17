@@ -101,6 +101,18 @@ def _reveal(dialog, row) -> None:
     app.processEvents()
 
 
+def _stub_autostart(monkeypatch, *, enabled: bool = False) -> list[bool]:
+    """隔离宿主机开机自启：只读/只写替身，测试绝不碰真实系统登录项。"""
+    applied: list[bool] = []
+    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: enabled)
+    monkeypatch.setattr(
+        settings_mod.autostart_mod,
+        "set_enabled",
+        lambda value: applied.append(bool(value)) or True,
+    )
+    return applied
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """真实设置窗（主宠页）+ 它的 Config 与配置目录。
@@ -110,7 +122,7 @@ def env(tmp_path, monkeypatch):
     """
     from pet.settings_slot_config import route_settings_config
 
-    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    _stub_autostart(monkeypatch)
     cfg = route_settings_config(Config(base=tmp_path, instance_id="slot-0"))
     dialog = settings_mod.ModernSettingsDialog(cfg, include_ai=True)
     dialog.show()
@@ -310,7 +322,7 @@ def test_reset_then_save_round_trips_to_default(env):
 
 def test_no_chat_build_still_installs_marks(tmp_path, monkeypatch):
     """打包变体（excludes=['pet.chat']）：没有 AI 行也要照常接线、不报错。"""
-    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    _stub_autostart(monkeypatch)
     dialog = settings_mod.ModernSettingsDialog(Config(base=tmp_path), include_ai=False)
     dialog.show()
     app.processEvents()
@@ -341,7 +353,7 @@ def test_sub_pet_page_keeps_autostart_editable_with_its_scope_stated(tmp_path, m
     子宠页仍有一类真正置灰的行（直播捕获兼容——重启级拓扑输入、保存写 slot 文件而拓扑
     判定只读主配置），它的契约在 `tests/test_stream_capture_copy.py` 里单独钉。
     """
-    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    applied = _stub_autostart(monkeypatch)
     cfg = Config(base=tmp_path, instance_id="slot-1")
     dialog = settings_mod.ModernSettingsDialog(cfg, include_ai=True)
     dialog.show()
@@ -370,6 +382,7 @@ def test_sub_pet_page_keeps_autostart_editable_with_its_scope_stated(tmp_path, m
     finally:
         dialog.close()
         app.processEvents()
+    assert applied == [True], "关窗保存走替身写入，不碰宿主机真实开机自启"
 
 
 # —— ⑥ 依赖隐藏行不出标记，前置开关回来标记也回来 ——————————————
@@ -432,7 +445,7 @@ def test_macos_only_rows_align_with_the_same_snapshot(tmp_path, monkeypatch):
     （``test_desktop_pet_features.py::test_dock_icon_visibility_defaults_on_...``）
     模拟 darwin 建窗，用同一份口径复验。
     """
-    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    _stub_autostart(monkeypatch)
     monkeypatch.setattr(settings_mod.sys, "platform", "darwin")
     dialog = settings_mod.ModernSettingsDialog(Config(base=tmp_path), include_ai=True)
     dialog.show()

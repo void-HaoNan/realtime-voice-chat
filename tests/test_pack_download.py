@@ -76,7 +76,7 @@ def _registry(**over):
         "packs": [{
             "id": "shenshen", "name": "深深", "variant": "base", "version": "2.0.0",
             "canvas": [640, 360], "pipeline": "unblend-white-v6",
-            "format": "lossless-frame-v1", "app_min": "4.4.0",
+            "format": "lossless-frame-v1", "app_min": "0.1.0",
             "parts": [{
                 "name": "core",
                 "url": "https://cdn.jsdelivr.net/gh/x/y@main/core.zip",
@@ -663,7 +663,7 @@ def test_registry_allows_same_version_in_two_resolutions():
     """同版本号的 640 与 720 是两条产品线，不是重复包（去重键含分辨率）。"""
     base = {"schema": 1, "id": "shenshen", "variant": "base", "version": "1.0.0",
             "pipeline": "unblend-white-v6", "format": "lossless-frame-v1",
-            "parts": [{"name": "core", "urls": ["https://github.com/MerZlin/dsh-pet-indesktop/releases/download/x/y.zip"],
+            "parts": [{"name": "core", "urls": ["https://github.com/void-HaoNan/realtime-voice-chat/releases/download/x/y.zip"],
                        "bytes": 10, "sha256": "a" * 64}]}
     r640 = dict(base, name="640", canvas=[640, 360])
     r720 = dict(base, name="720", canvas=[1280, 720])

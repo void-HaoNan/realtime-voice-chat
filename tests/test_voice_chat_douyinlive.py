@@ -603,6 +603,124 @@ def test_reentry_while_starting_is_noop(tmp_path):
     assert popen.proc.terminated == 1
 
 
+def test_owned_running_crash_is_detected_and_relaunched(tmp_path):
+    exe_dir = make_exe_dir(tmp_path)
+    alive = {"value": False}
+    procs = [FakeProc(pid=1111), FakeProc(pid=2222)]
+    calls = []
+
+    def popen(cmd, **kwargs):
+        calls.append(cmd)
+        alive["value"] = True
+        return procs[len(calls) - 1]
+
+    manager = make_dl_manager(
+        tmp_path, exe_dir, probe=lambda: alive["value"], popen=popen,
+        ready_timeout_s=5.0, poll_interval_s=0.01,
+    )
+    manager.ensure_running()
+    status = wait_state(manager, "running")
+    assert status["pid"] == 1111 and status["owned"] is True
+
+    procs[0].returncode = 1
+    alive["value"] = False
+    crashed = manager.status()
+    assert crashed["running"] is False
+    assert crashed["state"] != "running"
+    assert crashed["owned"] is False and crashed["pid"] is None
+    assert crashed["error"] == "服务未运行"
+
+    manager.ensure_running()
+    status2 = wait_state(manager, "running")
+    assert status2["pid"] == 2222 and status2["owned"] is True
+    assert len(calls) == 2
+
+
+def test_old_worker_generation_cannot_overwrite_new_state_or_orphan(tmp_path):
+    exe_dir = make_exe_dir(tmp_path)
+    gate = threading.Event()
+    procs = {}
+    calls = []
+    alive = {"value": False}
+
+    def popen(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 1:
+            gate.wait(5)
+            proc = FakeProc(pid=1111)
+            procs["old"] = proc
+            return proc
+        proc = FakeProc(pid=2222)
+        procs["new"] = proc
+        alive["value"] = True
+        return proc
+
+    manager = make_dl_manager(
+        tmp_path, exe_dir, probe=lambda: alive["value"], popen=popen,
+        ready_timeout_s=5.0, poll_interval_s=0.01,
+    )
+    manager.ensure_running()
+    wait_state(manager, "starting")
+    deadline = time.monotonic() + 5.0
+    while len(calls) < 1 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(calls) == 1
+    old_cancel = manager._cancel
+    begin = time.monotonic()
+    manager.stop_owned()
+    assert time.monotonic() - begin < 2.0
+    assert manager.status()["state"] == "stopped"
+    assert old_cancel.is_set()
+
+    manager.ensure_running()
+    status = wait_state(manager, "running")
+    assert status["pid"] == 2222 and status["owned"] is True
+    assert manager._cancel is not old_cancel
+
+    gate.set()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and procs.get("old") is None:
+        time.sleep(0.01)
+    assert procs["old"] is not None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and procs["old"].terminated == 0:
+        time.sleep(0.01)
+    assert procs["old"].terminated == 1
+    assert manager.status()["state"] == "running"
+    assert manager.status()["pid"] == 2222
+    assert procs["new"].terminated == 0
+    manager.stop_owned()
+
+
+def test_ensure_ready_probes_once_and_status_single_probe(tmp_path):
+    calls = []
+
+    def probe():
+        calls.append(1)
+        return True
+
+    manager = make_dl_manager(tmp_path, make_exe_dir(tmp_path), probe=probe)
+    assert manager.ensure_ready(timeout_s=1.0) is True
+    assert len(calls) == 1
+    status = manager.status()
+    assert status["running"] is True
+    assert len(calls) == 2
+
+
+def test_restore_starting_collapses_to_stopped_without_ownership(tmp_path):
+    status_path = tmp_path / STATUS_FILE_NAME
+    status_path.write_text(json.dumps({
+        "state": "starting", "pid": 999, "owned": True,
+        "url": "http://127.0.0.1:1088", "reason": "",
+        "updated_at": "2026-12-18 00:00:00",
+    }), encoding="utf-8")
+    manager = make_dl_manager(tmp_path, make_exe_dir(tmp_path), probe=lambda: False)
+    status = manager.status()
+    assert status["state"] == "stopped"
+    assert status["owned"] is False
+    assert status["pid"] is None
+
+
 def test_status_file_restore_drops_ownership(tmp_path):
     status_path = tmp_path / STATUS_FILE_NAME
     status_path.write_text(json.dumps({

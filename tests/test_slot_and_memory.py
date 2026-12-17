@@ -278,6 +278,37 @@ def test_migrate_legacy_spawns_rollback_on_sessions_move_failure(tmp_path, monke
     assert not (config_dir / ".migration_staging").exists()
 
 
+def test_migrate_legacy_spawns_keeps_staging_when_rollback_fails(tmp_path, monkeypatch):
+    """回滚本身失败时不得删掉 staging：里面的文件是下次启动恢复的唯一来源。"""
+    config_dir = tmp_path / APP_DIR_NAME
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    old_cfg = config_dir / "config-spawn777x1.json"
+    old_cfg.write_text(json.dumps({"character": "spawn_keep"}), encoding="utf-8")
+    old_sessions = config_dir / "sessions-spawn777x1"
+    old_sessions.mkdir(parents=True, exist_ok=True)
+    (old_sessions / "session.json").write_text("{}", encoding="utf-8")
+    staging_dir = config_dir / ".migration_staging"
+
+    orig_move = shutil.move
+
+    def mock_move(src, dst, **kwargs):
+        dst_s = str(dst)
+        if dst_s.endswith("sessions-slot-1") and ".migration_staging" not in dst_s:
+            raise OSError("Injected forward sessions move failure")
+        if Path(dst) == old_sessions and ".migration_staging" in str(src):
+            raise OSError("Injected rollback sessions move failure")
+        return orig_move(src, dst, **kwargs)
+
+    monkeypatch.setattr(shutil, "move", mock_move)
+
+    assert sm.migrate_legacy_spawns(config_dir) is False
+    assert old_cfg.exists()
+    assert not old_sessions.exists()
+    assert staging_dir.is_dir(), "仍有待恢复文件的 staging 目录不得被无条件删除"
+    assert (staging_dir / "sessions-slot-1" / "session.json").exists()
+
+
 def test_migrate_legacy_spawns_recovers_staged_remnants(tmp_path):
     """测试启动迁移时若存在非空 .migration_staging 残留，能够恢复完成或清理。"""
     config_dir = tmp_path / APP_DIR_NAME

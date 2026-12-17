@@ -39,11 +39,18 @@ def trim_leading_silence(chunks, sample_rate: int, *,
     pending = array.array("h")
     scanned = 0
     started = False
+    carry = b""
     for chunk in chunks:
         if started:
+            if carry:
+                chunk = carry + bytes(chunk)
+                carry = b""
             yield chunk
             continue
-        pending.frombytes(chunk[: len(chunk) - len(chunk) % 2])
+        data = carry + bytes(chunk)
+        usable = len(data) - len(data) % 2
+        pending.frombytes(data[:usable])
+        carry = data[usable:]
         while scanned + frame <= len(pending):
             seg = pending[scanned:scanned + frame]
             rms = math.sqrt(sum(x * x for x in seg) / frame)
@@ -54,6 +61,8 @@ def trim_leading_silence(chunks, sample_rate: int, *,
                 pending = array.array("h")
                 break
             scanned += frame
+    if started and carry:
+        yield carry
     # 全静音：不 yield（无有声内容）
 
 
@@ -75,9 +84,9 @@ class PlayerError(RuntimeError):
 class StreamPlayer:
     """waveOut 流式播放器。open(fmt) 后才能 write；reset 截断当前播放。
 
-    ``set_volume`` 是**主音量**（0–100 百分比）的设备级设置：waveOut 的
-    ``waveOutSetVolume`` 按设备生效，与 ``click_sound.set_audio_volume`` 同一口径，
-    不做逐样本 PCM 缩放。未 open 时只记值，open（含换格式重开）后立即重应用。
+    ``set_volume`` 是**主音量**（0–100 百分比）：在 ``write`` 时按系数缩放
+    PCM16 样本，不碰 ``waveOutSetVolume``（设备级会改系统默认输出音量、连带
+    其它程序）。未 open 时只记值，后续 write 直接按该音量缩放。
     """
 
     def __init__(self, api=None, volume: int = 100, device_id: int = -1):

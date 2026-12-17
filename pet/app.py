@@ -1239,6 +1239,10 @@ class AppShell:
         self._voice_chat_danmaku_signature = None
         # 建不起来的原因（同一原因只提示一次：每次外部保存都会回到同步点）。
         self._voice_chat_failure_text = None
+        # 启动服务编排器与右下角持久进度通知（退出/测试收口一并停止并清理）。
+        self._startup_orchestrator = None
+        self._startup_toast = None
+        self._startup_t0 = 0.0
         # 最近一次真正上屏的气泡文本：收气泡时凭它确认那只气泡还归语音对话，
         # 不会把随后冒出来的提醒/审批气泡一起关掉。
         self._voice_chat_bubble_text = None
@@ -1989,33 +1993,51 @@ class AppShell:
             logging.exception("打开语音设置失败")
 
     def _start_voice_startup_orchestrator(self) -> None:
-        """启动服务编排器：首启/有缺项时右下角逐项进度，全就绪自动消失（S1）。"""
+        """启动服务编排器：首启/有缺项时右下角逐项进度，全就绪自动消失（S1）。
+
+        先让编排器评估/启动，再由 ``should_show`` 决定是否展示：已见首启标记后
+        仍要能在缺项（fail/warn）时重新提示；未启用/模块未激活的全 skip 不展示。
+        """
         try:
             from . import tts_secrets
             from .startup_orchestrator import StartupOrchestrator
             svc = getattr(self, "voice_chat_service", None)
+            previous = getattr(self, "_startup_orchestrator", None)
+            if previous is not None:
+                try:
+                    previous.stop()
+                except Exception:
+                    logging.exception("停止旧启动服务编排器失败")
             orch = StartupOrchestrator(
                 self.config,
                 tts_manager=getattr(self, "_tts_service_manager", None),
                 douyinlive_manager=getattr(svc, "_danmaku_service_manager", None),
                 voice_service=svc,
+                voice_error=getattr(self, "_voice_chat_failure_text", "") or "",
                 notify=self._startup_notify,
                 open_settings=self._open_voice_chat_settings,
                 dismiss=self._startup_dismiss,
                 secrets=tts_secrets,
             )
-            if not orch.should_show():
-                return
             self._startup_orchestrator = orch
             self._startup_toast = None
             self._startup_t0 = time.monotonic()
             orch.start()
+            if (orch.is_finished() and not orch.should_show()
+                    and getattr(self, "_startup_toast", None) is None):
+                self._startup_orchestrator = None
         except Exception:
             logging.exception("启动服务编排器初始化失败（不阻断启动）")
 
     def _startup_notify(self, label: str, state: str, detail: str = ""):
         """编排器进度回调：复用一条持久通知，逐步刷新进度文本（返回供编排器接管关闭）。"""
+        orch = getattr(self, "_startup_orchestrator", None)
+        should_show = getattr(orch, "should_show", None)
+        if callable(should_show) and not should_show():
+            return None
         from .desktop_notify import DesktopNotification, position_stack
+        if not isinstance(getattr(self, "_toast_windows", None), list):
+            self._toast_windows = []
         toast = getattr(self, "_startup_toast", None)
         if toast is None or getattr(toast, "_closed", True):
             self._prune_toasts()
@@ -2035,16 +2057,23 @@ class AppShell:
 
     def _startup_dismiss(self) -> None:
         """编排器收尾：保证最小显示时长（全就绪可能 0.06s 完成，一闪即逝用户看不到），
-        到时显示「全部就绪」再关。"""
+        到时显示「全部就绪」再关；全 skip/无通知时直接收口，不显示就绪文案。"""
         from PySide6.QtCore import QTimer
+        toast = getattr(self, "_startup_toast", None)
+        if toast is None or getattr(toast, "_closed", True):
+            self._startup_dismiss_now()
+            return
+        orch = getattr(self, "_startup_orchestrator", None)
+        all_skipped = getattr(orch, "all_skipped", None)
+        if callable(all_skipped) and all_skipped():
+            self._startup_dismiss_now()
+            return
         elapsed_ms = (time.monotonic() - getattr(self, "_startup_t0", 0)) * 1000
         min_ms = 3000
-        toast = getattr(self, "_startup_toast", None)
-        if toast is not None and not getattr(toast, "_closed", True):
-            try:
-                toast.set_progress("✓ 语音服务全部就绪")
-            except Exception:
-                pass
+        try:
+            toast.set_progress("✓ 语音服务全部就绪")
+        except Exception:
+            pass
         if elapsed_ms < min_ms:
             QTimer.singleShot(int(min_ms - elapsed_ms), self._startup_dismiss_now)
         else:
@@ -2058,7 +2087,33 @@ class AppShell:
                 toast.dismiss()
             except Exception:
                 pass
-        self._prune_toasts()
+        if hasattr(self, "_toast_windows"):
+            self._prune_toasts()
+
+    def _teardown_voice_startup_orchestrator(self) -> None:
+        """退出/测试收口：停轮询并关掉启动进度通知，避免无主 QTimer 拖住对象图。"""
+        orch = getattr(self, "_startup_orchestrator", None)
+        self._startup_orchestrator = None
+        if orch is not None:
+            stop = getattr(orch, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    logging.exception("退出时停止启动服务编排器失败")
+        toast = getattr(self, "_startup_toast", None)
+        self._startup_toast = None
+        if toast is not None:
+            try:
+                toast.dismiss()
+            except Exception:
+                logging.debug("清理启动进度通知失败", exc_info=True)
+        prune = getattr(self, "_prune_toasts", None)
+        if callable(prune) and hasattr(self, "_toast_windows"):
+            try:
+                prune()
+            except Exception:
+                logging.debug("清理启动进度通知列表失败", exc_info=True)
 
     def _voice_chat_bubble_targets(self):
         """气泡落点（overlay 壳优先，其次主窗；与 slot0 降级提示同口径）。"""
@@ -2184,9 +2239,10 @@ class AppShell:
         """语音服务配置签名（原弹幕签名扩展）：任一服务相关键或 cookie **值**
         变了就换签名（live 生效判据；只看存在性会漏掉重扫换号——2026-12-18 补）。
 
-        纳入：弹幕键 + tts 后端/地址/参考音频/参考文本/语言 + asr 后端 +
-        端点三键 + 输入/输出设备。``pet_volume`` 不在此列：音量走 live
-        ``VoiceChatService.set_volume``，改音量不重建服务。
+        纳入：弹幕键（含平台房间键/镜像、登录工具、douyinLive 目录、朗读开关）+
+        tts 后端/地址/参考音频/参考文本/语言/音色/自动拉起/服务目录 + asr 后端 +
+        端点三键 + 输入/输出设备 + 打断开关 + 人设提示词。``pet_volume`` 不在此列：
+        音量走 live ``VoiceChatService.set_volume``，改音量不重建服务。
         cookie 只取哈希，不落日志。"""
         def _int(key, default):
             try:
@@ -2204,26 +2260,42 @@ class AppShell:
 
         cookie = tts_secrets.get("voice_chat/danmaku_cookie") or ""
         cookie_sig = hashlib.sha256(cookie.encode("utf-8")).hexdigest()[:16] if cookie else ""
+        chat_section = self.config.get("chat") or {}
+        if isinstance(chat_section, dict):
+            persona = str(chat_section.get("default_system_prompt") or "").strip()
+        else:
+            persona = ""
         return (
-            # 弹幕（既有维度）
+            # 弹幕（既有维度 + 平台房间键/镜像 + 登录工具/服务目录）
             bool(self.config.get("voice_chat_danmaku_enabled", False)),
             str(self.config.get("voice_chat_danmaku_platform") or "off").strip().lower(),
             str(self.config.get("voice_chat_danmaku_room_id") or "").strip(),
+            str(self.config.get("voice_chat_danmaku_bili_room_id") or "").strip(),
+            str(self.config.get("voice_chat_danmaku_douyin_live_id") or "").strip(),
+            str(self.config.get("voice_chat_danmaku_cli_path") or "").strip(),
+            str(self.config.get("voice_chat_danmaku_douyinlive_dir") or "").strip(),
+            bool(self.config.get("voice_chat_danmaku_speak", True)),
             _int("voice_chat_danmaku_batch_window_ms", 2000),
             _int("voice_chat_danmaku_cooldown_ms", 3000),
             cookie_sig,
-            # 语音合成 / 识别 / 端点 / 设备
+            # 语音合成 / 识别 / 端点 / 设备 / 人设（构建期消费键）
             str(self.config.get("voice_chat_tts_backend") or "doubao_cloud").strip().lower(),
             str(self.config.get("voice_chat_tts_url") or "http://127.0.0.1:9880").strip(),
             str(self.config.get("voice_chat_tts_ref_audio") or "").strip(),
             str(self.config.get("voice_chat_tts_ref_text") or "").strip(),
             str(self.config.get("voice_chat_tts_language") or "zh").strip().lower(),
+            str(self.config.get("voice_chat_tts_voice") or "").strip(),
+            bool(self.config.get("voice_chat_tts_autostart", True)),
+            str(self.config.get("voice_chat_tts_service_dir") or "").strip(),
+            bool(self.config.get("voice_chat_hw_local_recommended", False)),
             str(self.config.get("voice_chat_asr_backend") or "doubao_cloud").strip().lower(),
+            bool(self.config.get("voice_chat_interrupt_enabled", True)),
             _int("voice_chat_endpoint_short_ms", 160),
             _int("voice_chat_endpoint_long_ms", 450),
             rms,
             _int("voice_chat_input_device", -1),
             _int("voice_chat_output_device", -1),
+            persona,
         )
 
     def _sync_voice_chat_service(self) -> None:
@@ -2252,17 +2324,38 @@ class AppShell:
                 self._voice_chat_hide_bubble()
                 service = None
             service = self._ensure_voice_chat_service()
-            if service is not None and getattr(self, "_voice_chat_danmaku_signature", None) is None:
+            if service is None:
+                # 构建失败（缺密钥/构建入口异常）：收口可能已拉起的本地合成服务。
+                self._sync_tts_service_lifecycle(wanted=False)
+                return
+            if getattr(self, "voice_chat_service", None) is not service:
+                self.voice_chat_service = service
+            if getattr(self, "_voice_chat_danmaku_signature", None) is None:
                 self._voice_chat_danmaku_signature = signature
-            if service is not None and not getattr(self, "_voice_chat_started", False):
+            if not getattr(self, "_voice_chat_started", False):
+                # 本地 TTS 服务必须先于 VoiceChatService.start() 拉起，否则
+                # start() 内的 warmup 线程连不上服务必失败；warmup 另由
+                # _gate_local_tts_warmup 等到服务真正 running 再执行。
+                self._sync_tts_service_lifecycle(wanted=True)
+                self._gate_local_tts_warmup(service)
                 try:
                     service.start()  # 需要 Qt 事件循环在跑（内部起 15ms 泵与播放线程）
-                except Exception:
+                except Exception as exc:
+                    reason = str(exc).strip() or "未知错误"
                     logging.exception("启动语音对话服务失败")
-                    self._notify_voice_chat_unavailable("语音对话启动失败（详见日志）")
+                    try:
+                        service.stop()
+                    except Exception:
+                        logging.exception("清理半启动语音对话服务失败")
+                    self.voice_chat_service = None
+                    self._voice_chat_started = False
+                    self._voice_chat_danmaku_signature = None
+                    self._sync_tts_service_lifecycle(wanted=False)
+                    self._voice_chat_hide_bubble()
+                    self._notify_voice_chat_unavailable(
+                        f"语音对话启动失败：{reason}（请检查语音设置中的密钥、音频设备与本地服务）")
                     return
                 self._voice_chat_started = True
-                self._sync_tts_service_lifecycle(wanted=True)
         elif getattr(self, "voice_chat_service", None) is not None:
             try:
                 self.voice_chat_service.stop()
@@ -2345,10 +2438,67 @@ class AppShell:
         self._tts_manager_key = (service_dir, url)
         return mgr
 
+    def _resolved_tts_backend(self) -> str:
+        """构建期实际使用的 TTS 后端（与 voice_factory 同口径：含自动本地推荐）。"""
+        try:
+            from . import voice_factory
+            return voice_factory.resolve_tts_backend(
+                self.config, log=self._voice_chat_log)
+        except Exception:
+            logging.exception("解析语音合成后端失败")
+            raw = str(self.config.get("voice_chat_tts_backend") or "doubao_cloud")
+            return raw.strip().lower() or "doubao_cloud"
+
+    def _gate_local_tts_warmup(self, service) -> None:
+        """本地 TTS 服务就绪前不跑预热：避免 start() 立刻预热连不上必失败。"""
+        if self._resolved_tts_backend() != "gpt_sovits":
+            return
+        if not bool(self.config.get("voice_chat_tts_autostart", True)):
+            return
+        manager = getattr(self, "_tts_service_manager", None)
+        if manager is None:
+            return
+        tts = getattr(service, "_tts", None)
+        if tts is None:
+            tts = getattr(service, "tts", None)
+        if tts is None or getattr(tts, "_voice_startup_warmup_gated", False):
+            return
+        warmup = getattr(tts, "warmup", None)
+        if not callable(warmup):
+            return
+
+        def _gated_warmup(*args, **kwargs):
+            deadline = time.monotonic() + 180.0
+            while time.monotonic() < deadline:
+                try:
+                    status = manager.status()
+                except Exception:
+                    status = {}
+                state = (
+                    str(status.get("state") or "").strip().lower()
+                    if isinstance(status, dict) else ""
+                )
+                if state == "running":
+                    try:
+                        return warmup(*args, **kwargs)
+                    except Exception:
+                        logging.exception("本地合成服务预热失败")
+                        return None
+                if state in ("failed", "stopped"):
+                    return None
+                time.sleep(0.5)
+            return None
+
+        try:
+            tts.warmup = _gated_warmup
+            tts._voice_startup_warmup_gated = True
+        except Exception:
+            logging.debug("包装本地合成服务预热失败", exc_info=True)
+
     def _sync_tts_service_lifecycle(self, *, wanted: bool) -> None:
-        """本地合成服务随语音对话启停：仅 gpt_sovits 后端 + autostart 才拉起；
-        云后端/关闭/退出只 stop_owned（用户自启的服务绝不接管绝不杀）。"""
-        backend = self.config.get("voice_chat_tts_backend") or "doubao_cloud"
+        """本地合成服务随语音对话启停：仅实际解析为 gpt_sovits 后端 + autostart
+        才拉起；云后端/关闭/退出只 stop_owned（用户自启的服务绝不接管绝不杀）。"""
+        backend = self._resolved_tts_backend()
         if (wanted and backend == "gpt_sovits"
                 and bool(self.config.get("voice_chat_tts_autostart", True))):
             try:
@@ -3333,6 +3483,12 @@ class AppShell:
             logging.warning('角色 %s 素材缺失，回退默认角色 %s', character_id, catalog.DEFAULT_CHARACTER)
             character_id = catalog.DEFAULT_CHARACTER
             self.config.set('character', character_id)
+            saver = getattr(self.config, 'save', None)
+            if callable(saver):
+                try:
+                    saver()
+                except Exception:
+                    logging.exception('角色回退落盘失败')
             self.instance._create_ui(character_id)
 
     def _maybe_autostart_harness(self) -> None:
@@ -3539,6 +3695,7 @@ class AppShell:
         if self.festival_service is not None:
             self.festival_service.stop()
         # 实时语音对话：停麦/停泵/停播放线程（服务无主 QTimer 时同样强引用对象图）。
+        self._teardown_voice_startup_orchestrator()
         if getattr(self, "voice_chat_service", None) is not None:
             try:
                 self.voice_chat_service.stop()
@@ -3656,6 +3813,28 @@ class AppShell:
                         logging.debug("测试收口语音对话服务失败", exc_info=True)
                     shell.voice_chat_service = None
                     shell._voice_chat_started = False
+                teardown_startup = getattr(
+                    shell, "_teardown_voice_startup_orchestrator", None)
+                if callable(teardown_startup):
+                    try:
+                        teardown_startup()
+                    except Exception:
+                        logging.debug("测试收口启动服务编排器失败", exc_info=True)
+                else:
+                    orch = getattr(shell, "_startup_orchestrator", None)
+                    if orch is not None:
+                        try:
+                            orch.stop()
+                        except Exception:
+                            logging.debug("测试收口启动服务编排器失败", exc_info=True)
+                        shell._startup_orchestrator = None
+                    toast = getattr(shell, "_startup_toast", None)
+                    if toast is not None:
+                        try:
+                            toast.dismiss()
+                        except Exception:
+                            logging.debug("测试收口启动进度通知失败", exc_info=True)
+                        shell._startup_toast = None
                 mgr = getattr(shell, "_tts_service_manager", None)
                 if mgr is not None:
                     try:

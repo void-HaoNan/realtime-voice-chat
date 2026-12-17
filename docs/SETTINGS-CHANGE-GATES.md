@@ -83,6 +83,16 @@ recovery
 
 ## 变更记录
 
+### 2026-12-18（第八笔）— 集群审计修复批：设置页补 LLM 密钥 / 弹幕朗读行 + 账号与启动语义修正
+
+| 项 | 本笔口径 |
+|---|---|
+| 新增 UI 行（2） | `voice_chat_llm_api_key`（UI-only 行键，非 config 键；密钥只写 keyring `voice_chat/llm_key`，与 `pet/voice_factory.py` 消费同一 ref，保存后清空输入框、不回显）；`voice_chat_danmaku_speak`（配置键 `voice_chat_danmaku_speak`，默认 `True`，原键 S2 消费，本次补设置页读写与显隐）。语音对话域激活态行数 36 → **38** |
+| 人设单真源 | 语音域与 AI 页共享 `chat.default_system_prompt`：语音域仅在 `persona_edit` 实际改动时写回；AI 页 `save()` 仅在 prompt 脏标记时覆盖，避免旧快照回杀人设 |
+| 账号语义 | 桌宠 B站已登录判定以钥匙串 `voice_chat/danmaku_cookie` 为准（bit status 只用于展示 uid/uname）；退出只清桌宠侧并立即回到未登录；更换账号走 `begin_qr(reuse=False)`，不再复用 bit 共享登录态写回旧 cookie；`begin_qr` 增加并发/取消竞态修复 |
+| 状态查询 | 设置页账号/服务状态查询改后台线程 + queue + QTimer 轮询缓存，不在 GUI 线程同步跑 `bit auth status` / douyinLive `/health`；启动编排器同改为后台查询并保持 `poll()` 可驱动 |
+| 测试/门禁 | `tests/test_feature_modules_gating.py` 行数 38 与 persona/provider 回归；`tests/test_voice_chat_settings_page.py` / `test_voice_chat_danmaku_login.py` / `test_voice_chat_oneclick.py` 同步异步查询与换号语义 |
+
 ### 2026-12-18（第七笔）— 启动服务编排器 + 右下角逐项进度弹窗（+2 键）
 
 主代理裁定：启动时逐项检查语音对话依赖（模块开关 / 密钥 / TTS / 弹幕 / 显卡），
@@ -138,7 +148,7 @@ recovery
 |---|---|
 | 新增配置键（4） | `voice_chat_hw_gpu_name`（默认 `""`，`_clean_voice_chat_text` ≤200，非字符串回 `""`）/ `voice_chat_hw_vram_mb`（默认 `-1` = 尚未探测；整数夹到 `[-1, 1048576]`，探测过但无卡写 `0`）/ `voice_chat_hw_local_recommended`（默认 `False`，`_bool_or_default`）/ `voice_chat_hw_nvidia50`（默认 `False`，`_bool_or_default`） |
 | 作用域 / 归属 | 进程级全局键（主 `config.json`），归「语音对话」独立域（`voice_chat`）；保存写回 `voice_chat_*` 配置键 28 → **32**。四处同步：`_initial_data` / `reload` 白名单 / `set()` 归一集合 / `_normalize_pet_settings`；`pet/features.py` 的 `voice_chat.config_keys` 同步登记；`tests/test_config_schema.py` 两份快照与 `VOICE_CHAT_KEYS` 同步 |
-| HTTP 探针边界 | 仅 `pet/voice_chat/factory.py`：`start_hw_probe_background` 首次构建起 daemon 线程 → `probe_gpu()`（nvidia-smi 优先、WMI 退路）→ `config.set` 四键 + `save()` 一次；`hw_cache_ready`（`vram_mb >= 0` 或 `gpu_name` 非空）命中即跳过；有探测在飞时不重复起线程；探测异常只记日志不写缓存、不改后端 |
+| HTTP 探针边界 | 仅 `pet/voice_factory.py`：`start_hw_probe_background` 首次构建起 daemon 线程 → `probe_gpu()`（nvidia-smi 优先、WMI 退路）→ `config.set` 四键 + `save()` 一次；`hw_cache_ready`（`vram_mb >= 0` 或 `gpu_name` 非空）命中即跳过；有探测在飞时不重复起线程；探测异常只记日志不写缓存、不改后端 |
 | 默认后端切换 | `resolve_tts_backend`：用户显式 `gpt_sovits` 走本地；配置值等于出厂默认 `doubao_cloud` 且缓存 `local_recommended=True` 时——已配 `voice_chat_tts_ref_audio` → 本次构建用 `gpt_sovits`；未配参考音频 → 仍用豆包云并在日志提示补参考音频；探测失败/无卡/缓存 `False` 保持豆包云 |
 | 本地 ASR 如实收口 | 设置页 `ASR_BACKENDS` 的 `qwen3` / `whisper` 文案改为「…（本地）（待接入，暂走豆包云）」，弹窗项用 `ModernSelect.setItemDisabled` 置灰不可点（已有旧值仍原样回读/写回）；识别引擎与识别服务地址 hint 写明待接入；`factory` 仅在 `voice_chat_asr_backend == doubao_cloud` 或实际走云 TTS 时要求豆包密钥，本地 ASR 选项不再强制要云密钥（为将来本地引擎留出口）；`voice_chat_asr_url` / `voice_chat_asr_language` 在 factory 留注释说明暂不消费 |
 | 云 TTS 语言消费 | `DoubaoCloudTts(..., language=...)` 新增参数（默认 `"auto"` 兼容直构），请求体 `language_code` 用 `plan.get("language_code", self._language)`；factory 构造云 TTS 时传 `voice_chat_tts_language`（缺省回 `zh`） |
@@ -157,7 +167,7 @@ recovery
 | 作用域 / 归属 | 进程级全局键（主 `config.json`），归「语音对话」独立域（`voice_chat`）的「直播弹幕」段；保存写回 `voice_chat_*` 配置键 27 → **28** |
 | 设置页行（1） | 弹幕平台下拉 `douyin` 文案改为「抖音（douyinLive 外部服务）」，移除「未接入」；新增 `voice_chat_danmaku_douyinlive_dir` 行（QLineEdit，仅 `platform == "douyin"` 显示，B站/关闭收起但值照旧写回）；平台行 hint 写明经本机 douyinLive 服务接入、随桌宠启停、外部已运行则复用 |
 | 行数 / 快照 | 「语音对话」域激活态行数 32 → **33**（`tests/test_feature_modules_gating.py` 同步）；`tests/test_config_schema.py` 的 `RELOAD_WHITELIST_SNAPSHOT` / `DEFAULTS_SNAPSHOT` 与 `VOICE_CHAT_KEYS` 同步新增该键；`pet/features.py` 的 `voice_chat.config_keys` 登记；`pet/config.py` 默认值/白名单/归一化/set 归一共四处同步 |
-| 运行期接入 | `pet/voice_chat/danmaku_source.py` 新增 `DouyinAdapter`（同 `DanmakuSource` 门面：`start(cfg)/stop/on_event`；WS 连 `ws://127.0.0.1:1088/ws/<live_id>`；`WebcastChatMessage`→chat(3) / `WebcastGiftMessage`→gift(4) / `WebcastMemberMessage`→enter / `WebcastSocialMessage`→follow / `WebcastLikeMessage`→like(1)；`type=system,event=live_status` 只记日志+`on_status` 回调不投仲裁；30s 文本 `ping`；断线退避 3s×1.5 上限 60s）；`create_danmaku_source` 按 platform 分发 |
+| 运行期接入 | `realtime_voice_chat/danmaku_source.py` 新增 `DouyinAdapter`（同 `DanmakuSource` 门面：`start(cfg)/stop/on_event`；WS 连 `ws://127.0.0.1:1088/ws/<live_id>`；`WebcastChatMessage`→chat(3) / `WebcastGiftMessage`→gift(4) / `WebcastMemberMessage`→enter / `WebcastSocialMessage`→follow / `WebcastLikeMessage`→like(1)；`type=system,event=live_status` 只记日志+`on_status` 回调不投仲裁；30s 文本 `ping`；断线退避 3s×1.5 上限 60s）；`create_danmaku_source` 按 platform 分发 |
 | 服务管理器 | 新模块 `pet/voice_chat/douyinlive_service.py`（照 `tts_service` 范式）：`resolve_douyinlive_exe`（配置覆盖→默认目录→PATH）、`DouyinLiveServiceManager`（`ensure_running` 先探 `/health` 已在跑→`owned=False` 绝不杀；未跑 Popen `CREATE_NO_WINDOW`+cwd=exe 目录后轮询 `/health`；`stop_owned` 仅自启；状态文件 `voice-douyinlive-service.json` 原子写/保守重读） |
 | 生命周期 | `factory.py`：`platform=douyin` 时构造 `DouyinAdapter` + `DouyinLiveServiceManager` 交给 `VoiceChatService`；语音对话 `start()` 先 `ensure_running`，`stop()` 停采集后 `stop_owned`（仅自启进程）；外部已在跑的 douyinLive 全程不接管不杀 |
 | 测试 / 探针 | 新增 `tests/test_voice_chat_douyinlive.py` **25 passed**（先红 ImportError → 绿）；聚焦族（弹幕/工厂/设置页/配置快照/门控/文案 lint 等）**329 passed**；实机探针 `.scratch/stage56/douyinlive_probe.py` 连房间 `722967869145`（offline）1.0s 收到 `ROOM_OFFLINE`，`/health` 前后均 200（日志 `.scratch/stage56/douyinlive.log`）；真实弹幕消息验证留用户开播时；全量未跑（合并批口径） |

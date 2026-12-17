@@ -2,7 +2,7 @@
 
 **基线**：`dsh-pet-indesktop` 分支 `feat/slim-island-music`，语音对话/直播弹幕阶段 7 之后。
 **范围**：桌宠「语音对话」设置域的「直播弹幕」段引入「扫码登录」「登录工具路径」两行；
-新增 `pet/voice_chat/danmaku_login.py`（外部 `bit` CLI 会话管理）与
+新增 `realtime_voice_chat/danmaku_login.py`（外部 `bit` CLI 会话管理）与
 `pet/voice_chat/danmaku_login_dialog.py`（模态二维码窗）；`danmaku_source.py` 让已保存的
 弹幕 Cookie 真正进入 HTTP 头与 WS 鉴权包；新增配置键 `voice_chat_danmaku_cli_path`。
 **相关文档**：[`SETTINGS-CHANGE-GATES.md`](SETTINGS-CHANGE-GATES.md)（2026-12-18 扫码登录变更记录）、
@@ -46,7 +46,7 @@ CLI 解析顺序与提取台 AIVideoStudio 的 `bili_tools.cli_path` **逐序一
 | 会话结束 | 提取台清理自己的子进程 | 桌宠 `poll_once` 成功 / 180s 超时 / `cancel()` 时终止**自己拉起**的子进程并释放锁；进程崩溃残留的锁超过 300s 才视为陈旧（不误杀活跃会话） |
 | 读取凭据 | 提取台声明「本模块不读取 `cookies.json`」（`bili_tools` 只调 CLI / 读 `auth status --json`） | **桌宠会读** `cookies.json` 的 5 键写入系统钥匙串（见 §4）——口径差异如实记录，勿把两边的隐私声明混为一谈 |
 
-## 3. 模块 API（`pet/voice_chat/danmaku_login.py`，纯 stdlib + 可注入边界）
+## 3. 模块 API（`realtime_voice_chat/danmaku_login.py`，纯 stdlib + 可注入边界）
 
 - `resolve_bit_cli(override="", *, env=None, which=None) -> str`：按 §1 顺序解析，找不到返回 `""`。
 - `parse_status_payload(payload) -> dict` / `DanmakuLoginManager.status() -> dict`：
@@ -108,9 +108,9 @@ CLI 解析顺序与提取台 AIVideoStudio 的 `bili_tools.cli_path` **逐序一
 - 不落盘明文到 `config.json`（`cookies.json` 本身是 bit 的落盘，桌宠不另存副本），
   不写日志、不进错误提示。本差异已在设置行 hint 与本文如实写明。
 
-## 5. 弹幕 cookie 生效（`pet/voice_chat/danmaku_source.py`）
+## 5. 弹幕 cookie 生效（`realtime_voice_chat/danmaku_source.py`）
 
-`factory.py` 已把 `tts_secrets.get("voice_chat/danmaku_cookie")` 塞进 `danmaku_cfg["cookie"]`；
+`pet/voice_factory.py` 已把 `tts_secrets.get("voice_chat/danmaku_cookie")` 塞进 `danmaku_cfg["cookie"]`；
 本批把采集器接上：
 
 - HTTP（`room/v1/Room/get_info`、`room/v1/Danmu/getConf`、`x/web-interface/nav`、
@@ -165,7 +165,7 @@ CLI 解析顺序与提取台 AIVideoStudio 的 `bili_tools.cli_path` **逐序一
 对齐 `D:\AI-video` 提取台的登录体验：用户只扫码，后台自动填好并保存所有信息；
 **不新增任何 config 键**（新增的账号标识只进钥匙串），状态桌面两个大按钮 + 一行摘要。
 
-### 8.1 B站一键（`pet/voice_chat/danmaku_login.py`）
+### 8.1 B站一键（`realtime_voice_chat/danmaku_login.py`）
 
 - 入口：设置页弹幕区顶部「B站扫码一键配置」→ 复用既有 `DanmakuLoginDialog`
   （已登录即 `reuse` 直接进自动配置；未登录照常展示二维码并 2s 轮询）。

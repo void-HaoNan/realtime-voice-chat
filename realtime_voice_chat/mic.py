@@ -97,6 +97,9 @@ class PreRollRing:
     def snapshot(self) -> bytes:
         return b"".join(self._frames)
 
+    def clear(self) -> None:
+        self._frames.clear()
+
 
 class MicSource:
     """waveIn 采集会话：start/stop/frames/preroll。
@@ -114,7 +117,9 @@ class MicSource:
         self._headers: list[WAVEHDR] = []
         self._callback = None  # 必须持引用防 GC（ctypes 回调被释放=崩溃）
         self._started = False
+        self._closing = False
         self._lock = threading.Lock()
+        self._cb_lock = threading.Lock()
 
     @staticmethod
     def devices() -> list[tuple[int, str]]:
@@ -131,6 +136,10 @@ class MicSource:
         with self._lock:
             if self._started:
                 return
+            self._drain_queue()
+            self._ring.clear()
+            with self._cb_lock:
+                self._closing = False
             winmm = ctypes.windll.winmm
             self._winmm = winmm
             fmt = pcm_format()
@@ -168,17 +177,24 @@ class MicSource:
             self._started = True
 
     def _on_wave_in(self, hwo, msg, instance, param1, param2):
-        if msg not in _WIM_DATA_VALUES or not self._started:
+        if msg not in _WIM_DATA_VALUES:
             return
-        hdr = ctypes.cast(param1, ctypes.POINTER(WAVEHDR)).contents
-        size = int(hdr.dwBytesRecorded)
-        if size > 0:
-            data = ctypes.string_at(hdr.lpData, size)
-            self._ring.append(data)
-            self._queue.put(data)
-        if self._started:
-            hdr.dwFlags &= ~_WHDR_DONE
-            self._winmm.waveInAddBuffer(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+        with self._cb_lock:
+            if not self._started or self._closing:
+                return
+            winmm = self._winmm
+            handle = self._handle
+            if winmm is None or not handle:
+                return
+            hdr = ctypes.cast(param1, ctypes.POINTER(WAVEHDR)).contents
+            size = int(hdr.dwBytesRecorded)
+            if size > 0:
+                data = ctypes.string_at(hdr.lpData, size)
+                self._ring.append(data)
+                self._queue.put(data)
+            if self._started and not self._closing:
+                hdr.dwFlags &= ~_WHDR_DONE
+                winmm.waveInAddBuffer(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
 
     def frames(self, timeout: float = 0.5):
         """阻塞生成器：yield PCM 帧；stop 后 yield None 收尾。"""
@@ -196,24 +212,39 @@ class MicSource:
     def preroll(self) -> bytes:
         return self._ring.snapshot()
 
+    def _drain_queue(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                return
+
     def stop(self) -> None:
         with self._lock:
-            if not self._started:
-                return
+            was_started = self._started
             self._started = False
-            self._close_device()
+            if was_started:
+                self._close_device()
+            self._drain_queue()
+            self._ring.clear()
             self._queue.put(None)
 
     def _close_device(self) -> None:
         winmm = self._winmm
-        if winmm is None or not self._handle:
+        handle = self._handle
+        if winmm is None or not handle:
             return
-        winmm.waveInStop(self._handle)
-        winmm.waveInReset(self._handle)
+        with self._cb_lock:
+            self._closing = True
+        winmm.waveInStop(handle)
+        winmm.waveInReset(handle)
+        with self._cb_lock:
+            pass
         for hdr in self._headers:
-            winmm.waveInUnprepareHeader(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
-        winmm.waveInClose(self._handle)
+            winmm.waveInUnprepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+        winmm.waveInClose(handle)
         self._handle = ctypes.c_void_p()
+        self._winmm = None
         self._headers = []
         self._buffers = []
         self._callback = None

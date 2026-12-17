@@ -161,6 +161,6 @@ def _probe_wmi() -> dict | None:
     return parse_wmi_json(out) if out is not None else None
 
 
-def probe_gpu() -> dict:
-    """探测一次 GPU（调用方负责把结果缓存进 config 的 voice_chat_hw_*）；任何失败都不抛。"""
-    return _probe_nvidia_smi() or _probe_wmi() or empty_result()
+def probe_gpu() -> dict | None:
+    """探测一次 GPU（调用方负责把结果缓存进 config 的 voice_chat_hw_*）；任何失败都不抛，失败返回 None。"""
+    return _probe_nvidia_smi() or _probe_wmi()

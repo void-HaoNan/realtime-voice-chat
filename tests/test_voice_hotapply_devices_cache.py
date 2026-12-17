@@ -53,6 +53,18 @@ class FakeService:
         self.volumes.append(value)
 
 
+class NoopTtsManager:
+    def __init__(self):
+        self.ensured = 0
+        self.stopped = 0
+
+    def ensure_running(self):
+        self.ensured += 1
+
+    def stop_owned(self):
+        self.stopped += 1
+
+
 def _bare_shell(tmp_path, monkeypatch):
     import pet.app as app_mod
     import pet.tts_secrets as tts_secrets
@@ -83,6 +95,7 @@ def _started_shell(tmp_path, monkeypatch):
         return svc
 
     monkeypatch.setattr(shell, "_ensure_voice_chat_service", ensure)
+    monkeypatch.setattr(shell, "_ensure_tts_service_manager", lambda: NoopTtsManager())
     shell._sync_voice_chat_service()
     assert len(built) == 1 and built[0].started == 1
     return shell, cfg, built
@@ -96,7 +109,17 @@ def _started_shell(tmp_path, monkeypatch):
         ("voice_chat_tts_ref_audio", r"D:\ref.wav"),
         ("voice_chat_tts_ref_text", "参考文本"),
         ("voice_chat_tts_language", "en"),
+        ("voice_chat_tts_voice", "zh_female_custom"),
+        ("voice_chat_tts_autostart", False),
+        ("voice_chat_tts_service_dir", r"D:\GPT-SoVITS-v5"),
+        ("voice_chat_hw_local_recommended", True),
         ("voice_chat_asr_backend", "qwen3"),
+        ("voice_chat_interrupt_enabled", False),
+        ("voice_chat_danmaku_speak", False),
+        ("voice_chat_danmaku_bili_room_id", "12345"),
+        ("voice_chat_danmaku_douyin_live_id", "722967869145"),
+        ("voice_chat_danmaku_cli_path", r"D:\bit.exe"),
+        ("voice_chat_danmaku_douyinlive_dir", r"D:\douyinLive"),
         ("voice_chat_endpoint_short_ms", 220),
         ("voice_chat_endpoint_long_ms", 600),
         ("voice_chat_endpoint_rms", 420),
@@ -161,6 +184,18 @@ def test_danmaku_keys_still_in_signature(tmp_path, monkeypatch):
 
     assert old.stopped == 1
     assert len(built) == 2
+
+
+def test_persona_change_rebuilds_running_service(tmp_path, monkeypatch):
+    shell, cfg, built = _started_shell(tmp_path, monkeypatch)
+    old = built[0]
+
+    cfg.set("chat", {"default_system_prompt": "你是一条会吐槽的鱼。"})
+    shell._sync_voice_chat_service()
+
+    assert old.stopped == 1
+    assert len(built) == 2
+    assert built[1].started == 1
 
 
 # ---------------------------------------------------------------- 输出设备枚举

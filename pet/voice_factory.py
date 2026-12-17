@@ -47,6 +47,47 @@ def _default_relevance(text, meta) -> float:
     return 1.0
 
 
+def _number_setting(config, key, default, *, minimum=None, maximum=None) -> float:
+    raw = config.get(key)
+    if raw is None:
+        return float(default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    if value != value:
+        return float(default)
+    if minimum is not None:
+        value = max(float(minimum), value)
+    if maximum is not None:
+        value = min(float(maximum), value)
+    return value
+
+
+def _bool_setting(config, key, default) -> bool:
+    raw = config.get(key)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        normalized = raw.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off"}:
+            return False
+    return bool(default)
+
+
+def _device_setting(config, key) -> int:
+    raw = config.get(key)
+    if raw is None:
+        return -1
+    try:
+        device = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return -1
+    return device if device >= 0 else -1
+
+
 def hw_cache_ready(config) -> bool:
     """显卡探测缓存是否已写入：vram_mb=-1 是「尚未探测」，成功探测（含无卡）写 ≥0。"""
     try:
@@ -63,7 +104,11 @@ def hw_cache_ready(config) -> bool:
 
 
 def probe_and_cache_gpu(config, *, log=print) -> bool:
-    """探测一次显卡并写缓存四键（只写一次；已有缓存跳过；探测失败不写、保持云）。"""
+    """探测一次显卡并写缓存四键（只写一次；已有缓存跳过；探测失败不写、保持云）。
+
+    探测失败（抛异常 / 返回 None / ok=False）不写缓存：vram_mb 保持 -1 供下次重试；
+    成功无卡（空结果）写 vram_mb=0 完成缓存，避免反复探测。
+    """
     if not callable(getattr(config, "set", None)) or not callable(getattr(config, "save", None)):
         return False
     if hw_cache_ready(config):
@@ -73,15 +118,24 @@ def probe_and_cache_gpu(config, *, log=print) -> bool:
     except Exception as exc:
         log(f"[voice] 显卡探测失败，保持豆包云：{exc}")
         return False
+    if raw is None or (isinstance(raw, dict) and raw.get("ok") is False):
+        log("[voice] 显卡探测失败，保持豆包云：未取得有效探测结果")
+        return False
+    if not isinstance(raw, dict):
+        log("[voice] 显卡探测失败，保持豆包云：探测结果格式无效")
+        return False
     result = dict(empty_result())
-    if isinstance(raw, dict):
-        result.update(raw)
+    result.update(raw)
     if hw_cache_ready(config):
         return False
     try:
-        vram_mb = max(0, int(result.get("vram_mb") or 0))
-    except (TypeError, ValueError):
-        vram_mb = 0
+        vram_raw = int(result.get("vram_mb") or 0)
+    except (TypeError, ValueError, OverflowError):
+        vram_raw = 0
+    if vram_raw < 0:
+        log("[voice] 显卡探测失败，保持豆包云：未取得有效探测结果")
+        return False
+    vram_mb = max(0, vram_raw)
     values = {
         "voice_chat_hw_gpu_name": str(result.get("gpu_name") or "").strip(),
         "voice_chat_hw_vram_mb": vram_mb,
@@ -144,7 +198,7 @@ def resolve_tts_backend(config, *, log=print) -> str:
         return backend
     if backend != DEFAULT_TTS_BACKEND:
         return DEFAULT_TTS_BACKEND
-    if bool(config.get("voice_chat_hw_local_recommended", False)):
+    if _bool_setting(config, "voice_chat_hw_local_recommended", False):
         ref_audio = str(config.get("voice_chat_tts_ref_audio", "") or "").strip()
         if ref_audio:
             return "gpt_sovits"
@@ -192,9 +246,12 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
 
     # 本地 ASR（qwen3 / whisper）尚未接入：voice_chat_asr_url / voice_chat_asr_language
     # 为将来本地引擎预留的配置留缝，这里暂不消费（当前 ASR 仍走豆包云）。
+    # 未接入的后端按实际落地的豆包云归一，后续密钥门禁也必须按豆包云要求密钥，
+    # 否则会出现「构建成功但麦克风 ASR 静默失联」。
     asr_backend = str(config.get("voice_chat_asr_backend") or "doubao_cloud").strip().lower()
     if asr_backend not in ("doubao_cloud",):
         log(f"[voice] 本地 ASR（{asr_backend}）尚未接入，暂走豆包云")
+        asr_backend = "doubao_cloud"
 
     backend = resolve_tts_backend(config, log=log)
     doubao_key = tts_secrets.get("voice_chat/doubao_key")
@@ -246,13 +303,10 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
     else:
         system_prompt = DEFAULT_SYSTEM_PROMPT
 
-    device = config.get("voice_chat_input_device")
-    mic_device = None if device is None or int(device) < 0 else int(device)
-    device = config.get("voice_chat_output_device")
-    try:
-        output_device = -1 if device is None else int(device)
-    except (TypeError, ValueError):
-        output_device = -1
+    mic_device = _device_setting(config, "voice_chat_input_device")
+    if mic_device < 0:
+        mic_device = None
+    output_device = _device_setting(config, "voice_chat_output_device")
     # 主音量（pet_volume，0–100）：播放器一 open 就按设备级音量下发（见 player.set_volume）。
     # 播放器替身可能没有这个缝（测试桩/实验性播放器）：跳过而不是把构建打崩。
     try:
@@ -262,7 +316,8 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
         player = StreamPlayer()
     volume_setter = getattr(player, "set_volume", None)
     if callable(volume_setter):
-        volume_setter(config.get("pet_volume", 100))
+        volume_setter(int(_number_setting(
+            config, "pet_volume", 100.0, minimum=0.0, maximum=100.0)))
 
     # 弹幕采集 + 输入仲裁（方向 §6 定稿）：开关/平台/房间号三门齐开才构建；
     # 默认配置关着（老用户不自动连播），新建的采集/仲裁只随服务 start/stop。
@@ -273,15 +328,17 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
     danmaku_service_manager = None
     platform = str(config.get("voice_chat_danmaku_platform") or "off").strip().lower()
     room_id = str(config.get("voice_chat_danmaku_room_id") or "").strip()
-    if (bool(config.get("voice_chat_danmaku_enabled"))
+    if (_bool_setting(config, "voice_chat_danmaku_enabled", False)
             and platform != "off" and room_id):
         from realtime_voice_chat.arbiter import InputArbiter
         from realtime_voice_chat.danmaku_source import create_danmaku_source
 
-        raw_batch = config.get("voice_chat_danmaku_batch_window_ms")
-        raw_cooldown = config.get("voice_chat_danmaku_cooldown_ms")
-        batch_ms = 2000.0 if raw_batch is None else float(raw_batch)
-        cooldown_ms = 3000.0 if raw_cooldown is None else float(raw_cooldown)
+        batch_ms = _number_setting(
+            config, "voice_chat_danmaku_batch_window_ms", 2000.0,
+            minimum=0.0, maximum=60000.0)
+        cooldown_ms = _number_setting(
+            config, "voice_chat_danmaku_cooldown_ms", 3000.0,
+            minimum=0.0, maximum=600000.0)
         # cookie 属敏感信息走 keyring；B 站匿名连接可空（采集器暂不消费 cookie，留 cfg 缝）
         cookie = tts_secrets.get("voice_chat/danmaku_cookie") or ""
         danmaku_queue = queue.Queue()
@@ -314,18 +371,20 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
         if platform == "douyin":
             danmaku_cfg["live_id"] = room_id
 
-    raw_danmaku_speak = config.get("voice_chat_danmaku_speak", True)
-    danmaku_speak = True if raw_danmaku_speak is None else bool(raw_danmaku_speak)
+    danmaku_speak = _bool_setting(config, "voice_chat_danmaku_speak", True)
     base_dir = getattr(config, "dir", None)
     history_path = (context_file_path(config) if base_dir else None)
     svc = VoiceChatService(
         chat_service=chat, danmaku_chat=danmaku_chat,
         provider_config=provider, tts=tts, player=player,
         asr_key=asr_key, mic_device=mic_device, system_prompt=system_prompt,
-        rms_threshold=float(config.get("voice_chat_endpoint_rms") or 300),
-        short_ms=int(config.get("voice_chat_endpoint_short_ms") or 160),
-        long_ms=int(config.get("voice_chat_endpoint_long_ms") or 450),
-        barge_in_enabled=bool(config.get("voice_chat_interrupt_enabled", True)),
+        rms_threshold=_number_setting(
+            config, "voice_chat_endpoint_rms", 300.0, minimum=0.0, maximum=32768.0),
+        short_ms=int(_number_setting(
+            config, "voice_chat_endpoint_short_ms", 160.0, minimum=0.0, maximum=10000.0)),
+        long_ms=int(_number_setting(
+            config, "voice_chat_endpoint_long_ms", 450.0, minimum=0.0, maximum=10000.0)),
+        barge_in_enabled=_bool_setting(config, "voice_chat_interrupt_enabled", True),
         arbiter=arbiter, danmaku_source=danmaku_source, danmaku_cfg=danmaku_cfg,
         danmaku_service_manager=danmaku_service_manager,
         history_path=history_path,

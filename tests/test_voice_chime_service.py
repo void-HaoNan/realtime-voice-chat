@@ -73,6 +73,43 @@ def _qapp() -> QApplication:
     return QApplication.instance() or QApplication([])
 
 
+_TRACKED_SERVICES: list = []
+
+
+def _track_service(service):
+    if service is not None:
+        _TRACKED_SERVICES.append(service)
+    return service
+
+
+@pytest.fixture(autouse=True)
+def _stop_tracked_chime_services():
+    _TRACKED_SERVICES.clear()
+    yield
+    for service in _TRACKED_SERVICES:
+        try:
+            service.stop()
+        except Exception:
+            pass
+    _TRACKED_SERVICES.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fixed_chime_clock(monkeypatch):
+    """服务内部 now() 固定到非整点且无节日的时刻：全文件不依赖当前分钟、不联网。"""
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 2, 9, 30, 0)
+
+    import pet.festival.service as festival_service_mod
+    import pet.voice.chime_service as chime_service_mod
+
+    monkeypatch.setattr(chime_service_mod, "datetime", _FixedDatetime)
+    monkeypatch.setattr(festival_service_mod, "datetime", _FixedDatetime)
+    yield
+
+
 class _Win:
     """假桌宠窗口：只记录气泡，不碰任何 Qt 绘制。"""
 
@@ -213,6 +250,7 @@ def _service(tmp_path, monkeypatch, *, tts_available=True):
     service._player = _FakePlayer()
     service._audio_out = _FakeAudioOut()
     service._ensure_player = lambda: True
+    _track_service(service)
     return service, app, cfg
 
 
@@ -365,6 +403,18 @@ def test_is_running_tracks_timer_state(tmp_path, monkeypatch):
     assert service.is_running() is True
     service.stop()
     assert service.is_running() is False
+
+
+def test_start_uses_injected_clock_and_does_not_fire_at_non_chime_minute(tmp_path, monkeypatch):
+    """start() 的立即 tick 读注入假钟（09:30）：非整点不起合成、不依赖当前分钟。"""
+    service, _app, cfg = _service(tmp_path, monkeypatch)
+    cfg.set("voice_chime_enabled", True)
+    cfg.set("voice_chime_schedule", "hourly")
+
+    service.start()
+
+    assert _WorkerSpy.instances == []
+    assert service._last_slot is None
 
 
 # ------------------------------------------------------------ 免打扰：语音静音
@@ -1669,7 +1719,7 @@ def test_speak_outlet_requeues_instead_of_replacing_started_playback(tmp_path, m
     worker_b = _WorkerSpy.instances[0]
     assert worker_b.text == b_text
 
-    service._fire(c_text, datetime.now(), c_text)               # C 经缓存例外起播
+    service._fire(c_text, datetime(2026, 9, 15, 10, 0), c_text)  # C 经缓存例外起播
     engaged["now"] = True                                       # C 已接管通道
     assert service._player.plays == 1
     assert [Path(s).name for s in service._player.sources] == [cached_c.name]
@@ -1769,7 +1819,7 @@ def test_speak_outlet_requeue_does_not_overwrite_a_newer_request(tmp_path, monke
     assert service._pending_speech == newer, "入口方向：队列里是后来的 B"
     assert service._pending_respect_quiet is True
 
-    service._fire(chime_text, datetime.now(), chime_text)       # C 经缓存例外起播
+    service._fire(chime_text, datetime(2026, 9, 15, 10, 0), chime_text)  # C 经缓存例外起播
     assert engaged["engaged"] is True, "C 的 play() 接管了通道"
     assert [Path(s).name for s in service._player.sources] == [cached_chime.name]
 
@@ -1814,7 +1864,7 @@ def test_chime_outlet_requeue_does_not_overwrite_a_newer_queued_fire(tmp_path, m
     assert queued is not None, "新报时 B 进入排队槽"
     assert queued[0] != older, "槽里是更晚的那一条报时"
 
-    service._fire(chime_text, datetime.now(), chime_text)          # C 经缓存例外起播
+    service._fire(chime_text, datetime(2026, 9, 15, 10, 0), chime_text)  # C 经缓存例外起播
     assert engaged["engaged"] is True
     assert [Path(s).name for s in service._player.sources] == [cached_chime.name]
 
@@ -1916,6 +1966,8 @@ def _duet_shell(tmp_path):
     # 报时 start() 会立刻 tick 一次，那一刻必须已经能问到"是否让位"。
     shell._sync_festival_service()
     shell._sync_chime_service()
+    _track_service(shell.voice_chime_service)
+    _track_service(shell.festival_service)
     return shell, shell.voice_chime_service, shell.festival_service
 
 
@@ -2088,7 +2140,7 @@ def test_fire_blocked_by_busy_queues_and_plays_after_synthesis_completes(tmp_pat
     service._play_and_bubble = lambda path, text, bubble_text=None: played.append(text)
     workers_before = len(_WorkerSpy.instances)
 
-    service._fire("现在时刻，上午十点整", _dt.now(), "10:00")
+    service._fire("现在时刻，上午十点整", _dt(2026, 9, 15, 10, 0), "10:00")
     assert played == [], "合成在飞时不得立即播放"
     assert len(_WorkerSpy.instances) == workers_before, "合成在飞时不得再起一路合成"
 
@@ -2117,7 +2169,7 @@ def test_queued_fire_discarded_after_stop(tmp_path, monkeypatch):
     service._play_and_bubble = lambda path, text, bubble_text=None: played.append(text)
     workers_before = len(_WorkerSpy.instances)
 
-    service._fire("现在时刻，上午十点整", _dt.now(), "10:00")
+    service._fire("现在时刻，上午十点整", _dt(2026, 9, 15, 10, 0), "10:00")
     service.stop()
     # 首参 = 回调携带的合成代次（手工模拟的在飞合成 = 当前代次；stop 不递增代次，
     # 迟到判定仍走 _stopped 那条路——本用例锁的正是它）

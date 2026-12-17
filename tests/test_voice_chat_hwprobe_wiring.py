@@ -9,7 +9,7 @@
 - ASR 本地选项标注「待接入，暂走豆包云」且弹窗置灰
 - 云 TTS language_code 消费 voice_chat_tts_language
 - 权重路径行 hint 如实写「服务端配置，仅记录」
-- 本地 ASR 不强制豆包 key（全本地可构建）；云 ASR 仍要求
+- 未接入的本地 ASR 回退豆包云时同样要求豆包密钥；云 ASR 仍要求
 - config 四键默认/归一/落盘往返
 """
 
@@ -235,6 +235,36 @@ def test_empty_probe_result_caches_negative_and_stays_cloud(qapp, keys, monkeypa
     assert isinstance(svc._tts, DoubaoCloudTts)
 
 
+def test_probe_failure_sentinel_keeps_cache_unready_and_retries(qapp, monkeypatch):
+    """探测失败（None / ok=False）不得写成 vram_mb=0：保持 -1 供下次重试。"""
+    from pet import voice_factory as factory
+
+    monkeypatch.setattr(factory, "probe_gpu", lambda: None)
+    cfg = FakeConfig({})
+    logs = []
+    assert factory.probe_and_cache_gpu(cfg, log=logs.append) is False
+    assert cfg.save_count == 0
+    assert cfg.data.get("voice_chat_hw_vram_mb", -1) == -1
+    assert factory.hw_cache_ready(cfg) is False
+    assert any("显卡探测失败" in line for line in logs)
+
+    monkeypatch.setattr(factory, "probe_gpu", lambda: {"ok": False})
+    assert factory.probe_and_cache_gpu(cfg, log=logs.append) is False
+    assert cfg.save_count == 0
+    assert factory.hw_cache_ready(cfg) is False
+
+    monkeypatch.setattr(factory, "probe_gpu", lambda: {"vram_mb": -1})
+    assert factory.probe_and_cache_gpu(cfg, log=logs.append) is False
+    assert cfg.save_count == 0
+    assert factory.hw_cache_ready(cfg) is False
+
+    monkeypatch.setattr(factory, "probe_gpu", lambda: dict(GPU_RESULT))
+    assert factory.probe_and_cache_gpu(cfg, log=logs.append) is True
+    assert cfg.save_count == 1
+    assert cfg.data["voice_chat_hw_vram_mb"] == GPU_RESULT["vram_mb"]
+    assert factory.hw_cache_ready(cfg) is True
+
+
 # ---------------------------------------------------------------- 设置页推荐 / 选项 / 文案
 
 
@@ -351,12 +381,13 @@ def test_cloud_tts_consumes_configured_language(qapp, keys, monkeypatch):
     assert captured["body"]["language_code"] == "ja"
 
 
-# ---------------------------------------------------------------- 本地 ASR 不收豆包 key
+# ---------------------------------------------------------------- 未接入的本地 ASR 仍按豆包云要求 key
 
 
-def test_local_asr_and_local_tts_build_without_doubao_key(qapp, monkeypatch):
+@pytest.mark.parametrize("asr_backend", ["qwen3", "whisper"])
+def test_unsupported_local_asr_falls_back_to_cloud_and_requires_doubao_key(
+        qapp, monkeypatch, asr_backend):
     from pet import voice_factory as factory
-    from realtime_voice_chat.tts import GptSovitsLocalTts
 
     monkeypatch.setattr(
         factory.tts_secrets, "get",
@@ -364,12 +395,27 @@ def test_local_asr_and_local_tts_build_without_doubao_key(qapp, monkeypatch):
     )
     cfg = FakeConfig({
         **CACHED_NEGATIVE,
+        "voice_chat_asr_backend": asr_backend,
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_tts_ref_audio": r"D:\ref.wav",
+    })
+    logs = []
+    with pytest.raises(factory.VoiceChatUnavailable, match="豆包云密钥"):
+        factory.build_voice_chat_service(cfg, log=logs.append)
+    assert any("尚未接入" in line for line in logs), logs
+
+
+def test_unsupported_local_asr_with_doubao_key_builds_with_cloud_asr(qapp, keys):
+    from pet import voice_factory as factory
+
+    cfg = FakeConfig({
+        **CACHED_NEGATIVE,
         "voice_chat_asr_backend": "qwen3",
         "voice_chat_tts_backend": "gpt_sovits",
         "voice_chat_tts_ref_audio": r"D:\ref.wav",
     })
     svc = factory.build_voice_chat_service(cfg)
-    assert isinstance(svc._tts, GptSovitsLocalTts)
+    assert svc._asr_key == "doubao-key"
 
 
 def test_cloud_asr_still_requires_doubao_key(qapp, monkeypatch):

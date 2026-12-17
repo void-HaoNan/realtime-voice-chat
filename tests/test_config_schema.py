@@ -568,6 +568,19 @@ def test_set_normalizes_voice_chat_keys(tmp_path):
     assert cfg.data["voice_chat_startup_dialog_seen"] is True
 
 
+def test_voice_chat_endpoint_zero_values_are_preserved(tmp_path):
+    """端点三键的 0 是合法配置（设置页范围下限），归一化不得回退默认值。"""
+    cfg = _load_with(
+        tmp_path,
+        voice_chat_endpoint_short_ms=0,
+        voice_chat_endpoint_long_ms=0,
+        voice_chat_endpoint_rms=0,
+    )
+    assert cfg.data["voice_chat_endpoint_short_ms"] == 0
+    assert cfg.data["voice_chat_endpoint_long_ms"] == 0
+    assert cfg.data["voice_chat_endpoint_rms"] == 0
+
+
 def test_voice_chat_keys_survive_save_and_reload(tmp_path):
     """落盘 → 新实例读回：合法值不被 reload 白名单丢掉，也不被归一化改写。"""
     cfg = Config(base=tmp_path)

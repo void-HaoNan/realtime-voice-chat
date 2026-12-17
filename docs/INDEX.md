@@ -25,6 +25,7 @@
 | [`../LICENSE`](../LICENSE) | MIT 许可，保留上游 MerZlin/dsh-pet-indesktop 署名。 | 分发、修改许可或引用授权口径时。 |
 | [`../update.json`](../update.json) | 在线更新清单（0.1.0，空资产；指向 `void-HaoNan/realtime-voice-chat`）。 | 发版前填写 Release 资产与摘要时。 |
 | [`PR-REPORT-TEMPLATE.md`](PR-REPORT-TEMPLATE.md) | 交付证据模板：修改文件说明 / 性能分析 / 实机运行记录。 | 写任何 PR 报告或功能批次报告前。 |
+| [`PR-REPORT-CLUSTER-AUDIT-FIX-2026-12-18.md`](PR-REPORT-CLUSTER-AUDIT-FIX-2026-12-18.md) | 全仓集群审计修复批 PR 报告：核心语音/设置启动/安装安全/桌宠稳定性/测试治理的修改文件说明、性能分析与运行记录。 | 复核本批修复范围、回滚与遗留项时。 |
 | [`history/README.md`](history/README.md) | 旧仓历史归档说明与清单（PR 报告、审计、验收、发布稿、交接）。 | 追溯旧仓某个决定/先例时；不要把它当新仓现状。 |
 
 ---
@@ -35,6 +36,7 @@
 |---|---|---|
 | [`ADDING-A-TTS-PROVIDER.md`](ADDING-A-TTS-PROVIDER.md) | TTS provider 接入指南：注册表/接口契约、四步接入、字段红线（当前实现位于 `pet/tts/`，语音对话走 `pet/voice_chat/tts.py`）。 | 新增/替换合成后端或调整 TTS 配置前。 |
 | [`DANMAKU-BIT-LOGIN-2026-12-18.md`](DANMAKU-BIT-LOGIN-2026-12-18.md) | B站弹幕扫码登录（`bit` CLI 外部引用、cookie 入钥匙串、WS 鉴权）与 `voice_chat_danmaku_cli_path` 键。 | 改弹幕登录/鉴权/cookie 或排查扫码登录问题时。 |
+| [`CODE-REVIEW-PERFORMANCE-SECURITY-2026-12-18.md`](CODE-REVIEW-PERFORMANCE-SECURITY-2026-12-18.md) | 核心引擎 + 桌宠安全敏感面的性能/安全审查：分级发现、证据行号、正面控制与修复优先级（只读审查，未改代码）。 | 改弹幕仲裁/麦克风泵/TLS/下载/密钥路径前；排查高频弹幕性能或安全评审时。 |
 | [`SETTINGS-CHANGE-GATES.md`](SETTINGS-CHANGE-GATES.md) | 设置项准入/准出记录（含语音对话域与更新源口径）。 | 新增/移动/删除任何持久设置前。 |
 | [`NETWORK-PROXY-AND-VPN-2026-09-22.md`](NETWORK-PROXY-AND-VPN-2026-09-22.md) | 系统代理/VPN 对联网功能（TTS/弹幕/更新/对话/本地服务）的影响与排查口径。 | 改联网功能或用户报「昨天还能用」时。 |
 | [`history/PR-REPORT-VOICE-PHASE3-OUTBOUND-2026-12-17.md`](history/PR-REPORT-VOICE-PHASE3-OUTBOUND-2026-12-17.md) | 阶段 3 历史报告：TTS/播放/服务与 TTFA 优化（本地 1208ms、云 3.0 首包 476–559ms）。 | 追溯延迟优化设计与历史实测数字时（历史）。 |

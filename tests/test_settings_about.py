@@ -73,7 +73,7 @@ def test_author_section_sits_on_the_updates_page(tmp_path, monkeypatch, include_
         link = next(button for button in page.findChildren(QPushButton)
                     if button.accessibleName() == "打开 GitHub 主页")
         QTest.mouseClick(link, Qt.MouseButton.LeftButton)
-        assert opened == ["https://github.com/MerZlin"]
+        assert opened == ["https://github.com/void-HaoNan"]
         assert cfg.data == before
     finally:
         app.clipboard().setText(previous_clipboard)

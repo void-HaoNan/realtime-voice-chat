@@ -20,7 +20,28 @@ Modern（``widgets.py``）与 Classic（``legacy_widgets.py``）两套聊天窗�
 
 from __future__ import annotations
 
+import threading
+import time
+
 from PySide6.QtCore import Qt
+
+_ISOLATED_WORKERS: set = set()
+_ISOLATED_LOCK = threading.Lock()
+
+
+def _worker_running(worker) -> bool:
+    """worker 是否仍在运行；服务/线程对象已销毁时按「不在运行」处理。"""
+    is_running = getattr(worker, "isRunning", None)
+    if callable(is_running):
+        try:
+            return bool(is_running())
+        except RuntimeError:
+            return False
+    running = getattr(worker, "running", None)
+    try:
+        return bool(running() if callable(running) else running)
+    except RuntimeError:
+        return False
 
 
 def _has_running_workers(service) -> bool:
@@ -37,9 +58,14 @@ def _has_running_workers(service) -> bool:
             return False
     busy = getattr(service, "busy", False)
     try:
-        return bool(busy() if callable(busy) else busy)
+        if bool(busy() if callable(busy) else busy):
+            return True
     except RuntimeError:
         return False
+    workers = getattr(service, "_workers", None)
+    if workers is not None:
+        return any(_worker_running(worker) for worker in list(workers))
+    return False
 
 
 def _detach_service(service) -> None:
@@ -54,7 +80,30 @@ def _detach_service(service) -> None:
 
 def _release_now(window, service) -> None:
     _detach_service(service)
-    window.deleteLater()
+    try:
+        window.deleteLater()
+    except RuntimeError:
+        pass
+
+
+def _window_released(window) -> bool:
+    try:
+        return bool(getattr(window, "_released", False))
+    except RuntimeError:
+        return True
+
+
+def _maybe_release(window, service) -> None:
+    """统一的释放闸门：仍有运行中 worker 就等着，全部退出才真正销毁窗口。"""
+    if _window_released(window):
+        return
+    if _has_running_workers(service):
+        return
+    try:
+        window._released = True
+    except RuntimeError:
+        return
+    _release_now(window, service)
 
 
 def release_window_when_idle(window, service) -> None:
@@ -63,12 +112,97 @@ def release_window_when_idle(window, service) -> None:
         return
     window._release_scheduled = True
     if not _has_running_workers(service):
-        _release_now(window, service)
+        _maybe_release(window, service)
         return
     for worker in list(getattr(service, "_workers", None) or ()):
-        worker.finished.connect(lambda w=window: _release_now(w, service),
-                                Qt.ConnectionType.QueuedConnection)
+        try:
+            worker.finished.connect(
+                lambda w=window, s=service: _maybe_release(w, s),
+                Qt.ConnectionType.QueuedConnection,
+            )
+        except (AttributeError, RuntimeError):
+            pass
     # 连上之后再复查一次：worker 可能恰好在「判定忙碌」和「建立连接」之间退出，
     # 那时 finished 已经发过了，没人再叫醒我们。
+    _maybe_release(window, service)
+
+
+def _discard_isolated_worker(worker) -> None:
+    with _ISOLATED_LOCK:
+        _ISOLATED_WORKERS.discard(worker)
+
+
+def _isolate_worker(service, worker) -> None:
+    """把超时仍未退出的 worker 从服务摘出并保活到它自己结束。
+
+    宿主窗口/气泡即将销毁时，QThread 不能随父对象一起被析构（运行中析构直接
+    崩进程）。模块级强引用保证 QThread 的 Python 包装对象与 C++ 对象都活到
+    ``finished``；摘出 ``service._workers`` 避免服务销毁时连带销毁它。
+    """
+    with _ISOLATED_LOCK:
+        _ISOLATED_WORKERS.add(worker)
+    try:
+        worker.finished.connect(
+            lambda w=worker: _discard_isolated_worker(w),
+            Qt.ConnectionType.QueuedConnection,
+        )
+    except (AttributeError, RuntimeError):
+        pass
+    workers = getattr(service, "_workers", None)
+    if workers is not None:
+        try:
+            workers.discard(worker)
+        except (AttributeError, RuntimeError):
+            pass
+    if getattr(service, "_worker", None) is worker:
+        service._worker = None
+        if hasattr(service, "_cancel"):
+            service._cancel = None
+    if not _worker_running(worker):
+        _discard_isolated_worker(worker)
+
+
+def detach_and_wait_service(service, *, timeout_ms: int = 1500) -> bool:
+    """停止并摘线，等待运行中 worker 退出；超时未退出的隔离保活。
+
+    返回 True 表示全部 worker 已退出，False 表示仍有 worker 被隔离等待收尾。
+    用于隐藏但可能复用的气泡（``quick_chat``）：关闭时先摘线防止排队信号进
+    隐藏对象，再等 worker 退出；确实等不到就交给模块级保活，绝不让 QThread
+    随宿主销毁。
+    """
+    _detach_service(service)
+    deadline = time.monotonic() + max(0.0, float(timeout_ms) / 1000.0)
+    for worker in list(getattr(service, "_workers", None) or ()):
+        if not _worker_running(worker):
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        wait = getattr(worker, "wait", None)
+        if callable(wait):
+            try:
+                wait(max(1, int(remaining * 1000)))
+            except (RuntimeError, TypeError):
+                pass
     if not _has_running_workers(service):
-        _release_now(window, service)
+        return True
+    isolated = False
+    for worker in list(getattr(service, "_workers", None) or ()):
+        if _worker_running(worker):
+            _isolate_worker(service, worker)
+            isolated = True
+    return not isolated and not _has_running_workers(service)
+
+
+def rearm_service(service) -> None:
+    """复用被关闭时摘线的服务：清除旧请求态并恢复信号投递。"""
+    if not getattr(service, "_detached", False):
+        return
+    service._detached = False
+    if hasattr(service, "_request_id"):
+        service._request_id = None
+    worker = getattr(service, "_worker", None)
+    if worker is not None and not _worker_running(worker):
+        service._worker = None
+        if hasattr(service, "_cancel"):
+            service._cancel = None

@@ -307,3 +307,47 @@ def test_session_shutdown_without_turn_id_retires_registered_turns(tmp_path, mon
     assert bridge._SESSION_STATES == {}
     assert bridge._FOREGROUND_TURNS == set()
     assert bridge._TURN_SESSION_IDS == {}
+
+
+def test_api_server_approval_events_are_suppressed(tmp_path, monkeypatch):
+    path = tmp_path / "events.jsonl"
+    monkeypatch.setenv("DSH_PET_HERMES_EVENTS", str(path))
+    _reset()
+    ctx = HookRegistry()
+    bridge.register(ctx)
+
+    ctx.hooks["on_human_input_request"](
+        kind="approval", request_id="req-api", session_id="pet-chat",
+        platform="api_server", prompt="PRIVATE COMMAND",
+    )
+    ctx.hooks["on_human_input_resolved"](
+        kind="approval", request_id="req-api", session_id="pet-chat",
+        platform="api_server", outcome="once",
+    )
+    # A session marked by pre_llm_call stays suppressed even if hooks lack platform.
+    ctx.hooks["pre_llm_call"](session_id="pet-chat", platform="api_server")
+    ctx.hooks["on_human_input_request"](
+        kind="approval", request_id="req-api-2", session_id="pet-chat",
+    )
+    ctx.hooks["on_human_input_resolved"](
+        kind="approval", request_id="req-api-2", session_id="pet-chat",
+    )
+    # Descendant subagents inherit suppression; CLI approvals still emit.
+    ctx.hooks["on_human_input_request"](
+        kind="approval", request_id="req-child", session_id="child",
+        platform="subagent", parent_session_id="pet-chat",
+    )
+    ctx.hooks["on_human_input_request"](
+        kind="approval", request_id="req-cli", session_id="cli-session",
+        platform="cli",
+    )
+
+    records = _read(path)
+    assert [(row["event"], row["requestId"], row["sessionId"]) for row in records] == [
+        ("approval/request", "req-cli", "cli-session"),
+    ]
+    serialized = path.read_text(encoding="utf-8")
+    assert "PRIVATE" not in serialized
+    assert bridge._API_SERVER_SESSIONS == {"pet-chat", "child"}
+    bridge._on_session_end(session_id="pet-chat", platform="api_server", completed=True)
+    assert bridge._API_SERVER_SESSIONS == {"child"}

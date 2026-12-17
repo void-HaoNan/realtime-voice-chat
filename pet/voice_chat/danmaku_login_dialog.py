@@ -69,14 +69,17 @@ class DanmakuLoginDialog(QDialog):
 
     def __init__(self, manager, parent=None, *, poll_interval_s: float = POLL_INTERVAL_S,
                  title: str = "B站扫码登录", pending_hint: str = "",
-                 qr_accessible_name: str = "B站登录二维码", clock=None):
+                 qr_accessible_name: str = "B站登录二维码", clock=None,
+                 reuse: bool = True):
         super().__init__(parent)
         self.manager = manager
         self._poll_interval_s = max(0.01, float(poll_interval_s))
         self._pending_hint = str(pending_hint or "")
         self._clock = clock or time.monotonic
+        self._reuse = bool(reuse)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._restart_old_threads: list[threading.Thread] = []
         self._cancelled = False
         self._run_generation = 0
         self._expires_at = 0.0
@@ -126,6 +129,9 @@ class DanmakuLoginDialog(QDialog):
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setInterval(COUNTDOWN_INTERVAL_MS)
         self._countdown_timer.timeout.connect(self._tick_countdown)
+        self._restart_timer = QTimer(self)
+        self._restart_timer.setInterval(20)
+        self._restart_timer.timeout.connect(self._on_restart_ready)
 
         self._signals = _LoginSignals(self)
         self._signals.update.connect(self._on_update)
@@ -160,6 +166,8 @@ class DanmakuLoginDialog(QDialog):
 
     def _stop_worker(self) -> None:
         self._countdown_timer.stop()
+        self._restart_timer.stop()
+        self._restart_old_threads = []
         try:
             self._stop.set()
         except Exception:  # noqa: BLE001
@@ -172,6 +180,8 @@ class DanmakuLoginDialog(QDialog):
                 pass
 
     def _start_worker(self) -> None:
+        self._restart_timer.stop()
+        self._restart_old_threads = []
         self._run_generation += 1
         generation = self._run_generation
         stop = threading.Event()
@@ -181,6 +191,7 @@ class DanmakuLoginDialog(QDialog):
         self._countdown_timer.stop()
         self.countdown_label.setText("")
         self.retry_btn.setVisible(False)
+        self.retry_btn.setEnabled(True)
         self.status_label.setToolTip("")
         self.status_label.setText(_LOADING_TEXT)
         thread = threading.Thread(
@@ -191,6 +202,10 @@ class DanmakuLoginDialog(QDialog):
 
     def _restart_login(self) -> None:
         """过期后「重新获取二维码」：不关窗，作废旧会话并重新开始一轮扫码。"""
+        old_threads = [
+            thread for thread in [self._thread, *self._restart_old_threads]
+            if thread is not None and thread.is_alive()
+        ]
         try:
             self._stop.set()
         except Exception:  # noqa: BLE001
@@ -200,9 +215,29 @@ class DanmakuLoginDialog(QDialog):
         except Exception:  # noqa: BLE001
             pass
         self._cancelled = False
+        self._run_generation += 1
         self.result_message = ""
         self.qr_label.clear()
         self._thread = None
+        self.countdown_label.setText("")
+        self.status_label.setText(_LOADING_TEXT)
+        self.retry_btn.setEnabled(False)
+        for thread in old_threads:
+            thread.join(timeout=0.2)
+        alive = [thread for thread in old_threads if thread.is_alive()]
+        if alive:
+            self._restart_old_threads = alive
+            self._restart_timer.start()
+            return
+        self._start_worker()
+
+    def _on_restart_ready(self) -> None:
+        if any(thread.is_alive() for thread in self._restart_old_threads):
+            return
+        self._restart_timer.stop()
+        self._restart_old_threads = []
+        if self._cancelled:
+            return
         self._start_worker()
 
     # ------------------------------------------------------------ 后台线程
@@ -213,6 +248,16 @@ class DanmakuLoginDialog(QDialog):
         except RuntimeError:
             pass
 
+    def _begin_qr(self):
+        if self._reuse:
+            return self.manager.begin_qr()
+        try:
+            return self.manager.begin_qr(reuse=False)
+        except TypeError as exc:
+            if "reuse" not in str(exc):
+                raise
+            return self.manager.begin_qr()
+
     def _worker(self, generation: int | None = None, stop=None) -> None:
         if generation is None:
             generation = self._run_generation
@@ -220,13 +265,19 @@ class DanmakuLoginDialog(QDialog):
             stop = self._stop
         state: dict = {}
         try:
-            state = self.manager.begin_qr()
+            if stop.is_set():
+                return
+            state = self._begin_qr()
+            if stop.is_set():
+                return
             self._emit("update", generation, state)
             while (not stop.is_set() and isinstance(state, dict)
                    and state.get("state") == "pending"):
                 if stop.wait(_poll_interval(state, self._poll_interval_s)):
                     return
                 state = self.manager.poll_once()
+                if stop.is_set():
+                    return
                 self._emit("update", generation, state)
             if not stop.is_set():
                 self._emit("finished", generation, state)
@@ -335,6 +386,8 @@ class DanmakuLoginDialog(QDialog):
             detail = str(state.get("detail") or "")
             self.status_label.setText(detail or _LOADING_TEXT)
         elif name == "reuse":
+            if not self._reuse:
+                return
             self._countdown_timer.stop()
             self.countdown_label.setText("")
             self.status_label.setText("沿用提取台已登录账号")
@@ -345,6 +398,13 @@ class DanmakuLoginDialog(QDialog):
             return
         state = state if isinstance(state, dict) else {}
         name = state.get("state")
+        if name == "reuse" and not self._reuse:
+            self._countdown_timer.stop()
+            self.countdown_label.setText("")
+            self.result_message = "未能切换账号：登录工具返回了旧账号，请重试"
+            self.status_label.setText(self.result_message)
+            self.reject()
+            return
         if name in ("reuse", "logged_in"):
             self._countdown_timer.stop()
             header = ""

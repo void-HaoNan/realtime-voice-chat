@@ -133,5 +133,33 @@ def test_cloud_error_event_raises(monkeypatch):
     with pytest.raises(TtsUnavailable, match="45000030"):
         list(DoubaoCloudTts("k").open_stream("测试"))
 
+
+def test_local_stream_close_before_iter_closes_response(monkeypatch):
+    resp = FakeResp(header=wav_header(), chunks=[b"\x01\x02" * 100])
+    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", lambda *a, **k: resp)
+    stream = GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
+    stream.close()
+    assert resp.closed
+    stream.close()  # 幂等
+
+
+def test_local_stream_close_mid_iteration_closes_response(monkeypatch):
+    resp = FakeResp(header=wav_header(), chunks=[b"\x01\x02" * 100, b"\x03\x04" * 100])
+    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", lambda *a, **k: resp)
+    stream = GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
+    it = iter(stream)
+    assert next(it) == b"\x01\x02" * 100
+    stream.close()
+    assert resp.closed
+
+
+def test_cloud_stream_close_before_iter_closes_response(monkeypatch):
+    lines = [json.dumps({"event": "audio", "audio": base64.b64encode(b"\x10\x20" * 10).decode()}).encode()]
+    resp = FakeResp(lines=lines)
+    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", lambda *a, **k: resp)
+    stream = DoubaoCloudTts("k").open_stream("测试")
+    stream.close()
+    assert resp.closed
+
 # 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
 pytestmark = pytest.mark.core

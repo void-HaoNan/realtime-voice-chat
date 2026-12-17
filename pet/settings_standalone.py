@@ -98,7 +98,11 @@ class _StandaloneHost:
 
     def ensure_audio_channel(self):
         """节日语音复用报时服务的音频通道（与进程内同一条通路）。"""
-        return self.chime_service()
+        channel = self.chime_service()
+        apply_config = getattr(channel, "apply_config", None)
+        if callable(apply_config):
+            apply_config()
+        return channel
 
     def chime_service(self):
         if self._chime is None:

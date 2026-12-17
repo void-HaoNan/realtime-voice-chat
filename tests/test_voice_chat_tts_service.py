@@ -346,6 +346,61 @@ def test_stop_during_spawn_cancels_the_orphan(tmp_path):
     assert manager.status()["state"] == "stopped"  # 取消后不得被 worker 改回 running
 
 
+def test_old_worker_generation_cannot_overwrite_new_state_or_orphan(tmp_path):
+    service_dir = make_service_dir(tmp_path)
+    gate = threading.Event()
+    procs = {}
+    calls = []
+    started = {"value": False}
+
+    def popen(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 1:
+            gate.wait(5)
+            proc = FakeProc(pid=1111)
+            procs["old"] = proc
+            return proc
+        proc = FakeProc(pid=2222)
+        procs["new"] = proc
+        started["value"] = True
+        return proc
+
+    manager = make_manager(tmp_path, service_dir, probe=lambda: started["value"],
+                           popen=popen, ready_timeout_s=5.0, poll_interval_s=0.01)
+    manager.ensure_running()
+    wait_state(manager, "starting")
+    deadline = time.monotonic() + 5.0
+    while len(calls) < 1 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(calls) == 1
+    old_cancel = manager._cancel
+
+    begin = time.monotonic()
+    manager.stop_owned()
+    assert time.monotonic() - begin < 2.0  # join 有界
+    assert manager.status()["state"] == "stopped"
+    assert old_cancel.is_set()
+
+    manager.ensure_running()
+    status = wait_state(manager, "running")
+    assert status["pid"] == 2222 and status["owned"] is True
+    assert manager._cancel is not old_cancel
+
+    gate.set()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and procs.get("old") is None:
+        time.sleep(0.01)
+    assert procs["old"] is not None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and procs["old"].terminated == 0:
+        time.sleep(0.01)
+    assert procs["old"].terminated == 1
+    assert manager.status()["state"] == "running"
+    assert manager.status()["pid"] == 2222
+    assert procs["new"].terminated == 0
+    manager.stop_owned()
+
+
 def test_status_file_is_atomic_and_has_frozen_keys(tmp_path):
     service_dir = make_service_dir(tmp_path)
     started = {"value": False}

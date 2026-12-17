@@ -12,10 +12,12 @@ def test_template_is_complete_and_safe():
     assert data["phrases"]["start"] == ["你好，{name}"]
     assert data["phrases"]["thinking"] == []
     assert data["variables"]["tool"]
+    text = json.dumps(data, ensure_ascii=False)
+    assert "secret" not in text and "C:/secret" not in text, \
+        "模板不得携带运行时配置里的密钥/路径"
     data2 = build_persona_template({"dialogue_phrases": {"start": "中文\n\""}})
-    text = json.dumps(data2, ensure_ascii=False)
-    assert json.loads(text)["phrases"]["start"] == ["中文\n\""]
-    assert "secret" not in text and "C:/secret" not in text
+    text2 = json.dumps(data2, ensure_ascii=False)
+    assert json.loads(text2)["phrases"]["start"] == ["中文\n\""]
 
 
 def test_template_limits_and_ignores_bad_values():

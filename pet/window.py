@@ -618,6 +618,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._just_dragged = False               # 抑制拖拽结束后的幽灵点击
         self._interaction_state = "IDLE"
         self._context_menu_suppressed = False
+        self._context_menu_bubble_suppressed = False
         # 低优先级预热让路闸门：交互（左键按住/点击动画播放中/右键菜单打开）
         # 期间持有，让 MovieLibrary 的低优先级预热让路；交互结束释放。
         # 状态翻转时才通知库（_set_interaction_hold），避免拖拽高频事件抖动。
@@ -1197,9 +1198,19 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._squash_timer.stop()
         self._squash_active = False
         self._physics_timer.stop()
+        screen_retry = getattr(self, "_screen_retry_timer", None)
+        if screen_retry is not None:
+            screen_retry.stop()
         jank = getattr(self, "_jank_timer", None)  # 仅 perfstats 观测模式存在
         if jank is not None:
             jank.stop()
+
+    def _settle_hidden_physics(self) -> None:
+        """隐藏/暂停时收口物理与交互状态，避免恢复后状态机卡在拖拽/抛掷。"""
+        if getattr(self, "_interaction_state", IDLE) == SLINGSHOT_AIMING:
+            self._cancel_slingshot_to_anchor()
+        self._stop_physics()
+        self._interaction_state = IDLE
 
     def _pause_activity(self) -> None:
         """暂停动画解码与所有活动定时器（窗口不可见时没有任何可见效果）。"""
@@ -1207,6 +1218,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             return  # 未完整初始化（测试桩/构造早期）无可暂停
         if getattr(self, '_closing', False):
             return  # 会话结束/已关闭：绝不再触碰 reader（issue #111 静默退出）
+        self._settle_hidden_physics()
         if self.movie is not None:
             self.movie.stop()
             # 共享解码：窗口停播（隐藏/暂停）→ shareable idle 会话中止
@@ -1256,8 +1268,11 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             self.agent_link_manager.resume()
         if hasattr(self, 'lib') and self.lib is not None and hasattr(self.lib, 'resume_warm'):
             self.lib.resume_warm()
-        # 窗口隐藏期间审批气泡被 _pause_activity 关掉；恢复显示时若审批仍挂着则重新挂上
-        if self._sticky_bubble_active and self._sticky_text:
+        # 窗口隐藏期间审批/限时提醒气泡被 _pause_activity 关掉；恢复显示时
+        # 按提醒语义重挂 sticky、续挂存活限时提醒或推进队列，避免队列卡住。
+        if getattr(self, "_alert_current", None) is not None:
+            window_alerts.restore_after_suppression(self)
+        elif self._sticky_bubble_active and self._sticky_text:
             bubble = getattr(self, "_speech_bubble", None)
             if bubble is not None:
                 bubble.show_text(
@@ -1265,6 +1280,10 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
                     pet_scale=self.scale, subtitle=self._sticky_subtitle, sticky=True,
                     buttons=self._sticky_buttons,
                 )
+            if getattr(self, "_alert_queue", None):
+                self._pump_alerts()
+        elif getattr(self, "_alert_queue", None):
+            self._pump_alerts()
 
     # ---- 共享解码：窗口侧接线（只经 DecodeFanoutHub 公开接口）-------------
     def _broker_active(self) -> bool:
@@ -3549,8 +3568,15 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         logging.info("[VIS] hideEvent spontaneous=%s anim=%s", event.spontaneous(), getattr(self, 'anim', '?'))  # 频闪排查观测
         if self._interaction_state == "SLINGSHOT_AIMING":
             self._cancel_slingshot_to_anchor()
+        # 必须与自定义 hide() 一致置位 _hidden_paused：showEvent 据此走
+        # _resume_activity() → resume_warm()；同时让气泡隐藏触发的 hidden
+        # 链路在隐藏期不重挂提醒。重复置位是幂等 no-op。
+        self._hidden_paused = True
         # 生命周期兜底：平台原生 hide（不经自定义 hide()/_pause_activity）同样
-        # 停掉拖拽合帧 timer 并丢弃 pending 与位置同步去抖，隐藏期间不再 move 窗口。
+        # 收口物理/拖拽状态、停掉全部活动定时器与拖拽合帧 timer，并丢弃
+        # pending 位置同步，隐藏期间不再 move 窗口或推进动画链。
+        self._settle_hidden_physics()
+        self._stop_all_timers()
         self._clear_drag_move()
         self._position_sync_pending = False
         # 原生隐藏同样暂停预热并对称释放交互让路闸门，避免库侧计数泄漏
@@ -3558,10 +3584,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         lib = getattr(self, 'lib', None)
         if lib is not None and hasattr(lib, 'pause_warm'):
             lib.pause_warm()
-        # 必须与自定义 hide() 一致置位 _hidden_paused：showEvent 据此走
-        # _resume_activity() → resume_warm()。缺了它，原生隐藏→显示循环后
-        # 预热被永久停用（_warm_paused 永远无法复位）。重复置位是幂等 no-op。
-        self._hidden_paused = True
         self._effects_on_hidden()
         # 原生隐藏直进路径（不经自定义 hide()/_pause_activity）同样复位全部
         # 按住状态：只清点击/菜单标志而残留 _press_global/_dragging 时，
@@ -3572,6 +3594,9 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         pp = getattr(self, 'predictive_prewarm', None)
         if pp is not None:
             pp.clear()
+        bubble = getattr(self, "_speech_bubble", None)
+        if bubble is not None:
+            bubble.hide()
         super().hideEvent(event)
 
     def _exec_context_menu(self, menu: QMenu, position: QPoint) -> None:
@@ -3585,6 +3610,14 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         if callable(mark):
             mark()
         self._context_menu_anchor = QPoint(global_pos)
+        self._context_menu_bubble_suppressed = True
+        try:
+            PetWindow._present_context_menu(self)
+        finally:
+            self._context_menu_bubble_suppressed = False
+            window_alerts.restore_after_suppression(self)
+
+    def _present_context_menu(self) -> None:
         # 气泡是置顶 Tool 窗口（层级高于原生菜单 popup），右键时先隐藏，
         # 避免气泡盖住菜单
         self._speech_bubble.hide()
@@ -4161,7 +4194,10 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._physics_timer.stop()
         self._physics_mode = None
         self._interaction_area = None  # 物理结束：多屏活动范围快照随之释放
-        getattr(self, 'movie', None) and self.movie.set_playback_speed(float(getattr(self, 'playback_speed', 1.0)))  # 飞行期动画加速复位（回用户速率，非 1.0）
+        movie = getattr(self, 'movie', None)
+        set_speed = getattr(movie, 'set_playback_speed', None)
+        if callable(set_speed):
+            set_speed(float(getattr(self, 'playback_speed', 1.0)))  # 飞行期动画加速复位（回用户速率，非 1.0）
         self._unpin_landing_idles()  # 飞行结束：摘掉起飞首帧保护（pin 只在飞行期存在）
         if getattr(self, '_interaction_state', IDLE) == THROWN:
             self._interaction_state = IDLE
@@ -4177,7 +4213,8 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         _te = getattr(self, '_throw_egg', None)
         if _te is not None:
             _te.end()
-        if was_throw and self.drag and self.anim == self.drag and self.idles:
+        if (was_throw and self.drag and self.anim == self.drag and self.idles
+                and not getattr(self, '_closing', False)):
             # 弹射落地：飞行中循环的悬空动画切回待机（首帧在起飞时已由
             # _warm_landing_idles 预热），动画链从待机自然恢复。
             self._switch(self._pick(self.idles))
@@ -4197,7 +4234,10 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             self._warm_landing_idles()
         else:
             # 飞行被拖拽打断（空中抓住）：起飞预热/首帧 pin 的落地语义已不存在
-            getattr(self, 'movie', None) and self.movie.set_playback_speed(float(getattr(self, 'playback_speed', 1.0)))  # 飞行期动画加速复位（回用户速率，非 1.0）
+            movie = getattr(self, 'movie', None)
+            set_speed = getattr(movie, 'set_playback_speed', None)
+            if callable(set_speed):
+                set_speed(float(getattr(self, 'playback_speed', 1.0)))
             self._unpin_landing_idles()
 
     def _first_frame_warm(self, name) -> bool:

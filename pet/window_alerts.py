@@ -203,8 +203,15 @@ def bubble_blocked(host, sprite=None) -> bool:
     """
     checker = getattr(host, "_bubble_blocked", None)
     if callable(checker):
-        return bool(checker(sprite))
-    return bool(getattr(host, "_bubble_suppressed", False))
+        blocked = bool(checker(sprite))
+    else:
+        blocked = bool(getattr(host, "_bubble_suppressed", False))
+    if blocked:
+        return True
+    return bool(
+        getattr(host, "_context_menu_bubble_suppressed", False)
+        or getattr(host, "_context_menu_open", False)
+    )
 
 
 def quiet_blocked(host) -> bool:
@@ -550,10 +557,12 @@ def on_speech_bubble_hidden(host) -> None:
     sticky 恢复防抖：同一 sticky 内容在 300ms 内不重复 show_text，
     避免「审批被盖→恢复→再盖→再恢复」的卡顿循环。"""
     from .window import time as _window_time  # 兼容 seam：与 HEAD 同读 pet.window.time
-    if not host.isVisible() or bubble_blocked(host):
-        # 飞行期同样在这里截断：气泡是壳在起飞边沿主动收的，不能让它顺着
-        # hidden 链路推进队列（否则飞行中会接着弹下一条）。_alert_current 原样
-        # 留着，落地走 restore_after_suppression 重挂/续时。
+    if (not host.isVisible() or bubble_blocked(host)
+            or getattr(host, "_hidden_paused", False)
+            or getattr(host, "_closing", False)):
+        # 飞行期/隐藏期同样在这里截断：气泡是壳/窗口在隐藏边沿主动收的，
+        # 不能让它顺着 hidden 链路重挂或推进队列。_alert_current 原样留着，
+        # 恢复显示时由 _resume_activity / restore_after_suppression 统一收口。
         return
     cur = host._alert_current
     if cur is not None:

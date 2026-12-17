@@ -207,6 +207,113 @@ def test_install_falls_back_to_mirror_and_second_checksum_source(tmp_path):
     assert cli_install.checksum_urls("douyinLive")[1] in downloader.calls
 
 
+def test_checksum_sources_never_use_ghproxy_mirror(tmp_path):
+    env = _env(tmp_path)
+    for key in cli_install.PLATFORMS:
+        for url, _kind in cli_install._checksum_attempts(key):
+            assert not url.startswith(cli_install.GH_PROXY_PREFIX)
+    zip_bytes, digest, _routes = _douyinlive_package()
+    filename = cli_install._spec("douyinLive").zip_filename
+    urls = cli_install.download_urls("douyinLive")
+    checksum_urls = cli_install.checksum_urls("douyinLive")
+    mirror_checksum = cli_install.GH_PROXY_PREFIX + checksum_urls[0]
+    routes = {
+        urls[0]: zip_bytes,
+        mirror_checksum: f"{digest}  {filename}\n".encode(),
+    }
+    downloader = FakeDownloader(routes)
+    result = cli_install.install_douyinlive(downloader=downloader, env=env)
+    assert result["state"] == "error"
+    assert "校验" in result["error"]
+    assert mirror_checksum not in downloader.calls
+
+
+@pytest.mark.parametrize("name", [
+    "a/../b", "../evil", "C:/evil", "C:evil", "a/b:c", "a/C:/b",
+    "a/..hidden", "a\\..\\b", "/abs", "\\\\server\\share\\x",
+])
+def test_safe_member_path_rejects_unsafe_segments(name):
+    assert cli_install._safe_member_path(name) == ""
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("bit.exe", "bit.exe"),
+    ("a/./b.txt", "a/b.txt"),
+    ("dir/sub/file.bin", "dir/sub/file.bin"),
+])
+def test_safe_member_path_accepts_normal_members(name, expected):
+    assert cli_install._safe_member_path(name) == expected
+
+
+def test_path_within_target_blocks_escape(tmp_path):
+    target = tmp_path / "staging"
+    target.mkdir()
+    assert cli_install._path_within_target(str(target), str(target / "a" / "b")) is True
+    assert cli_install._path_within_target(str(target), str(tmp_path / "evil")) is False
+    assert cli_install._path_within_target(
+        str(target), os.path.join(str(target), "..", "evil")) is False
+    assert cli_install._path_within_target(
+        str(target), str(target) + "-sibling/x") is False
+
+
+def test_extract_rechecks_destination_against_target(tmp_path, monkeypatch):
+    real = cli_install._safe_member_path
+
+    def leaky(name):
+        if name == "evil.txt":
+            return "../evil.txt"
+        return real(name)
+
+    monkeypatch.setattr(cli_install, "_safe_member_path", leaky)
+    zip_bytes = _make_zip({"bit.exe": b"MZ-bit", "evil.txt": b"evil"})
+    target = tmp_path / "stage"
+    target.mkdir()
+    with pytest.raises(cli_install.InstallError):
+        cli_install._extract("bit", zip_bytes, str(target))
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_install_skips_zip_slip_members(tmp_path):
+    env = _env(tmp_path)
+    zip_bytes = _make_zip({
+        "bit.exe": b"MZ-bit",
+        "../escape.txt": b"evil",
+        "skills/../../escape2.txt": b"evil",
+    })
+    digest = hashlib.sha256(zip_bytes).hexdigest()
+    name = cli_install._spec("bit").zip_filename
+    routes = {
+        cli_install.zip_url("bit"): zip_bytes,
+        cli_install.checksum_urls("bit")[0]: f"{digest}  {name}\n".encode(),
+    }
+    result = cli_install.install_bit(downloader=FakeDownloader(routes), env=env)
+    assert result["state"] == "done"
+    root = Path(cli_install.managed_root("bit", env=env))
+    assert (root / "bit.exe").is_file()
+    assert not (root.parent / "escape.txt").exists()
+    assert not (root.parent.parent / "escape2.txt").exists()
+
+
+def test_record_managed_retries_transient_replace_errors(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    _zip_bytes, _digest, routes = _bit_package(tmp_path)
+    real_replace = os.replace
+    attempts = {"count": 0}
+
+    def flaky(src, dst):
+        if str(dst).endswith(cli_install.MANIFEST_FILENAME):
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                raise PermissionError("sharing violation")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(cli_install.os, "replace", flaky)
+    result = cli_install.install_bit(downloader=FakeDownloader(routes), env=env)
+    assert result["state"] == "done", result
+    assert attempts["count"] == 3
+    assert cli_install.managed_version("bit", env=env) == "1.0.4"
+
+
 def test_install_checksum_mismatch_is_chinese_error_and_preserves_old_copy(tmp_path):
     env = _env(tmp_path)
     zip_bytes, _digest, routes = _bit_package(tmp_path)
@@ -624,6 +731,30 @@ def test_douyinlive_logout_clears_account_id_without_touching_service(tmp_path):
     assert http_calls == []
     # 不停止/不接管外部服务
     assert manager.status()["owned"] is False
+
+
+def test_douyinlive_logout_without_clear_or_set_does_not_report_success(tmp_path):
+    class GetOnlySecrets:
+        def get(self, ref):
+            return "acc-123"
+
+    manager = _make_dl_manager(
+        tmp_path, probe=lambda: False, secrets=GetOnlySecrets())
+    result = manager.logout()
+    assert result["ok"] is False
+    assert result["cleared"] is False
+    assert result["hint"]
+
+    class RefusingSecrets(GetOnlySecrets):
+        def set(self, ref, value):
+            return False
+
+    refusing = _make_dl_manager(
+        tmp_path, probe=lambda: False, secrets=RefusingSecrets())
+    result2 = refusing.logout()
+    assert result2["ok"] is False
+    assert result2["cleared"] is False
+    assert result2["hint"]
 
 
 def test_douyinlive_session_can_restart_after_cancel(tmp_path):

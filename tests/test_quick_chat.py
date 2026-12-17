@@ -304,3 +304,27 @@ def test_reply_renders_markdown(tmp_path):
     finally:
         bubble.close()
         app.processEvents()
+
+
+def test_close_detaches_and_waits_for_running_worker(tmp_path):
+    """关闭时摘线并等待在飞 worker 退出；再次打开后服务恢复可用。"""
+    app = QApplication.instance() or QApplication([])
+    from pet.quick_chat import QuickChatBubble
+
+    bubble = QuickChatBubble(Config(base=tmp_path))
+    try:
+        bubble.show()
+        _send_blocking_question(bubble)
+        worker = bubble.service._worker
+        assert worker is not None and worker.isRunning()
+        bubble.close()
+        assert bubble.service._detached is True
+        assert not worker.isRunning(), "closeEvent 必须等待运行中 worker 退出"
+        assert bubble._active_request_id is None
+        assert bubble.hint_label.text() == ""
+        bubble.show_for_pet()
+        assert bubble.service._detached is False
+        assert not bubble.service.busy
+    finally:
+        bubble.close()
+        app.processEvents()

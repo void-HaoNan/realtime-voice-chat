@@ -295,6 +295,41 @@ def test_collision_throw_reentry_countdown_cancelled_by_drag():
     ctrl.cancel(restore=True)
 
 
+def test_release_during_reentry_countdown_cancels_countdown_and_enters_peek():
+    """重进倒计时进行中松手：先作废倒计时，否则会卡在 ENTERING 且 timer 被停。"""
+    _qapp()
+    ctrl, times = _controller_and_clock()
+    _activate_probe_at_left_edge(ctrl, times)
+    ctrl.cancel("collision_throw", restore=False)
+    ctrl.on_throw_settled()
+    assert ctrl._reentry_active
+
+    ctrl.win.move(-100, 100)
+    ctrl.on_release(was_dragging=True)
+    assert not ctrl._reentry_active
+    assert ctrl.mode == "ENTERING"
+    times[0] += EDGE_ENTER_MS / 1000.0
+    ctrl._on_timer()
+    assert ctrl.mode == PEEKING
+    ctrl.on_clicked()
+    assert ctrl.mode == "STRAIGHTENING"
+    ctrl.cancel(restore=True)
+
+
+def test_release_off_edge_during_reentry_countdown_still_cancels_countdown():
+    _qapp()
+    ctrl, times = _controller_and_clock()
+    _activate_probe_at_left_edge(ctrl, times)
+    ctrl.cancel("collision_throw", restore=False)
+    ctrl.on_throw_settled()
+    assert ctrl._reentry_active
+
+    ctrl.win.move(400, 300)
+    ctrl.on_release(was_dragging=True)
+    assert not ctrl._reentry_active
+    assert not ctrl.active
+
+
 def test_non_collision_cancel_does_not_arm_reentry():
     """批 A：非碰撞导致的取消（如拖离）不标记落地后重进。"""
     _qapp()

@@ -7,6 +7,9 @@ DesktopNotification 持久模式与进度行。
 """
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from pet import startup_orchestrator as so
@@ -206,6 +209,17 @@ def make_orch(config=None, *, secrets=None, notify=None, open_settings=None,
 
 def step_map(orch):
     return {step["id"]: step for step in orch.snapshot()["steps"]}
+
+
+def poll_until(orch, predicate, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        orch.poll()
+        steps = step_map(orch)
+        if predicate(steps):
+            return steps
+        time.sleep(0.01)
+    return step_map(orch)
 
 
 # ---------------------------------------------------------------- 全 ok 路径
@@ -423,7 +437,9 @@ def test_danmaku_bili_anonymous_warns_with_out(voice_active, hw_ready):
     login = FakeLoginManager(installed=True, logged_in=False)
     orch, events = make_orch(cfg, danmaku_manager=login)
     orch.start()
-    step = step_map(orch)["danmaku"]
+    assert step_map(orch)["danmaku"]["state"] == "pending"
+    steps = poll_until(orch, lambda s: s["danmaku"]["state"] != "pending")
+    step = steps["danmaku"]
     assert step["state"] == "warn"
     assert "未登录" in step["detail"]
     assert "去设置安装/配置" in step["detail"]
@@ -441,10 +457,41 @@ def test_danmaku_bili_logged_in_ok(voice_active, hw_ready):
     login = FakeLoginManager(installed=True, logged_in=True, uname="测试用户")
     orch, events = make_orch(cfg, danmaku_manager=login)
     orch.start()
-    step = step_map(orch)["danmaku"]
+    assert step_map(orch)["danmaku"]["state"] == "pending"
+    steps = poll_until(orch, lambda s: s["danmaku"]["state"] == "ok")
+    step = steps["danmaku"]
     assert step["state"] == "ok"
     assert "12345" in step["detail"]
     assert events["dismissed"] == 1
+
+
+def test_danmaku_bili_status_query_runs_in_background(voice_active, hw_ready):
+    cfg = FakeConfig({
+        "voice_chat_danmaku_enabled": True,
+        "voice_chat_danmaku_platform": "bili",
+        "voice_chat_danmaku_bili_room_id": "12345",
+    })
+    started = threading.Event()
+    release = threading.Event()
+    threads = []
+
+    class BlockingLogin:
+        def status(self):
+            threads.append(threading.current_thread().name)
+            started.set()
+            assert release.wait(2.0)
+            return {"installed": True, "logged_in": True, "uname": "u"}
+
+    orch, _events = make_orch(cfg, danmaku_manager=BlockingLogin())
+    t0 = time.monotonic()
+    orch.start()
+    assert time.monotonic() - t0 < 0.5, "启动检查不得在 GUI 线程等待状态查询"
+    assert step_map(orch)["danmaku"]["state"] == "pending"
+    assert started.wait(2.0)
+    assert threads and threads[0] != threading.current_thread().name
+    release.set()
+    steps = poll_until(orch, lambda s: s["danmaku"]["state"] == "ok")
+    assert steps["danmaku"]["state"] == "ok"
 
 
 def test_danmaku_douyin_missing_account_fails(voice_active, hw_ready):
@@ -476,7 +523,9 @@ def test_danmaku_douyin_missing_service_fails(voice_active, hw_ready):
     })
     orch, events = make_orch(cfg, secrets=secrets, douyinlive_manager=douyin)
     orch.start()
-    step = step_map(orch)["danmaku"]
+    assert step_map(orch)["danmaku"]["state"] == "pending"
+    steps = poll_until(orch, lambda s: s["danmaku"]["state"] != "pending")
+    step = steps["danmaku"]
     assert step["state"] == "fail"
     assert "缺少 douyinLive 服务" in step["detail"]
     assert "去设置安装/配置" in step["detail"]
@@ -509,8 +558,8 @@ def test_danmaku_douyin_service_pending_then_running(voice_active, hw_ready):
 
     douyin.data.update(state="running", running=True)
     clock.advance(0.5)
-    scheduler.tick()
-    step = step_map(orch)["danmaku"]
+    steps = poll_until(orch, lambda s: s["danmaku"]["state"] == "ok")
+    step = steps["danmaku"]
     assert step["state"] == "ok"
     assert "722967869145" in step["detail"]
     assert events["dismissed"] == 1
@@ -569,6 +618,12 @@ def test_voice_disabled_skips_all_and_dismisses(voice_active, hw_ready):
     assert steps["voice"]["detail"] == "语音对话未开启"
     assert events["dismissed"] == 1
     assert orch.needs_attention() is False
+    assert orch.all_skipped() is True
+    assert orch._succeeded is False
+    assert orch.should_show() is False
+    assert cfg.get("voice_chat_startup_dialog_seen") is False
+    assert cfg.sets == []
+    assert events["notify"] == []
 
 
 def test_feature_inactive_skips_all(monkeypatch, hw_ready):
@@ -580,6 +635,10 @@ def test_feature_inactive_skips_all(monkeypatch, hw_ready):
     assert all(s["state"] == "skip" for s in steps.values())
     assert "模块未启用" in steps["voice"]["detail"]
     assert events["dismissed"] == 1
+    assert orch.all_skipped() is True
+    assert orch.should_show() is False
+    assert cfg.get("voice_chat_startup_dialog_seen") is False
+    assert events["notify"] == []
 
 
 # ---------------------------------------------------------------- 失败/已见但仍失败
@@ -606,6 +665,65 @@ def test_notify_exception_does_not_break_orchestrator(voice_active, hw_ready):
     orch.start()
     assert events["dismissed"] == 1
     assert cfg.get("voice_chat_startup_dialog_seen") is True
+
+
+# ---------------------------------------------------------------- 真实 voice_service 状态
+class FakeVoiceService:
+    def __init__(self, state="listening", last_error="", raises=None):
+        self.state = state
+        self.last_error = last_error
+        self._raises = raises
+
+    def status(self):
+        if self._raises is not None:
+            raise self._raises
+        return {"state": self.state, "last_error": self.last_error}
+
+
+def test_voice_service_listening_is_ok(voice_active, hw_ready):
+    cfg = FakeConfig()
+    orch, _events = make_orch(cfg, voice_service=FakeVoiceService(state="listening"))
+    orch.start()
+    assert step_map(orch)["voice"]["state"] == "ok"
+
+
+def test_voice_service_missing_reports_start_failure_reason(voice_active, hw_ready):
+    cfg = FakeConfig()
+    orch, events = make_orch(
+        cfg, voice_service=None, voice_error="缺少 LLM 密钥（keyring）")
+    orch.start()
+    step = step_map(orch)["voice"]
+    assert step["state"] == "fail"
+    assert "缺少 LLM 密钥" in step["detail"]
+    assert "去设置安装/配置" in step["detail"]
+    assert step["action"] == "settings"
+    assert events["dismissed"] == 0
+    assert orch.should_show() is True
+
+
+def test_voice_service_idle_or_error_fails(voice_active, hw_ready):
+    cfg = FakeConfig()
+    orch, _events = make_orch(cfg, voice_service=FakeVoiceService(state="idle"))
+    orch.start()
+    assert step_map(orch)["voice"]["state"] == "fail"
+
+    cfg2 = FakeConfig()
+    orch2, _events2 = make_orch(
+        cfg2, voice_service=FakeVoiceService(state="listening", last_error="ASR 连接失败"))
+    orch2.start()
+    step = step_map(orch2)["voice"]
+    assert step["state"] == "fail"
+    assert "ASR 连接失败" in step["detail"]
+
+
+def test_voice_service_status_exception_fails(voice_active, hw_ready):
+    cfg = FakeConfig()
+    orch, _events = make_orch(
+        cfg, voice_service=FakeVoiceService(raises=RuntimeError("boom")))
+    orch.start()
+    step = step_map(orch)["voice"]
+    assert step["state"] == "fail"
+    assert "RuntimeError" in step["detail"]
 
 
 # ---------------------------------------------------------------- 配置键 / 准入登记

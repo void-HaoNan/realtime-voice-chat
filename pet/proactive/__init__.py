@@ -637,10 +637,10 @@ class ProactiveScreenWatcher:
         gen: int = -1,
     ) -> None:
         """后台线程：发起大模型视觉请求，处理重试/熔断，并通过桥接信号在桌宠冒泡。"""
-        from .. import vision
-
-        pet_name = self.pet_name()
         try:
+            from .. import vision
+
+            pet_name = self.pet_name()
             reply = vision._post_vision_request(
                 jpeg_bytes, app_str, system_prompt, provider, memory_context=memory_ctx,
                 consume_budget=self.limiter.consume_budget, pet_name=pet_name,

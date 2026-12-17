@@ -194,3 +194,13 @@ def test_netflix_cap_emits_long_clause_without_punctuation(qapp):
     got = drain(svc)
     assert got and all(len(s) <= 32 for s in got), got
     assert sum(len(s) for s in got) + len(svc._pending) + len(svc._held) + len(svc._buffer) == 40
+
+
+def test_word_safe_cut_protects_decimal_number():
+    from realtime_voice_chat.speech_text import _word_safe_cut
+
+    text = "价格是3.5元"
+    cut = _word_safe_cut(text, 4)  # 切在 '3' 与 '.' 之间
+    assert text[:cut] == "价格是3.5"
+    assert _word_safe_cut("版本V4.1好", 4) == 6
+    assert _word_safe_cut("3.5", 1) == 3

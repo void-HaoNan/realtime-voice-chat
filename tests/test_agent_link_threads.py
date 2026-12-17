@@ -514,3 +514,194 @@ class TestManagerDeterministicTeardown:
         mgr.shutdown()
         mgr.shutdown()
         assert mgr.parent() is QApplication.instance()
+
+
+class TestBridgePnpmAndProviderHardening:
+    def test_uninstall_bridge_without_pnpm_never_auto_installs(self, tmp_path, monkeypatch):
+        from pet import agent_link
+        from pet.agent_link import DshMonitor
+
+        profile = tmp_path / "profiles" / "web"
+        profile.mkdir(parents=True)
+        (profile / "package.json").write_text(
+            json.dumps({
+                "dependencies": {agent_link.DSH_PLUGIN_NAME: "link:W:/gone/bridge"},
+                "dsh": {"profile": {"bundles": [agent_link.DSH_PLUGIN_NAME]}},
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(agent_link, "DSH_PROFILE_HOME", tmp_path)
+        monkeypatch.setattr(agent_link, "_find_pnpm_cli", lambda: None)
+        monkeypatch.setattr(agent_link, "_npm_cli", lambda: "C:/node/npm-cli.js")
+        calls = []
+        monkeypatch.setattr(
+            agent_link.subprocess, "run",
+            lambda *a, **kw: calls.append((a, kw)),
+        )
+
+        assert DshMonitor.uninstall_bridge() is True
+        assert calls == [], "卸载路径不得触发 npm install -g pnpm"
+        data = json.loads((profile / "package.json").read_text(encoding="utf-8"))
+        assert agent_link.DSH_PLUGIN_NAME not in data["dependencies"]
+        assert agent_link.DSH_PLUGIN_NAME not in data["dsh"]["profile"]["bundles"]
+
+    def test_pnpm_cli_default_does_not_auto_install(self, monkeypatch):
+        from pet import agent_link
+
+        monkeypatch.setattr(agent_link, "_find_pnpm_cli", lambda: None)
+        calls = []
+        monkeypatch.setattr(
+            agent_link.subprocess, "run",
+            lambda *a, **kw: calls.append((a, kw)),
+        )
+        assert agent_link._pnpm_cli() is None
+        assert calls == []
+
+    def test_disable_dsh_uninstalls_off_gui_thread_and_serializes_install(
+        self, tmp_path, app, monkeypatch,
+    ):
+        from PySide6.QtWidgets import QMessageBox
+
+        from pet.agent_link import AgentLinkManager, DshMonitor
+
+        cfg = Config(base=tmp_path)
+
+        class Win:
+            def show_bubble(self, *a, **k):
+                pass
+
+            def isVisible(self):
+                return True
+
+        mgr = AgentLinkManager(Win(), cfg)
+        gui_thread = threading.get_ident()
+        uninstall_entered = threading.Event()
+        release_uninstall = threading.Event()
+        install_done = threading.Event()
+        events: list[str] = []
+        active: list[int] = []
+        max_active: list[int] = []
+        lock = threading.Lock()
+
+        def fake_uninstall(cls):
+            with lock:
+                events.append("uninstall-start")
+                active.append(1)
+                max_active.append(len(active))
+            assert threading.get_ident() != gui_thread
+            uninstall_entered.set()
+            assert release_uninstall.wait(timeout=5.0)
+            with lock:
+                active.pop()
+                events.append("uninstall-end")
+            return True
+
+        def fake_install(cls):
+            with lock:
+                events.append("install-start")
+                active.append(1)
+                max_active.append(len(active))
+                active.pop()
+                events.append("install-end")
+            install_done.set()
+            return (True, "ok")
+
+        monkeypatch.setattr(DshMonitor, "uninstall_bridge", classmethod(fake_uninstall))
+        monkeypatch.setattr(DshMonitor, "install_bridge", classmethod(fake_install))
+        monkeypatch.setattr(
+            QMessageBox, "question",
+            lambda *a, **kw: QMessageBox.StandardButton.Yes,
+        )
+        try:
+            started = time.monotonic()
+            mgr.set_enabled("dsh", False)
+            assert time.monotonic() - started < 1.0, "关闭联动不得在 GUI 线程同步等卸载"
+            assert uninstall_entered.wait(timeout=5.0), "卸载应在后台线程启动"
+
+            # 卸载还在跑时重新开启：安装必须排在卸载之后、不得并发
+            mgr.set_enabled("dsh", True)
+            release_uninstall.set()
+            assert install_done.wait(timeout=5.0), "安装应在卸载结束后执行"
+            with lock:
+                assert events == [
+                    "uninstall-start", "uninstall-end",
+                    "install-start", "install-end",
+                ], f"pnpm 操作必须保序互斥: {events}"
+                assert max(max_active) == 1, f"卸载/安装并发执行: {max_active}"
+        finally:
+            release_uninstall.set()
+            mgr.shutdown()
+
+    def test_deepseek_provider_requires_https_and_exact_host(self, tmp_path, app, monkeypatch):
+        from types import SimpleNamespace
+
+        from pet.agent_link import AgentLinkManager
+
+        cfg = Config(base=tmp_path)
+
+        class Win:
+            def isVisible(self):
+                return True
+
+        mgr = AgentLinkManager(Win(), cfg)
+        try:
+            def provider_for(url):
+                monkeypatch.setattr(
+                    mgr.cfg, "chat_settings",
+                    lambda: SimpleNamespace(
+                        active_config=SimpleNamespace(base_url=url)),
+                )
+                return mgr._deepseek_provider()
+
+            assert provider_for("https://api.deepseek.com/v1") is not None
+            assert provider_for("https://deepseek.com") is not None
+            assert provider_for("https://api.deepseek.com:8443/v1") is not None
+            for url in (
+                "http://api.deepseek.com/v1",
+                "https://api.deepseek.com.evil.example/v1",
+                "https://evil-deepseek.com/v1",
+                "https://evil.example/?next=deepseek.com",
+                "https://deepseek.com@evil.example/v1",
+                "not-a-url-deepseek.com",
+                "",
+            ):
+                assert provider_for(url) is None, url
+        finally:
+            mgr.shutdown()
+
+
+class TestSamePidPluginReloadScope:
+    def test_same_pid_new_boot_retires_previous_busy_scope(self, tmp_path, app):
+        from pet.agent_link import DshMonitor
+
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        mon = DshMonitor("dsh", cfg_dir)
+        mon._online = True
+        mon._probe_online = lambda: None
+        bridge = mon.events_dir
+        bridge.mkdir(parents=True, exist_ok=True)
+        event_file = bridge / "dsh-777.jsonl"
+        event_file.touch()
+        retired: list[str] = []
+        mon.dsh_scope_retired.connect(lambda owner, gen: retired.append(owner))
+        try:
+            mon._poll()
+            with open(event_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(
+                    {"event": "AgentStatus", "state": "working", "inst": "old"}
+                ) + "\n")
+            mon._poll()
+            assert "inst:old" in mon._converger._scope_keys
+
+            with open(event_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(
+                    {"event": "AgentStatus", "state": "working", "inst": "new"}
+                ) + "\n")
+            mon._poll()
+            assert "inst:old" not in mon._converger._scope_keys, "旧 boot 忙态必须被退役"
+            assert "inst:new" in mon._converger._scope_keys
+            assert mon._converger.current_state.value == "working"
+            assert "inst:old" in retired
+        finally:
+            mon.stop()

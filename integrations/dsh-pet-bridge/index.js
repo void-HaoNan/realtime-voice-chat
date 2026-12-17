@@ -804,7 +804,15 @@ export function apply(ctx) {
     if (!request || request.requiresApproval !== true) return;
     const requestId = String(request.requestId || "");
     cordisRequestSessions.set(requestId, String(request.agentId || ""));
-    writeRecord({ event: "cordis/request-run", source: "dsh", agentId: String(request.agentId || ""), sessionId: String(request.agentId || ""), kind: "cordis", payload: request, requestId });
+    const payload = { requiresApproval: true };
+    if (requestId) payload.requestId = requestId.slice(0, 128);
+    if (typeof request.name === "string" && request.name.trim()) {
+      payload.name = truncate(request.name.trim(), 120);
+    }
+    if (typeof request.purpose === "string" && request.purpose.trim()) {
+      payload.purpose = truncate(request.purpose.trim(), 200);
+    }
+    writeRecord({ event: "cordis/request-run", source: "dsh", agentId: String(request.agentId || ""), sessionId: String(request.agentId || ""), kind: "cordis", payload, requestId });
   });
   ctx.on("cordis/request-run-resolved", (resolved) => {
     if (!resolved) return;

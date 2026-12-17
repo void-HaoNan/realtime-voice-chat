@@ -323,6 +323,8 @@ class PetSpeechBubble(QFrame):
     def __init__(self, parent=None, style_id: str = "classic_top"):
         super().__init__(parent)
         self._interactive = False
+        self._interactive_active = False
+        self._suppress_hide_event = False
         self._capture_compat = False
         self._capture_host: QWidget | None = None
         # 置顶跟随宿主「桌面置顶」设置（set_host_on_top）：宿主不置顶时气泡
@@ -811,9 +813,14 @@ class PetSpeechBubble(QFrame):
         )
         if self._host_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
-        self.setWindowFlags(flags)
-        if was_visible:
-            self.show()
+        previous = self._suppress_hide_event
+        self._suppress_hide_event = True
+        try:
+            self.setWindowFlags(flags)
+            if was_visible:
+                self.show()
+        finally:
+            self._suppress_hide_event = previous
 
     def set_host_on_top(self, on: bool) -> None:
         """跟随宿主「桌面置顶」开关。capture 兼容模式是主窗子控件，无窗口旗标，跳过。"""
@@ -844,26 +851,31 @@ class PetSpeechBubble(QFrame):
             return
         was_visible = self.isVisible()
         self._capture_compat = on
-        if on:
-            self._capture_host = host
-            self.setWindowFlags(Qt.WindowType.Widget)
-            self.setParent(host)
-        else:
-            self._capture_host = None
-            self.setParent(None)
-            self._apply_window_flags()
-            if _MAC:
-                self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
-        if not self._anchor_rect.isEmpty():
-            self._place(self._anchor_rect)
-        if was_visible:
-            self.show()
-            if not on and not _MAC:
-                self.raise_()
-        else:
-            # 子模式重挂到主窗后，Qt 会随父窗显示把未显式隐藏的子控件一起显示；
-            # 启动期/无内容时不能因此冒出空白小气泡。
-            self.hide()
+        previous = self._suppress_hide_event
+        self._suppress_hide_event = True
+        try:
+            if on:
+                self._capture_host = host
+                self.setWindowFlags(Qt.WindowType.Widget)
+                self.setParent(host)
+            else:
+                self._capture_host = None
+                self.setParent(None)
+                self._apply_window_flags()
+                if _MAC:
+                    self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
+            if not self._anchor_rect.isEmpty():
+                self._place(self._anchor_rect)
+            if was_visible:
+                self.show()
+                if not on and not _MAC:
+                    self.raise_()
+            else:
+                # 子模式重挂到主窗后，Qt 会随父窗显示把未显式隐藏的子控件一起显示；
+                # 启动期/无内容时不能因此冒出空白小气泡。
+                self.hide()
+        finally:
+            self._suppress_hide_event = previous
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self._interactive and event.button() == Qt.MouseButton.LeftButton:
@@ -952,8 +964,15 @@ class PetSpeechBubble(QFrame):
                 self._layout.removeWidget(self._subtitle_label)
                 self._layout.insertWidget(0, self._subtitle_label)
             else:
+                self._subtitle_label.setWordWrap(True)
+                self._subtitle_label.setStyleSheet(
+                    "QLabel#pet-speech-subtitle { background: transparent; border: none; "
+                    f"padding: 0; color: {self._preset['foreground']}; "
+                    f"font-size: {scale_bubble_font_px(BUBBLE_SUBTITLE_FONT_PX, self._text_scale)}px; }}"
+                )
+                self._subtitle_label.ensurePolished()
                 self._layout.removeWidget(self._subtitle_label)
-                self._layout.addWidget(self._subtitle_label)
+                self._layout.insertWidget(1, self._subtitle_label)
         else:
             self._subtitle_label.setText("")
             self._subtitle_label.hide()
@@ -1197,6 +1216,8 @@ class PetSpeechBubble(QFrame):
     def hideEvent(self, event) -> None:  # noqa: N802 (Qt 命名)
         """气泡被隐藏（超时 / dismiss / 父窗口隐藏）时通知上层。"""
         super().hideEvent(event)
+        if self._suppress_hide_event:
+            return
         self._stop_page_fade()
         self._teardown_interactive()
         self.hidden_signal.emit()
@@ -1284,6 +1305,8 @@ class PetSpeechBubble(QFrame):
         image_scale: float = 1.0,
         pixmap: QPixmap | None = None,
     ) -> bool:
+        if self._interactive_active:
+            return False
         # pixmap 直供（调用方已解码/预热）：跳过同步磁盘读+解码——GUI 线程
         # 上的 QPixmap(str(path)) 是大图 100ms+ 级慢帧源（py-spy 实测）。
         if pixmap is None:

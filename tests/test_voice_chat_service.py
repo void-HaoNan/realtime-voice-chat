@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """VoiceChatService 编排逻辑：C1 时序/分句缓冲/generation/推测重发（offscreen，无硬件网络）。"""
+import struct
 import threading
 import time
 
@@ -7,6 +8,7 @@ import pytest
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
+import realtime_voice_chat.service as service_module
 from realtime_voice_chat.service import VoiceChatService
 from realtime_voice_chat.tts import StreamFormat, TtsStream
 
@@ -64,13 +66,17 @@ class RecPlayer:
         pass
 
 
-def make_service():
+def make_service(**kwargs):
     chat = FakeChat()
     tts = FakeTts()
     player = RecPlayer()
     svc = VoiceChatService(chat_service=chat, provider_config=object(),
-                           tts=tts, player=player, asr_key="")
+                           tts=tts, player=player, asr_key="", **kwargs)
     return svc, chat, tts, player
+
+
+def _voiced(amp: int = 8000, ms: int = 100) -> bytes:
+    return struct.pack("<" + "h" * (16 * ms), *([amp] * (16 * ms)))
 
 
 def pump(app, ms=50):
@@ -232,3 +238,207 @@ def test_playback_writes_and_generation_drops_stale(qapp):
     svc._sentences.put(None)
     t.join(3.0)
     assert not t.is_alive()
+
+
+def test_speech_start_connect_is_async_and_feeds_cached_frames_in_order(qapp, monkeypatch):
+    created = []
+    gate = threading.Event()
+    started = threading.Event()
+
+    class SlowAsr:
+        def __init__(self, *, api_key, on_partial=None, on_final=None,
+                     on_error=None, log=print):
+            self.feeds = []
+            self.closed = False
+            created.append(self)
+
+        def start(self, timeout=10.0):
+            started.set()
+            assert gate.wait(3.0)
+
+        def feed(self, pcm):
+            self.feeds.append(pcm)
+
+        def stop(self):
+            self.closed = True
+
+        def is_closed(self):
+            return self.closed
+
+    monkeypatch.setattr(service_module, "DoubaoCloudAsr", SlowAsr)
+    svc, _chat, _tts, _player = make_service()
+    svc._asr_key = "key"
+    svc._state = "listening"
+    f1, f2, f3, f4, f5 = (_voiced(4000 + i) for i in range(1, 6))
+    for f in (f1, f2, f3, f4):
+        svc._mic._ring.append(f)
+    svc._mic._queue.put(f4)
+    t0 = time.perf_counter()
+    svc._pump()
+    elapsed = (time.perf_counter() - t0) * 1000
+    assert elapsed < 300, f"建连不得阻塞泵线程，实测 {elapsed:.0f}ms"
+    assert started.wait(3.0)
+    assert svc._asr_connecting is True
+    svc._mic._queue.put(f5)
+    svc._pump()
+    gate.set()
+    t0 = time.perf_counter()
+    while svc._asr_connecting and time.perf_counter() - t0 < 3.0:
+        svc._pump()
+        time.sleep(0.005)
+    assert svc._asr_connecting is False
+    assert created and created[0].feeds == [f1, f2, f3, f4, f5]
+
+
+def test_stale_asr_callbacks_ignored_after_new_session(qapp, monkeypatch):
+    created = []
+
+    class FakeAsr:
+        def __init__(self, *, api_key, on_partial=None, on_final=None,
+                     on_error=None, log=print):
+            self.callbacks = (on_partial, on_final, on_error)
+            self.closed = False
+            self.feeds = []
+            created.append(self)
+
+        def start(self, timeout=10.0):
+            pass
+
+        def feed(self, pcm):
+            self.feeds.append(pcm)
+
+        def stop(self):
+            self.closed = True
+
+        def is_closed(self):
+            return self.closed
+
+    monkeypatch.setattr(service_module, "DoubaoCloudAsr", FakeAsr)
+    svc, chat, _tts, _player = make_service()
+    svc._asr_key = "key"
+    svc._open_asr()
+    old = created[-1]
+    old.stop()
+    svc._open_asr()
+    new = created[-1]
+    assert new is not old
+    old.callbacks[0]("旧partial")
+    old.callbacks[1]("旧final")
+    old.callbacks[2]("旧error")
+    svc._pump()
+    assert svc._latest_partial == ""
+    assert chat.sent == []
+    assert svc.status()["last_error"] is None
+
+    new.callbacks[0]("新partial")
+    new.callbacks[1]("新final")
+    svc._pump()
+    assert svc._latest_partial == "新partial"
+    assert len(chat.sent) == 1
+
+    svc.stop()
+    new.callbacks[1]("停止后的final")
+    svc._pump()
+    assert len(chat.sent) == 1
+
+
+def test_barge_disabled_still_blocks_endpoint_and_asr(qapp):
+    class FakeAsr:
+        def __init__(self):
+            self.feeds = []
+
+        def feed(self, pcm):
+            self.feeds.append(pcm)
+
+        def is_closed(self):
+            return False
+
+        def stop(self):
+            pass
+
+    svc, _chat, _tts, _player = make_service(barge_in_enabled=False)
+    asr = FakeAsr()
+    svc._asr = asr
+    svc._playing.set()
+    svc._mic._queue.put(_voiced(8000))
+    svc._mic._queue.put(_voiced(8000))
+    svc._pump()
+    assert svc._det._speaking is False
+    assert asr.feeds == []
+    assert svc._playing.is_set() is True  # 只关打断触发，不打断
+
+    svc._playing.clear()
+    svc._mic._queue.put(b"\x00\x00" * 1600)
+    svc._pump()
+    assert svc._barge.guarding is True
+    assert asr.feeds == []
+    svc._mic._queue.put(b"\x00\x00" * 1600)
+    svc._mic._queue.put(b"\x00\x00" * 1600)
+    svc._pump()
+    assert svc._barge.guarding is False
+    assert asr.feeds  # 尾 guard 过后常规 ASR 恢复
+
+
+def test_speculative_error_clears_state_and_final_resends(qapp):
+    svc, chat, _tts, _player = make_service()
+    svc._latest_partial = "你好"
+    svc._on_endpoint("probable_end")
+    rid = chat.sent[0][0]
+    assert svc._speculative is True
+    svc._on_error(rid, "boom")
+    assert svc._spec_text is None
+    assert svc._speculative is False
+    assert svc._turn_gate.is_set()
+    assert svc.state == "listening"
+    svc._on_final("你好")
+    assert len(chat.sent) == 2
+    assert chat.sent[-1][1][-1]["content"] == "你好"
+
+
+def test_new_turn_resets_playing_flags(qapp):
+    svc, _chat, _tts, _player = make_service()
+    svc._playing.set()
+    svc._playing_gen = 7
+    svc._settle_pending = True
+    svc._on_final("你好")
+    assert svc._playing.is_set() is False
+    assert svc._playing_gen == 0
+    assert svc._settle_pending is False
+
+
+def test_same_instance_stop_start_joins_play_thread_and_reopens_history(
+        qapp, tmp_path):
+    path = tmp_path / "voice-chat-context.json"
+    svc, _chat, _tts, _player = make_service(history_path=path)
+    svc._mic.start = lambda device_id=None: None
+    svc.start()
+    old_thread = svc._play_thread
+    old_event = svc._play_stop
+    assert old_thread is not None and old_thread.is_alive()
+    closed = []
+    orig_close = svc._history_writer.close
+
+    def spy_close(timeout=5.0):
+        closed.append(timeout)
+        return orig_close(timeout=timeout)
+
+    svc._history_writer.close = spy_close
+    svc.stop()
+    assert closed, "stop 必须关闭 history writer"
+    assert old_event.is_set()
+    assert not old_thread.is_alive()
+    assert svc._history_writer_closed is True
+
+    svc.start()
+    try:
+        assert svc._play_stop is not old_event
+        assert not svc._play_stop.is_set()
+        assert svc._play_thread is not old_thread
+        assert svc._play_thread.is_alive()
+        svc._turn_user_text = "重启后"
+        svc._spoken_text = "还在。"
+        svc._commit_turn()
+        assert svc.flush_history(3.0) is True
+        assert path.exists()
+    finally:
+        svc.stop()

@@ -539,6 +539,11 @@ def _new_page(data=None, *, save_ok=True):
     from PySide6.QtWidgets import QApplication
 
     QApplication.processEvents()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and getattr(page, "_status_inflight", 0) > 0:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    QApplication.processEvents()
     return page, cfg
 
 

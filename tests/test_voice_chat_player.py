@@ -175,3 +175,27 @@ def test_write_reset_serialized_no_winmm_deadlock():
     assert not any(t.is_alive() for t in threads), "并发 write/reset 死锁卡死"
     assert api.overlap == 0, f"winmm 调用重叠 {api.overlap} 次（应串行）"
     assert not errors
+
+
+def test_trim_leading_silence_odd_length_chunks_keep_alignment():
+    rate = 32000
+    silence = [0] * (rate // 5)
+    tone = [8000] * (rate // 5)
+    raw = _pcm(silence + tone)
+    chunks = [raw[i:i + 3] for i in range(0, len(raw), 3)]
+    out = b"".join(trim_leading_silence(chunks, rate))
+    assert len(out) % 2 == 0
+    s = array.array("h")
+    s.frombytes(out)
+    assert len(s) >= len(tone)
+    assert max(s) == 8000
+    assert s[-len(tone):] == array.array("h", tone), "奇数长度分块后 16bit 样本错位"
+
+
+def test_trim_leading_silence_odd_chunks_voiced_passthrough():
+    rate = 32000
+    tone = [8000] * (rate // 5)
+    raw = _pcm(tone)
+    chunks = [raw[i:i + 5] for i in range(0, len(raw), 5)]
+    out = b"".join(trim_leading_silence(chunks, rate))
+    assert out == raw, "有声起点直通也必须逐字节保留"

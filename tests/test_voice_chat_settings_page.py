@@ -635,7 +635,7 @@ def test_account_badge_and_button_matrix_for_bili(make_page, monkeypatch):
         bili_status={"installed": False, "logged_in": False, "uid": "", "uname": "",
                      "version": "", "cli": "", "error": "", "hint": ""},
         monkeypatch=monkeypatch)
-    assert page.danmaku_account_badge.text() == "未安装"
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "未安装")
     assert not page.danmaku_scan_btn.isVisible()
     assert not page.danmaku_change_btn.isVisible()
     assert not page.danmaku_logout_btn.isVisible()
@@ -647,7 +647,7 @@ def test_account_badge_and_button_matrix_for_bili(make_page, monkeypatch):
         bili_status={"installed": True, "logged_in": False, "uid": "", "uname": "",
                      "version": "1.0.4", "cli": "", "error": "", "hint": ""},
         monkeypatch=monkeypatch)
-    assert page.danmaku_account_badge.text() == "已安装未登录"
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "已安装未登录")
     assert "未登录（匿名也能听）" in page.danmaku_account_meta.text()
     assert page.danmaku_scan_btn.isVisible()
     assert not page.danmaku_change_btn.isVisible()
@@ -660,8 +660,9 @@ def test_account_badge_and_button_matrix_for_bili(make_page, monkeypatch):
         bili_status={"installed": True, "logged_in": True, "uid": "42",
                      "uname": "小电视", "version": "1.0.4", "cli": "",
                      "error": "", "hint": ""},
+        secrets={settings_page.DANMAKU_COOKIE_REF: "SESSDATA=S"},
         monkeypatch=monkeypatch)
-    assert page.danmaku_account_badge.text() == "已就绪"
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "已就绪")
     assert "小电视" in page.danmaku_account_meta.text()
     assert "UID 42" in page.danmaku_account_meta.text()
     assert not page.danmaku_scan_btn.isVisible()
@@ -669,6 +670,58 @@ def test_account_badge_and_button_matrix_for_bili(make_page, monkeypatch):
     assert page.danmaku_logout_btn.isVisible()
     assert "登录态已保存" in page.danmaku_summary_label.text()
     page.close()
+
+
+def test_bili_logged_in_follows_keychain_cookie_not_bit_status(make_page, monkeypatch):
+    from pet.voice_chat import settings_page
+
+    page, _ = _page_with_status(
+        make_page, "bili",
+        bili_status={"installed": True, "logged_in": True, "uid": "42",
+                     "uname": "小电视", "version": "1.0.4", "cli": "",
+                     "error": "", "hint": ""},
+        secrets={},
+        monkeypatch=monkeypatch)
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "已安装未登录")
+    assert page.danmaku_scan_btn.isVisible()
+    assert not page.danmaku_change_btn.isVisible()
+    assert "未登录（匿名也能听）" in page.danmaku_summary_label.text()
+    page.close()
+
+    page, _ = _page_with_status(
+        make_page, "bili",
+        bili_status={"installed": True, "logged_in": False, "uid": "", "uname": "",
+                     "version": "1.0.4", "cli": "", "error": "", "hint": ""},
+        secrets={settings_page.DANMAKU_COOKIE_REF: "SESSDATA=S"},
+        monkeypatch=monkeypatch)
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "已就绪")
+    assert page.danmaku_change_btn.isVisible()
+    page.close()
+
+
+def test_bili_logout_returns_to_not_logged_in(make_page, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from pet.voice_chat import settings_page
+
+    store = {settings_page.DANMAKU_COOKIE_REF: "SESSDATA=S"}
+    monkeypatch.setattr(settings_page.tts_secrets, "get", lambda ref: store.get(ref, ""))
+    monkeypatch.setattr(settings_page.tts_secrets, "clear", lambda ref: store.pop(ref, None))
+    page, _ = make_page({
+        "voice_chat_danmaku_enabled": True,
+        "voice_chat_danmaku_platform": "bili",
+        settings_page.BILI_ROOM_KEY: "12345",
+    })
+    try:
+        assert _wait_until(lambda: page.danmaku_account_badge.text() == "已就绪")
+        monkeypatch.setattr(QMessageBox, "question",
+                            lambda *a, **k: QMessageBox.StandardButton.Yes)
+        page.danmaku_logout_btn.click()
+        assert _wait_until(lambda: page.danmaku_account_badge.text() == "已安装未登录")
+        assert page.danmaku_scan_btn.isVisible()
+        assert not page.danmaku_logout_btn.isVisible()
+        assert "未登录（匿名也能听）" in page.danmaku_summary_label.text()
+    finally:
+        page.close()
 
 
 def test_account_badge_states_for_douyin(make_page, monkeypatch):
@@ -680,7 +733,7 @@ def test_account_badge_states_for_douyin(make_page, monkeypatch):
                        "version": "2.4.1", "error": "", "hint": ""},
         secrets={settings_page.DOUYIN_LIVE_KEY: "x"},
         monkeypatch=monkeypatch)
-    assert page.danmaku_account_badge.text() == "服务未运行"
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "服务未运行")
     page.close()
 
     page, _ = _page_with_status(
@@ -689,7 +742,7 @@ def test_account_badge_states_for_douyin(make_page, monkeypatch):
                        "version": "2.4.1", "error": "", "hint": ""},
         secrets={},
         monkeypatch=monkeypatch)
-    assert page.danmaku_account_badge.text() == "已安装未登录"
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "已安装未登录")
     page.close()
 
     page, _ = _page_with_status(
@@ -698,7 +751,7 @@ def test_account_badge_states_for_douyin(make_page, monkeypatch):
                        "version": "2.4.1", "error": "", "hint": ""},
         secrets={"voice_chat/douyin_account_id": "OPENID_1234567890"},
         monkeypatch=monkeypatch)
-    assert page.danmaku_account_badge.text() == "已就绪"
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "已就绪")
     assert "OpenID" in page.danmaku_account_meta.text()
     assert "OPENID_12" in page.danmaku_account_meta.text()
     assert page.danmaku_change_btn.isVisible()
@@ -727,7 +780,9 @@ def test_logout_requires_confirmation_and_bili_copy_is_pet_only(make_page, monke
         make_page, "bili",
         bili_status={"installed": True, "logged_in": True, "uid": "42",
                      "uname": "小电视", "version": "", "cli": "", "error": "", "hint": ""},
+        secrets={settings_page.DANMAKU_COOKIE_REF: "SESSDATA=S"},
         monkeypatch=monkeypatch)
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "已就绪")
     calls: list[int] = []
     monkeypatch.setattr(settings_page, "_logout_bili", lambda: calls.append(1))
     prompts: list[str] = []
@@ -760,6 +815,7 @@ def test_change_account_confirms_then_logs_out_and_scans(make_page, monkeypatch)
                        "version": "", "error": "", "hint": ""},
         secrets={"voice_chat/douyin_account_id": "OPENID_1"},
         monkeypatch=monkeypatch)
+    assert _wait_until(lambda: page.danmaku_account_badge.text() == "已就绪")
     calls: list[str] = []
     monkeypatch.setattr(settings_page, "_logout_douyin", lambda: calls.append("logout"))
     monkeypatch.setattr(page, "_on_scan_login", lambda: calls.append("scan"))
@@ -844,6 +900,142 @@ def test_install_progress_text_four_phases():
         {"state": "done", "version": "1.0.4"}) == "安装完成 v1.0.4"
     assert "安装失败：网络超时" == settings_page.install_progress_text(
         {"state": "error", "error": "网络超时"})
+
+
+# ---------------------------------------------------------------- 新增回归：密钥 / 朗读 / 后台状态
+
+def test_llm_key_is_written_to_keychain_not_config(make_page, monkeypatch):
+    from pet.voice_chat import settings_page
+
+    saved: dict[str, str] = {}
+    monkeypatch.setattr(
+        settings_page.tts_secrets, "set",
+        lambda ref, value: saved.__setitem__(ref, value) or True)
+    page, cfg = make_page()
+
+    page.llm_key_edit.setText("llm-plain-secret")
+    page.apply_to_config()
+
+    assert saved == {settings_page.LLM_KEY_REF: "llm-plain-secret"}
+    assert settings_page.LLM_KEY_REF not in cfg.data
+    assert "llm-plain-secret" not in str(cfg.data)
+    assert "voice_chat_llm_api_key" not in cfg.data
+    assert page.llm_key_edit.text() == "", "保存后输入框清空"
+    page.close()
+
+
+def test_llm_key_row_reports_state_and_clear(make_page, monkeypatch):
+    from pet.voice_chat import settings_page
+
+    store = {settings_page.LLM_KEY_REF: "llm-saved"}
+    monkeypatch.setattr(settings_page.tts_secrets, "get", lambda ref: store.get(ref, ""))
+    monkeypatch.setattr(settings_page.tts_secrets, "persisted", lambda ref: True)
+    page, _ = make_page()
+    try:
+        assert page.llm_key_edit.echoMode() == page.llm_key_edit.EchoMode.Password
+        assert page.llm_key_edit.text() == "", "已保存的密钥不回显"
+        assert "已保存" in page.rows["voice_chat_llm_api_key"].hint_label.text()
+        cleared: list[str] = []
+
+        def fake_clear(ref):
+            cleared.append(ref)
+            store.pop(ref, None)
+
+        monkeypatch.setattr(settings_page.tts_secrets, "clear", fake_clear)
+        page.llm_key_clear_btn.click()
+        assert cleared == [settings_page.LLM_KEY_REF]
+        assert "还没设置" in page.rows["voice_chat_llm_api_key"].hint_label.text()
+    finally:
+        page.close()
+
+
+def test_danmaku_speak_row_roundtrip_and_visibility(make_page):
+    page, cfg = make_page({
+        "voice_chat_danmaku_enabled": True,
+        "voice_chat_danmaku_platform": "bili",
+        "voice_chat_danmaku_speak": False,
+    })
+    try:
+        QApplication.processEvents()
+        row = page.rows["voice_chat_danmaku_speak"]
+        assert row.isVisible()
+        assert page.danmaku_speak_check.isChecked() is False
+        page.danmaku_speak_check.setChecked(True)
+        page.apply_to_config()
+        assert cfg.data["voice_chat_danmaku_speak"] is True
+        page.danmaku_enabled_check.setChecked(False)
+        QApplication.processEvents()
+        assert not row.isVisible()
+        page.danmaku_enabled_check.setChecked(True)
+        page.danmaku_platform_select.setCurrentData("off")
+        QApplication.processEvents()
+        assert not row.isVisible()
+        page.refresh_from_config()
+        assert page.danmaku_speak_check.isChecked() is True
+    finally:
+        page.close()
+
+
+def test_danmaku_speak_defaults_to_on(make_page):
+    page, _ = make_page()
+    assert page.danmaku_speak_check.isChecked() is True
+    page.close()
+
+
+def test_persona_apply_skips_when_untouched(make_page):
+    page, cfg = make_page({"chat": {"default_system_prompt": "初始人设"}})
+    cfg.data["chat"] = {"default_system_prompt": "别处改的人设"}
+    page.apply_to_config()
+    assert cfg.data["chat"]["default_system_prompt"] == "别处改的人设"
+    page.close()
+
+
+def test_account_status_query_runs_off_gui_thread_and_uses_cache(make_page, monkeypatch):
+    import threading
+    from pet.voice_chat import settings_page
+
+    calls: list[int] = []
+    on_main_thread: list[bool] = []
+
+    def fake_query():
+        calls.append(1)
+        on_main_thread.append(threading.current_thread() is threading.main_thread())
+        return {"installed": True, "logged_in": False, "uid": "", "uname": "",
+                "version": "1.0.4", "cli": "", "error": "", "hint": ""}
+
+    monkeypatch.setattr(settings_page, "_query_bili_status", fake_query)
+    page, _ = make_page({"voice_chat_danmaku_platform": "bili"})
+    try:
+        assert _wait_until(lambda: page.danmaku_account_badge.text() == "已安装未登录")
+        assert on_main_thread and on_main_thread[0] is False
+        count = len(calls)
+        page.tts_backend_select.setCurrentData("gpt_sovits")
+        QApplication.processEvents()
+        assert len(calls) == count, "TTS/ASR 切换不应重复查询账号状态"
+    finally:
+        page.close()
+
+
+def test_change_account_bili_requests_no_reuse(make_page, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from pet.voice_chat import settings_page
+
+    store = {settings_page.DANMAKU_COOKIE_REF: "SESSDATA=S"}
+    monkeypatch.setattr(settings_page.tts_secrets, "get", lambda ref: store.get(ref, ""))
+    monkeypatch.setattr(settings_page.tts_secrets, "clear", lambda ref: store.pop(ref, None))
+    page, _ = make_page({"voice_chat_danmaku_platform": "bili"})
+    try:
+        assert _wait_until(lambda: page.danmaku_account_badge.text() == "已就绪")
+        seen: list[bool] = []
+        monkeypatch.setattr(page, "_on_scan_login",
+                            lambda: seen.append(page._force_relogin))
+        monkeypatch.setattr(QMessageBox, "question",
+                            lambda *a, **k: QMessageBox.StandardButton.Yes)
+        page.danmaku_change_btn.click()
+        assert seen == [True]
+        assert settings_page.DANMAKU_COOKIE_REF not in store
+    finally:
+        page.close()
 
 
 def _wait_until(predicate, timeout: float = 5.0) -> bool:

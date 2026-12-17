@@ -39,6 +39,7 @@ def _clean_registry(monkeypatch):
     monkeypatch.setattr(webm_clip, "_first_frame_reg", [])
     monkeypatch.setattr(webm_clip, "_first_frame_bytes", 0)
     monkeypatch.setattr(webm_clip, "_first_frame_budget_bytes", 250)
+    monkeypatch.setattr(webm_clip, "_ffr_share_budget_bytes", 250)
     yield
 
 
@@ -178,6 +179,7 @@ def test_set_first_frame_budget_applies():
         victims = _store(b, 100)  # 200 > 150 → 逐出 a
         assert [v for v, _t in victims] == [a]
         assert webm_clip._first_frame_budget_bytes == 150
+        assert webm_clip._ffr_share_budget_bytes == 150, "共享表预算随同一设置同步"
     finally:
         webm_clip.set_first_frame_budget(250)
 

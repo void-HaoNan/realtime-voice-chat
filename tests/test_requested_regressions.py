@@ -655,6 +655,7 @@ def test_settings_save_preserves_custom_font_before_selector_is_opened(tmp_path,
     dialog._save()
     config.reload()  # 写盘走另一份主配置对象，传入对象需重读才可见
     assert config.get("context_menu_appearance")["ui_font"] == "Regression Custom Font"
+    dialog.close()
     app.processEvents()
 
 
@@ -938,34 +939,66 @@ def test_windows_ojingjing_children_do_not_intercept_hover():
 
 
 def test_macos_hide_pet_respects_dock_icon_hidden_preference(tmp_path, monkeypatch):
-    """macOS 关闭「显示 Dock 图标」后，隐藏桌宠不得再临时唤回 Dock 图标。
+    """macOS 隐藏桌宠尊重「显示 Dock 图标」偏好：不临时唤回 Dock、不写回配置。
 
-    issue #74：托盘（菜单栏）菜单已承担恢复入口（显示/隐藏、鼠标穿透、
-    桌宠设置），因此隐藏桌宠应尊重用户关闭 Dock 图标的偏好，不再把
-    activation policy 临时改回 Regular，也不写回配置。
+    issue #74：托盘（菜单栏）菜单已承担恢复入口，隐藏时不得把 activation policy
+    改回 Regular，也不得改写用户的 Dock 偏好；隐藏提示的恢复路径文案同样要按偏好
+    说真话（Dock 图标已隐藏时不能叫用户去点 Dock 图标）。
     """
     import sys
 
     from unittest import mock
 
-    from PySide6.QtWidgets import QWidget
+    from PySide6.QtWidgets import QApplication, QWidget
 
     import pet.app
+    from pet.app import PetInstance
     from pet.config import Config
     from pet.window import PetWindow
 
+    app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(pet.app, "_mac_set_dock_icon_visible", mock.Mock())
 
+    class _Tray:
+        def __init__(self) -> None:
+            self.messages: list[tuple] = []
+
+        def showMessage(self, *args, **kwargs):  # noqa: N802 - 对齐 Qt API
+            self.messages.append(args)
+
     for pref in (False, True):
+        cfg = Config(tmp_path)
+        cfg.set("show_dock_icon", pref)
+        assert cfg.save() is True
+        before_disk = cfg.path.read_text(encoding="utf-8")
+
+        tray = _Tray()
+        shell = types.SimpleNamespace(tray=tray)
+        instance = PetInstance.__new__(PetInstance)
+        instance.shell = shell
+        instance.config = cfg
+        shell.instance = instance
+
+        win = PetWindow.__new__(PetWindow)
+        win.cfg = cfg
+        win._dock_reactivate_armed = True  # 跳过 Dock 激活信号接线，本用例只看偏好
+        win.on_hidden = instance._notify_pet_hidden
+
         with mock.patch.object(QWidget, "hide") as mock_hide:
-            win = PetWindow.__new__(PetWindow)
-            win.cfg = Config(tmp_path)
-            win.cfg.set("show_dock_icon", pref)
-            PetWindow.hide(win, notify=False)
-            mock_hide.assert_called_once()
-            assert win.cfg.get("show_dock_icon") is pref
-            pet.app._mac_set_dock_icon_visible.assert_not_called()
+            PetWindow.hide(win)
+
+        mock_hide.assert_called_once()
+        pet.app._mac_set_dock_icon_visible.assert_not_called()
+        assert cfg.path.read_text(encoding="utf-8") == before_disk, "隐藏不得写回 Dock 偏好"
+        assert tray.messages, "主动隐藏必须给出恢复入口提示"
+        message = tray.messages[-1][1]
+        if pref:
+            assert "Dock 图标" in message
+        else:
+            assert "Dock 图标" not in message, "Dock 已隐藏时不得提示去点 Dock 图标"
+            assert "托盘" in message
+    app.processEvents()
 
 
 def test_windows_settings_has_no_orphan_macos_dock_toggle(tmp_path, monkeypatch):
@@ -995,6 +1028,7 @@ def test_windows_settings_has_no_orphan_macos_dock_toggle(tmp_path, monkeypatch)
 
     dialog._save()
     assert config.get("show_dock_icon") is False
+    dialog.close()
     app.processEvents()
 
 
@@ -1129,8 +1163,16 @@ def test_animation_icon_applier_updates_action_and_cleans_worker():
     assert not action.icon().isNull()
 
     # 菜单已销毁：槽必须静默返回，不访问已删 C++ 对象
+    import shiboken6
+    from PySide6.QtCore import QCoreApplication, QEvent
+
     menu.deleteLater()
+    QCoreApplication.sendPostedEvents(menu, QEvent.Type.DeferredDelete)
     app.processEvents()
+    assert not shiboken6.isValid(submenu), "前提：菜单 C++ 对象已销毁"
+    pump_before = list(pump_calls)
+    applier2.on_ready(image)
+    assert pump_calls == pump_before, "菜单销毁后 on_ready 必须静默返回（不续泵、不碰已删对象）"
 
 
 def test_build_scripts_bundle_menu_templates_and_chat_styles():
@@ -1587,6 +1629,8 @@ def test_modern_settings_finished_refreshes_even_on_rejected(tmp_path, monkeypat
 
 def test_ai_page_warns_when_keyring_unavailable(tmp_path, monkeypatch):
     """keyring 不可用时保存必须提示，且 key 仅保留内存（不落盘明文）。"""
+    import json
+
     from PySide6.QtWidgets import QApplication
 
     import pet.modern_settings_dialog as settings_mod
@@ -1611,6 +1655,13 @@ def test_ai_page_warns_when_keyring_unavailable(tmp_path, monkeypatch):
     assert len(warnings) == 1
     assert "系统安全存储" in str(warnings[0][2])
     assert dialog.ai_page.settings.active_config.api_key == "sk-new"
+    assert dialog._write_config() is True
+    for path in tmp_path.glob("*.json"):
+        assert "sk-new" not in path.read_text(encoding="utf-8"), (
+            f"keyring 不可用时明文密钥不得落盘：{path.name}"
+        )
+    reloaded = Config(base=tmp_path)
+    assert "sk-new" not in json.dumps(reloaded.data, ensure_ascii=False)
     dialog.close()
     app.processEvents()
 

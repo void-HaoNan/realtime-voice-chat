@@ -717,17 +717,19 @@ def test_terminate_binds_to_child_identity_before_signaling(monkeypatch):
 
 
 def test_stop_self_launched_single_flight(monkeypatch):
-    """终审修复（单飞）：一条收口进行中时，第二条直接返回空表、不查杀。"""
+    """单飞：一条收口进行中时，后到者等待在途收口完成并返回同一份结果、不重复查杀。"""
     import threading
     hl._SELF_LAUNCHED_PIDS.append(4242)
     _register_live_child(4242)
     gate = threading.Event()
     in_inner = threading.Event()
     terminated: list[int] = []
+    calls: list[int] = []
     monkeypatch.setattr(hl, "is_running_pid", lambda pid: True)
     monkeypatch.setattr(hl, "_pid_image_path", lambda pid: _CMD_IMAGE)
 
     def _slow_cmdline(pid):
+        calls.append(pid)
         in_inner.set()
         assert gate.wait(5.0)
         return _DSH_CMD_LINE
@@ -736,16 +738,22 @@ def test_stop_self_launched_single_flight(monkeypatch):
     monkeypatch.setattr(hl, "_terminate_process_tree",
                         lambda pid, proc=None: terminated.append(pid) or True)
 
-    t = threading.Thread(target=hl.stop_self_launched_harness, daemon=True)
+    out1: list = []
+    out2: list = []
+    t = threading.Thread(target=lambda: out1.append(hl.stop_self_launched_harness()), daemon=True)
     t.start()
     assert in_inner.wait(2.0), "前置：第一条收口已进入慢查询"
-    t0 = time.monotonic()
-    out2 = hl.stop_self_launched_harness()
-    assert out2 == [] and time.monotonic() - t0 < 1.0, \
-        "进行中的收口未走完时，第二条必须立即返回空表（单飞合并）"
+    t2 = threading.Thread(target=lambda: out2.append(hl.stop_self_launched_harness()), daemon=True)
+    t2.start()
+    time.sleep(0.1)
+    assert t2.is_alive(), "在途收口未完成时，后到者必须等待而不是直接返回空表"
     gate.set()
     t.join(timeout=5.0)
-    assert terminated == [4242]
+    t2.join(timeout=5.0)
+    assert not t.is_alive() and not t2.is_alive()
+    assert out1 == [[]] and out2 == [[]], "后到者应拿到同一份收口结果"
+    assert terminated == [4242], "同一次收口只允许终止一次"
+    assert calls == [4242], "后到者不得重复执行命令行复核"
 
 
 # ---------------------------------------------------------------- 双目标自启

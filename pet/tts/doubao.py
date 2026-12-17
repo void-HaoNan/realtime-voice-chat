@@ -209,7 +209,7 @@ def _write_with_pitch(audio: bytes, pitch_pct: int, out_path: Path) -> None:
     try:
         subprocess.run(
             [ffmpeg, "-y", "-loglevel", "quiet", "-i", str(source),
-             "-af", filter_chain, "-b:a", "128k", str(out_path)],
+             "-af", filter_chain, "-b:a", "128k", "-f", "mp3", str(out_path)],
             check=True, timeout=TIMEOUT_S,
             # 绝不弹控制台黑窗：机主对"又弹一个窗口"有明文红线（同 agent_link / harness_launcher 的写法）
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),

@@ -144,3 +144,32 @@ test("session/event 真处理函数：整封转发的记录都带回合号，无
   assert.equal(pick("turn/end")[0].sourceTurn, "7");
   assert.equal(pick("turn/end")[0].reasonKind, "completed", "回合号不挤掉既有字段");
 });
+
+test("cordis/request-run 只落白名单元数据，完整 request 不落盘", () => {
+  const handlers = new Map();
+  applyPlugin({ on: (name, fn) => { handlers.set(name, fn); } });
+  const onCordis = handlers.get("cordis/request-run");
+  assert.ok(typeof onCordis === "function", "apply 必须注册 cordis/request-run 处理函数");
+  inst.resetQueue();
+  onCordis({
+    requiresApproval: true,
+    requestId: "req-1",
+    agentId: "agent-1",
+    name: "构建插件",
+    purpose: "执行打包脚本",
+    env: { SECRET_TOKEN: "PRIVATE-SECRET" },
+    args: ["--token", "PRIVATE-SECRET"],
+    raw: "PRIVATE-SECRET",
+  });
+  const rec = JSON.parse(inst.queued()[0]);
+  inst.resetQueue();
+  assert.equal(rec.event, "cordis/request-run");
+  assert.equal(rec.requestId, "req-1");
+  assert.deepEqual(rec.payload, {
+    requiresApproval: true,
+    requestId: "req-1",
+    name: "构建插件",
+    purpose: "执行打包脚本",
+  });
+  assert.ok(!JSON.stringify(rec).includes("PRIVATE-SECRET"), "完整 request 字段不得落盘");
+});

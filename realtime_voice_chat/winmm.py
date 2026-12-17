@@ -622,6 +622,7 @@ class WinmmSoundPool:
 
     def play_clip(self, clip: WavClip, volume: float = 1.0) -> bool:
         """提交一段已解析的 PCM16（调用方已解析过时避免重复读盘）。"""
+        self._follow_default_device()
         api = self._ensure_api()
         if api is None:
             return False

@@ -834,3 +834,75 @@ def test_self_launched_web_still_collected(monkeypatch):
             hl._SELF_LAUNCHED_PIDS.clear()
             hl._SELF_LAUNCHED_KIND.clear()
             hl._LAUNCHED_CHILDREN.clear()
+
+
+def test_stop_self_launched_harness_single_flight_waiter_waits_and_gets_result(monkeypatch):
+    """并发收口单飞：后到者必须等在途收口完成并拿到同一份终止结果，
+    不得在在途收口未完成时提前返回空表漏收。"""
+    import threading
+    from pet import harness_launcher as hl
+
+    entered = threading.Event()
+    release = threading.Event()
+    waiter_done = threading.Event()
+    results: dict[str, list[int]] = {}
+
+    class _FakeProc:
+        pid = 424246
+        dead = False
+
+        def poll(self):
+            return 0 if self.dead else None
+
+    proc = _FakeProc()
+
+    def _fake_terminate(pid, proc=None):
+        entered.set()
+        assert release.wait(10), "测试闸门未放行"
+        proc.dead = True
+        return True
+
+    monkeypatch.setattr(hl, "_terminate_process_tree", _fake_terminate)
+    monkeypatch.setattr(hl, "is_running_pid", lambda pid: True)
+    monkeypatch.setattr(hl, "process_command_line", lambda pid: "node dsh web --port 38080")
+    monkeypatch.setattr(hl, "_pid_image_path", lambda pid: "node.exe")
+
+    with hl._OWNERSHIP_LOCK:
+        hl._SELF_LAUNCHED_PIDS.clear()
+        hl._SELF_LAUNCHED_KIND.clear()
+        hl._LAUNCHED_CHILDREN.clear()
+        hl._LAUNCHED_CHILDREN.append(proc)
+        hl._record_self_launched(proc.pid, kind="web")
+
+    def _owner():
+        results["owner"] = hl.stop_self_launched_harness()
+
+    def _waiter():
+        results["waiter"] = hl.stop_self_launched_harness()
+        waiter_done.set()
+
+    owner_thread = threading.Thread(target=_owner)
+    owner_thread.start()
+    waiter_thread = None
+    try:
+        assert entered.wait(10), "首个收口未进入终止边界"
+        waiter_thread = threading.Thread(target=_waiter)
+        waiter_thread.start()
+        assert not waiter_done.wait(0.3), "在途收口未完成时，后到者不得提前返回"
+        release.set()
+        owner_thread.join(10)
+        waiter_thread.join(10)
+        assert not owner_thread.is_alive() and not waiter_thread.is_alive()
+        assert results.get("owner") == [proc.pid]
+        assert results.get("waiter") == [proc.pid], (
+            "后到收口必须拿到在途收口的终止结果（不得空表漏收）"
+        )
+    finally:
+        release.set()
+        owner_thread.join(10)
+        if waiter_thread is not None:
+            waiter_thread.join(10)
+        with hl._OWNERSHIP_LOCK:
+            hl._SELF_LAUNCHED_PIDS.clear()
+            hl._SELF_LAUNCHED_KIND.clear()
+            hl._LAUNCHED_CHILDREN.clear()

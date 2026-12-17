@@ -303,6 +303,8 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chat_tts_ref_text",
             "voice_chat_tts_language",
             "voice_chat_tts_voice",
+            "voice_chat_tts_autostart",
+            "voice_chat_tts_service_dir",
             "voice_chat_hw_gpu_name",
             "voice_chat_hw_vram_mb",
             "voice_chat_hw_local_recommended",

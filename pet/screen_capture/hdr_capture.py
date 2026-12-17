@@ -955,8 +955,7 @@ class _Session:
             return None
         staging, mapped = acquired
         try:
-            view = (ctypes.c_ubyte * (mapped.RowPitch * (self.height - 1)
-                                      + self.width * 8)).from_address(mapped.pData)
+            view = (ctypes.c_ubyte * (mapped.RowPitch * self.height)).from_address(mapped.pData)
             return fp16_scrgb_to_srgb8(view, self.width, self.height,
                                        mapped.RowPitch, sdr_white_scale)
         finally:

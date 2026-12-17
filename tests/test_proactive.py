@@ -1388,6 +1388,30 @@ class TestPhase5ShortTermMemory:
 
         assert recorded_names == ["小鲸鱼"]
 
+    def test_pet_name_failure_releases_in_flight_guard(self, tmp_path, monkeypatch):
+        """pet_name 抛异常也必须释放 _request_in_flight，否则主动识屏永久卡死。"""
+        from PySide6.QtWidgets import QApplication
+        from pet.proactive import ProactiveScreenWatcher
+
+        QApplication.instance() or QApplication([])
+
+        cfg = Config(base=tmp_path)
+        watcher = ProactiveScreenWatcher(None, cfg)
+        watcher._request_in_flight = True
+        monkeypatch.setattr(
+            watcher, "pet_name",
+            lambda: (_ for _ in ()).throw(RuntimeError("identity unavailable")),
+        )
+
+        watcher._worker_request_vision(
+            b"fake_jpeg",
+            "chrome.exe | 页面",
+            "prompt",
+            cfg.chat_settings().active_config,
+        )
+
+        assert watcher._request_in_flight is False
+
 
 
 
@@ -1493,8 +1517,10 @@ class TestUXFixesRound3:
 
     def test_in_flight_request_blocks_new_dispatch(self, tmp_path, monkeypatch):
         """视觉请求在飞期间，心跳不得再派发新 pipeline。"""
+        import threading
         from PySide6.QtWidgets import QApplication
         from pet.proactive import ProactiveScreenWatcher
+        from pet import vision
 
         app = QApplication.instance() or QApplication([])
 
@@ -1513,11 +1539,29 @@ class TestUXFixesRound3:
         watcher = ProactiveScreenWatcher(DummyWindow(), cfg)
 
         dispatched = []
-        monkeypatch.setattr(watcher, "_worker_capture", lambda *a, **kw: dispatched.append(1))
+        done = threading.Event()
+
+        def _fake_capture(*a, **kw):
+            dispatched.append(1)
+            done.set()
+
+        monkeypatch.setattr(watcher, "_worker_capture", _fake_capture)
+        monkeypatch.setattr(
+            vision,
+            "foreground_window_info",
+            lambda: {"hwnd": 1, "process": "code.exe", "title": "t", "rect": (0, 0, 10, 10)},
+        )
+        watcher._current_hwnd = 1
+        watcher._entered_ts = time.time() - 1000
 
         watcher._request_in_flight = True
         watcher._on_tick()
         assert dispatched == []
+
+        watcher._request_in_flight = False
+        watcher._on_tick()
+        assert done.wait(5), "守卫解除后应能派发，证明上面的空表不是别的前置条件拦下的"
+        assert dispatched == [1]
 
     def test_worker_busy_released_on_emit_failure(self, tmp_path, monkeypatch):
         """截图成功但后续 emit/dHash 抛异常时，worker_busy 必须释放，

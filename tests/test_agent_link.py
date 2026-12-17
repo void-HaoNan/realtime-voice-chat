@@ -5882,22 +5882,22 @@ class TestMultiDshInstanceIsolation:
         """探活窗口有界但**轮转**：第 9 个死写者必须在有限轮内被探到（不再被饿死）。
 
         实证缺陷：窗口取候选集**固定前缀**时，8 个"活着但状态卡在忙"的写者长期占住
-        前 8 位（插件重载 = 同进程新 boot UUID，上一代的忙态留在桌宠里、pid 却仍
-        活着），排在窗外的**真死写者**永远进不了窗口，它的忙态再也回收不了——桌宠
+        前 8 位，排在窗外的**真死写者**永远进不了窗口，它的忙态再也回收不了——桌宠
         永远忙。修复后单轮仍 ≤8 个，但游标按轮推进，第 9 个写者第 2 轮必被探到。
+        8 个活写者来自不同进程（同 pid 插件重载的旧忙态由 scope 回收处理）。
         """
         mgr, mon, bubbles, alerts, resolved, sounds, clock, app = self._make_rig(tmp_path, monkeypatch)
         bridge = mon.events_dir
         limit = mon._DEAD_WRITER_PROBE_LIMIT
         cadence = mon._DEAD_WRITER_PROBE_EVERY_N_POLLS
         probed: list[int] = []
+        live_pids = [500 + i for i in range(limit)]
         monkeypatch.setattr(agent_link, "_bridge_writer_alive",
                             lambda pid: probed.append(pid) or (pid != 909))
         try:
-            # 同一个活进程（dsh-500）里先后 8 代插件 boot，每代都把状态留在"忙"
-            self._write(bridge, "dsh-500.jsonl",
-                        *[{"event": "AgentStatus", "state": "working", "inst": f"boot-{i}"}
-                          for i in range(limit)])
+            for i, pid in enumerate(live_pids):
+                self._write(bridge, f"dsh-{pid}.jsonl",
+                            {"event": "AgentStatus", "state": "working", "inst": f"boot-{i}"})
             mon._poll()
             # 第 9 个写者：文件 dsh-909 的进程已死，状态停在"忙"
             self._write(bridge, "dsh-909.jsonl",
@@ -5912,7 +5912,7 @@ class TestMultiDshInstanceIsolation:
             for _ in range(cadence):
                 mon._poll()
             assert len(probed) == limit, f"单轮必须 ≤{limit} 个：{probed}"
-            assert set(probed) == {500}, f"本轮只该碰窗口内写者：{probed}"
+            assert set(probed) == set(live_pids), f"本轮只该碰窗口内写者：{probed}"
             assert ("dsh", "inst:boot-dead") in mgr._owner_raw, "窗外写者本轮不该被回收"
             assert mgr.any_busy() is True
 
@@ -5923,7 +5923,7 @@ class TestMultiDshInstanceIsolation:
                 mon._poll()
             assert len(probed) == limit, f"单轮必须 ≤{limit} 个：{probed}"
             assert probed[0] == 909, f"窗口必须轮转（游标回卷到窗外）：{probed}"
-            assert probed.count(500) == limit - 1, probed
+            assert len(set(probed) - {909}) == limit - 1, probed
             assert ("dsh", "inst:boot-dead") not in mgr._owner_raw, "第 9 个死写者必须被回收"
             assert "inst:boot-dead" not in mon._converger._scope_keys
             assert mgr.any_busy() is True, "其余活写者仍在忙，不得被连带退役"

@@ -55,10 +55,18 @@ def trim_history(history, max_turns: int, max_chars: int) -> list[dict]:
     out = _sanitize(history)
     max_messages = max(0, int(max_turns)) * 2
     budget = max(0, int(max_chars))
+    if max_messages == 0:
+        return []
     while len(out) > max_messages or sum(len(m["content"]) for m in out) > budget:
-        if len(out) < 2:
-            break
-        del out[:2]
+        if len(out) >= 2:
+            del out[:2]
+            continue
+        if out:
+            if budget <= 0:
+                out = []
+            else:
+                out[0] = {**out[0], "content": out[0]["content"][-budget:]}
+        break
     return out
 
 
@@ -145,7 +153,13 @@ class HistoryWriter:
         self._done_seq = 0
         self._pending: tuple[int, list[dict]] | None = None
         self._closed = False
+        self._last_error: Exception | None = None
         self._thread: threading.Thread | None = None
+
+    @property
+    def last_error(self) -> Exception | None:
+        with self._cond:
+            return self._last_error
 
     def submit(self, history) -> bool:
         snapshot = _sanitize(history)
@@ -170,14 +184,17 @@ class HistoryWriter:
                     return
                 seq, history = self._pending
                 self._pending = None
+            error: Exception | None = None
             try:
                 write_history(self.path, history)
             except Exception as exc:
+                error = exc
                 self._log(f"[voice] 上下文落盘失败：{exc}")
             finally:
                 with self._cond:
                     if seq > self._done_seq:
                         self._done_seq = seq
+                    self._last_error = error
                     self._cond.notify_all()
 
     def flush(self, timeout: float = 5.0) -> bool:
@@ -189,14 +206,19 @@ class HistoryWriter:
                 if remaining <= 0:
                     return False
                 self._cond.wait(remaining)
-            return True
+            return self._last_error is None
 
     def close(self, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + float(timeout)
         with self._cond:
             self._closed = True
             self._cond.notify_all()
             thread = self._thread
-        ok = self.flush(timeout=timeout)
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=0.2)
+        remaining = max(0.0, deadline - time.monotonic())
+        ok = self.flush(timeout=remaining)
+        if thread is not None and thread is not threading.current_thread():
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+            if thread.is_alive():
+                return False
         return ok

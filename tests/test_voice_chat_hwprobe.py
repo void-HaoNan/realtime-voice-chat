@@ -227,25 +227,24 @@ def test_nvidia_smi_missing_binary_falls_back_to_wmi(monkeypatch):
 def test_probe_all_paths_fail_degrades(monkeypatch):
     _install(monkeypatch, has_smi=False, wmi="not json")
     result = probe_gpu()
-    assert result == empty_result()
-    assert result["local_recommended"] is False
+    assert result is None
 
 
 def test_probe_without_powershell_degrades(monkeypatch):
     calls = _install(monkeypatch, has_smi=False, has_powershell=False)
-    assert probe_gpu() == empty_result()
+    assert probe_gpu() is None
     assert [payload for kind, payload in calls if kind == "run"] == []
 
 
 def test_probe_both_commands_raise_degrades(monkeypatch):
     _install(monkeypatch, smi_exc=OSError("boom"), wmi_exc=OSError("boom"), wmi="")
-    assert probe_gpu() == empty_result()
+    assert probe_gpu() is None
 
 
 def test_probe_wmi_invalid_and_empty_payloads_degrade(monkeypatch):
     for wmi in ("", "[]", "null", "{broken"):
         _install(monkeypatch, has_smi=False, wmi=wmi)
-        assert probe_gpu() == empty_result()
+        assert probe_gpu() is None
 
 
 # ---- WMI JSON 解析（纯逻辑） ----

@@ -35,6 +35,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
+pytestmark = pytest.mark.skipif(not WORKFLOWS.is_dir(), reason=".github/workflows not present in this repository snapshot")
 PR_TEST = WORKFLOWS / "pr-test.yml"
 BUILDS = {
     "windows": WORKFLOWS / "build-windows.yml",

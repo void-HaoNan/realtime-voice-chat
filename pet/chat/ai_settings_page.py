@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import threading
+import uuid
 from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
@@ -82,6 +83,8 @@ class _AiSettingsPage(QWidget):
         self.key = _line_edit(password=True)
         self.prompt = QPlainTextEdit(self.settings.default_system_prompt)
         self.prompt.setMinimumSize(240, 80)
+        self._prompt_dirty = False
+        self.prompt.textChanged.connect(self._on_prompt_edited)
         self.timeout = BrowserSpinBox()
         self.timeout.setRange(1, 600)
         self.timeout.setSuffix(" 秒")
@@ -587,6 +590,9 @@ class _AiSettingsPage(QWidget):
         self._update_thinking_web_visibility()
         self._update_provider_buttons()
 
+    def _on_prompt_edited(self) -> None:
+        self._prompt_dirty = True
+
     def _on_provider_changed(self, _index: int = -1) -> None:
         if self._loading_provider:
             return
@@ -596,12 +602,12 @@ class _AiSettingsPage(QWidget):
             self._load_provider_ui(pid)
 
     def _new_provider_id(self) -> str:
-        # 避免复用已删除的 provider_id：否则保存合并时新建项会被删除集合过滤掉。
+        # 唯一 ID：删除后重启/重开设置也不复用旧 ID（否则新 Provider 会继承旧钥匙串凭据）。
         used = set(self.settings.providers) | set(self._deleted_provider_ids)
-        i = len(self.settings.providers) + 1
-        while f"api-{i}" in used:
-            i += 1
-        return f"api-{i}"
+        while True:
+            candidate = f"api-{uuid.uuid4().hex[:8]}"
+            if candidate not in used:
+                return candidate
 
     def _add_provider(self) -> None:
         self._capture_current_draft()
@@ -661,6 +667,7 @@ class _AiSettingsPage(QWidget):
         self.settings.providers.pop(pid, None)
         self._provider_drafts.pop(pid, None)
         self._deleted_provider_ids.add(pid)
+        self._clear_provider_credentials(pid)
         self._loading_provider = True
         try:
             self.provider_combo.clear()
@@ -672,6 +679,34 @@ class _AiSettingsPage(QWidget):
             self._loading_provider = False
         self._load_provider_ui(self.settings.active_provider)
         self._update_provider_buttons()
+
+    def _clear_provider_credentials(self, provider_id: str) -> None:
+        refs = (f"provider/{provider_id}", f"provider/{provider_id}/vision")
+        store = self._secret_store_type()
+        clear = getattr(store, "clear", None)
+        if callable(clear):
+            for ref in refs:
+                try:
+                    clear(ref)
+                except Exception:  # noqa: BLE001 - 清理失败不影响删除配置
+                    pass
+            return
+        keyring_mod = getattr(store, "_keyring", None)
+        service_name = getattr(store, "service_name", None)
+        if keyring_mod is not None and service_name:
+            for ref in refs:
+                try:
+                    keyring_mod.delete_password(service_name, ref)
+                except Exception:  # noqa: BLE001 - 凭据不存在/不可用均忽略
+                    pass
+            return
+        setter = getattr(store, "set", None)
+        if callable(setter):
+            for ref in refs:
+                try:
+                    setter(ref, "")
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _update_provider_buttons(self) -> None:
         self.delete_provider_btn.setEnabled(len(self.settings.providers) > 1)
@@ -798,7 +833,8 @@ class _AiSettingsPage(QWidget):
             self.settings.active_provider = next(iter(self.settings.providers))
         for pid in list(self.settings.providers):
             self._apply_draft_to_provider(pid)
-        self.settings.default_system_prompt = self.prompt.toPlainText().strip()
+        if self._prompt_dirty:
+            self.settings.default_system_prompt = self.prompt.toPlainText().strip()
         # 场景扮演三键是每宠键：SlotRoutedConfig 会把它们写进这只宠的 slot 档案。
         self.config.set("roleplay_enabled", self.roleplay_enabled.isChecked())
         self.config.set("roleplay_scene", self._roleplay_scene)

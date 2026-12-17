@@ -142,6 +142,19 @@ def test_add_aborts_on_read_failure_without_writing_empty_snapshot(tmp_path):
     assert path.read_text(encoding="utf-8") == before
 
 
+def test_add_returns_none_when_write_fails(tmp_path, monkeypatch):
+    """写盘失败必须如实返回 None（不能把未落盘的条目当成功返回）。"""
+    path = tmp_path / "memory.json"
+    mem = ChatMemory(path, clock=_clock())
+    assert mem.add("旧记忆") is not None
+    before = path.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(mem, "_write", lambda entries: False)
+    assert mem.add("新记忆") is None
+    assert mem.add("旧记忆") is None
+    assert path.read_text(encoding="utf-8") == before
+
+
 def test_cross_process_lock_file_blocks_second_writer(tmp_path):
     """跨进程锁存在性：旁路 .lock 被持有时，另一个实例的 add 放弃修改。"""
     path = tmp_path / "memory.json"
@@ -568,6 +581,26 @@ def test_remember_command_empty_text_gives_hint(tmp_path, monkeypatch):
         assert not (window.store.root / "shenshen" / "memory.json").exists()
         assert window._bubbles[-1].role == "assistant"
         assert window._bubbles[-1].content  # 有提示气泡
+    finally:
+        window.close()
+        window.deleteLater()
+
+
+def test_remember_command_reports_write_failure_honestly(tmp_path, monkeypatch):
+    window, sent = _modern_window(tmp_path, monkeypatch)
+
+    class _FailingMemory:
+        def add(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(window, "_chat_memory", lambda: _FailingMemory())
+    try:
+        window.input.setPlainText("记住：我不吃辣")
+        window.send_message()
+        assert sent == []
+        reply = window.session.messages[-1].content
+        assert "没存下来" in reply
+        assert window._bubbles[-1].content == reply
     finally:
         window.close()
         window.deleteLater()

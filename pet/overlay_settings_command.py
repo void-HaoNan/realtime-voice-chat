@@ -418,6 +418,10 @@ def _parse(raw: str, *, now: float, max_age_s: float) -> dict | None:
         logger.warning("指令通道：陈旧指令已丢弃 (%.1fs 前)",
                        now - issued_at)
         return None
+    if issued_at - now > float(max_age_s):
+        logger.warning("指令通道：指令 issued_at 远在未来 (%.1fs 后)，已跳过",
+                       issued_at - now)
+        return None
     target = data.get("target")
     if target is not None and _normalize_target(target) is None:
         logger.warning("指令通道：指令 target 非法 (%r)，已跳过", target)
@@ -431,43 +435,57 @@ def _parse(raw: str, *, now: float, max_age_s: float) -> dict | None:
     }
 
 
-def _load_entries(path, *, now, max_age_s):
+def _load_entries_report(path, *, now, max_age_s):
+    """返回 ``(entries, changed)``：changed=True 表示盘上存在被丢弃/待清理内容。"""
     raw = _read_text(path)
     if raw is None:
-        return None
+        return None, False
     if not raw:
-        return []
+        return [], False
     try:
         document = json.loads(raw)
     except ValueError:
         logger.warning("指令通道：指令文件损坏，已跳过")
-        return []
+        return [], True
     source = document.get("pending", [document]) if isinstance(document, dict) else [document]
     if not isinstance(source, list) or len(source) > MAX_PENDING_COMMANDS:
         logger.warning("指令通道：pending 非法，已跳过")
-        return []
+        return [], True
     entries = []
     seen = set()
+    changed = False
     for item in source:
         parsed = _parse(json.dumps(item), now=now, max_age_s=max_age_s)
         if parsed is None:
+            changed = True
             continue
         identity = item.get("id") or uuid.uuid4().hex
         if not isinstance(identity, str) or identity in seen:
             logger.warning("指令通道：重复/非法 id，已跳过")
+            changed = True
             continue
         seen.add(identity)
         parsed["id"] = identity
         attempts = item.get("attempts", 0)
         if isinstance(attempts, bool) or not isinstance(attempts, int) or not 0 <= attempts < MAX_COMMAND_ATTEMPTS:
             logger.warning("指令通道：非法/耗尽 attempts，失败结束")
+            changed = True
             continue
         parsed["attempts"] = attempts
         claim = item.get("claim")
         if isinstance(claim, str) and _finite(item.get("claimed_at")) is not None:
             parsed["claim"] = claim
             parsed["claimed_at"] = float(item["claimed_at"])
+        elif "claim" in item:
+            changed = True
         entries.append(parsed)
+    if not entries:
+        changed = True
+    return entries, changed
+
+
+def _load_entries(path, *, now, max_age_s):
+    entries, _changed = _load_entries_report(path, now=now, max_age_s=max_age_s)
     return entries
 
 
@@ -505,12 +523,14 @@ def consume_command(config_dir: Path | str, *, now: float | None = None,
     path = command_path(config_dir)
     try:
         with cwl.config_write_lock(config_dir):
-            entries = _load_entries(path, now=current, max_age_s=max_age_s)
+            entries, changed = _load_entries_report(
+                path, now=current, max_age_s=max_age_s)
             if entries is None:
                 return None
             index = next((i for i, entry in enumerate(entries) if _available(entry, current)), None)
             command = entries.pop(index) if index is not None else None
-            _store_entries(path, entries)
+            if command is not None or changed:
+                _store_entries(path, entries)
             return command
     except (OSError, cwl.ConfigWriteError):
         logger.warning("指令通道：消费失败，保留重试", exc_info=True)
@@ -524,14 +544,16 @@ def claim_command(config_dir: Path | str, *, now: float | None = None,
     path = command_path(config_dir)
     try:
         with cwl.config_write_lock(config_dir):
-            entries = _load_entries(path, now=current, max_age_s=max_age_s)
+            entries, changed = _load_entries_report(
+                path, now=current, max_age_s=max_age_s)
             if entries is None:
                 return None
             command = next((entry for entry in entries if _available(entry, current)), None)
             if command is not None:
                 command["claim"] = uuid.uuid4().hex
                 command["claimed_at"] = current
-            _store_entries(path, entries)
+            if command is not None or changed:
+                _store_entries(path, entries)
             return dict(command) if command is not None else None
     except (OSError, cwl.ConfigWriteError):
         logger.warning("指令通道：claim 失败，保留重试", exc_info=True)

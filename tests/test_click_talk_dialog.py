@@ -39,3 +39,49 @@ def test_builtin_character_discovers_real_names():
     )
     assert names == expected
     assert names, "内置角色必须有点击动画"
+
+
+def test_switching_animation_rows_saves_previous_edit_and_keeps_both():
+    """切换动画项前保存上一行编辑；切回/保存都不丢。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from pet.click_talk_dialog import ClickTalkBindingsDialog
+
+    class _FakeConfig:
+        def __init__(self):
+            self.saved = None
+
+        def get(self, key, default=None):
+            if key == "character":
+                return "shenshen"
+            return default
+
+        def click_talk_bindings(self, _character_id):
+            return {"a": ["旧台词 A"], "b": ["旧台词 B"]}
+
+        def set_click_talk_bindings(self, character_id, bindings):
+            self.saved = (character_id, {k: list(v) for k, v in bindings.items()})
+
+    app = QApplication.instance() or QApplication([])
+    config = _FakeConfig()
+    dialog = ClickTalkBindingsDialog(config, ["a", "b"])
+    try:
+        assert dialog.text_edit.toPlainText() == "旧台词 A"
+        dialog.text_edit.setPlainText("新台词 A")
+        dialog.list.setCurrentRow(1)
+        assert dialog.text_edit.toPlainText() == "旧台词 B"
+        dialog.text_edit.setPlainText("新台词 B")
+        dialog.list.setCurrentRow(0)
+        assert dialog.text_edit.toPlainText() == "新台词 A"
+        dialog.list.setCurrentRow(1)
+        assert dialog.text_edit.toPlainText() == "新台词 B"
+        dialog.text_edit.setPlainText("再改台词 B")
+        dialog._save()
+        assert config.saved is not None
+        assert config.saved[1] == {"a": ["新台词 A"], "b": ["再改台词 B"]}
+    finally:
+        dialog.deleteLater()
+        app.processEvents()

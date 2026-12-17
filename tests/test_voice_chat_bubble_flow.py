@@ -266,12 +266,25 @@ def test_all_silence_stream_never_shows_bubble(qapp):
     player = RecordingPlayer()
     tts = FakeTts(chunks=[_SILENCE])
     svc = make_service(tts=tts, player=player)
+    seen = []
+    done = []
+    svc.on_sentence = seen.append
+    svc.on_done = lambda: done.append(1)
     thread = _start_loop(svc)
     try:
         svc._sentences.put((svc.generation, "只有静音。"))
         assert _wait_until(tts.stream_done.is_set)
         assert player.writes == []
         assert svc._bubble_text == ""
+        deadline = time.monotonic() + 3.0
+        while not done and time.monotonic() < deadline:
+            svc._pump()
+            time.sleep(0.01)
+        assert done == [1], "零音频回合也要收尾释放回合"
+        assert seen == [], "零音频不上屏"
+        assert svc.state == "listening"
+        assert svc._history == []
+        assert svc._spoken_text == ""
         assert [m for m in _drain_inbox(svc) if m[0] in ("sentence", "done")] == []
     finally:
         _stop_loop(svc, thread)
@@ -665,4 +678,63 @@ def test_announce_waits_for_playback_catchup(qapp):
         assert seen == ["第二句。"]
     finally:
         player.pending = 0
+        _stop_loop(svc, thread)
+
+
+def test_tts_stream_closed_when_playback_interrupted(qapp):
+    closed = threading.Event()
+    gate = threading.Event()
+
+    class ClosingTts:
+        def open_stream(self, text, plan=None):
+            def chunks():
+                try:
+                    yield _TONE
+                    gate.wait(3.0)
+                    yield _TONE
+                finally:
+                    closed.set()
+
+            return TtsStream(StreamFormat(32000), chunks())
+
+    player = RecordingPlayer()
+    svc = make_service(tts=ClosingTts(), player=player)
+    svc._llm_active = True
+    thread = _start_loop(svc)
+    try:
+        svc._sentences.put((svc.generation, "第一句。"))
+        assert _wait_until(player.write_event.is_set)
+        svc._interrupt_playback()
+        gate.set()
+        assert _wait_until(closed.is_set), "打断后必须显式关闭 TTS 流"
+    finally:
+        gate.set()
+        _stop_loop(svc, thread)
+
+
+def test_tts_stream_closed_when_playback_raises(qapp):
+    closed = threading.Event()
+
+    class BoomPlayer(RecordingPlayer):
+        def write(self, pcm):
+            super().write(pcm)
+            raise RuntimeError("device gone")
+
+    class ClosingTts:
+        def open_stream(self, text, plan=None):
+            def chunks():
+                try:
+                    yield _TONE
+                    yield _TONE
+                finally:
+                    closed.set()
+
+            return TtsStream(StreamFormat(32000), chunks())
+
+    svc = make_service(tts=ClosingTts(), player=BoomPlayer())
+    thread = _start_loop(svc)
+    try:
+        svc._sentences.put((svc.generation, "第一句。"))
+        assert _wait_until(closed.is_set), "播放异常后必须显式关闭 TTS 流"
+    finally:
         _stop_loop(svc, thread)

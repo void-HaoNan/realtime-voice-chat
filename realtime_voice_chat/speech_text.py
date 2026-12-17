@@ -52,6 +52,9 @@ def _word_safe_cut(piece: str, cut: int) -> int:
         if a.isascii() and a.isalnum() and b.isascii() and b.isalnum():
             cut += 1
             continue
+        if a.isdigit() and b == "." and cut + 1 < n and piece[cut + 1].isdigit():
+            cut += 1
+            continue
         if a == "." and b.isdigit() and cut >= 2 and piece[cut - 2].isdigit():
             cut += 1
             continue
