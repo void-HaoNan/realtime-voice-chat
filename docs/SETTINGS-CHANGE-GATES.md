@@ -83,6 +83,22 @@ recovery
 
 ## 变更记录
 
+### 2026-12-18（第六笔）— 语音设置页平台分离重构：房间号按平台分键（+2 键，旧键迁移）
+
+用户指令（UX overhaul / 小白友好）：直播弹幕区按平台驱动分离（启用开关 + 平台选择，
+选平台后才展开该平台内容），删手动 cookie 行，账号区加状态徽章与更换/退出确认，
+一键安装区带进度与四段文案，房间号按平台分键，共用「弹幕回复节奏」小节，文案去黑话。
+
+| 项 | 本笔口径 |
+|---|---|
+| 新增配置键（2） | `voice_chat_danmaku_bili_room_id`（默认 `""`，`_clean_voice_chat_text` ≤64）/ `voice_chat_danmaku_douyin_live_id`（默认 `""`，同上）：B站/抖音直播间号按平台分存；`voice_chat_danmaku_room_id` **保留**为「当前平台房间号」兼容镜像（`voice_factory.py` / `app.py` 仍读旧键），写回时随当前平台同步 |
+| 作用域 / 归属 | 进程级全局键，归「语音对话」域（`voice_chat`）直播弹幕组；`config.py` 默认值 / reload 白名单 / `set()` 归一触发集合 / `_normalize_pet_settings` 四处同步；`pet/features.py` 的 `voice_chat.config_keys` 登记两键；`tests/test_config_schema.py` 两份快照与 `VOICE_CHAT_KEYS` 同步 |
+| 迁移 | 读到旧 `voice_chat_danmaku_room_id` 非空而平台键为空：当前平台 `douyin` 填 `voice_chat_danmaku_douyin_live_id`，其余（`bili`/`off`，旧键语义原本是 B站房间号）填 `voice_chat_danmaku_bili_room_id`；已有平台键优先（渠道新键不被旧值覆盖）。旧键镜像 = 当前平台房间号 |
+| 设置页行 | 「直播弹幕」段：`voice_chat_danmaku_enabled` + `voice_chat_danmaku_platform`（选项「关闭 / B站 / 抖音」，去掉「douyinLive 外部服务」术语）；平台 `off` 收敛为「选择一个平台开始」；单平台一个账号区 `voice_chat_danmaku_login`（状态徽章 未安装/已安装未登录/服务未运行/登录中/已就绪 + 元信息 + 扫码登录/更换账号/退出登录按钮矩阵，更换与退出均 QMessageBox 确认）；一键安装区 `voice_chat_danmaku_install`（UI-only，进度条 + 四段文案，安装中禁按钮）；房间号按平台两行 `..._bili_room_id` / `..._douyin_live_id` 按平台显隐；共用节奏小节「弹幕回复节奏（两平台共用）」含「攒弹幕时长」「回复冷却」（毫秒后缀）；**删除**手动 cookie 行 `voice_chat_danmaku_cookie` 与恒显双一键按钮行 `voice_chat_danmaku_oneclick`；路径覆盖两行（`voice_chat_danmaku_cli_path` / `_douyinlive_dir`）与无消费方的权重两行收进「高级」折叠组。行数仍 36（删 2 增 3 → 36，`test_feature_modules_gating` 同步确认） |
+| 后端接口 | 只消费 U1 冻结契约：`cli_install.install_bit/install_douyinlive(progress=cb)`、`danmaku_login.status()/logout()/account_info()`、`douyinlive_service.status()/logout()`；设置页经模块级接缝调用，缺失/异常降级且不向界面漏原始异常 |
+| 文案 / 状态区 | 去黑话：业务文案不露配置键/「提取台」/原始异常；B站退出确认明确「只清桌宠这边，不影响其他工具」；ASR 识别语言删「自动识别中英夹杂」误导句；清空对话记忆加确认；GPT-SoVITS 状态条随后端实时显隐切换，缺目录文案改「还没填 GPT-SoVITS 安装目录」 |
+| 测试 | `test_voice_chat_settings_page` / `test_voice_chat_oneclick` / `test_config_schema` / `test_settings_copy_lint` / `test_voice_chat_service_status` / `test_feature_modules_gating` 同步并新增平台分离、账号徽章/按钮矩阵、确认、安装态（mock U1 接缝）、一键配置不吞编辑、房间号分键迁移用例 |
+
 ### 2026-12-18（第五笔）— 审计修复波口径更正：主音量 PCM 级 + 更新源本仓 + 相关性/出声仲裁（无新增/删除配置键）
 
 > 本笔不新增配置键（`voice_chat_hw_*` 4 个缓存键见第四笔），只更正既有键的作用面口径与运行期消费语义；

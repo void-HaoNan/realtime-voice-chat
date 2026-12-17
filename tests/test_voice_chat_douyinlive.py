@@ -810,6 +810,14 @@ def settings_page_env(qapp, monkeypatch):
     monkeypatch.setattr(settings_page.tts_secrets, "persisted", lambda ref: False)
     monkeypatch.setattr(settings_page.tts_secrets, "set", lambda ref, value: True)
     monkeypatch.setattr(settings_page.tts_secrets, "clear", lambda ref: None)
+    monkeypatch.setattr(settings_page, "_query_bili_status", lambda: {
+        "installed": True, "logged_in": False, "uid": "", "uname": "",
+        "version": "1.0.4", "cli": "", "error": "", "hint": "",
+    })
+    monkeypatch.setattr(settings_page, "_query_douyin_status", lambda: {
+        "installed": True, "running": True, "owned": False,
+        "version": "2.4.1", "error": "", "hint": "",
+    })
     return settings_page
 
 
@@ -821,14 +829,15 @@ def test_settings_douyin_option_copy_and_hint(settings_page_env):
             page.danmaku_platform_select.itemText(i)
             for i in range(page.danmaku_platform_select.count())
         ]
-        assert "抖音（douyinLive 外部服务）" in labels
+        assert labels == ["关闭", "B站", "抖音"]
         assert not any("未接入" in label for label in labels)
+        assert not any("外部服务" in label for label in labels)
         platform_hint = page.rows["voice_chat_danmaku_platform"].hint_label.text()
-        assert "douyinLive" in platform_hint
-        assert "未接入" not in platform_hint
+        assert "B站" in platform_hint and "抖音" in platform_hint
+        assert "提取台" not in platform_hint
         dir_hint = page.rows["voice_chat_danmaku_douyinlive_dir"].hint_label.text()
-        assert "douyinLive" in dir_hint
-        assert "随桌宠" in dir_hint
+        assert "抖音" in dir_hint
+        assert "提取台" not in dir_hint
     finally:
         page.close()
 
@@ -847,19 +856,19 @@ def test_settings_douyinlive_dir_row_visibility_and_roundtrip(settings_page_env)
         QApplication.processEvents()
         assert "voice_chat_danmaku_douyinlive_dir" in page.rows
         assert page.danmaku_douyinlive_dir_edit.text() == r"D:\douyinLive"
-        assert page.rows["voice_chat_danmaku_douyinlive_dir"].isVisible()
+        assert page.rows["voice_chat_danmaku_douyinlive_dir"].isHidden() is False
 
         page.danmaku_platform_select.setCurrentData("bili")
         QApplication.processEvents()
-        assert not page.rows["voice_chat_danmaku_douyinlive_dir"].isVisible()
+        assert page.rows["voice_chat_danmaku_douyinlive_dir"].isHidden() is True
 
         page.danmaku_platform_select.setCurrentData("off")
         QApplication.processEvents()
-        assert not page.rows["voice_chat_danmaku_douyinlive_dir"].isVisible()
+        assert page.rows["voice_chat_danmaku_douyinlive_dir"].isHidden() is True
 
         page.danmaku_platform_select.setCurrentData("douyin")
         QApplication.processEvents()
-        assert page.rows["voice_chat_danmaku_douyinlive_dir"].isVisible()
+        assert page.rows["voice_chat_danmaku_douyinlive_dir"].isHidden() is False
         page.danmaku_douyinlive_dir_edit.setText(r"  E:\tools\douyinLive  ")
         page.apply_to_config()
         assert cfg.data["voice_chat_danmaku_douyinlive_dir"] == r"E:\tools\douyinLive"

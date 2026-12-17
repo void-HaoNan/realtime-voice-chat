@@ -46,6 +46,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import socket
 import threading
 from pathlib import Path
@@ -90,7 +91,7 @@ STATUS_RUNNING_OWNED = "运行中（桌宠管理）"
 STATUS_RUNNING_EXTERNAL = "运行中（外部启动）"
 STATUS_STARTING = "启动中…（模型加载约 15 秒）"
 STATUS_STOPPED = "已停止（开启语音对话时自动启动）"
-STATUS_NO_SERVICE_DIR = "未配置服务目录（设置项 voice_chat_tts_service_dir）"
+STATUS_NO_SERVICE_DIR = "还没填 GPT-SoVITS 安装目录"
 
 #: 每种状态下面那句「接下来该做什么」；主文案讲状态，提示讲出路。
 STATUS_HINTS = {
@@ -151,6 +152,22 @@ def probe_service(url: str, timeout: float = PROBE_TIMEOUT_S) -> bool:
         return False
 
 
+_CONFIG_KEY_RE = re.compile(r"voice_chat_[a-z0-9_]+")
+
+
+def friendly_failure_reason(reason) -> str:
+    """把状态文件里的原始原因收敛成用户看得懂的一句话（不露配置键/堆栈）。"""
+    text = str(reason or "").strip()
+    if not text:
+        return "未知原因"
+    if "Traceback" in text or "Error" in text or "Exception" in text:
+        return "程序没能启动，请查看服务目录里的日志"
+    text = _CONFIG_KEY_RE.sub("对应设置项", text)
+    text = text.replace("提取台", "其他软件")
+    text = " ".join(text.split())
+    return text[:120] or "未知原因"
+
+
 def status_text(probe_running, state, service_dir) -> tuple[str, str]:
     """状态映射（纯函数）：``(主文案, 提示)``。
 
@@ -175,7 +192,7 @@ def status_text(probe_running, state, service_dir) -> tuple[str, str]:
     if name == "starting":
         return STATUS_PREFIX + STATUS_STARTING, STATUS_HINTS["starting"]
     if name == "failed":
-        return STATUS_PREFIX + f"启动失败：{reason or '未知原因'}", STATUS_HINTS["failed"]
+        return STATUS_PREFIX + f"启动失败：{friendly_failure_reason(reason)}", STATUS_HINTS["failed"]
     if probe_running is None and name == "running":
         # 首帧：文件说在跑就照实说在跑（owned 决定是谁管理的），探测结果随即校正
         key = "running_owned" if owned else "running_external"
@@ -313,12 +330,21 @@ class VoiceChatDomain(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(18)
         if self._active:
-            # 云后端不管理本地服务，状态行只对本地后端有意义（产品裁定 2026-12-17）
+            # 状态行常驻装配、随后端显隐切换（云后端隐藏、切到本地立即显示），
+            # 不再只在构造时按一次配置决定挂不挂。
+            self.status_banner = ServiceStatusBanner(dialog.config, parent=self)
+            layout.addWidget(self.status_banner)
             backend = dialog.config.get("voice_chat_tts_backend") or "doubao_cloud"
-            if backend == "gpt_sovits":
-                self.status_banner = ServiceStatusBanner(dialog.config, parent=self)
-                layout.addWidget(self.status_banner)
-            rows = self._page_rows()
+            page = getattr(dialog, "voice_chat_page", None)
+            if page is not None:
+                select = getattr(page, "tts_backend_select", None)
+                if select is not None:
+                    backend = select.currentData() or backend
+                signal = getattr(page, "tts_backend_changed", None)
+                if signal is not None:
+                    signal.connect(self._sync_status_banner)
+            self._sync_status_banner(backend)
+            rows = self._page_widgets()
             if rows:
                 layout.addWidget(SettingsSection(SECTION_TITLE, rows, self))
         else:
@@ -347,12 +373,22 @@ class VoiceChatDomain(QWidget):
         if card_toggle is not None:
             card_toggle.toggled.connect(self.activate_toggle.setChecked)
 
-    def _page_rows(self) -> list[SettingRow]:
-        """语音对话页的行（创建序 = 页内显示序）。页没构造 = 没有行。"""
+    def _sync_status_banner(self, backend) -> None:
+        """本地合成服务状态条只在 gpt_sovits 后端显示（切换即时生效）。"""
+        banner = getattr(self, "status_banner", None)
+        if banner is None:
+            return
+        banner.setVisible(str(backend or "doubao_cloud") == "gpt_sovits")
+
+    def _page_widgets(self) -> list[QWidget]:
+        """语音对话页的显示单元（创建序 = 页内显示序）。页没构造 = 没有行。"""
         page = getattr(self._dialog, "voice_chat_page", None)
         if page is None:
             return []
-        return list(page.rows.values())
+        builder = getattr(page, "domain_widgets", None)
+        if callable(builder):
+            return list(builder())
+        return list(getattr(page, "rows", {}).values())
 
     # ------------------------------------------------------------ 保存
     def write_to_config(self, config) -> None:

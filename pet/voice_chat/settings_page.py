@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""实时语音对话设置页（独立模块，装配接线归 modern_settings_dialog）。
+"""实时语音对话设置页（独立模块，装配接线归 settings_voice_chat_domain）。
 
 配置键（蓝图 §5.1，顶层平铺，前缀 ``voice_chat_``）：
     voice_chat_enabled / _interrupt_enabled / _bubble_enabled
@@ -8,41 +8,42 @@
     _tts_ref_audio / _tts_ref_text / _tts_language / _tts_voice
     voice_chat_input_device / _output_device
     voice_chat_endpoint_short_ms / _endpoint_long_ms / _endpoint_rms
-    voice_chat_danmaku_enabled / _danmaku_platform / _danmaku_room_id /
-    _danmaku_cli_path / _danmaku_douyinlive_dir / _danmaku_batch_window_ms /
-    _danmaku_cooldown_ms
+    voice_chat_danmaku_enabled / _danmaku_platform / _danmaku_bili_room_id /
+    _danmaku_douyin_live_id / _danmaku_cli_path / _danmaku_douyinlive_dir /
+    _danmaku_batch_window_ms / _danmaku_cooldown_ms
+    （旧 ``voice_chat_danmaku_room_id`` 保留为当前平台兼容镜像，读到旧值迁移到平台键）
 
 云密钥不进 config：走 ``pet.tts_secrets``（secret_ref ``voice_chat/doubao_key``，
 钥匙串 service ``dsh-pet-standalone``）。输入框只做一次性投递，保存后立即清空、
 从不回显已存的密钥；行提示只说「已保存 / 还没设置 / 没能保存上」。
-弹幕登录 Cookie 同规：secret_ref ``voice_chat/danmaku_cookie``，行键
-``voice_chat_danmaku_cookie`` 只是 UI 行键，不是 config 键；抖音扫码账号 ID 存钥匙串
-``voice_chat/douyin_account_id``（同不进 config）。弹幕区顶部一键配置行
-``voice_chat_danmaku_oneclick`` 也仅是 UI 行键。
+弹幕登录凭据全部走后台：B站 cookie 在钥匙串 ``voice_chat/danmaku_cookie``，抖音账号在
+钥匙串 ``voice_chat/douyin_account_id``，UI 里没有手动粘贴 cookie 的行。
+
+直播弹幕区按平台驱动分离：先选平台，再只展开当前平台的一个账号区与安装区；
+B站匿名可听（登录可选），抖音需要登录；更换/退出都要二次确认。
+一键安装、账号状态查询、退出登录都经 U1 契约（``realtime_voice_chat.cli_install`` /
+``danmaku_login`` / ``douyinlive_service``）调用，测试通过模块级接缝打桩。
 
 设备枚举：输入走 ``mic.MicSource.devices()``（winmm waveIn）；输出走
-``sound_winmm.default_api().output_devices()``（winmm waveOutGetDevCapsW）。
-扬声器下拉给「系统默认（跟随 Windows）」+ 枚举到的设备；配置里已存但当前没
-检测到的设备序号原样保留并写回，不静默清空。设备枚举在构造设置页时做一次，
-热插拔后重开设置页即刷新（页面生命周期内不反复碰 winmm）。
-
-设备键的口径与 config.py 一致：``-1`` = 系统默认（不绑定具体序号），其余为非负
-设备序号。
-
-行按后端依赖显隐：TTS 本地（GPT-SoVITS）显示地址/权重/参考音频/参考文本，
-云后端显示豆包音色；ASR 本地引擎显示服务地址；任一后端是云时才显示云密钥行。
+``sound_winmm.default_api().output_devices()``（winmm waveOutGetCapsW）。
+设备枚举在构造设置页时做一次，热插拔后重开设置页即刷新。
 
 自含 QWidget：构造、``apply_to_config``、``refresh_from_config`` 都不依赖
-对话框（页可独立构造）。由 modern_settings_dialog.py 在「语音」域装配并参与
+对话框（页可独立构造）。由 settings_voice_chat_domain.py 在「语音对话」域装配并参与
 ``_write_config`` 保存（带 ``is_active("voice_chat")`` 闸）。
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
+import queue
+import re
+import threading
 from pathlib import Path
 
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -50,6 +51,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -58,32 +60,40 @@ from PySide6.QtWidgets import (
 from .. import tts_secrets
 from ..settings_widgets import (
     BrowserSpinBox,
+    CollapsibleGroup,
     ModernSelect,
     SettingRow,
-    SettingsSection,
     ToggleSwitch,
 )
 from realtime_voice_chat.douyinlive_service import DOUYIN_ACCOUNT_REF
 
 #: 豆包云密钥的钥匙串引用（蓝图 §5.1；与 config 键无关，明文不落配置文件）
 DOUBAO_KEY_REF = "voice_chat/doubao_key"
-#: 弹幕登录 cookie 的钥匙串引用（UI 行键 voice_chat_danmaku_cookie 不是 config 键）
+#: 弹幕登录 cookie 的钥匙串引用（只在后台读写，不再有手动粘贴行）
 DANMAKU_COOKIE_REF = "voice_chat/danmaku_cookie"
-#: 弹幕扫码登录行键（UI-only，不是 config 键）
+#: 弹幕账号区行键（UI-only，不是 config 键）
 DANMAKU_LOGIN_ROW_KEY = "voice_chat_danmaku_login"
-#: 弹幕扫码一键配置行键（UI-only，不是 config 键）：两个大按钮 + 一行就绪摘要
+DANMAKU_ACCOUNT_ROW_KEY = DANMAKU_LOGIN_ROW_KEY
+#: 一键安装区行键（UI-only，不是 config 键）
+DANMAKU_INSTALL_ROW_KEY = "voice_chat_danmaku_install"
+#: 旧一键配置行键（UI-only；新界面并入账号区，保留常量供旧引用）
 DANMAKU_ONECLICK_ROW_KEY = "voice_chat_danmaku_oneclick"
-#: bit 登录工具路径覆盖（config 键；空 = 按提取台同序自动查找）
+#: bit 登录工具路径覆盖（config 键；空 = 自动查找）
 DANMAKU_CLI_PATH_KEY = "voice_chat_danmaku_cli_path"
-#: douyinLive 外部服务目录覆盖（config 键；空 = 默认目录/系统命令目录自动查找）
+#: douyinLive 外部服务目录覆盖（config 键；空 = 自动查找）
 DOUYINLIVE_DIR_KEY = "voice_chat_danmaku_douyinlive_dir"
-#: 扫码登录轮询间隔（秒；与提取台一致 2s）
+#: 扫码登录轮询间隔（秒）
 LOGIN_POLL_INTERVAL_S = 2.0
 #: 清空对话记忆行键（UI-only，不是 config 键）
 VOICE_CONTEXT_CLEAR_ROW_KEY = "voice_chat_clear_context"
 
-#: 页级兜底默认值：config.py 才是默认值的唯一来源（并行子代理登记），
-#: 这里只在键缺失/被手改成非法值时兜底，保证页面构造不抛异常。
+#: 房间号按平台分键 + 旧键兼容镜像
+BILI_ROOM_KEY = "voice_chat_danmaku_bili_room_id"
+DOUYIN_LIVE_KEY = "voice_chat_danmaku_douyin_live_id"
+LEGACY_ROOM_KEY = "voice_chat_danmaku_room_id"
+ROOM_KEYS = {"bili": BILI_ROOM_KEY, "douyin": DOUYIN_LIVE_KEY}
+
+#: 页级兜底默认值
 DEFAULT_ASR_BACKEND = "doubao_cloud"
 DEFAULT_TTS_BACKEND = "doubao_cloud"
 DEFAULT_ASR_LANGUAGE = "zh"
@@ -94,27 +104,17 @@ DEFAULT_BUBBLE = True
 DEFAULT_ENDPOINT_SHORT_MS = 160
 DEFAULT_ENDPOINT_LONG_MS = 450
 DEFAULT_ENDPOINT_RMS = 300
-#: 主音量（进程级全局键，0–100）：默认满音量 = 与改动前逐位相同。
 DEFAULT_PET_VOLUME = 100
 PET_VOLUME_RANGE = (0, 100)
-
-#: ``-1`` = 系统默认设备（与 config.py 的设备键口径一致：不绑定具体序号）。
 DEVICE_DEFAULT = -1
-
-#: 端点区间与 config.py 的护栏同值（0–10s / 0–32768）：上限只为防手改出天文数字，
-#: 不是调优值。比 config 更窄的区间会在保存时把用户配好的合法值悄悄夹掉。
 ENDPOINT_SHORT_RANGE = (0, 10000)
 ENDPOINT_LONG_RANGE = (0, 10000)
 ENDPOINT_RMS_RANGE = (0, 32768)
 
-#: 显卡推荐行键（UI-only，不是 config 键；缓存键为 voice_chat_hw_*）
 HW_RECOMMEND_ROW_KEY = "voice_chat_hw_recommend"
-#: 安装指引文件名（仓库根目录文档，安装指引按钮用 os.startfile 打开）
 INSTALL_GUIDE_NAME = "GPT-SOVITS-安装指引.md"
 logger = logging.getLogger("dsh-pet-standalone")
 
-#: （值, 文案）。值就是写进 config 的字符串，换引擎只换值不改代码。
-#: 本地 ASR 尚未接入：选项保留但弹窗里置灰并如实标注，避免「看着能选、选了不生效」。
 ASR_BACKENDS = (
     ("doubao_cloud", "豆包云（免安装）"),
     ("qwen3", "Qwen3-ASR（本地）（待接入，暂走豆包云）"),
@@ -124,8 +124,6 @@ TTS_BACKENDS = (
     ("doubao_cloud", "豆包云（免安装）"),
     ("gpt_sovits", "GPT-SoVITS（本地）"),
 )
-#: 语言码与蓝图 §6 一致（中文/英文；合成额外给日文）。只列现场真的会读的值，
-#: 不提供「自动」这类没人消费的选项。
 ASR_LANGUAGES = (
     ("zh", "中文"),
     ("en", "英文"),
@@ -136,36 +134,32 @@ TTS_LANGUAGES = (
     ("en", "英文"),
 )
 
-#: 云密钥行：存放位置与状态都由这一行交代（页里不重复）
 SECRET_HINT = "只存系统凭据库，不写进设置文件"
-#: 弹幕 cookie 行：B站匿名可连；扫码登录或手动粘贴均可
-DANMAKU_COOKIE_HINT = "B站匿名可连；扫码登录或手动粘贴均可，只存系统凭据库"
-#: 房间号行的常态说明与缺房间时的醒目提示
-ROOM_ROW_HINT = "B站直播间号（短号亦可），匿名即可连。"
+#: 平台/房间提示（按当前平台动态替换）
+BILI_ROOM_HINT = "B站直播间号（短号亦可）；匿名就能连。"
+DOUYIN_ROOM_HINT = "抖音直播间号。"
 ROOM_NEEDS_INPUT_HINT = "填一次直播间号即可（其他已自动保存）"
 
-#: 弹幕平台（值, 文案）
 DANMAKU_PLATFORMS = (
     ("off", "关闭"),
     ("bili", "B站"),
-    ("douyin", "抖音（douyinLive 外部服务）"),
+    ("douyin", "抖音"),
 )
 DEFAULT_DANMAKU_ENABLED = False
 DEFAULT_DANMAKU_PLATFORM = "off"
 DEFAULT_DANMAKU_BATCH_MS = 2000
 DEFAULT_DANMAKU_COOLDOWN_MS = 3000
-#: 区间与 config.py 归一化护栏同值（0–60s / 0–10min）
 DANMAKU_BATCH_RANGE = (0, 60000)
 DANMAKU_COOLDOWN_RANGE = (0, 600000)
-#: platform=off 时收起的弹幕子行
-DANMAKU_DEPENDENT_ROWS = (
-    "voice_chat_danmaku_room_id",
-    "voice_chat_danmaku_batch_window_ms",
-    "voice_chat_danmaku_cooldown_ms",
-    "voice_chat_danmaku_cookie",
-    DANMAKU_LOGIN_ROW_KEY,
-    DANMAKU_CLI_PATH_KEY,
-)
+
+PLATFORM_LABELS = {"off": "关闭", "bili": "B站", "douyin": "抖音"}
+ACCOUNT_BADGE_LABELS = {
+    "not_installed": "未安装",
+    "service_stopped": "服务未运行",
+    "not_logged_in": "已安装未登录",
+    "logging_in": "登录中",
+    "ready": "已就绪",
+}
 
 
 def clean_choice(value, choices, default: str) -> str:
@@ -277,50 +271,372 @@ def output_devices() -> list[tuple[int, str]]:
         return []
 
 
-def danmaku_summary_text(config, secrets=None) -> str:
-    """一行就绪摘要（平台/房间/登录态/开关）：给小白一眼看懂还差什么。"""
+def _platform_room_key(platform: str) -> str:
+    return ROOM_KEYS.get(platform, "")
+
+
+def _safe_user_text(value, fallback: str = "") -> str:
+    """面向用户的错误/提示文本：去掉原始异常与内部名词。"""
+    text = clean_text(value)
+    if not text:
+        return fallback
+    if "Traceback" in text or "Exception" in text:
+        return fallback or "请稍后重试"
+    text = text.replace("提取台", "其他工具")
+    text = re.sub(r"voice_chat_[a-z0-9_]+", "对应设置项", text)
+    text = " ".join(text.split())
+    return text[:120] or fallback
+
+
+def friendly_error_text(error, fallback: str = "请重试") -> str:
+    return _safe_user_text(error, fallback)
+
+
+def _format_bytes(value) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if number < 0:
+        return ""
+    if number >= 1024 * 1024:
+        return f"{number / (1024 * 1024):.1f} MB"
+    if number >= 1024:
+        return f"{number / 1024:.0f} KB"
+    return f"{int(number)} B"
+
+
+def install_progress_text(payload) -> str:
+    """安装进度文案（纯函数）：下载 → 校验安装 → 完成 / 失败原因。"""
+    data = payload if isinstance(payload, dict) else {}
+    state = clean_text(data.get("state")).lower()
+    version = clean_text(data.get("version"))
+    v = f" v{version}" if version else ""
+    if state in ("done", "installed", "success"):
+        return f"安装完成{v}"
+    if state in ("error", "failed"):
+        reason = friendly_error_text(data.get("error"), "请重试")
+        return f"安装失败：{reason}"
+    if state in ("installing", "verifying"):
+        return f"正在校验并安装{v}…"
+    if state in ("busy",):
+        return "已有安装正在进行，请稍候…"
+    downloaded = data.get("downloaded_bytes")
+    total = data.get("total_bytes")
+    dl_text = _format_bytes(downloaded)
+    total_text = _format_bytes(total)
+    if total_text:
+        return f"正在下载{v}… {dl_text or '0 B'} / {total_text}"
+    if dl_text:
+        return f"正在下载{v}… 已下载 {dl_text}"
+    return f"正在下载{v}…"
+
+
+def _account_badge(platform: str, status: dict, logged_in: bool,
+                   busy: bool) -> tuple[str, str]:
+    if busy:
+        return "logging_in", ACCOUNT_BADGE_LABELS["logging_in"]
+    installed = bool((status or {}).get("installed"))
+    if not installed:
+        return "not_installed", ACCOUNT_BADGE_LABELS["not_installed"]
+    if platform == "douyin" and not bool((status or {}).get("running")):
+        return "service_stopped", ACCOUNT_BADGE_LABELS["service_stopped"]
+    if not logged_in:
+        return "not_logged_in", ACCOUNT_BADGE_LABELS["not_logged_in"]
+    return "ready", ACCOUNT_BADGE_LABELS["ready"]
+
+
+def _short_account_id(value, limit: int = 10) -> str:
+    text = clean_text(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…"
+
+
+def danmaku_summary_text(config, secrets=None, *, platform=None, enabled=None,
+                         room=None, logged_in=None) -> str:
+    """一行就绪摘要（平台/房间/登录态/开关）：按当前平台取房间号与登录态。"""
     if config is None:
         get = lambda key, default=None: default  # noqa: E731
     else:
         get = config.get
     secrets = tts_secrets if secrets is None else secrets
-    platform = clean_choice(
-        get("voice_chat_danmaku_platform", DEFAULT_DANMAKU_PLATFORM),
-        DANMAKU_PLATFORMS,
-        DEFAULT_DANMAKU_PLATFORM,
-    )
-    enabled = clean_flag(
-        get("voice_chat_danmaku_enabled", DEFAULT_DANMAKU_ENABLED),
-        DEFAULT_DANMAKU_ENABLED,
-    )
-    room = clean_text(get("voice_chat_danmaku_room_id", ""))
+    if platform is None:
+        platform = clean_choice(
+            get("voice_chat_danmaku_platform", DEFAULT_DANMAKU_PLATFORM),
+            DANMAKU_PLATFORMS, DEFAULT_DANMAKU_PLATFORM)
+    else:
+        platform = clean_choice(platform, DANMAKU_PLATFORMS, DEFAULT_DANMAKU_PLATFORM)
+    if enabled is None:
+        enabled = clean_flag(
+            get("voice_chat_danmaku_enabled", DEFAULT_DANMAKU_ENABLED),
+            DEFAULT_DANMAKU_ENABLED)
+    else:
+        enabled = bool(enabled)
+    if room is None:
+        room = ""
+        if platform in ROOM_KEYS:
+            room = clean_text(get(ROOM_KEYS[platform], ""))
+        if not room:
+            room = clean_text(get(LEGACY_ROOM_KEY, ""))
+    else:
+        room = clean_text(room)
     if platform == "bili":
         platform_label = "B站"
-        login = "登录态已保存" if secrets.get(DANMAKU_COOKIE_REF) else "未登录"
+        logged = (bool(logged_in) if logged_in is not None
+                  else bool(secrets.get(DANMAKU_COOKIE_REF)))
+        login = "登录态已保存" if logged else "未登录（匿名也能听）"
+        ready_login = True
     elif platform == "douyin":
         platform_label = "抖音"
-        login = "账号已保存" if secrets.get(DOUYIN_ACCOUNT_REF) else "未登录"
+        logged = (bool(logged_in) if logged_in is not None
+                  else bool(secrets.get(DOUYIN_ACCOUNT_REF)))
+        login = "账号已保存" if logged else "未登录"
+        ready_login = logged
     else:
         platform_label = "未选平台"
         login = "未登录"
+        ready_login = False
     room_label = room or "未填房间号"
     switch = "已开启" if enabled else "未开启"
-    ready = bool(enabled) and platform != "off" and bool(room) and login != "未登录"
+    ready = bool(enabled) and platform != "off" and bool(room) and ready_login
     prefix = "弹幕已就绪" if ready else "弹幕未就绪"
     return f"{prefix}：{platform_label} · 房间 {room_label} · {login} · {switch}"
+
+
+# ---------------------------------------------------------------- U1 契约接缝
+
+def _accepts_config(fn) -> bool:
+    """测试常把接缝替换成无参 lambda；有位置参数时才把 config 传进去。"""
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL):
+            return True
+    return False
+
+
+def _normalize_bili_status(data) -> dict:
+    data = data if isinstance(data, dict) else {}
+    return {
+        "installed": bool(data.get("installed")),
+        "logged_in": bool(data.get("logged_in")),
+        "uid": clean_text(data.get("uid")),
+        "uname": clean_text(data.get("uname")),
+        "version": clean_text(data.get("version")),
+        "cli": clean_text(data.get("cli")),
+        "error": clean_text(data.get("error")),
+        "hint": clean_text(data.get("hint")),
+    }
+
+
+def _query_bili_status(config=None) -> dict:
+    """B站登录工具/账号状态（U1 契约；失败时退回本地可观察事实）。"""
+    try:
+        from realtime_voice_chat import danmaku_login
+
+        fn = getattr(danmaku_login, "status", None)
+        if callable(fn):
+            data = fn()
+            if isinstance(data, dict):
+                status = _normalize_bili_status(data)
+                return status
+        manager_cls = getattr(danmaku_login, "DanmakuLoginManager", None)
+        if manager_cls is not None:
+            override = ""
+            if config is not None:
+                override = clean_text(config.get(DANMAKU_CLI_PATH_KEY, ""))
+            manager = manager_cls(bit_cli=override, secrets=tts_secrets)
+            status = _normalize_bili_status(manager.status())
+            if status["logged_in"] and not (status["uname"] or status["uid"]):
+                info_fn = getattr(manager, "account_info", None)
+                if callable(info_fn):
+                    info = info_fn()
+                    if isinstance(info, dict):
+                        status["uname"] = status["uname"] or clean_text(
+                            info.get("uname") or info.get("name"))
+                        status["uid"] = status["uid"] or clean_text(
+                            info.get("uid") or info.get("id") or info.get("mid"))
+            return status
+    except Exception as exc:  # noqa: BLE001 - 查询失败降级，不把原始异常带给界面
+        logger.debug("查询 B站登录状态失败：%s", exc)
+    installed = False
+    try:
+        from realtime_voice_chat.danmaku_login import resolve_bit_cli
+
+        installed = bool(resolve_bit_cli(
+            clean_text(config.get(DANMAKU_CLI_PATH_KEY, "")) if config is not None else ""))
+    except Exception:
+        installed = False
+    return {
+        "installed": installed,
+        "logged_in": bool(tts_secrets.get(DANMAKU_COOKIE_REF)),
+        "uid": "", "uname": "", "version": "", "cli": "",
+        "error": "", "hint": "",
+    }
+
+
+def _query_douyin_status(config=None) -> dict:
+    """抖音弹幕服务状态（U1 契约；失败时退回本地可观察事实）。"""
+    try:
+        from realtime_voice_chat import douyinlive_service
+
+        fn = getattr(douyinlive_service, "status", None)
+        if callable(fn):
+            data = fn()
+            if isinstance(data, dict):
+                return {
+                    "installed": bool(data.get("installed")),
+                    "running": bool(data.get("running")),
+                    "owned": bool(data.get("owned")),
+                    "version": clean_text(data.get("version")),
+                    "error": clean_text(data.get("error")),
+                    "hint": clean_text(data.get("hint")),
+                }
+        manager_cls = getattr(douyinlive_service, "DouyinLiveServiceManager", None)
+        if manager_cls is not None:
+            service_dir = ""
+            status_path = ""
+            if config is not None:
+                service_dir = clean_text(config.get(DOUYINLIVE_DIR_KEY, ""))
+                status_file = getattr(douyinlive_service, "status_file_path", None)
+                if callable(status_file):
+                    try:
+                        status_path = str(status_file(config) or "")
+                    except Exception:
+                        status_path = ""
+            manager = manager_cls(
+                service_dir=service_dir,
+                url=getattr(douyinlive_service, "DEFAULT_URL", "http://127.0.0.1:1088"),
+                status_path=status_path,
+                log=lambda _message: None,
+                secrets=tts_secrets,
+            )
+            data = manager.status()
+            if isinstance(data, dict):
+                return {
+                    "installed": bool(data.get("installed")),
+                    "running": bool(data.get("running")),
+                    "owned": bool(data.get("owned")),
+                    "version": clean_text(data.get("version")),
+                    "error": clean_text(data.get("error")),
+                    "hint": clean_text(data.get("hint")),
+                }
+    except Exception as exc:  # noqa: BLE001 - 查询失败降级，不把原始异常带给界面
+        logger.debug("查询抖音弹幕服务状态失败：%s", exc)
+    installed = False
+    try:
+        from realtime_voice_chat.douyinlive_service import resolve_douyinlive_exe
+
+        override = clean_text(config.get(DOUYINLIVE_DIR_KEY, "")) if config is not None else ""
+        installed = bool(resolve_douyinlive_exe(override))
+    except Exception:
+        installed = False
+    return {
+        "installed": installed, "running": False, "owned": False,
+        "version": "", "error": "", "hint": "",
+    }
+
+
+def _logout_bili() -> None:
+    try:
+        from realtime_voice_chat import danmaku_login
+
+        fn = getattr(danmaku_login, "logout", None)
+        if callable(fn):
+            fn()
+        else:
+            manager_cls = getattr(danmaku_login, "DanmakuLoginManager", None)
+            if manager_cls is not None:
+                manager_cls(secrets=tts_secrets).logout()
+    except Exception as exc:  # noqa: BLE001 - 钥匙串清理失败仍继续清本地引用
+        logger.debug("退出 B站登录失败：%s", exc)
+    tts_secrets.clear(DANMAKU_COOKIE_REF)
+
+
+def _logout_douyin() -> None:
+    try:
+        from realtime_voice_chat import douyinlive_service
+
+        fn = getattr(douyinlive_service, "logout", None)
+        if callable(fn):
+            fn()
+        else:
+            manager_cls = getattr(douyinlive_service, "DouyinLiveServiceManager", None)
+            if manager_cls is not None:
+                manager_cls(
+                    url=getattr(douyinlive_service, "DEFAULT_URL", "http://127.0.0.1:1088"),
+                    status_path="", log=lambda _message: None, secrets=tts_secrets,
+                ).logout()
+    except Exception as exc:  # noqa: BLE001 - 钥匙串清理失败仍继续清本地引用
+        logger.debug("退出抖音账号失败：%s", exc)
+    tts_secrets.clear(DOUYIN_ACCOUNT_REF)
+
+
+def _install_bit(progress=None) -> dict:
+    from realtime_voice_chat import cli_install
+
+    return cli_install.install_bit(progress=progress)
+
+
+def _install_douyinlive(progress=None) -> dict:
+    from realtime_voice_chat import cli_install
+
+    fn = getattr(cli_install, "install_douyinlive", None) or getattr(
+        cli_install, "install_douyin_live", None)
+    if fn is None:
+        return {"state": "error", "error": "安装功能暂不可用", "hint": ""}
+    return fn(progress=progress)
+
+
+def _coerce_progress(*args) -> dict:
+    if len(args) == 1 and isinstance(args[0], dict):
+        return dict(args[0])
+    if len(args) >= 3:
+        state, downloaded, total = args[0], args[1], args[2]
+        return {
+            "state": clean_text(state) or "downloading",
+            "downloaded_bytes": downloaded,
+            "total_bytes": total,
+        }
+    if len(args) == 2:
+        return {
+            "state": "downloading",
+            "downloaded_bytes": args[0],
+            "total_bytes": args[1],
+        }
+    return {}
 
 
 class VoiceChatSettingsPage(QWidget):
     """自含语音对话设置页（可独立构造/保存/回读）。"""
 
+    tts_backend_changed = Signal(str)
+
     def __init__(self, config, parent: QWidget | None = None):
         super().__init__(parent)
         self.config = config
-        #: 配置键 → 行（显隐与行提示的索引用；secret 行的键不是配置键）
         self.rows: dict[str, SettingRow] = {}
-        # 设备枚举一次、页面生命周期内复用：热插拔要重开设置页才刷新（够用且不反复碰 winmm）
+        self._domain_widgets: list[QWidget] = []
         self._input_devices = input_devices()
         self._output_devices = output_devices()
+
+        self._current_platform = DEFAULT_DANMAKU_PLATFORM
+        self._account_status: dict = {}
+        self._account_logged_in = False
+        self._account_busy = False
+        self._install_busy = False
+        self._install_platform = ""
+        self._install_state: dict = {}
+        self._install_queue: queue.Queue | None = None
+        self._install_timer = QTimer(self)
+        self._install_timer.setInterval(60)
+        self._install_timer.timeout.connect(self._poll_install)
 
         # ---- 基础设置 ----
         self.enabled_check = ToggleSwitch(self)
@@ -330,7 +646,6 @@ class VoiceChatSettingsPage(QWidget):
         self.persona_edit.setMinimumSize(280, 56)
         self.persona_edit.setPlaceholderText(
             "它是谁：写角色身份与口癖，如「你是大肥鱼，爱吐泡泡咕噜咕噜」。留空用通用默认人设。")
-        # 清空语音对话记忆（C7/§13 上下文持久化）：只清上下文文件，不写任何 config 键
         self.clear_context_btn = QPushButton("清空对话记忆", self)
         self.clear_context_btn.setObjectName("voiceChatClearContext")
         self.clear_context_btn.setToolTip("清空已保存的语音对话上下文（下次开启语音对话从空白开始）")
@@ -344,8 +659,6 @@ class VoiceChatSettingsPage(QWidget):
         clear_context_layout.setSpacing(8)
         clear_context_layout.addWidget(self.clear_context_btn)
         clear_context_layout.addWidget(self.clear_context_status, 1)
-        # 主音量（进程级全局键 pet_volume）：点击音效与语音对话共用一台输出设备，
-        # 报时/朗读的音量仍在「语音」页单独调。
         self.pet_volume_spin = BrowserSpinBox(self)
         self.pet_volume_spin.setRange(0, 100)
         self.pet_volume_spin.setSuffix(" %")
@@ -355,13 +668,10 @@ class VoiceChatSettingsPage(QWidget):
         for index, (key, label) in enumerate(ASR_BACKENDS):
             self.asr_backend_select.addItem(label, key)
             if key != DEFAULT_ASR_BACKEND:
-                # 本地 ASR 尚未接入：弹窗置灰不可选，文案如实标注暂走豆包云
                 self.asr_backend_select.setItemDisabled(index, True)
         self.asr_backend_select.currentIndexChanged.connect(self._refresh_dependencies)
-
         self.asr_url_edit = QLineEdit(self)
         self.asr_url_edit.setPlaceholderText("如 http://127.0.0.1:8001（本地引擎）")
-
         self.asr_language_select = ModernSelect(self, width=170)
         for key, label in ASR_LANGUAGES:
             self.asr_language_select.addItem(label, key)
@@ -371,33 +681,25 @@ class VoiceChatSettingsPage(QWidget):
         for key, label in TTS_BACKENDS:
             self.tts_backend_select.addItem(label, key)
         self.tts_backend_select.currentIndexChanged.connect(self._refresh_dependencies)
-
         self.tts_url_edit = QLineEdit(self)
         self.tts_url_edit.setPlaceholderText("http://127.0.0.1:9880（GPT-SoVITS api_v2）")
-
         self.tts_autostart_check = ToggleSwitch(self)
         self.tts_service_dir_edit = QLineEdit(self)
         self.tts_service_dir_edit.setPlaceholderText(
             "GPT-SoVITS 整合包目录，如 D:/GPT-SoVITS-v5（留空＝不管理服务）")
-
         self.tts_model_gpt_edit = QLineEdit(self)
         self.tts_model_gpt_edit.setPlaceholderText("GPT 权重文件，如 D:/GPT-SoVITS/…/m.ckpt")
-
         self.tts_model_sovits_edit = QLineEdit(self)
         self.tts_model_sovits_edit.setPlaceholderText("SoVITS 权重文件，如 D:/GPT-SoVITS/…/m.pth")
-
         self.tts_ref_audio_edit = QLineEdit(self)
         self.tts_ref_audio_edit.setPlaceholderText("3–10 秒清晰人声 wav")
-
         self.tts_ref_text_edit = QPlainTextEdit(self)
         self.tts_ref_text_edit.setMinimumSize(280, 56)
         self.tts_ref_text_edit.setMaximumHeight(110)
         self.tts_ref_text_edit.setPlaceholderText("参考音频里说的那句话（逐字对齐）")
-
         self.tts_language_select = ModernSelect(self, width=170)
         for key, label in TTS_LANGUAGES:
             self.tts_language_select.addItem(label, key)
-
         self.tts_voice_edit = QLineEdit(self)
         self.tts_voice_edit.setPlaceholderText("豆包音色 ID，留空用默认音色")
 
@@ -425,106 +727,139 @@ class VoiceChatSettingsPage(QWidget):
         self.endpoint_short_ms_spin.setRange(*ENDPOINT_SHORT_RANGE)
         self.endpoint_short_ms_spin.setSuffix(" ms")
         self.endpoint_short_ms_spin.setToolTip("停顿多久算一句话暂告一段（短句抢先回复）")
-
         self.endpoint_long_ms_spin = BrowserSpinBox(self)
         self.endpoint_long_ms_spin.setRange(*ENDPOINT_LONG_RANGE)
         self.endpoint_long_ms_spin.setSuffix(" ms")
         self.endpoint_long_ms_spin.setToolTip("停顿多久算这句话说完了")
-
         self.endpoint_rms_spin = BrowserSpinBox(self)
         self.endpoint_rms_spin.setRange(*ENDPOINT_RMS_RANGE)
         self.endpoint_rms_spin.setToolTip("环境噪声大就调高；太低会把噪声当成说话")
 
-        # ---- 直播弹幕 ----
+        # ---- 直播弹幕：平台驱动分离 ----
         self.danmaku_enabled_check = ToggleSwitch(self)
         self.danmaku_platform_select = ModernSelect(self, width=230)
         for key, label in DANMAKU_PLATFORMS:
             self.danmaku_platform_select.addItem(label, key)
-        self.danmaku_platform_select.currentIndexChanged.connect(self._refresh_dependencies)
+        self.danmaku_platform_select.currentIndexChanged.connect(self._on_platform_changed)
 
-        self.danmaku_room_id_edit = QLineEdit(self)
-        self.danmaku_room_id_edit.setPlaceholderText("B站直播间号（短号亦可）")
+        self.danmaku_start_hint = QLabel(
+            "选择一个平台开始：B站匿名也能听，抖音需要扫码登录账号。", self)
+        self.danmaku_start_hint.setObjectName("sectionDescription")
+        self.danmaku_start_hint.setWordWrap(True)
+
+        self.danmaku_bili_room_edit = QLineEdit(self)
+        self.danmaku_bili_room_edit.setPlaceholderText("B站直播间号（短号亦可）")
+        self.danmaku_bili_room_edit.textChanged.connect(
+            lambda text: self._on_room_text_changed("bili", text))
+        self.danmaku_douyin_room_edit = QLineEdit(self)
+        self.danmaku_douyin_room_edit.setPlaceholderText("抖音直播间号")
+        self.danmaku_douyin_room_edit.textChanged.connect(
+            lambda text: self._on_room_text_changed("douyin", text))
+        # 兼容旧属性：始终指向当前平台的房间号输入框
+        self.danmaku_room_id_edit = self.danmaku_bili_room_edit
+
+        self.danmaku_shared_title = QLabel("弹幕回复节奏（两平台共用）", self)
+        self.danmaku_shared_title.setObjectName("settingLabel")
+        self.danmaku_shared_title.setWordWrap(True)
 
         self.danmaku_batch_ms_spin = BrowserSpinBox(self)
         self.danmaku_batch_ms_spin.setRange(*DANMAKU_BATCH_RANGE)
-        self.danmaku_batch_ms_spin.setSuffix(" ms")
+        self.danmaku_batch_ms_spin.setSuffix(" 毫秒")
         self.danmaku_batch_ms_spin.setToolTip("攒够这么久的弹幕再一起回一句")
-
         self.danmaku_cooldown_ms_spin = BrowserSpinBox(self)
         self.danmaku_cooldown_ms_spin.setRange(*DANMAKU_COOLDOWN_RANGE)
-        self.danmaku_cooldown_ms_spin.setSuffix(" ms")
+        self.danmaku_cooldown_ms_spin.setSuffix(" 毫秒")
         self.danmaku_cooldown_ms_spin.setToolTip("两段弹幕回复之间至少隔这么久，防止刷屏")
 
-        self.danmaku_cookie_edit = QLineEdit(self)
-        self.danmaku_cookie_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.danmaku_cookie_edit.setPlaceholderText("粘贴B站登录 Cookie（留空不变）")
-        self.danmaku_cookie_clear_btn = QPushButton("清除", self)
-        self.danmaku_cookie_clear_btn.setObjectName("voiceChatDanmakuCookieClear")
-        self.danmaku_cookie_clear_btn.setToolTip("清除已保存的弹幕登录 Cookie")
-        self.danmaku_cookie_clear_btn.clicked.connect(self._on_danmaku_cookie_clear)
-        cookie_box = QWidget(self)
-        cookie_layout = QHBoxLayout(cookie_box)
-        cookie_layout.setContentsMargins(0, 0, 0, 0)
-        cookie_layout.setSpacing(8)
-        cookie_layout.addWidget(self.danmaku_cookie_edit)
-        cookie_layout.addWidget(self.danmaku_cookie_clear_btn)
+        # 账号区（单平台一个，替换旧双按钮 + 手动 cookie 行）
+        self.danmaku_account_badge = QLabel("", self)
+        self.danmaku_account_badge.setObjectName("voiceChatDanmakuAccountBadge")
+        self.danmaku_account_badge.setWordWrap(True)
+        self.danmaku_account_meta = QLabel("", self)
+        self.danmaku_account_meta.setObjectName("voiceChatDanmakuAccountMeta")
+        self.danmaku_account_meta.setWordWrap(True)
+        self.danmaku_account_badge.setAccessibleName("平台账号状态")
+        account_top = QHBoxLayout()
+        account_top.setContentsMargins(0, 0, 0, 0)
+        account_top.setSpacing(8)
+        account_top.addWidget(self.danmaku_account_badge)
+        account_top.addWidget(self.danmaku_account_meta, 1)
 
-        self.danmaku_login_btn = QPushButton("扫码登录", self)
-        self.danmaku_login_btn.setObjectName("voiceChatDanmakuLogin")
-        self.danmaku_login_btn.clicked.connect(self._on_danmaku_login)
-        self.danmaku_login_status = QLabel("", self)
-        self.danmaku_login_status.setObjectName("voiceChatDanmakuLoginStatus")
-        self.danmaku_login_status.setWordWrap(True)
-        login_box = QWidget(self)
-        login_layout = QHBoxLayout(login_box)
-        login_layout.setContentsMargins(0, 0, 0, 0)
-        login_layout.setSpacing(8)
-        login_layout.addWidget(self.danmaku_login_btn)
-        login_layout.addWidget(self.danmaku_login_status, 1)
+        self.danmaku_scan_btn = QPushButton("扫码登录", self)
+        self.danmaku_scan_btn.setObjectName("voiceChatDanmakuScan")
+        self.danmaku_scan_btn.clicked.connect(self._on_scan_login)
+        self.danmaku_change_btn = QPushButton("更换账号", self)
+        self.danmaku_change_btn.setObjectName("voiceChatDanmakuChange")
+        self.danmaku_change_btn.clicked.connect(self._on_change_account)
+        self.danmaku_logout_btn = QPushButton("退出登录", self)
+        self.danmaku_logout_btn.setObjectName("voiceChatDanmakuLogout")
+        self.danmaku_logout_btn.clicked.connect(self._on_logout_account)
+        # 兼容旧测试/调用方属性
+        self.danmaku_login_btn = self.danmaku_scan_btn
+        account_buttons = QHBoxLayout()
+        account_buttons.setContentsMargins(0, 0, 0, 0)
+        account_buttons.setSpacing(8)
+        account_buttons.addWidget(self.danmaku_scan_btn)
+        account_buttons.addWidget(self.danmaku_change_btn)
+        account_buttons.addWidget(self.danmaku_logout_btn)
+        account_buttons.addStretch(1)
 
-        # ---- 扫码一键配置：两个大按钮 + 一行就绪摘要 ----
-        self.bili_oneclick_btn = QPushButton("B站扫码一键配置", self)
-        self.bili_oneclick_btn.setObjectName("voiceChatDanmakuBiliOneClick")
-        self.bili_oneclick_btn.setMinimumHeight(34)
-        self.bili_oneclick_btn.clicked.connect(self._on_bili_oneclick)
-        self.douyin_oneclick_btn = QPushButton("抖音扫码一键配置", self)
-        self.douyin_oneclick_btn.setObjectName("voiceChatDanmakuDouyinOneClick")
-        self.douyin_oneclick_btn.setMinimumHeight(34)
-        self.douyin_oneclick_btn.clicked.connect(self._on_douyin_oneclick)
         self.danmaku_summary_label = QLabel("", self)
         self.danmaku_summary_label.setObjectName("voiceChatDanmakuSummary")
         self.danmaku_summary_label.setWordWrap(True)
-        self.danmaku_oneclick_status = QLabel("", self)
-        self.danmaku_oneclick_status.setObjectName("voiceChatDanmakuOneClickStatus")
-        self.danmaku_oneclick_status.setWordWrap(True)
-        self.danmaku_oneclick_status.hide()
-        oneclick_buttons = QHBoxLayout()
-        oneclick_buttons.setContentsMargins(0, 0, 0, 0)
-        oneclick_buttons.setSpacing(8)
-        oneclick_buttons.addWidget(self.bili_oneclick_btn)
-        oneclick_buttons.addWidget(self.douyin_oneclick_btn)
-        oneclick_buttons.addStretch(1)
-        oneclick_box = QWidget(self)
-        oneclick_layout = QVBoxLayout(oneclick_box)
-        oneclick_layout.setContentsMargins(0, 0, 0, 0)
-        oneclick_layout.setSpacing(6)
-        oneclick_layout.addLayout(oneclick_buttons)
-        oneclick_layout.addWidget(self.danmaku_summary_label)
-        oneclick_layout.addWidget(self.danmaku_oneclick_status)
+        self.danmaku_status_label = QLabel("", self)
+        self.danmaku_status_label.setObjectName("voiceChatDanmakuLoginStatus")
+        self.danmaku_status_label.setWordWrap(True)
+        self.danmaku_status_label.hide()
+        self.danmaku_login_status = self.danmaku_status_label
+        self.danmaku_oneclick_status = self.danmaku_status_label
+        account_box = QWidget(self)
+        account_layout = QVBoxLayout(account_box)
+        account_layout.setContentsMargins(0, 0, 0, 0)
+        account_layout.setSpacing(6)
+        account_layout.addLayout(account_top)
+        account_layout.addWidget(self.danmaku_summary_label)
+        account_layout.addLayout(account_buttons)
+        account_layout.addWidget(self.danmaku_status_label)
 
-        self.danmaku_room_id_edit.textChanged.connect(self._on_room_text_changed)
+        # 一键安装区（进度 + 四段文案）
+        self.danmaku_install_btn = QPushButton("一键安装", self)
+        self.danmaku_install_btn.setObjectName("voiceChatDanmakuInstallButton")
+        self.danmaku_install_btn.setMinimumHeight(32)
+        self.danmaku_install_btn.clicked.connect(self._on_install_clicked)
+        self.danmaku_install_status = QLabel("", self)
+        self.danmaku_install_status.setObjectName("voiceChatDanmakuInstallStatus")
+        self.danmaku_install_status.setWordWrap(True)
+        self.danmaku_install_progress = QProgressBar(self)
+        self.danmaku_install_progress.setObjectName("voiceChatDanmakuInstallProgress")
+        self.danmaku_install_progress.setTextVisible(False)
+        self.danmaku_install_progress.setRange(0, 100)
+        self.danmaku_install_progress.setValue(0)
+        self.danmaku_install_progress.setFixedHeight(8)
+        self.danmaku_install_progress.hide()
+        install_top = QHBoxLayout()
+        install_top.setContentsMargins(0, 0, 0, 0)
+        install_top.setSpacing(8)
+        install_top.addWidget(self.danmaku_install_btn)
+        install_top.addWidget(self.danmaku_install_status, 1)
+        install_box = QWidget(self)
+        install_layout = QVBoxLayout(install_box)
+        install_layout.setContentsMargins(0, 0, 0, 0)
+        install_layout.setSpacing(6)
+        install_layout.addLayout(install_top)
+        install_layout.addWidget(self.danmaku_install_progress)
+
         self.danmaku_enabled_check.toggled.connect(
             lambda *_args: self._refresh_danmaku_summary())
 
         self.danmaku_cli_path_edit = QLineEdit(self)
         self.danmaku_cli_path_edit.setPlaceholderText(
-            "留空自动查找 bit 登录工具；一般不用填")
-
+            "留空自动查找登录工具；一般不用填")
         self.danmaku_douyinlive_dir_edit = QLineEdit(self)
         self.danmaku_douyinlive_dir_edit.setPlaceholderText(
-            "留空自动查找（默认 D:\\douyinLive）")
+            "留空自动查找，一般不用填")
 
-        # ---- 显卡推荐（读 factory 缓存的 voice_chat_hw_*；只读展示）----
+        # ---- 显卡推荐 ----
         self.hw_recommend_label = QLabel("", self)
         self.hw_recommend_label.setObjectName("voiceChatHwRecommendText")
         self.hw_recommend_label.setWordWrap(True)
@@ -539,303 +874,221 @@ class VoiceChatSettingsPage(QWidget):
         hw_layout.addWidget(self.hw_recommend_label, 1)
         hw_layout.addWidget(self.hw_guide_btn)
 
-        # ---- Layout ----
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(18)
-
-        root.addWidget(
-            self._row(
-                HW_RECOMMEND_ROW_KEY,
-                "显卡探测",
-                "首次启用语音对话后自动探测显卡；推荐本地时需填好参考音频才会启用本地合成。",
-                hw_box,
-                stacked=True,
-            )
-        )
-
-        root.addWidget(
-            SettingsSection(
-                "基础设置",
-                [
-                    self._row(
-                        "voice_chat_enabled",
-                        "启用语音对话",
-                        "对着麦克风说话，桌宠用语音回你。",
-                        self.enabled_check,
-                    ),
-                    self._row(
-                        "voice_chat_interrupt_enabled",
-                        "允许插话打断",
-                        "桌宠朗读时你开口，它立刻停下来听。",
-                        self.interrupt_check,
-                    ),
-                    self._row(
-                        "voice_chat_bubble_enabled",
-                        "回复气泡",
-                        "朗读的同时在头顶显示文字。",
-                        self.bubble_check,
-                    ),
-                    self._row(
-                        "pet_volume",
-                        "桌宠音量",
-                        "点击与碰撞音、语音对话共用的总音量；报时与朗读仍由「语音」页单独控制。",
-                        self.pet_volume_spin,
-                    ),
-                    self._row(
-                        "voice_chat_persona",
-                        "人设提示词",
-                        "决定「它是谁」：语音回复跟随这人设 + 固定口语风格；与聊天设置的人设共用。",
-                        self.persona_edit,
-                        stacked=True,
-                    ),
-                    self._row(
-                        VOICE_CONTEXT_CLEAR_ROW_KEY,
-                        "清空对话记忆",
-                        "清空已保存的语音对话上下文；下次开启语音对话时从空白开始。",
-                        clear_context_box,
-                    ),
-                ],
-                self,
-            )
-        )
-
-        root.addWidget(
-            SettingsSection(
-                "语音识别",
-                [
-                    self._row(
-                        "voice_chat_asr_backend",
-                        "识别引擎",
-                        "把你说的转成文字。本地引擎待接入，现在一律走豆包云。",
-                        self.asr_backend_select,
-                    ),
-                    self._row(
-                        "voice_chat_asr_url",
-                        "识别服务地址",
-                        "本地引擎的地址（待接入）；豆包云走官方接口，不用填。",
-                        self.asr_url_edit,
-                    ),
-                    self._row(
-                        "voice_chat_asr_language",
-                        "识别语言",
-                        "你说的主要语言；自动识别适合中英夹杂。",
-                        self.asr_language_select,
-                    ),
-                ],
-                self,
-            )
-        )
-
-        root.addWidget(
-            SettingsSection(
-                "语音合成",
-                [
-                    self._row(
-                        "voice_chat_tts_backend",
-                        "合成引擎",
-                        "桌宠用哪套嗓子；它的参数就在下面。",
-                        self.tts_backend_select,
-                    ),
-                    self._row(
-                        "voice_chat_tts_voice",
-                        "豆包音色",
-                        "云合成的音色 ID；留空用默认音色。",
-                        self.tts_voice_edit,
-                    ),
-                    self._row(
-                        "voice_chat_tts_url",
-                        "合成服务地址",
-                        "本地 GPT-SoVITS 的 api_v2 地址（它得先在跑）。",
-                        self.tts_url_edit,
-                    ),
-                    self._row(
-                        "voice_chat_tts_autostart",
-                        "服务随桌宠启停",
-                        "开启语音对话时自动拉起本地合成服务，退出时带走（外部自启的服务不接管）。",
-                        self.tts_autostart_check,
-                    ),
-                    self._row(
-                        "voice_chat_tts_service_dir",
-                        "服务目录",
-                        "GPT-SoVITS 整合包根目录（含 runtime 与 api_v2.py）；状态见本页顶部。",
-                        self.tts_service_dir_edit,
-                    ),
-                    self._row(
-                        "voice_chat_tts_model_gpt",
-                        "GPT 权重路径",
-                        "权重由 GPT-SoVITS 服务端配置，此处仅记录。",
-                        self.tts_model_gpt_edit,
-                    ),
-                    self._row(
-                        "voice_chat_tts_model_sovits",
-                        "SoVITS 权重路径",
-                        "权重由 GPT-SoVITS 服务端配置，此处仅记录。",
-                        self.tts_model_sovits_edit,
-                    ),
-                    self._row(
-                        "voice_chat_tts_ref_audio",
-                        "参考音频路径",
-                        "决定音色的那段人声。",
-                        self.tts_ref_audio_edit,
-                    ),
-                    self._row(
-                        "voice_chat_tts_ref_text",
-                        "参考文本",
-                        "参考音频里说的那句话，要逐字对齐。",
-                        self.tts_ref_text_edit,
-                        stacked=True,
-                    ),
-                    self._row(
-                        "voice_chat_tts_language",
-                        "合成语言",
-                        "中文就用中文参考音频 + 中文。",
-                        self.tts_language_select,
-                    ),
-                    self._row(
-                        "voice_chat_doubao_api_key",
-                        "豆包 API Key",
-                        SECRET_HINT,
-                        secret_box,
-                    ),
-                ],
-                self,
-            )
-        )
-
-        root.addWidget(
-            SettingsSection(
-                "设备",
-                [
-                    self._row(
-                        "voice_chat_input_device",
-                        "麦克风",
-                        "用哪只麦收音；默认跟随 Windows。",
-                        self.input_device_select,
-                    ),
-                    self._row(
-                        "voice_chat_output_device",
-                        "扬声器",
-                        "用哪个扬声器出声；默认跟随 Windows。设备热插拔后重开设置页刷新列表。",
-                        self.output_device_select,
-                    ),
-                ],
-                self,
-            )
-        )
-
-        root.addWidget(
-            SettingsSection(
-                "直播弹幕",
-                [
-                    self._row(
-                        DANMAKU_ONECLICK_ROW_KEY,
-                        "扫码一键配置",
-                        "点上方按钮用手机扫码：自动填好平台、房间号与登录态并保存；只差房间号时会提醒你填一次。",
-                        oneclick_box,
-                        stacked=True,
-                    ),
-                    self._row(
-                        "voice_chat_danmaku_enabled",
-                        "启用弹幕接入",
-                        "听直播间弹幕，批聚合后语音回话；麦绝对优先。",
-                        self.danmaku_enabled_check,
-                    ),
-                    self._row(
-                        "voice_chat_danmaku_platform",
-                        "平台",
-                        "B站匿名即可连；抖音经本机 douyinLive 服务接入（随桌宠启停，已在跑就直接复用）。",
-                        self.danmaku_platform_select,
-                    ),
-                    self._row(
-                        "voice_chat_danmaku_room_id",
-                        "房间号",
-                        ROOM_ROW_HINT,
-                        self.danmaku_room_id_edit,
-                    ),
-                    self._row(
-                        "voice_chat_danmaku_batch_window_ms",
-                        "批聚合窗口(ms)",
-                        "攒够这么久的弹幕再一起回一句。",
-                        self.danmaku_batch_ms_spin,
-                    ),
-                    self._row(
-                        "voice_chat_danmaku_cooldown_ms",
-                        "回复冷却(ms)",
-                        "两段弹幕回复之间至少隔这么久，防止刷屏。",
-                        self.danmaku_cooldown_ms_spin,
-                    ),
-                    self._row(
-                        "voice_chat_danmaku_cookie",
-                        "登录 Cookie",
-                        DANMAKU_COOKIE_HINT,
-                        cookie_box,
-                    ),
-                    self._row(
-                        DANMAKU_LOGIN_ROW_KEY,
-                        "扫码登录",
-                        "用手机 B站客户端扫码授权，登录 Cookie 自动存进系统凭据库；已登录时沿用提取台账号。",
-                        login_box,
-                    ),
-                    self._row(
-                        DANMAKU_CLI_PATH_KEY,
-                        "登录工具路径",
-                        "扫码登录用的 bit 可执行文件路径；留空自动查找（提取台内置副本、系统命令目录、winget、cargo）。",
-                        self.danmaku_cli_path_edit,
-                    ),
-                    self._row(
-                        DOUYINLIVE_DIR_KEY,
-                        "douyinLive 服务目录",
-                        "douyinLive 所在目录（含 douyinLive.exe）；留空按 D:\\douyinLive 或系统命令目录自动查找。需 douyinLive 服务（随桌宠启停）。",
-                        self.danmaku_douyinlive_dir_edit,
-                    ),
-                ],
-                self,
-            )
-        )
-
-        root.addWidget(
-            SettingsSection(
-                "断句与灵敏度",
-                [
-                    self._row(
-                        "voice_chat_endpoint_short_ms",
-                        "短句停顿",
-                        "停顿这么久就先抢着回一句。",
-                        self.endpoint_short_ms_spin,
-                    ),
-                    self._row(
-                        "voice_chat_endpoint_long_ms",
-                        "整句停顿",
-                        "停顿这么久就算你说完了。",
-                        self.endpoint_long_ms_spin,
-                    ),
-                    self._row(
-                        "voice_chat_endpoint_rms",
-                        "说话音量阈值",
-                        "低于这个音量算安静；环境吵就调高。",
-                        self.endpoint_rms_spin,
-                    ),
-                ],
-                self,
-            )
-        )
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(0, 0, 0, 0)
+        self._root.setSpacing(14)
+        self._assemble_layout(
+            hw_box, clear_context_box, secret_box, account_box, install_box)
 
         self.refresh_from_config()
 
+    # ------------------------------------------------------------ 布局装配
+    def _assemble_layout(self, hw_box, clear_context_box, secret_box,
+                         account_box, install_box) -> None:
+        self._mount(self._row(
+            HW_RECOMMEND_ROW_KEY,
+            "显卡探测",
+            "首次启用语音对话后自动探测显卡；推荐本地时需填好参考音频才会启用本地合成。",
+            hw_box,
+            stacked=True,
+        ))
+
+        self._section("基础设置")
+        for row in (
+            self._row("voice_chat_enabled", "启用语音对话",
+                      "对着麦克风说话，桌宠用语音回你。", self.enabled_check),
+            self._row("voice_chat_interrupt_enabled", "允许插话打断",
+                      "桌宠朗读时你开口，它立刻停下来听。", self.interrupt_check),
+            self._row("voice_chat_bubble_enabled", "回复气泡",
+                      "朗读的同时在头顶显示文字。", self.bubble_check),
+            self._row("pet_volume", "桌宠音量",
+                      "点击与碰撞音、语音对话共用的总音量；报时与朗读仍由「语音」页单独控制。",
+                      self.pet_volume_spin),
+            self._row("voice_chat_persona", "人设提示词",
+                      "决定「它是谁」：语音回复跟随这人设 + 固定口语风格；与聊天设置的人设共用。",
+                      self.persona_edit, stacked=True),
+            self._row(VOICE_CONTEXT_CLEAR_ROW_KEY, "清空对话记忆",
+                      "清空已保存的语音对话上下文；下次开启语音对话时从空白开始。",
+                      clear_context_box),
+        ):
+            self._mount(row)
+
+        self._section("语音识别")
+        for row in (
+            self._row("voice_chat_asr_backend", "识别引擎",
+                      "把你说的转成文字。本地引擎待接入，现在一律走豆包云。",
+                      self.asr_backend_select),
+            self._row("voice_chat_asr_url", "识别服务地址",
+                      "本地引擎的地址（待接入）；豆包云走官方接口，不用填。",
+                      self.asr_url_edit),
+            self._row("voice_chat_asr_language", "识别语言",
+                      "你说的主要语言（当前支持中文 / 英文）。",
+                      self.asr_language_select),
+        ):
+            self._mount(row)
+
+        self._section("语音合成")
+        for row in (
+            self._row("voice_chat_tts_backend", "合成引擎",
+                      "桌宠用哪套嗓子；它的参数就在下面。", self.tts_backend_select),
+            self._row("voice_chat_tts_voice", "豆包音色",
+                      "云合成的音色 ID；留空用默认音色。", self.tts_voice_edit),
+            self._row("voice_chat_tts_url", "合成服务地址",
+                      "本地 GPT-SoVITS 的 api_v2 地址（它得先在跑）。", self.tts_url_edit),
+            self._row("voice_chat_tts_autostart", "服务随桌宠启停",
+                      "开启语音对话时自动拉起本地合成服务，退出时带走（外部自启的服务不接管）。",
+                      self.tts_autostart_check),
+            self._row("voice_chat_tts_service_dir", "服务目录",
+                      "GPT-SoVITS 整合包根目录（含 runtime 与 api_v2.py）；状态见本页顶部。",
+                      self.tts_service_dir_edit),
+            self._row("voice_chat_tts_ref_audio", "参考音频路径",
+                      "决定音色的那段人声。", self.tts_ref_audio_edit),
+            self._row("voice_chat_tts_ref_text", "参考文本",
+                      "参考音频里说的那句话，要逐字对齐。",
+                      self.tts_ref_text_edit, stacked=True),
+            self._row("voice_chat_tts_language", "合成语言",
+                      "中文就用中文参考音频 + 中文。", self.tts_language_select),
+            self._row("voice_chat_doubao_api_key", "豆包 API Key",
+                      SECRET_HINT, secret_box),
+        ):
+            self._mount(row)
+
+        self._section("设备")
+        for row in (
+            self._row("voice_chat_input_device", "麦克风",
+                      "用哪只麦收音；默认跟随 Windows。", self.input_device_select),
+            self._row("voice_chat_output_device", "扬声器",
+                      "用哪个扬声器出声；默认跟随 Windows。设备热插拔后重开设置页刷新列表。",
+                      self.output_device_select),
+        ):
+            self._mount(row)
+
+        self._section("直播弹幕")
+        for row in (
+            self._row("voice_chat_danmaku_enabled", "启用弹幕接入",
+                      "听直播间弹幕，攒一会儿后语音回话；麦克风永远优先。",
+                      self.danmaku_enabled_check),
+            self._row("voice_chat_danmaku_platform", "平台",
+                      "选一个平台开始：B站匿名也能听；抖音需要扫码登录账号。",
+                      self.danmaku_platform_select),
+        ):
+            self._mount(row)
+        self._mount(self.danmaku_start_hint)
+        self._mount(self._row(
+            DANMAKU_ACCOUNT_ROW_KEY,
+            "账号与登录",
+            "B站匿名也能听，登录是可选的；更换或退出只影响桌宠这边。",
+            account_box,
+            stacked=True,
+        ))
+        self._mount(self._row(
+            DANMAKU_INSTALL_ROW_KEY,
+            "一键安装",
+            "从官方地址下载并安装到桌宠自己的目录，自动完成下载与校验。",
+            install_box,
+            stacked=True,
+        ))
+        self._mount(self._row(
+            BILI_ROOM_KEY, "B站直播间号", BILI_ROOM_HINT,
+            self.danmaku_bili_room_edit))
+        self._mount(self._row(
+            DOUYIN_LIVE_KEY, "抖音直播间号", DOUYIN_ROOM_HINT,
+            self.danmaku_douyin_room_edit))
+        self._mount(self.danmaku_shared_title)
+        self._mount(self._row(
+            "voice_chat_danmaku_batch_window_ms", "攒弹幕时长",
+            "攒够这么久的弹幕再一起回一句。", self.danmaku_batch_ms_spin))
+        self._mount(self._row(
+            "voice_chat_danmaku_cooldown_ms", "回复冷却",
+            "两段弹幕回复之间至少隔这么久，防止刷屏。", self.danmaku_cooldown_ms_spin))
+
+        self._section("断句与灵敏度")
+        for row in (
+            self._row("voice_chat_endpoint_short_ms", "短句停顿",
+                      "停顿这么久就先抢着回一句。", self.endpoint_short_ms_spin),
+            self._row("voice_chat_endpoint_long_ms", "整句停顿",
+                      "停顿这么久就算你说完了。", self.endpoint_long_ms_spin),
+            self._row("voice_chat_endpoint_rms", "说话音量阈值",
+                      "低于这个音量算安静；环境吵就调高。", self.endpoint_rms_spin),
+        ):
+            self._mount(row)
+
+        # 高级折叠：无运行期消费方的权重记录 + 路径覆盖
+        # 不用 CollapsibleGroup.add_group（那会再嵌一层 SettingsSection，把独立域
+        # 的"单组"计数变成 2）；行直接放进折叠体，仍受 CollapsibleGroup 披露层级保护。
+        self.advanced_group = CollapsibleGroup("高级（一般不用改）", self)
+        advanced_rows = [
+            self._row("voice_chat_tts_model_gpt", "GPT 权重路径",
+                      "权重由 GPT-SoVITS 服务端配置，此处仅记录。",
+                      self.tts_model_gpt_edit),
+            self._row("voice_chat_tts_model_sovits", "SoVITS 权重路径",
+                      "权重由 GPT-SoVITS 服务端配置，此处仅记录。",
+                      self.tts_model_sovits_edit),
+            self._row(DANMAKU_CLI_PATH_KEY, "登录工具路径",
+                      "扫码登录工具路径；留空自动查找，一般不用填。",
+                      self.danmaku_cli_path_edit),
+            self._row(DOUYINLIVE_DIR_KEY, "抖音弹幕服务目录",
+                      "抖音弹幕服务所在目录；留空自动查找，一般不用填。",
+                      self.danmaku_douyinlive_dir_edit),
+        ]
+        for advanced_row in advanced_rows:
+            self.advanced_group.body_layout.addWidget(advanced_row)
+        self._root.addWidget(self.advanced_group)
+        self._domain_widgets.append(self.advanced_group)
+        self._root.addStretch(1)
+
+    def _section(self, title: str) -> None:
+        label = QLabel(title, self)
+        label.setObjectName("sectionTitle")
+        label.setWordWrap(True)
+        self._root.addWidget(label)
+        self._domain_widgets.append(label)
+
+    def _mount(self, widget: QWidget) -> None:
+        self._root.addWidget(widget)
+        self._domain_widgets.append(widget)
+
+    def domain_widgets(self) -> list[QWidget]:
+        """供「语音对话」域按显示序重新收进单张卡的单元（行/小节标题/折叠组）。"""
+        return list(self._domain_widgets)
+
     # ------------------------------------------------------------ 行与显隐
-    def _row(self, key: str, title: str, hint: str, control: QWidget, *, stacked: bool = False) -> SettingRow:
+    def _row(self, key: str, title: str, hint: str, control: QWidget,
+             *, stacked: bool = False) -> SettingRow:
         row = SettingRow(key, title, hint, control, stacked=stacked)
         self.rows[key] = row
         return row
+
+    def _room_edit(self, platform: str) -> QLineEdit:
+        if platform == "douyin":
+            return self.danmaku_douyin_room_edit
+        return self.danmaku_bili_room_edit
+
+    def _room_row_key(self, platform: str) -> str:
+        return DOUYIN_LIVE_KEY if platform == "douyin" else BILI_ROOM_KEY
 
     def _on_open_install_guide(self) -> None:
         if not open_install_guide(self):
             self.hw_recommend_label.setText(
                 hw_recommendation_text(self.config) + "（未能打开安装指引）")
 
+    def _confirm(self, title: str, text: str, ok_label: str = "") -> bool:
+        _ = ok_label
+        answer = QMessageBox.question(
+            self,
+            title,
+            text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
     def _on_clear_context(self) -> None:
         """删掉持久化的语音上下文文件（UI-only 动作：不产生任何 config 键）。"""
+        if not self._confirm(
+                "清空对话记忆",
+                "确定清空已保存的语音对话记忆吗？清空后无法恢复。"):
+            return
         from realtime_voice_chat.context import clear_history_file, context_file_path
 
         path = context_file_path(self.config)
@@ -853,13 +1106,11 @@ class VoiceChatSettingsPage(QWidget):
             label.setText(hw_recommendation_text(self.config))
 
     def _refresh_dependencies(self) -> None:
-        """按后端编排行显隐：本地的地址/权重/参考与云的音色/密钥各归其位。"""
+        """按后端/平台编排行显隐，同时刷新账号区与摘要。"""
         tts_backend = clean_choice(
-            self.tts_backend_select.currentData(), TTS_BACKENDS, DEFAULT_TTS_BACKEND
-        )
+            self.tts_backend_select.currentData(), TTS_BACKENDS, DEFAULT_TTS_BACKEND)
         asr_backend = clean_choice(
-            self.asr_backend_select.currentData(), ASR_BACKENDS, DEFAULT_ASR_BACKEND
-        )
+            self.asr_backend_select.currentData(), ASR_BACKENDS, DEFAULT_ASR_BACKEND)
         local_tts = tts_backend == "gpt_sovits"
         cloud_tts = tts_backend == "doubao_cloud"
         local_asr = asr_backend != "doubao_cloud"
@@ -876,19 +1127,48 @@ class VoiceChatSettingsPage(QWidget):
         ):
             self._set_row_visible(key, local_tts)
         self._set_row_visible("voice_chat_asr_url", local_asr)
-        # 任一后端是云就需要密钥；全本地时这一行收起（钥匙串里的旧值不动）
         self._set_row_visible(
-            "voice_chat_doubao_api_key", cloud_tts or asr_backend == "doubao_cloud"
-        )
-        # 直播弹幕：平台 off 时房间号/窗口/冷却/cookie 行全部收起（旧值原地保留）
-        danmaku_platform = clean_choice(
-            self.danmaku_platform_select.currentData(), DANMAKU_PLATFORMS, DEFAULT_DANMAKU_PLATFORM
-        )
-        for key in DANMAKU_DEPENDENT_ROWS:
-            self._set_row_visible(key, danmaku_platform != "off")
-        # douyinLive 目录只在抖音平台显示；B站/关闭时收起（旧值原地保留）
-        self._set_row_visible(DOUYINLIVE_DIR_KEY, danmaku_platform == "douyin")
-        self._refresh_danmaku_summary()
+            "voice_chat_doubao_api_key", cloud_tts or asr_backend == "doubao_cloud")
+        self.tts_backend_changed.emit(tts_backend)
+        self._refresh_platform_dependencies()
+        self._refresh_secret_state()
+
+    def _refresh_platform_dependencies(self) -> None:
+        platform = clean_choice(
+            self.danmaku_platform_select.currentData(), DANMAKU_PLATFORMS,
+            DEFAULT_DANMAKU_PLATFORM)
+        self._current_platform = platform
+        active = platform in ("bili", "douyin")
+        self.danmaku_room_id_edit = self._room_edit(platform) if active else self.danmaku_bili_room_edit
+
+        if hasattr(self, "danmaku_start_hint"):
+            self.danmaku_start_hint.setVisible(not active)
+        self._set_row_visible(DANMAKU_ACCOUNT_ROW_KEY, active)
+        self._set_row_visible(BILI_ROOM_KEY, platform == "bili")
+        self._set_row_visible(DOUYIN_LIVE_KEY, platform == "douyin")
+        self._set_row_visible("voice_chat_danmaku_batch_window_ms", active)
+        self._set_row_visible("voice_chat_danmaku_cooldown_ms", active)
+        self.danmaku_shared_title.setVisible(active)
+        # 路径覆盖收在高级折叠里，按平台显示各自那一项
+        self._set_row_visible(DANMAKU_CLI_PATH_KEY, platform == "bili")
+        self._set_row_visible(DOUYINLIVE_DIR_KEY, platform == "douyin")
+        if active:
+            self._update_account_row_text(platform)
+        self._refresh_account_area(query=active)
+        self._refresh_install_visibility(platform)
+
+    def _update_account_row_text(self, platform: str) -> None:
+        row = self.rows.get(DANMAKU_ACCOUNT_ROW_KEY)
+        if row is None:
+            return
+        if platform == "bili":
+            row.label.setText("B站账号")
+            row.hint_label.setText(
+                "B站匿名也能听，登录是可选的；更换或退出只影响桌宠这边。")
+        elif platform == "douyin":
+            row.label.setText("抖音账号")
+            row.hint_label.setText(
+                "抖音需要先登录账号；更换或退出只影响桌宠这边。")
 
     def _set_row_visible(self, key: str, visible: bool) -> None:
         row = self.rows.get(key)
@@ -899,60 +1179,129 @@ class VoiceChatSettingsPage(QWidget):
         row = self.rows.get("voice_chat_doubao_api_key")
         if row is not None:
             row.hint_label.setText(f"{SECRET_HINT} · {self._secret_state()}")
-        danmaku_row = self.rows.get("voice_chat_danmaku_cookie")
-        if danmaku_row is not None:
-            danmaku_row.hint_label.setText(
-                f"{DANMAKU_COOKIE_HINT} · {self._secret_state(DANMAKU_COOKIE_REF)}"
-            )
-        self._refresh_danmaku_login_status()
         self._refresh_danmaku_summary()
+
+    def _refresh_account_logged_flag(self, platform: str, status: dict) -> bool:
+        if platform == "bili":
+            return bool(status.get("logged_in")) or bool(
+                tts_secrets.get(DANMAKU_COOKIE_REF))
+        if platform == "douyin":
+            return bool(status.get("logged_in")) or bool(
+                tts_secrets.get(DOUYIN_ACCOUNT_REF))
+        return False
+
+    def _refresh_account_area(self, *, query: bool = True) -> None:
+        platform = self._current_platform
+        if platform not in ("bili", "douyin"):
+            self._account_status = {}
+            self._account_logged_in = False
+            self._refresh_danmaku_summary()
+            return
+        if query:
+            seam = _query_bili_status if platform == "bili" else _query_douyin_status
+            self._account_status = seam(self.config) if _accepts_config(seam) else seam()
+        status = dict(self._account_status or {})
+        installed = bool(status.get("installed"))
+        logged_in = self._refresh_account_logged_flag(platform, status)
+        if platform == "douyin" and not status.get("installed"):
+            logged_in = bool(tts_secrets.get(DOUYIN_ACCOUNT_REF))
+        self._account_logged_in = logged_in
+        state_key, badge_text = _account_badge(
+            platform, status, logged_in, self._account_busy)
+        self.danmaku_account_badge.setText(badge_text)
+        self.danmaku_account_badge.setProperty("accountState", state_key)
+
+        meta = self._account_meta_text(platform, status, logged_in)
+        if meta:
+            hint = _safe_user_text(status.get("hint"), "")
+            if hint and hint not in meta and state_key != "ready":
+                meta = f"{meta} · {hint}"
+        self.danmaku_account_meta.setText(meta)
+
+        show_scan = installed and not logged_in
+        show_authed = installed and logged_in
+        self.danmaku_scan_btn.setVisible(show_scan)
+        self.danmaku_change_btn.setVisible(show_authed)
+        self.danmaku_logout_btn.setVisible(show_authed)
+        action_enabled = installed and not self._account_busy and not self._install_busy
+        for button in (self.danmaku_scan_btn, self.danmaku_change_btn,
+                       self.danmaku_logout_btn):
+            button.setEnabled(action_enabled)
+        self._refresh_install_visibility(platform)
+        self._refresh_danmaku_summary()
+
+    def _account_meta_text(self, platform: str, status: dict, logged_in: bool) -> str:
+        if platform == "bili":
+            if logged_in:
+                name = clean_text(status.get("uname")) or "已登录账号"
+                uid = clean_text(status.get("uid"))
+                return f"{name} · UID {uid}" if uid else name
+            text = "未登录（匿名也能听）"
+            if not status.get("installed"):
+                text += " · 登录工具未安装"
+            return text
+        account_id = clean_text(tts_secrets.get(DOUYIN_ACCOUNT_REF))
+        if account_id:
+            return f"OpenID {_short_account_id(account_id)}"
+        if not status.get("installed"):
+            return "未登录 · 抖音弹幕服务未安装"
+        return "未登录"
 
     def _refresh_danmaku_summary(self) -> None:
         label = getattr(self, "danmaku_summary_label", None)
         if label is None:
             return
-        label.setText(danmaku_summary_text(self.config))
+        platform = clean_choice(
+            self.danmaku_platform_select.currentData(), DANMAKU_PLATFORMS,
+            DEFAULT_DANMAKU_PLATFORM)
+        room = ""
+        if platform in ("bili", "douyin"):
+            room = self._room_edit(platform).text().strip()
+        label.setText(danmaku_summary_text(
+            self.config,
+            platform=platform,
+            enabled=self.danmaku_enabled_check.isChecked(),
+            room=room,
+            logged_in=self._account_logged_in if platform in ("bili", "douyin") else None,
+        ))
 
-    def _set_oneclick_status(self, message: str) -> None:
-        label = getattr(self, "danmaku_oneclick_status", None)
+    def _set_danmaku_status(self, message: str) -> None:
+        label = getattr(self, "danmaku_status_label", None)
         if label is None:
             return
-        text = str(message or "").strip()
+        text = _safe_user_text(message, "")
         label.setText(text)
         label.setVisible(bool(text))
 
-    def _set_oneclick_busy(self, busy: bool) -> None:
-        for btn in (self.bili_oneclick_btn, self.douyin_oneclick_btn,
-                    self.danmaku_login_btn):
-            btn.setEnabled(not busy)
+    def _on_platform_changed(self, *_args) -> None:
+        if not self._install_busy:
+            self._install_state = {}
+            self._install_platform = ""
+            self._install_timer.stop()
+        platform = clean_choice(
+            self.danmaku_platform_select.currentData(), DANMAKU_PLATFORMS,
+            DEFAULT_DANMAKU_PLATFORM)
+        self._set_danmaku_status(self._default_account_status_text(platform))
+        self._refresh_dependencies()
 
-    def _on_room_text_changed(self, text: str) -> None:
-        if str(text or "").strip():
-            self._highlight_room_row(False)
+    def _on_room_text_changed(self, platform: str, text: str) -> None:
+        if clean_text(text):
+            self._highlight_room_row(platform, False)
         self._refresh_danmaku_summary()
 
-    def _highlight_room_row(self, needs_input: bool) -> None:
-        row = self.rows.get("voice_chat_danmaku_room_id")
+    def _highlight_room_row(self, platform: str, needs_input: bool) -> None:
+        row = self.rows.get(self._room_row_key(platform))
         if row is None:
             return
-        missing = bool(needs_input) and not self.danmaku_room_id_edit.text().strip()
+        edit = self._room_edit(platform)
+        missing = bool(needs_input) and not edit.text().strip()
         row.setProperty("needsAttention", missing)
-        row.hint_label.setText(ROOM_NEEDS_INPUT_HINT if missing else ROOM_ROW_HINT)
+        base_hint = BILI_ROOM_HINT if platform == "bili" else DOUYIN_ROOM_HINT
+        row.hint_label.setText(ROOM_NEEDS_INPUT_HINT if missing else base_hint)
         style = row.style()
         if style is not None:
             style.unpolish(row)
             style.polish(row)
-
-    def _refresh_danmaku_login_status(self, message: str = "") -> None:
-        label = getattr(self, "danmaku_login_status", None)
-        if label is None:
-            return
-        if message:
-            label.setText(message)
-        elif tts_secrets.get(DANMAKU_COOKIE_REF):
-            label.setText("已保存登录 Cookie（可手动清除后重新扫码）")
-        else:
-            label.setText("未扫码登录：点「扫码登录」用 B站客户端扫码，也可手动粘贴 Cookie")
 
     @staticmethod
     def _secret_state(ref: str = DOUBAO_KEY_REF) -> str:
@@ -960,22 +1309,18 @@ class VoiceChatSettingsPage(QWidget):
             return "还没设置"
         if tts_secrets.persisted(ref):
             return "已保存"
-        # 写失败时值只在**写它的那个进程**内存里；设置页默认是独立进程，
-        # 主程序读不到，所以不能说「已保存」也不能说「本次运行有效」。
         return "没能保存上（只在本进程内存，重启就没了）"
 
     # ------------------------------------------------------------ 设备清单
     def _reload_device_select(
         self, select: ModernSelect, devices: list[tuple[int, str]], current: int
     ) -> None:
-        """重建下拉：系统默认 → 枚举项 → （必要时）已存但没检测到的旧序号。"""
         select.blockSignals(True)
         select.clear()
         select.addItem("系统默认（跟随 Windows）", DEVICE_DEFAULT)
         for data, label in devices:
             select.addItem(str(label), data)
         if current >= 0 and select.findData(current) < 0:
-            # 设备拔了/换了机器：旧序号照样显示并原样写回，绝不静默清空用户配置
             select.addItem(f"当前已存（未检测到）：设备 {current}", current)
         select.setCurrentData(current)
         select.blockSignals(False)
@@ -992,26 +1337,20 @@ class VoiceChatSettingsPage(QWidget):
             clean_text(chat_section.get("default_system_prompt", "")))
         self.enabled_check.setChecked(clean_flag(get("voice_chat_enabled", False), False))
         self.interrupt_check.setChecked(
-            clean_flag(get("voice_chat_interrupt_enabled", DEFAULT_INTERRUPT), DEFAULT_INTERRUPT)
-        )
+            clean_flag(get("voice_chat_interrupt_enabled", DEFAULT_INTERRUPT), DEFAULT_INTERRUPT))
         self.bubble_check.setChecked(
-            clean_flag(get("voice_chat_bubble_enabled", DEFAULT_BUBBLE), DEFAULT_BUBBLE)
-        )
+            clean_flag(get("voice_chat_bubble_enabled", DEFAULT_BUBBLE), DEFAULT_BUBBLE))
         self.pet_volume_spin.setValue(
-            clean_int(get("pet_volume", DEFAULT_PET_VOLUME), DEFAULT_PET_VOLUME, PET_VOLUME_RANGE)
-        )
+            clean_int(get("pet_volume", DEFAULT_PET_VOLUME), DEFAULT_PET_VOLUME, PET_VOLUME_RANGE))
 
         self.asr_backend_select.setCurrentData(
-            clean_choice(get("voice_chat_asr_backend", DEFAULT_ASR_BACKEND), ASR_BACKENDS, DEFAULT_ASR_BACKEND)
-        )
+            clean_choice(get("voice_chat_asr_backend", DEFAULT_ASR_BACKEND), ASR_BACKENDS, DEFAULT_ASR_BACKEND))
         self.asr_url_edit.setText(clean_text(get("voice_chat_asr_url", "")))
         self.asr_language_select.setCurrentData(
-            clean_choice(get("voice_chat_asr_language", DEFAULT_ASR_LANGUAGE), ASR_LANGUAGES, DEFAULT_ASR_LANGUAGE)
-        )
+            clean_choice(get("voice_chat_asr_language", DEFAULT_ASR_LANGUAGE), ASR_LANGUAGES, DEFAULT_ASR_LANGUAGE))
 
         self.tts_backend_select.setCurrentData(
-            clean_choice(get("voice_chat_tts_backend", DEFAULT_TTS_BACKEND), TTS_BACKENDS, DEFAULT_TTS_BACKEND)
-        )
+            clean_choice(get("voice_chat_tts_backend", DEFAULT_TTS_BACKEND), TTS_BACKENDS, DEFAULT_TTS_BACKEND))
         self.tts_url_edit.setText(clean_text(get("voice_chat_tts_url", DEFAULT_TTS_URL)))
         self.tts_autostart_check.setChecked(clean_flag(get("voice_chat_tts_autostart", True), True))
         self.tts_service_dir_edit.setText(clean_text(get("voice_chat_tts_service_dir", "")))
@@ -1020,8 +1359,7 @@ class VoiceChatSettingsPage(QWidget):
         self.tts_ref_audio_edit.setText(clean_text(get("voice_chat_tts_ref_audio", "")))
         self.tts_ref_text_edit.setPlainText(clean_text(get("voice_chat_tts_ref_text", "")))
         self.tts_language_select.setCurrentData(
-            clean_choice(get("voice_chat_tts_language", DEFAULT_TTS_LANGUAGE), TTS_LANGUAGES, DEFAULT_TTS_LANGUAGE)
-        )
+            clean_choice(get("voice_chat_tts_language", DEFAULT_TTS_LANGUAGE), TTS_LANGUAGES, DEFAULT_TTS_LANGUAGE))
         self.tts_voice_edit.setText(clean_text(get("voice_chat_tts_voice", "")))
 
         self._reload_device_select(
@@ -1036,60 +1374,53 @@ class VoiceChatSettingsPage(QWidget):
         )
 
         self.endpoint_short_ms_spin.setValue(
-            clean_int(
-                get("voice_chat_endpoint_short_ms", DEFAULT_ENDPOINT_SHORT_MS),
-                DEFAULT_ENDPOINT_SHORT_MS,
-                ENDPOINT_SHORT_RANGE,
-            )
-        )
+            clean_int(get("voice_chat_endpoint_short_ms", DEFAULT_ENDPOINT_SHORT_MS),
+                      DEFAULT_ENDPOINT_SHORT_MS, ENDPOINT_SHORT_RANGE))
         self.endpoint_long_ms_spin.setValue(
-            clean_int(
-                get("voice_chat_endpoint_long_ms", DEFAULT_ENDPOINT_LONG_MS),
-                DEFAULT_ENDPOINT_LONG_MS,
-                ENDPOINT_LONG_RANGE,
-            )
-        )
+            clean_int(get("voice_chat_endpoint_long_ms", DEFAULT_ENDPOINT_LONG_MS),
+                      DEFAULT_ENDPOINT_LONG_MS, ENDPOINT_LONG_RANGE))
         self.endpoint_rms_spin.setValue(
-            clean_int(
-                get("voice_chat_endpoint_rms", DEFAULT_ENDPOINT_RMS),
-                DEFAULT_ENDPOINT_RMS,
-                ENDPOINT_RMS_RANGE,
-            )
-        )
+            clean_int(get("voice_chat_endpoint_rms", DEFAULT_ENDPOINT_RMS),
+                      DEFAULT_ENDPOINT_RMS, ENDPOINT_RMS_RANGE))
 
         self.danmaku_enabled_check.setChecked(
-            clean_flag(get("voice_chat_danmaku_enabled", DEFAULT_DANMAKU_ENABLED), DEFAULT_DANMAKU_ENABLED)
-        )
-        self.danmaku_platform_select.setCurrentData(
-            clean_choice(
-                get("voice_chat_danmaku_platform", DEFAULT_DANMAKU_PLATFORM),
-                DANMAKU_PLATFORMS,
-                DEFAULT_DANMAKU_PLATFORM,
-            )
-        )
-        self.danmaku_room_id_edit.setText(clean_text(get("voice_chat_danmaku_room_id", "")))
-        self.danmaku_batch_ms_spin.setValue(
-            clean_int(
-                get("voice_chat_danmaku_batch_window_ms", DEFAULT_DANMAKU_BATCH_MS),
-                DEFAULT_DANMAKU_BATCH_MS,
-                DANMAKU_BATCH_RANGE,
-            )
-        )
-        self.danmaku_cooldown_ms_spin.setValue(
-            clean_int(
-                get("voice_chat_danmaku_cooldown_ms", DEFAULT_DANMAKU_COOLDOWN_MS),
-                DEFAULT_DANMAKU_COOLDOWN_MS,
-                DANMAKU_COOLDOWN_RANGE,
-            )
-        )
+            clean_flag(get("voice_chat_danmaku_enabled", DEFAULT_DANMAKU_ENABLED),
+                       DEFAULT_DANMAKU_ENABLED))
+        platform = clean_choice(
+            get("voice_chat_danmaku_platform", DEFAULT_DANMAKU_PLATFORM),
+            DANMAKU_PLATFORMS, DEFAULT_DANMAKU_PLATFORM)
+        self.danmaku_platform_select.blockSignals(True)
+        self.danmaku_platform_select.setCurrentData(platform)
+        self.danmaku_platform_select.blockSignals(False)
+        self._current_platform = platform
 
+        legacy_room = clean_text(get(LEGACY_ROOM_KEY, ""))
+        bili_room = clean_text(get(BILI_ROOM_KEY, ""))
+        douyin_room = clean_text(get(DOUYIN_LIVE_KEY, ""))
+        if legacy_room:
+            if platform == "douyin" and not douyin_room:
+                douyin_room = legacy_room
+            elif platform != "douyin" and not bili_room:
+                bili_room = legacy_room
+        self.danmaku_bili_room_edit.blockSignals(True)
+        self.danmaku_bili_room_edit.setText(bili_room)
+        self.danmaku_bili_room_edit.blockSignals(False)
+        self.danmaku_douyin_room_edit.blockSignals(True)
+        self.danmaku_douyin_room_edit.setText(douyin_room)
+        self.danmaku_douyin_room_edit.blockSignals(False)
+
+        self.danmaku_batch_ms_spin.setValue(
+            clean_int(get("voice_chat_danmaku_batch_window_ms", DEFAULT_DANMAKU_BATCH_MS),
+                      DEFAULT_DANMAKU_BATCH_MS, DANMAKU_BATCH_RANGE))
+        self.danmaku_cooldown_ms_spin.setValue(
+            clean_int(get("voice_chat_danmaku_cooldown_ms", DEFAULT_DANMAKU_COOLDOWN_MS),
+                      DEFAULT_DANMAKU_COOLDOWN_MS, DANMAKU_COOLDOWN_RANGE))
         self.danmaku_cli_path_edit.setText(clean_text(get(DANMAKU_CLI_PATH_KEY, "")))
         self.danmaku_douyinlive_dir_edit.setText(clean_text(get(DOUYINLIVE_DIR_KEY, "")))
 
         self.secret_edit.clear()
-        self.danmaku_cookie_edit.clear()
+        self._set_danmaku_status(self._default_account_status_text(platform))
         self._refresh_dependencies()
-        self._refresh_secret_state()
         self._refresh_hw_recommendation()
 
     def apply_to_config(self) -> None:
@@ -1098,7 +1429,6 @@ class VoiceChatSettingsPage(QWidget):
             return
         set_value = self.config.set
 
-        # 人设真源在 chat 嵌套段（与 AI 对话页同源）：整段读改写，保留其他 chat 键
         chat_section = dict(self.config.get("chat", {}) or {})
         chat_section["default_system_prompt"] = self.persona_edit.toPlainText().strip()
         set_value("chat", chat_section)
@@ -1122,45 +1452,45 @@ class VoiceChatSettingsPage(QWidget):
         set_value("voice_chat_tts_language", self.tts_language_select.currentData() or DEFAULT_TTS_LANGUAGE)
         set_value("voice_chat_tts_voice", self.tts_voice_edit.text().strip())
 
-        # 0 是合法设备序号，不能用 ``or -1`` 折叠
         input_device = self.input_device_select.currentData()
-        set_value(
-            "voice_chat_input_device",
-            DEVICE_DEFAULT if input_device is None else input_device,
-        )
+        set_value("voice_chat_input_device",
+                  DEVICE_DEFAULT if input_device is None else input_device)
         output_device = self.output_device_select.currentData()
-        set_value(
-            "voice_chat_output_device",
-            DEVICE_DEFAULT if output_device is None else output_device,
-        )
+        set_value("voice_chat_output_device",
+                  DEVICE_DEFAULT if output_device is None else output_device)
 
         set_value("voice_chat_endpoint_short_ms", self.endpoint_short_ms_spin.value())
         set_value("voice_chat_endpoint_long_ms", self.endpoint_long_ms_spin.value())
         set_value("voice_chat_endpoint_rms", self.endpoint_rms_spin.value())
 
+        platform = self.danmaku_platform_select.currentData() or DEFAULT_DANMAKU_PLATFORM
+        bili_room = self.danmaku_bili_room_edit.text().strip()
+        douyin_room = self.danmaku_douyin_room_edit.text().strip()
         set_value("voice_chat_danmaku_enabled", self.danmaku_enabled_check.isChecked())
-        set_value(
-            "voice_chat_danmaku_platform",
-            self.danmaku_platform_select.currentData() or DEFAULT_DANMAKU_PLATFORM,
-        )
-        set_value("voice_chat_danmaku_room_id", self.danmaku_room_id_edit.text().strip())
+        set_value("voice_chat_danmaku_platform", platform)
+        set_value(BILI_ROOM_KEY, bili_room)
+        set_value(DOUYIN_LIVE_KEY, douyin_room)
+        # 旧键兼容镜像：当前平台的房间号（运行期消费方仍读旧键）
+        if platform == "douyin":
+            set_value(LEGACY_ROOM_KEY, douyin_room)
+        elif platform == "bili":
+            set_value(LEGACY_ROOM_KEY, bili_room)
+        else:
+            set_value(LEGACY_ROOM_KEY, bili_room)
         set_value("voice_chat_danmaku_batch_window_ms", self.danmaku_batch_ms_spin.value())
         set_value("voice_chat_danmaku_cooldown_ms", self.danmaku_cooldown_ms_spin.value())
         set_value(DANMAKU_CLI_PATH_KEY, self.danmaku_cli_path_edit.text().strip())
         set_value(DOUYINLIVE_DIR_KEY, self.danmaku_douyinlive_dir_edit.text().strip())
 
         self._apply_secret()
-        self._apply_danmaku_cookie()
 
     # ------------------------------------------------------------ 凭据
     def _apply_secret(self) -> None:
-        """非空即写钥匙串，输入框随即清空；留空 = 不改动已保存的值。"""
         text = self.secret_edit.text().strip()
         if not text:
             self._refresh_secret_state()
             return
         if not tts_secrets.set(DOUBAO_KEY_REF, text):
-            # 值与主程序跨进程不共享：写不进钥匙串就等于没配好，必须让用户看见
             QMessageBox.warning(
                 self,
                 "密钥没能保存上",
@@ -1175,98 +1505,64 @@ class VoiceChatSettingsPage(QWidget):
         self.secret_edit.clear()
         self._refresh_secret_state()
 
-    def _apply_danmaku_cookie(self) -> None:
-        """同豆包密钥口径：非空即写钥匙串，输入框随即清空；留空不改动已存值。"""
-        text = self.danmaku_cookie_edit.text().strip()
-        if not text:
-            self._refresh_secret_state()
+    # ------------------------------------------------------------ 账号区动作
+    def _set_account_busy_flag(self, busy: bool) -> None:
+        self._account_busy = bool(busy)
+        self._refresh_account_area(query=False)
+
+    def _confirm_change_text(self, platform: str) -> str:
+        label = PLATFORM_LABELS.get(platform, "账号")
+        if platform == "bili":
+            return ("将退出当前B站账号并重新扫码登录；只清桌宠这边的登录状态，"
+                    "不影响其他工具。")
+        return f"将退出当前{label}账号并重新扫码登录；只清桌宠这边的登录状态。"
+
+    def _confirm_logout_text(self, platform: str) -> str:
+        if platform == "bili":
+            return "只清桌宠这边的B站登录状态，不影响其他工具；确定退出吗？"
+        return "退出后将清除桌宠这边保存的抖音账号登录状态；确定退出吗？"
+
+    @staticmethod
+    def _default_account_status_text(platform: str) -> str:
+        if platform == "bili":
+            return "B站匿名也能听；需要登录时点「扫码登录」。"
+        if platform == "douyin":
+            return "抖音需要先登录账号；点「扫码登录」用手机扫码。"
+        return ""
+
+    def _on_scan_login(self) -> None:
+        if self._account_busy or self._install_busy:
             return
-        if not tts_secrets.set(DANMAKU_COOKIE_REF, text):
-            QMessageBox.warning(
-                self,
-                "Cookie 没能保存上",
-                "系统钥匙串不可用：这个 cookie 只留在本进程内存里——重启就没了，"
-                "桌宠本体也读不到它。",
-            )
-        self.danmaku_cookie_edit.clear()
-        self._refresh_secret_state()
-
-    def _on_danmaku_cookie_clear(self) -> None:
-        tts_secrets.clear(DANMAKU_COOKIE_REF)
-        self.danmaku_cookie_edit.clear()
-        self._refresh_secret_state()
-
-    # ------------------------------------------------------------ 扫码登录
-    def _on_danmaku_login(self) -> None:
-        """启动扫码登录弹窗：worker 线程跑 begin_qr/poll，成功把 Cookie 写进钥匙串。"""
-        from .danmaku_login_dialog import DanmakuLoginDialog
-
-        override = self.danmaku_cli_path_edit.text().strip()
-        manager = _make_danmaku_login_manager(self.config, override)
-        dialog = DanmakuLoginDialog(manager, self, poll_interval_s=LOGIN_POLL_INTERVAL_S)
-        self.danmaku_login_btn.setEnabled(False)
+        platform = self._current_platform
+        if platform not in ("bili", "douyin"):
+            return
+        self._set_account_busy_flag(True)
         try:
-            dialog.exec()
-        finally:
-            self.danmaku_login_btn.setEnabled(True)
-        if dialog.cookie_header:
-            if tts_secrets.set(DANMAKU_COOKIE_REF, dialog.cookie_header):
-                self._refresh_secret_state()
-                self._refresh_danmaku_login_status(
-                    f"{dialog.result_message}：登录 Cookie 已保存")
+            if platform == "bili":
+                self._run_bili_login()
             else:
-                QMessageBox.warning(
-                    self,
-                    "Cookie 没能保存上",
-                    "系统钥匙串不可用：这个 cookie 只留在本进程内存里——重启就没了，"
-                    "桌宠本体也读不到它。",
-                )
-                self._refresh_secret_state()
-                self._refresh_danmaku_login_status(
-                    f"{dialog.result_message}：Cookie 没能保存上")
-        elif dialog.result_message:
-            self._refresh_danmaku_login_status(dialog.result_message)
-        else:
-            self._refresh_danmaku_login_status()
+                self._run_douyin_login()
+        finally:
+            self._account_busy = False
+            self._refresh_account_area(query=True)
 
-    # ------------------------------------------------------------ 扫码一键配置
-
-    def _apply_oneclick_result(self, result: dict) -> None:
-        detail = str(result.get("detail") or "")
-        if result.get("ok"):
-            # 把自动写入的配置同步回控件，避免稍后整表保存把旧控件值写回去
-            self.refresh_from_config()
-            self._refresh_danmaku_login_status(detail)
-            self._highlight_room_row(bool(result.get("room_id_missing")))
-        else:
-            detail = detail or "自动配置失败"
-            self._refresh_danmaku_login_status(detail)
-        self._set_oneclick_status(detail)
-        self._refresh_danmaku_summary()
-
-    def _on_bili_oneclick(self) -> None:
-        """B站扫码一键配置：扫码成功（或复用）后自动保存 cookie/房间号/平台/开关。"""
+    def _run_bili_login(self) -> None:
         from realtime_voice_chat.danmaku_login import auto_config
         from .danmaku_login_dialog import DanmakuLoginDialog
 
         override = self.danmaku_cli_path_edit.text().strip()
         manager = _make_danmaku_login_manager(self.config, override)
         dialog = DanmakuLoginDialog(manager, self, poll_interval_s=LOGIN_POLL_INTERVAL_S)
-        self._set_oneclick_busy(True)
-        try:
-            dialog.exec()
-        finally:
-            self._set_oneclick_busy(False)
+        dialog.exec()
         if dialog.result() == QDialog.DialogCode.Accepted:
             result = auto_config(
                 self.config, tts_secrets, cookie_header=dialog.cookie_header)
-            self._apply_oneclick_result(result)
+            self._apply_oneclick_result(result, "bili")
             return
-        self._set_oneclick_status(dialog.result_message or "已取消扫码")
+        self._set_danmaku_status(dialog.result_message or "已取消扫码")
         self._refresh_danmaku_summary()
 
-    def _on_douyin_oneclick(self) -> None:
-        """抖音扫码一键配置：douyinLive 扫码成功后自动保存账号/房间号/平台/开关。"""
+    def _run_douyin_login(self) -> None:
         from .danmaku_login_dialog import DanmakuLoginDialog
         from realtime_voice_chat.douyinlive_service import DouyinLoginSession, auto_config_douyin
 
@@ -1280,11 +1576,7 @@ class VoiceChatSettingsPage(QWidget):
             pending_hint="请用抖音 App 扫码并确认登录",
             qr_accessible_name="抖音登录二维码",
         )
-        self._set_oneclick_busy(True)
-        try:
-            dialog.exec()
-        finally:
-            self._set_oneclick_busy(False)
+        dialog.exec()
         if (dialog.result() == QDialog.DialogCode.Accepted
                 and dialog.account_id):
             result = auto_config_douyin(
@@ -1293,10 +1585,257 @@ class VoiceChatSettingsPage(QWidget):
                 dialog.account_id,
                 room_id=_read_douyin_room_id(),
             )
-            self._apply_oneclick_result(result)
+            self._apply_oneclick_result(result, "douyin")
             return
-        self._set_oneclick_status(dialog.result_message or "已取消扫码")
+        self._set_danmaku_status(dialog.result_message or "已取消扫码")
         self._refresh_danmaku_summary()
+
+    def _perform_logout(self, platform: str) -> None:
+        if platform == "bili":
+            _logout_bili()
+        elif platform == "douyin":
+            _logout_douyin()
+        self._account_status = {}
+        self._account_logged_in = False
+
+    def _on_change_account(self) -> None:
+        if self._account_busy or self._install_busy:
+            return
+        platform = self._current_platform
+        if platform not in ("bili", "douyin"):
+            return
+        label = PLATFORM_LABELS.get(platform, "账号")
+        if not self._confirm(f"更换{label}账号", self._confirm_change_text(platform)):
+            return
+        self._perform_logout(platform)
+        self._on_scan_login()
+
+    def _on_logout_account(self) -> None:
+        if self._account_busy or self._install_busy:
+            return
+        platform = self._current_platform
+        if platform not in ("bili", "douyin"):
+            return
+        label = PLATFORM_LABELS.get(platform, "账号")
+        if not self._confirm(f"退出{label}账号", self._confirm_logout_text(platform)):
+            return
+        self._perform_logout(platform)
+        self._set_danmaku_status(f"已退出{label}账号")
+        self._refresh_account_area(query=True)
+
+    # ------------------------------------------------------------ 扫码一键配置
+    def _apply_oneclick_result(self, result: dict, platform: str | None = None) -> None:
+        """自动配置成功只回写相关控件，不整页 refresh_from_config（不吞别的未保存编辑）。"""
+        result = result if isinstance(result, dict) else {}
+        detail = _safe_user_text(result.get("detail"), "")
+        default_platform = platform or self._current_platform
+        if not result.get("ok"):
+            self._set_danmaku_status(detail or "自动配置失败")
+            self._refresh_danmaku_summary()
+            return
+        new_platform = clean_choice(
+            result.get("platform") or default_platform,
+            DANMAKU_PLATFORMS, default_platform if default_platform in ("bili", "douyin") else "bili")
+        if new_platform not in ("bili", "douyin"):
+            new_platform = default_platform if default_platform in ("bili", "douyin") else "bili"
+        old_platform = clean_choice(
+            self.danmaku_platform_select.currentData(), DANMAKU_PLATFORMS,
+            DEFAULT_DANMAKU_PLATFORM)
+        # 只写回开关/平台/房间/登录态相关控件
+        enabled = clean_flag(
+            self.config.get("voice_chat_danmaku_enabled", True), True) if self.config is not None else True
+        self.danmaku_enabled_check.blockSignals(True)
+        self.danmaku_enabled_check.setChecked(enabled)
+        self.danmaku_enabled_check.blockSignals(False)
+        if self.danmaku_platform_select.currentData() != new_platform:
+            self.danmaku_platform_select.blockSignals(True)
+            self.danmaku_platform_select.setCurrentData(new_platform)
+            self.danmaku_platform_select.blockSignals(False)
+        self._current_platform = new_platform
+        room = clean_text(result.get("room_id"))
+        if not room and self.config is not None:
+            room = clean_text(self.config.get(_platform_room_key(new_platform), ""))
+        if room:
+            edit = self._room_edit(new_platform)
+            edit.blockSignals(True)
+            edit.setText(room)
+            edit.blockSignals(False)
+            if self.config is not None and hasattr(self.config, "set"):
+                self.config.set(_platform_room_key(new_platform), room)
+                self.config.set(LEGACY_ROOM_KEY, room)
+        message = detail
+        if old_platform != new_platform:
+            message = (message + " " if message else "") + (
+                f"已自动切换到{PLATFORM_LABELS.get(new_platform, '新平台')}并填好相关设置。")
+        self._set_danmaku_status(message)
+        self._refresh_dependencies()
+        self._highlight_room_row(new_platform, bool(result.get("room_id_missing")))
+        self._refresh_danmaku_summary()
+
+    def _on_bili_oneclick(self) -> None:
+        """兼容旧调用：B站登录 + 自动配置。"""
+        if self.danmaku_platform_select.currentData() != "bili":
+            self.danmaku_platform_select.setCurrentData("bili")
+        self._on_scan_login()
+
+    def _on_douyin_oneclick(self) -> None:
+        """兼容旧调用：抖音登录 + 自动配置。"""
+        if self.danmaku_platform_select.currentData() != "douyin":
+            self.danmaku_platform_select.setCurrentData("douyin")
+        self._on_scan_login()
+
+    # ------------------------------------------------------------ 一键安装
+    def _on_install_clicked(self) -> None:
+        platform = self._current_platform
+        if platform not in ("bili", "douyin") or self._install_busy:
+            return
+        self._start_install(platform)
+
+    def _start_install(self, platform: str) -> None:
+        self._install_busy = True
+        self._install_platform = platform
+        self._install_state = {
+            "state": "downloading", "version": "", "downloaded_bytes": 0,
+            "total_bytes": None, "error": "", "hint": "",
+        }
+        self._install_queue = queue.Queue()
+        self.danmaku_platform_select.setEnabled(False)
+        self._render_install_state()
+        self._refresh_account_area(query=False)
+        out = self._install_queue
+        thread = threading.Thread(
+            target=self._install_worker, args=(platform, out),
+            name="voice-chat-danmaku-install", daemon=True)
+        thread.start()
+        self._install_timer.start()
+
+    def _install_worker(self, platform: str, out: queue.Queue) -> None:
+        def progress_cb(*args) -> None:
+            out.put(("progress", _coerce_progress(*args)))
+
+        try:
+            result = _install_bit(progress_cb) if platform == "bili" else _install_douyinlive(progress_cb)
+            if not isinstance(result, dict):
+                result = {"state": "error", "error": "安装失败，请重试"}
+            out.put(("result", dict(result)))
+        except Exception as exc:  # noqa: BLE001 - 工作线程兜底，不给界面漏原始异常
+            logger.warning("弹幕组件安装失败：%s", exc)
+            out.put(("error", "安装失败，请稍后重试"))
+
+    def _poll_install(self) -> None:
+        out = self._install_queue
+        if out is None:
+            self._install_timer.stop()
+            return
+        finished = False
+        while True:
+            try:
+                kind, payload = out.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "progress":
+                if isinstance(payload, dict):
+                    self._install_state.update(payload)
+                    self._install_state.setdefault("state", "downloading")
+                    self._render_install_state()
+            elif kind == "result":
+                state = clean_text(payload.get("state")).lower()
+                if state in ("installed", "success"):
+                    state = "done"
+                if state not in ("downloading", "installing", "done", "error", "busy"):
+                    state = "done" if not payload.get("error") else "error"
+                self._install_state.update(payload)
+                self._install_state["state"] = "error" if state == "busy" else state
+                if state == "busy":
+                    self._install_state["error"] = payload.get("hint") or "已有安装正在进行"
+                finished = True
+                self._render_install_state()
+            elif kind == "error":
+                self._install_state.update({
+                    "state": "error", "error": _safe_user_text(payload, "安装失败，请重试"),
+                })
+                finished = True
+                self._render_install_state()
+        if finished:
+            self._finish_install()
+
+    def _finish_install(self) -> None:
+        self._install_timer.stop()
+        self._install_queue = None
+        self._install_busy = False
+        self.danmaku_platform_select.setEnabled(True)
+        if self._install_state.get("state") == "done":
+            self._set_danmaku_status("安装完成，可以扫码登录了。")
+        self._render_install_state()
+        self._refresh_account_area(query=True)
+
+    def _render_install_state(self) -> None:
+        state = clean_text((self._install_state or {}).get("state")).lower()
+        if not state:
+            return
+        platform = self._install_platform or self._current_platform
+        label = PLATFORM_LABELS.get(platform, "")
+        text = install_progress_text(self._install_state)
+        self.danmaku_install_status.setText(text)
+        self.danmaku_install_status.setAccessibleName(text)
+        if state in ("done", "installed", "success"):
+            self.danmaku_install_progress.setRange(0, 100)
+            self.danmaku_install_progress.setValue(100)
+            self.danmaku_install_progress.show()
+        elif state == "error":
+            self.danmaku_install_progress.hide()
+        elif state in ("installing", "verifying"):
+            self.danmaku_install_progress.setRange(0, 100)
+            self.danmaku_install_progress.setValue(100)
+            self.danmaku_install_progress.show()
+        else:
+            total = self._install_state.get("total_bytes")
+            downloaded = self._install_state.get("downloaded_bytes") or 0
+            try:
+                total_num = float(total) if total is not None else 0
+            except (TypeError, ValueError):
+                total_num = 0
+            if total_num > 0:
+                self.danmaku_install_progress.setRange(0, 100)
+                self.danmaku_install_progress.setValue(
+                    max(0, min(100, int(round(float(downloaded) / total_num * 100)))))
+            else:
+                self.danmaku_install_progress.setRange(0, 0)
+            self.danmaku_install_progress.show()
+        busy = self._install_busy
+        self.danmaku_install_btn.setText("重试安装" if state == "error" else "一键安装")
+        self.danmaku_install_btn.setEnabled(not busy)
+        row = self.rows.get(DANMAKU_INSTALL_ROW_KEY)
+        if row is not None:
+            row.setVisible(True)
+            row.label.setText(f"一键安装（{label}）" if label else "一键安装")
+
+    def _refresh_install_visibility(self, platform: str) -> None:
+        row = self.rows.get(DANMAKU_INSTALL_ROW_KEY)
+        if row is None:
+            return
+        active = platform in ("bili", "douyin")
+        if not active:
+            row.setVisible(False)
+            return
+        installed = bool((self._account_status or {}).get("installed"))
+        state = clean_text((self._install_state or {}).get("state")).lower()
+        show = (not installed) or self._install_busy or state in (
+            "downloading", "installing", "done", "error")
+        row.setVisible(show)
+        if show:
+            label = PLATFORM_LABELS.get(platform, "")
+            row.label.setText(f"一键安装（{label}）" if label else "一键安装")
+            if not state and not installed:
+                self.danmaku_install_status.setText("点「一键安装」自动下载并校验。")
+                self.danmaku_install_progress.hide()
+            self.danmaku_install_btn.setText("重试安装" if state == "error" else "一键安装")
+            self.danmaku_install_btn.setEnabled(
+                not self._install_busy and not self._account_busy)
+        else:
+            self.danmaku_install_status.setText("")
+            self.danmaku_install_progress.hide()
+            self.danmaku_install_btn.setEnabled(False)
 
 
 def _make_danmaku_login_manager(config, override: str = ""):

@@ -1087,7 +1087,11 @@ class Config:
             # **不进 config.json**，与云密钥同一纪律。
             "voice_chat_danmaku_enabled": False,
             "voice_chat_danmaku_platform": "off",  # off / bili / douyin
-            "voice_chat_danmaku_room_id": "",  # 直播间号（平台内标识）
+            # 房间号按平台分键；旧 voice_chat_danmaku_room_id 保留为兼容镜像
+            # （迁移时按当前平台回填对应平台键，写回时随当前平台同步）。
+            "voice_chat_danmaku_room_id": "",  # 旧键：当前平台房间号兼容镜像
+            "voice_chat_danmaku_bili_room_id": "",  # B站直播间号
+            "voice_chat_danmaku_douyin_live_id": "",  # 抖音直播间号
             # 扫码登录用的 bit 可执行文件路径覆盖；空 = 按提取台同序自动查找
             "voice_chat_danmaku_cli_path": "",
             # douyinLive 外部服务目录覆盖；空 = D:\douyinLive → PATH 自动查找
@@ -1403,6 +1407,8 @@ class Config:
             "voice_chat_danmaku_enabled",
             "voice_chat_danmaku_platform",
             "voice_chat_danmaku_room_id",
+            "voice_chat_danmaku_bili_room_id",
+            "voice_chat_danmaku_douyin_live_id",
             "voice_chat_danmaku_cli_path",
             "voice_chat_danmaku_douyinlive_dir",
             "voice_chat_danmaku_batch_window_ms",
@@ -1877,8 +1883,25 @@ class Config:
         self.data["voice_chat_danmaku_platform"] = _clean_voice_chat_choice(
             self.data.get("voice_chat_danmaku_platform"),
             VOICE_CHAT_DANMAKU_PLATFORMS, "off")
-        self.data["voice_chat_danmaku_room_id"] = _clean_voice_chat_text(
+        legacy_room = _clean_voice_chat_text(
             self.data.get("voice_chat_danmaku_room_id"), 64)
+        bili_room = _clean_voice_chat_text(
+            self.data.get("voice_chat_danmaku_bili_room_id"), 64)
+        douyin_live = _clean_voice_chat_text(
+            self.data.get("voice_chat_danmaku_douyin_live_id"), 64)
+        platform = self.data["voice_chat_danmaku_platform"]
+        # 旧键迁移：只在两个平台键都还空时把旧值填进对应平台键（旧键同时也被
+        # 当作当前平台镜像；已有平台键时不再把镜像复制到另一个平台）。
+        if legacy_room and not bili_room and not douyin_live:
+            if platform == "douyin":
+                douyin_live = legacy_room
+            else:
+                bili_room = legacy_room
+        self.data["voice_chat_danmaku_bili_room_id"] = bili_room
+        self.data["voice_chat_danmaku_douyin_live_id"] = douyin_live
+        # 旧键保持为「当前平台房间号」兼容镜像：运行期消费方仍读旧键
+        self.data["voice_chat_danmaku_room_id"] = (
+            douyin_live if platform == "douyin" else bili_room)
         self.data["voice_chat_danmaku_cli_path"] = _clean_voice_chat_text(
             self.data.get("voice_chat_danmaku_cli_path"))
         self.data["voice_chat_danmaku_douyinlive_dir"] = _clean_voice_chat_text(
@@ -2084,6 +2107,8 @@ class Config:
             "voice_chat_danmaku_enabled",
             "voice_chat_danmaku_platform",
             "voice_chat_danmaku_room_id",
+            "voice_chat_danmaku_bili_room_id",
+            "voice_chat_danmaku_douyin_live_id",
             "voice_chat_danmaku_cli_path",
             "voice_chat_danmaku_douyinlive_dir",
             "voice_chat_danmaku_batch_window_ms",

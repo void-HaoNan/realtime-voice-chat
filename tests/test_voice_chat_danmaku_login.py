@@ -665,6 +665,14 @@ def ui_env(qapp, monkeypatch):
     )
     monkeypatch.setattr(settings_page.tts_secrets, "clear", lambda ref: saved.pop(ref, None))
     monkeypatch.setattr(settings_page, "LOGIN_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(settings_page, "_query_bili_status", lambda: {
+        "installed": True, "logged_in": False, "uid": "", "uname": "",
+        "version": "1.0.4", "cli": "", "error": "", "hint": "",
+    })
+    monkeypatch.setattr(settings_page, "_query_douyin_status", lambda: {
+        "installed": True, "running": True, "owned": False,
+        "version": "2.4.1", "error": "", "hint": "",
+    })
     return saved
 
 
@@ -727,12 +735,12 @@ def test_danmaku_login_and_cli_rows_hidden_when_platform_off(ui_env):
     page, _ = _new_page({"voice_chat_danmaku_platform": "bili"})
     try:
         assert page.rows["voice_chat_danmaku_login"].isVisible()
-        assert page.rows["voice_chat_danmaku_cli_path"].isVisible()
+        assert page.rows["voice_chat_danmaku_cli_path"].isHidden() is False
         page.danmaku_platform_select.setCurrentData("off")
         from PySide6.QtWidgets import QApplication
         QApplication.processEvents()
         assert not page.rows["voice_chat_danmaku_login"].isVisible()
-        assert not page.rows["voice_chat_danmaku_cli_path"].isVisible()
+        assert page.rows["voice_chat_danmaku_cli_path"].isHidden() is True
     finally:
         page.close()
 
@@ -759,7 +767,8 @@ def test_scan_login_reuse_saves_cookie_and_reports_reuse(ui_env, monkeypatch):
         assert ui_env[settings_page.DANMAKU_COOKIE_REF] == (
             "SESSDATA=S; bili_jct=J; DedeUserID=42; buvid3=B3; buvid4=B4"
         )
-        assert "沿用提取台已登录账号" in page.danmaku_login_status.text()
+        assert "B站已就绪" in page.danmaku_login_status.text()
+        assert "提取台" not in page.danmaku_login_status.text()
         assert "voice_chat_danmaku_cookie" not in cfg.data
     finally:
         page.close()

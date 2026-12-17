@@ -32,7 +32,7 @@ RUNNING_OWNED = "运行中（桌宠管理）"
 RUNNING_EXTERNAL = "运行中（外部启动）"
 STARTING = "启动中…（模型加载约 15 秒）"
 STOPPED = "已停止（开启语音对话时自动启动）"
-NO_DIR = "未配置服务目录（设置项 voice_chat_tts_service_dir）"
+NO_DIR = "还没填 GPT-SoVITS 安装目录"
 
 #: autouse 夹具把模块级 ``probe_service`` 打成「端口不通」；真实实现留个引用给
 #: 探测本身的用例（只打桩 socket，不碰真实网络）。
@@ -382,17 +382,58 @@ def test_active_domain_mounts_status_banner_at_page_top(tmp_path, monkeypatch):
         dialog.close()
 
 
-def test_cloud_backend_domain_has_no_status_banner(tmp_path, monkeypatch):
-    """云后端不管理本地服务，状态行不挂（产品裁定 2026-12-17）。"""
+def test_cloud_backend_domain_keeps_status_banner_hidden(tmp_path, monkeypatch):
+    """云后端不显示状态行，但状态条仍常驻装配以便切到本地时立即显隐切换。"""
     monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
     dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="doubao_cloud"))
     try:
         page = domain_mod.build_domain(dialog)
         try:
-            assert page.findChild(domain_mod.ServiceStatusBanner) is None
+            banner = page.findChild(domain_mod.ServiceStatusBanner)
+            assert banner is not None
+            assert banner.isHidden(), "云后端下状态条必须收起"
         finally:
             page.close()
     finally:
+        dialog.close()
+
+
+def test_status_banner_follows_backend_switch_without_rebuild(tmp_path, monkeypatch):
+    """后端切到 gpt_sovits 状态条立即显示，切回云时收起（不是只按构造时配置）。"""
+    from pet.voice_chat import settings_page as settings_page_mod
+
+    monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
+    monkeypatch.setattr(settings_page_mod, "input_devices", lambda: [])
+    monkeypatch.setattr(settings_page_mod, "output_devices", lambda: [])
+    monkeypatch.setattr(settings_page_mod.tts_secrets, "get", lambda ref: "")
+    monkeypatch.setattr(settings_page_mod.tts_secrets, "persisted", lambda ref: False)
+    monkeypatch.setattr(settings_page_mod, "_query_bili_status", lambda: {})
+    monkeypatch.setattr(settings_page_mod, "_query_douyin_status", lambda: {})
+
+    class _Config(StubConfig):
+        def set(self, key, value):
+            self.data[key] = value
+
+    dialog = _FakeDialog(_Config({"voice_chat_tts_url": "http://127.0.0.1:9880",
+                                  "voice_chat_tts_service_dir": SERVICE_DIR,
+                                  "voice_chat_tts_backend": "doubao_cloud"}))
+    page_widget = settings_page_mod.VoiceChatSettingsPage(dialog.config)
+    dialog.voice_chat_page = page_widget
+    try:
+        domain = domain_mod.build_domain(dialog)
+        try:
+            banner = domain.findChild(domain_mod.ServiceStatusBanner)
+            assert banner is not None and banner.isHidden()
+            page_widget.tts_backend_select.setCurrentData("gpt_sovits")
+            QApplication.processEvents()
+            assert not banner.isHidden()
+            page_widget.tts_backend_select.setCurrentData("doubao_cloud")
+            QApplication.processEvents()
+            assert banner.isHidden()
+        finally:
+            domain.close()
+    finally:
+        page_widget.close()
         dialog.close()
 
 

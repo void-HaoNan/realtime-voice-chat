@@ -14,7 +14,9 @@
 - 桌宠侧登录锁：``%LOCALAPPDATA%\\dsh-pet-standalone\\bit-login.lock``
   （O_CREAT|O_EXCL，防重复点击；会话结束/取消即删除）。锁只管桌宠自己；
   bit 自己的会话状态与提取台共享。
-- **桌宠不提供 logout**：调用 ``bit auth logout`` 会把提取台的登录态一起清掉。
+- **登出只清桌宠侧**：``logout()`` 只清除桌宠钥匙串里的弹幕 Cookie，
+  **绝不调用 ``bit auth logout``**（那会把提取台的登录态一起清掉）；返回
+  提示「已退出桌宠侧登录，提取台登录态不受影响」。
 - 凭据：只在 ``read_cookie_header`` 里读 ``%APPDATA%\\bit\\cookies.json`` 的
   5 个键（SESSDATA / bili_jct / DedeUserID / buvid3 / buvid4），映射成 Cookie
   头字符串交给调用方存入钥匙串；解析失败（写一半）最多重试 3 次；明文不落盘、
@@ -88,6 +90,16 @@ def resolve_bit_cli(override: str = "", *, env=None, which=None) -> str:
     if explicit:
         return explicit
 
+    # 桌宠私有受控目录（一键安装目标）优先；其次才是提取台受控副本。
+    try:
+        from . import cli_install
+
+        private = cli_install.managed_cli_path("bit", env=env)
+    except Exception:  # noqa: BLE001 - 解析失败按未找到处理
+        private = ""
+    if private:
+        return private
+
     managed = os.path.join(
         _local_appdata(env), "AIVideoStudio", "external-cli", "bit", "bit.exe")
     if os.path.isfile(managed):
@@ -120,6 +132,38 @@ def bit_cookies_path(env=None) -> str:
         _roaming_appdata(os.environ if env is None else env), "bit", "cookies.json")
 
 
+def _managed_bit_version(exe: str, env) -> str:
+    """只读推断 bit 版本：私有受控目录的 managed.json，或提取台的 managed.json。"""
+    if not exe:
+        return ""
+    try:
+        from . import cli_install
+
+        private_exe = cli_install.managed_exe("bit", env=env)
+        if os.path.normcase(os.path.abspath(exe)) == os.path.normcase(
+                os.path.abspath(private_exe)):
+            version = cli_install.managed_version("bit", env=env)
+            return str(version or cli_install.PINNED_VERSIONS["bit"])
+    except Exception:  # noqa: BLE001 - 版本推断失败返回空串
+        pass
+    base = os.path.join(_local_appdata(env), "AIVideoStudio", "external-cli")
+    ext_exe = os.path.join(base, "bit", "bit.exe")
+    if os.path.normcase(os.path.abspath(exe)) != os.path.normcase(
+            os.path.abspath(ext_exe)):
+        return ""
+    try:
+        with open(os.path.join(base, "managed.json"), encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    entry = payload.get("bili") or payload.get("bit")
+    if isinstance(entry, dict):
+        return str(entry.get("version") or "").strip()
+    return ""
+
+
 def login_lock_path(env=None) -> str:
     return os.path.join(
         _local_appdata(os.environ if env is None else env),
@@ -147,6 +191,10 @@ def parse_status_payload(payload) -> dict:
     if isinstance(data, dict):
         candidates.append(data)
     candidates.append(payload)
+    # 真实 bit 输出是裸顶层 + raw.data（uname 有时只在 raw.data 里）。
+    raw = payload.get("raw")
+    if isinstance(raw, dict) and isinstance(raw.get("data"), dict):
+        candidates.append(raw["data"])
     for node in candidates:
         for key in _LOGGED_IN_KEYS:
             if key in node:
@@ -392,7 +440,7 @@ class DanmakuLoginManager:
     def __init__(self, *, bit_cli: str = "", env=None, runner=None, spawner=None,
                  clock=time.monotonic, sleeper=None, log=None, which=None,
                  qr_path: str | None = None, cookies_path: str | None = None,
-                 lock_path: str | None = None,
+                 lock_path: str | None = None, secrets=None,
                  timeout_s: float = LOGIN_TIMEOUT_S,
                  qr_wait_s: float = QR_WAIT_S,
                  qr_poll_interval_s: float = QR_POLL_INTERVAL_S,
@@ -406,6 +454,7 @@ class DanmakuLoginManager:
         self._clock = clock
         self._sleep = sleeper or time.sleep
         self._log = log
+        self._secrets = secrets
         self._which = which
         self._qr_path = str(qr_path) if qr_path is not None else bit_qr_path(self._env)
         self._cookies_path = (
@@ -446,25 +495,44 @@ class DanmakuLoginManager:
 
     # ------------------------------------------------------------------ status
 
+    def _log_detail(self, text: str) -> None:
+        if self._log is not None and text:
+            try:
+                self._log(text)
+            except Exception:  # noqa: BLE001 - 日志失败不影响状态返回
+                pass
+
+    def _status_error(self, code: str, *, detail: str = "") -> tuple[str, str]:
+        from .cli_install import error_pair
+
+        return error_pair(code, detail=detail)
+
     def status(self) -> dict:
         """只读查询登录态：``bit auth status --json``（不触发登录/登出）。
 
-        返回 ``{"installed", "logged_in", "uid", "uname", "cli", "error"}``。
+        返回 ``{"installed", "logged_in", "uid", "uname", "version", "cli",
+        "error", "hint"}``；``error`` 是中文主句、``hint`` 是下一步动作，
+        技术细节只写日志（不拼进 error/detail）。
         """
         exe = self.resolve_cli()
         if not exe:
+            error, hint = self._status_error("not_installed")
             return {
                 "installed": False, "logged_in": False, "uid": "", "uname": "",
-                "cli": "", "error": "未找到 bit 工具",
+                "version": "", "cli": "", "error": error, "hint": hint,
             }
+        version = _managed_bit_version(exe, self._env)
         argv = [exe, "auth", "status", "--json"]
         with self._status_lock:
             try:
                 result = self._runner(argv, self._status_timeout_s)
             except Exception as exc:  # noqa: BLE001 - 子进程边界异常降级
+                detail = f"{type(exc).__name__}: {exc}"
+                self._log_detail(f"bit 状态查询失败：{detail}")
+                error, hint = self._status_error("status_failed", detail=detail)
                 return {
                     "installed": True, "logged_in": False, "uid": "", "uname": "",
-                    "cli": exe, "error": f"{type(exc).__name__}: {exc}",
+                    "version": version, "cli": exe, "error": error, "hint": hint,
                 }
         returncode, stdout, stderr = _unpack_result(result)
         text = (stdout or "").strip()
@@ -475,20 +543,85 @@ class DanmakuLoginManager:
             except ValueError:
                 payload = None
         if payload is None:
-            detail = (stderr or stdout or "").strip().replace("\r", " ").replace("\n", " ")
+            raw_detail = (stderr or stdout or "").strip().replace("\r", " ").replace("\n", " ")
+            raw_detail = raw_detail[:160] or f"exit code {returncode}"
+            self._log_detail(f"bit 状态输出不是 JSON：{raw_detail}")
+            error, hint = self._status_error("status_failed", detail=raw_detail)
             return {
                 "installed": True, "logged_in": False, "uid": "", "uname": "",
-                "cli": exe,
-                "error": detail[:160] or f"状态查询失败（退出码 {returncode}）",
+                "version": version, "cli": exe, "error": error, "hint": hint,
             }
         parsed = parse_status_payload(payload)
+        error = parsed["error"]
+        hint = ""
+        if error:
+            primary, action = self._status_error("status_failed", detail=error)
+            error, hint = primary, action
+        elif not parsed["logged_in"]:
+            _primary, hint = self._status_error("not_logged_in")
         return {
             "installed": True,
             "logged_in": bool(parsed["logged_in"]),
             "uid": parsed["uid"],
             "uname": parsed["uname"],
+            "version": version,
             "cli": exe,
-            "error": parsed["error"],
+            "error": error,
+            "hint": hint,
+        }
+
+    # ------------------------------------------------------------------ 账号管理
+
+    def _cookie_saved(self) -> bool:
+        if self._secrets is None:
+            return False
+        try:
+            return bool(self._secrets.get(DANMAKU_COOKIE_REF))
+        except Exception:  # noqa: BLE001 - 钥匙串读取失败按未保存处理
+            return False
+
+    def account_info(self) -> dict:
+        """账号信息：status 字段 + 桌宠侧是否已保存 Cookie + 展示名。"""
+        st = self.status()
+        if st.get("logged_in"):
+            display = st.get("uname") or st.get("uid") or "已登录"
+        else:
+            display = "未登录"
+        result = dict(st)
+        result.update({
+            "cookie_saved": self._cookie_saved(),
+            "display": display,
+        })
+        return result
+
+    def logout(self) -> dict:
+        """退出桌宠侧登录：只清桌宠钥匙串里的弹幕 Cookie。
+
+        绝不调用 ``bit auth logout`` —— 那会连带清掉提取台（AIVideoStudio）
+        的共享登录态；bit 自己的 ``%APPDATA%\\\\bit\\\\cookies.json`` 保持原样。
+        """
+        detail_prompt = "已退出桌宠侧登录，提取台登录态不受影响"
+        cleared = False
+        hint = ""
+        if self._secrets is None:
+            hint = "未接入系统钥匙串：桌宠侧凭据未能清除"
+        else:
+            try:
+                clear_fn = getattr(self._secrets, "clear", None)
+                if callable(clear_fn):
+                    clear_fn(DANMAKU_COOKIE_REF)
+                elif hasattr(self._secrets, "set"):
+                    self._secrets.set(DANMAKU_COOKIE_REF, "")
+                cleared = True
+            except Exception as exc:  # noqa: BLE001 - 钥匙串边界异常降级
+                self._log_detail(f"清除桌宠侧 B站 Cookie 失败：{type(exc).__name__}: {exc}")
+                hint = "清除桌宠侧凭据失败：系统钥匙串不可用"
+        return {
+            "ok": cleared,
+            "cleared": cleared,
+            "detail": detail_prompt,
+            "message": detail_prompt,
+            "hint": hint,
         }
 
     # ------------------------------------------------------------------ 扫码登录
@@ -501,7 +634,11 @@ class DanmakuLoginManager:
         """
         exe = self.resolve_cli()
         if not exe:
-            return self._payload("not_installed", detail="未找到 bit 工具：请先在提取台安装或手动指定路径")
+            from .cli_install import error_pair
+
+            primary, hint = error_pair("not_installed")
+            return self._payload("not_installed", detail=f"{primary}（bit）",
+                                 hint=hint)
 
         st = self.status()
         if st["logged_in"]:
@@ -523,15 +660,25 @@ class DanmakuLoginManager:
         if old_proc is not None:
             self._terminate(old_proc)
         if not self._acquire_lock():
-            return self._payload("busy", detail="已有一次扫码登录正在进行，请先完成或取消")
+            return self._payload("busy", detail="已有一次扫码登录正在进行，请先完成或取消",
+                                 hint="先完成或取消当前扫码二维码")
 
         baseline = _qr_snapshot(self._qr_path)
         try:
             proc = self._spawner([exe, "auth", "login", "--method", LOGIN_METHOD])
         except Exception as exc:  # noqa: BLE001 - 启动失败释放锁
             self._release_lock()
+            from .cli_install import error_pair
+
+            primary, hint = error_pair("login_spawn_failed")
+            technical = f"{type(exc).__name__}: {exc}"
+            self._log_detail(f"启动 B站登录进程失败：{technical}")
             return self._payload(
-                "error", detail=f"无法启动 B站登录进程：{type(exc).__name__}: {exc}")
+                "error",
+                detail=f"{primary}（bit）",
+                hint=hint,
+                tooltip=technical,
+            )
         with self._lock:
             self._proc = proc
             self._baseline = baseline
@@ -595,7 +742,8 @@ class DanmakuLoginManager:
     # ------------------------------------------------------------------ 内部
 
     def _payload(self, state: str, *, detail: str = "", reuse: bool = False,
-                 qr_png: bytes | None = None, logged_in: bool = False) -> dict:
+                 qr_png: bytes | None = None, logged_in: bool = False,
+                 hint: str = "", tooltip: str = "") -> dict:
         return {
             "state": state,
             "reuse": bool(reuse),
@@ -604,6 +752,8 @@ class DanmakuLoginManager:
             "qr_path": self._qr_path,
             "expires_at": 0.0,
             "detail": detail,
+            "hint": hint,
+            "tooltip": tooltip,
         }
 
     def _pending_payload_locked(self, detail: str | None) -> dict:
@@ -612,7 +762,7 @@ class DanmakuLoginManager:
             qr_png = _read_qr_bytes(self._qr_path)
         if detail is None:
             detail = ("等待扫码确认（二维码见上方）" if qr_png is not None
-                      else "等待二维码生成…（长时间未出现请重新点击「扫码登录」）")
+                      else "正在获取二维码…（长时间未出现请取消后重新点击「扫码登录」）")
         return {
             "state": "pending",
             "reuse": False,

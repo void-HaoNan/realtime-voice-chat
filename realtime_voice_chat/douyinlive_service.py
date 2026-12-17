@@ -230,8 +230,8 @@ def _poll_exit(proc) -> int | None:
 
 
 def resolve_douyinlive_exe(override: str = "", *, default_dir: str = DEFAULT_DOUYINLIVE_DIR,
-                           which=None) -> str:
-    """按 配置覆盖 → 默认目录 → PATH 的顺序找 douyinLive 可执行文件；找不到返回 ""。"""
+                           which=None, env=None) -> str:
+    """按 配置覆盖 → 桌宠私有受控目录 → 默认目录 → PATH 找 douyinLive；找不到返回 ""。"""
     name = _exe_name()
     text = str(override or "").strip()
     candidates: list[str] = []
@@ -242,6 +242,14 @@ def resolve_douyinlive_exe(override: str = "", *, default_dir: str = DEFAULT_DOU
             candidates.append(text)
         else:
             candidates.append(os.path.join(text, name))
+    try:
+        from . import cli_install
+
+        private = cli_install.managed_cli_path("douyinLive", env=env)
+    except Exception:  # noqa: BLE001 - 解析失败按未找到处理
+        private = ""
+    if private:
+        candidates.append(private)
     if default_dir:
         candidates.append(os.path.join(str(default_dir), name))
     for candidate in candidates:
@@ -262,10 +270,12 @@ class DouyinLiveServiceManager:
                  status_path: str = "", log=print, popen=None, probe=None,
                  ready_timeout_s: float = 15.0, poll_interval_s: float = 0.5,
                  default_dir: str = DEFAULT_DOUYINLIVE_DIR, which=None,
-                 http_runner=None):
+                 http_runner=None, env=None, secrets=None):
         self._service_dir = str(service_dir or "")
         self._default_dir = default_dir
         self._which = which
+        self._env = os.environ if env is None else dict(env)
+        self._secrets = secrets
         self._url = str(url or DEFAULT_URL).rstrip("/")
         self._status_path = str(status_path or "")
         self._log = log
@@ -301,7 +311,8 @@ class DouyinLiveServiceManager:
 
     def resolve_exe(self) -> str:
         return resolve_douyinlive_exe(
-            self._service_dir, default_dir=self._default_dir, which=self._which)
+            self._service_dir, default_dir=self._default_dir,
+            which=self._which, env=self._env)
 
     def probe(self) -> bool:
         """服务是否就绪（注入优先；任何异常都按未就绪处理，不打断生命周期）。"""
@@ -487,8 +498,14 @@ class DouyinLiveServiceManager:
         self._terminate(proc)
 
     def status(self) -> dict:
+        """服务与账号友好状态：状态机字段 + ``installed/running/version/error/hint``。
+
+        ``running`` 以 ``/health`` 探测为准；``error`` 为中文主句、``hint`` 为动作，
+        原始 ``reason`` 留作诊断/日志。
+        """
         with self._lock:
-            return {
+            state = self._state
+            base = {
                 "state": self._state,
                 "pid": self._pid,
                 "owned": self._owned,
@@ -496,6 +513,108 @@ class DouyinLiveServiceManager:
                 "reason": self._reason,
                 "updated_at": self._updated_at,
             }
+        exe = self.resolve_exe()
+        installed = bool(exe)
+        alive = False if state == "starting" else self.probe()
+        running = bool(alive)
+        base.update({
+            "installed": installed,
+            "running": running,
+            "version": self._installed_version(exe),
+            "error": "",
+            "hint": "",
+            "detail": self._reason,
+        })
+        from .cli_install import error_pair
+
+        if running:
+            return base
+        if state == "starting":
+            base["hint"] = "服务正在启动…"
+            return base
+        if state == "failed":
+            error, hint = error_pair("service_failed")
+            base["error"] = error
+            base["hint"] = hint
+            return base
+        if not installed:
+            error, hint = error_pair("not_installed")
+            base["error"] = error
+            base["hint"] = hint
+            return base
+        error, hint = error_pair("service_not_running")
+        base["error"] = error
+        base["hint"] = hint
+        return base
+
+    # ------------------------------------------------------------------ 账号管理
+
+    def _installed_version(self, exe: str) -> str:
+        if not exe:
+            return ""
+        try:
+            from . import cli_install
+
+            private_exe = cli_install.managed_exe("douyinLive", env=self._env)
+            if os.path.normcase(os.path.abspath(exe)) == os.path.normcase(
+                    os.path.abspath(private_exe)):
+                version = cli_install.managed_version("douyinLive", env=self._env)
+                return str(version or cli_install.PINNED_VERSIONS["douyinLive"])
+        except Exception:  # noqa: BLE001 - 版本推断失败返回空串
+            pass
+        return ""
+
+    def account_id(self) -> str:
+        """读取桌宠钥匙串里保存的抖音账号标识（不落盘、不写日志）。"""
+        if self._secrets is None:
+            return ""
+        try:
+            return str(self._secrets.get(DOUYIN_ACCOUNT_REF) or "").strip()
+        except Exception:  # noqa: BLE001 - 钥匙串读取失败按未登录处理
+            return ""
+
+    def account_info(self) -> dict:
+        """服务状态 + 账号标识：``logged_in`` 以钥匙串 account_id 为准。"""
+        result = self.status()
+        account = self.account_id()
+        result.update({
+            "logged_in": bool(account),
+            "account_id": account,
+            "display": "已登录" if account else "未登录",
+        })
+        return result
+
+    def logout(self) -> dict:
+        """退出桌宠侧抖音登录：只清钥匙串里的 account_id。
+
+        douyinLive 服务自身的登录态（服务进程/官方 CLI）不受影响，不停止服务。
+        """
+        detail_prompt = "已退出桌宠侧登录，douyinLive 服务登录态不受影响"
+        cleared = False
+        hint = ""
+        if self._secrets is None:
+            hint = "未接入系统钥匙串：桌宠侧账号标识未能清除"
+        else:
+            try:
+                clear_fn = getattr(self._secrets, "clear", None)
+                if callable(clear_fn):
+                    clear_fn(DOUYIN_ACCOUNT_REF)
+                elif hasattr(self._secrets, "set"):
+                    self._secrets.set(DOUYIN_ACCOUNT_REF, "")
+                cleared = True
+            except Exception as exc:  # noqa: BLE001 - 钥匙串边界异常降级
+                try:
+                    self._log(f"清除桌宠侧抖音账号标识失败：{type(exc).__name__}: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
+                hint = "清除桌宠侧账号标识失败：系统钥匙串不可用"
+        return {
+            "ok": cleared,
+            "cleared": cleared,
+            "detail": detail_prompt,
+            "message": detail_prompt,
+            "hint": hint,
+        }
 
     # ------------------------------------------------------------------ 内部：health 探测
 
@@ -706,8 +825,8 @@ class DouyinLoginSession:
         self.account_id = ""
 
     def begin_qr(self) -> dict:
-        if self._cancelled:
-            return {"state": "expired", "detail": "登录会话已取消，请重新获取二维码"}
+        self._cancelled = False
+        self._login_id = ""
         if self._ensure_ready:
             ready_fn = getattr(self.manager, "ensure_ready", None)
             ready = bool(ready_fn(timeout_s=self._ready_timeout_s)) if callable(ready_fn) else True

@@ -519,6 +519,14 @@ def ui_env(monkeypatch, tmp_path):
     monkeypatch.setattr(settings_page.tts_secrets, "set", fake_set)
     monkeypatch.setattr(settings_page.tts_secrets, "persisted", fake_persisted)
     monkeypatch.setattr(settings_page.tts_secrets, "clear", lambda ref: values.pop(ref, None))
+    monkeypatch.setattr(settings_page, "_query_bili_status", lambda: {
+        "installed": True, "logged_in": False, "uid": "", "uname": "",
+        "version": "1.0.4", "cli": "", "error": "", "hint": "",
+    })
+    monkeypatch.setattr(settings_page, "_query_douyin_status", lambda: {
+        "installed": True, "running": True, "owned": False,
+        "version": "2.4.1", "error": "", "hint": "",
+    })
     return SimpleNamespace(settings_page=settings_page, values=values, tmp_path=tmp_path)
 
 
@@ -535,7 +543,9 @@ def _new_page(data=None, *, save_ok=True):
 
 
 def test_danmaku_summary_text_states():
-    from pet.voice_chat.settings_page import danmaku_summary_text
+    from pet.voice_chat.settings_page import (
+        BILI_ROOM_KEY, DOUYIN_LIVE_KEY, danmaku_summary_text,
+    )
 
     cookie = SimpleNamespace(get=lambda ref: "S" if ref == "voice_chat/danmaku_cookie" else "")
     account = SimpleNamespace(get=lambda ref: "A" if ref == "voice_chat/douyin_account_id" else "")
@@ -543,16 +553,21 @@ def test_danmaku_summary_text_states():
 
     ready = SimpleNamespace(get=lambda key, default=None: {
         "voice_chat_danmaku_platform": "bili",
-        "voice_chat_danmaku_room_id": "12345",
+        BILI_ROOM_KEY: "12345",
         "voice_chat_danmaku_enabled": True,
     }.get(key, default))
     text = danmaku_summary_text(ready, cookie)
     assert text.startswith("弹幕已就绪：")
     assert "B站" in text and "12345" in text and "登录态已保存" in text and "已开启" in text
 
+    # B站匿名可连：没有登录也能算就绪
+    anon = danmaku_summary_text(ready, empty)
+    assert anon.startswith("弹幕已就绪：")
+    assert "未登录（匿名也能听）" in anon
+
     missing_room = SimpleNamespace(get=lambda key, default=None: {
         "voice_chat_danmaku_platform": "douyin",
-        "voice_chat_danmaku_room_id": "",
+        DOUYIN_LIVE_KEY: "",
         "voice_chat_danmaku_enabled": True,
     }.get(key, default))
     text = danmaku_summary_text(missing_room, account)
@@ -568,23 +583,25 @@ def test_danmaku_summary_text_states():
     assert "未选平台" in text and "未登录" in text and "未开启" in text
 
 
-def test_oneclick_row_buttons_and_summary_exist(ui_env):
+def test_single_account_area_and_summary_exist(ui_env):
     from PySide6.QtWidgets import QApplication
 
     page, _ = _new_page({"voice_chat_danmaku_platform": "bili",
-                         "voice_chat_danmaku_room_id": "123"})
+                         "voice_chat_danmaku_bili_room_id": "123"})
     try:
         QApplication.processEvents()
-        assert "voice_chat_danmaku_oneclick" in page.rows
-        assert page.bili_oneclick_btn.text() == "B站扫码一键配置"
-        assert page.douyin_oneclick_btn.text() == "抖音扫码一键配置"
-        assert page.rows["voice_chat_danmaku_oneclick"].isVisible()
+        assert "voice_chat_danmaku_oneclick" not in page.rows
+        assert "voice_chat_danmaku_login" in page.rows
+        assert page.danmaku_scan_btn.text() == "扫码登录"
+        assert page.danmaku_change_btn.text() == "更换账号"
+        assert page.danmaku_logout_btn.text() == "退出登录"
+        assert page.rows["voice_chat_danmaku_login"].isVisible()
         assert "B站" in page.danmaku_summary_label.text()
         assert "123" in page.danmaku_summary_label.text()
-        # 平台关时一键行仍可见（新用户从这里开始）
         page.danmaku_platform_select.setCurrentData("off")
         QApplication.processEvents()
-        assert page.rows["voice_chat_danmaku_oneclick"].isVisible()
+        assert not page.rows["voice_chat_danmaku_login"].isVisible()
+        assert "选择一个平台开始" in page.danmaku_start_hint.text()
     finally:
         page.close()
 
@@ -630,25 +647,31 @@ def test_bili_oneclick_reuse_auto_configs_room_login_and_saves(ui_env, monkeypat
         settings_page, "_make_danmaku_login_manager",
         lambda cfg, override: seen.append((cfg, override)) or fake,
     )
-    page, cfg = _new_page({"voice_chat_danmaku_platform": "off"})
+    page, cfg = _new_page({"voice_chat_danmaku_platform": "bili"})
     try:
         page.danmaku_cli_path_edit.setText(r"  D:\tools\bit.exe  ")
-        page.bili_oneclick_btn.click()
+        # 故意留一处与弹幕无关的未保存编辑：一键配置不得把它吞掉
+        page.asr_url_edit.setText("http://127.0.0.1:9999")
+        page.persona_edit.setPlainText("未保存的人设草稿")
+        page.danmaku_scan_btn.click()
         QApplication.processEvents()
 
         assert seen and seen[0][1] == r"D:\tools\bit.exe"
         assert cfg.data["voice_chat_danmaku_platform"] == "bili"
         assert cfg.data["voice_chat_danmaku_enabled"] is True
+        assert cfg.data[settings_page.BILI_ROOM_KEY] == "12345"
         assert cfg.data["voice_chat_danmaku_room_id"] == "12345"
         assert cfg.save_calls == 1
         assert ui_env.values[settings_page.DANMAKU_COOKIE_REF] == "SESSDATA=S; DedeUserID=42"
         assert "B站已就绪：房间 12345，登录态已保存" in page.danmaku_oneclick_status.text()
         assert page.danmaku_platform_select.currentData() == "bili"
         assert page.danmaku_enabled_check.isChecked() is True
-        assert page.danmaku_room_id_edit.text() == "12345"
+        assert page.danmaku_bili_room_edit.text() == "12345"
+        assert page.asr_url_edit.text() == "http://127.0.0.1:9999", "一键配置不得整页回读控件"
+        assert page.persona_edit.toPlainText() == "未保存的人设草稿"
         assert "B站" in page.danmaku_summary_label.text()
         assert "12345" in page.danmaku_summary_label.text()
-        assert page.rows["voice_chat_danmaku_room_id"].property("needsAttention") in (None, False)
+        assert page.rows[settings_page.BILI_ROOM_KEY].property("needsAttention") in (None, False)
     finally:
         page.close()
 
@@ -668,9 +691,9 @@ def test_bili_oneclick_missing_room_highlights_room_row(ui_env, monkeypatch):
     )
     monkeypatch.setattr(
         settings_page, "_make_danmaku_login_manager", lambda cfg, override: fake)
-    page, cfg = _new_page({"voice_chat_danmaku_platform": "off"})
+    page, cfg = _new_page({"voice_chat_danmaku_platform": "bili"})
     try:
-        page.bili_oneclick_btn.click()
+        page.danmaku_scan_btn.click()
         QApplication.processEvents()
 
         assert cfg.data["voice_chat_danmaku_platform"] == "bili"
@@ -678,15 +701,40 @@ def test_bili_oneclick_missing_room_highlights_room_row(ui_env, monkeypatch):
         assert "voice_chat_danmaku_room_id" not in cfg.data
         assert cfg.save_calls == 1
         assert "填一次直播间号即可" in page.danmaku_oneclick_status.text()
-        room_row = page.rows["voice_chat_danmaku_room_id"]
+        room_row = page.rows[settings_page.BILI_ROOM_KEY]
         assert bool(room_row.property("needsAttention")) is True
         assert "填一次直播间号即可" in room_row.hint_label.text()
 
-        page.danmaku_room_id_edit.setText("999")
+        page.danmaku_bili_room_edit.setText("999")
         QApplication.processEvents()
         assert not room_row.property("needsAttention")
     finally:
         page.close()
+
+
+def _dismiss_dialog_when_expired(timeout_ms=4000):
+    """过期不再自动关窗（契约）：测试里等「重新获取二维码」出现后再关掉模态框。"""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    started = time.monotonic()
+    seen = {"expired": False}
+
+    def _watch():
+        dialog = QApplication.activeModalWidget()
+        if dialog is not None and hasattr(dialog, "retry_btn"):
+            if dialog.retry_btn.isVisible() or getattr(dialog, "_expired", False):
+                seen["expired"] = True
+                dialog.reject()
+                return
+        if time.monotonic() - started > timeout_ms / 1000.0:
+            if dialog is not None:
+                dialog.reject()
+            return
+        QTimer.singleShot(20, _watch)
+
+    QTimer.singleShot(20, _watch)
+    return seen
 
 
 def test_bili_oneclick_expired_reports_message_without_config_writes(ui_env, monkeypatch):
@@ -699,13 +747,15 @@ def test_bili_oneclick_expired_reports_message_without_config_writes(ui_env, mon
         settings_page, "_make_danmaku_login_manager", lambda cfg, override: fake)
     page, cfg = _new_page({"voice_chat_danmaku_platform": "bili"})
     try:
-        page.bili_oneclick_btn.click()
+        seen = _dismiss_dialog_when_expired()
+        page.danmaku_scan_btn.click()
         QApplication.processEvents()
 
+        assert seen["expired"] is True
         assert cfg.save_calls == 0
         assert "voice_chat_danmaku_platform" not in [k for k, _ in cfg.writes]
         assert "过期" in page.danmaku_oneclick_status.text()
-        assert page.bili_oneclick_btn.isEnabled()
+        assert page.danmaku_scan_btn.isEnabled()
     finally:
         page.close()
 
@@ -738,20 +788,21 @@ def test_douyin_oneclick_polls_and_auto_configs(ui_env, monkeypatch):
     )
     monkeypatch.setattr(settings_page, "_read_douyin_room_id", lambda: "722967869145")
 
-    page, cfg = _new_page({"voice_chat_danmaku_platform": "off"})
+    page, cfg = _new_page({"voice_chat_danmaku_platform": "douyin"})
     try:
-        page.douyin_oneclick_btn.click()
+        page.danmaku_scan_btn.click()
         QApplication.processEvents()
 
         assert cfg.data["voice_chat_danmaku_platform"] == "douyin"
         assert cfg.data["voice_chat_danmaku_enabled"] is True
+        assert cfg.data[settings_page.DOUYIN_LIVE_KEY] == "722967869145"
         assert cfg.data["voice_chat_danmaku_room_id"] == "722967869145"
         assert cfg.save_calls == 1
         assert ui_env.values[dl_mod.DOUYIN_ACCOUNT_REF] == "ACC_20"
         assert "抖音已就绪：房间 722967869145，登录态已保存" in page.danmaku_oneclick_status.text()
         assert page.danmaku_platform_select.currentData() == "douyin"
         assert "抖音" in page.danmaku_summary_label.text()
-        assert page.douyin_oneclick_btn.isEnabled()
+        assert page.danmaku_scan_btn.isEnabled()
     finally:
         page.close()
 
@@ -772,16 +823,16 @@ def test_douyin_oneclick_without_room_highlights_room_row(ui_env, monkeypatch):
     )
     monkeypatch.setattr(settings_page, "_read_douyin_room_id", lambda: "")
 
-    page, cfg = _new_page({"voice_chat_danmaku_platform": "off"})
+    page, cfg = _new_page({"voice_chat_danmaku_platform": "douyin"})
     try:
-        page.douyin_oneclick_btn.click()
+        page.danmaku_scan_btn.click()
         QApplication.processEvents()
 
         assert cfg.data["voice_chat_danmaku_platform"] == "douyin"
         assert cfg.data["voice_chat_danmaku_enabled"] is True
         assert "voice_chat_danmaku_room_id" not in cfg.data
         assert "填一次直播间号即可" in page.danmaku_oneclick_status.text()
-        room_row = page.rows["voice_chat_danmaku_room_id"]
+        room_row = page.rows[settings_page.DOUYIN_LIVE_KEY]
         assert bool(room_row.property("needsAttention")) is True
         assert "填一次直播间号即可" in room_row.hint_label.text()
     finally:
@@ -806,12 +857,34 @@ def test_douyin_oneclick_expired_reports_message_without_config_writes(ui_env, m
 
     page, cfg = _new_page({"voice_chat_danmaku_platform": "douyin"})
     try:
-        page.douyin_oneclick_btn.click()
+        seen = _dismiss_dialog_when_expired()
+        page.danmaku_scan_btn.click()
         QApplication.processEvents()
 
+        assert seen["expired"] is True
         assert cfg.save_calls == 0
         assert "过期" in page.danmaku_oneclick_status.text() or \
             "失效" in page.danmaku_oneclick_status.text()
-        assert page.douyin_oneclick_btn.isEnabled()
+        assert page.danmaku_scan_btn.isEnabled()
+    finally:
+        page.close()
+
+
+def test_oneclick_auto_switch_platform_reports_in_status(ui_env, monkeypatch):
+    from pet.voice_chat import settings_page
+    from PySide6.QtWidgets import QApplication
+
+    page, cfg = _new_page({"voice_chat_danmaku_platform": "off"})
+    try:
+        page._apply_oneclick_result({
+            "ok": True, "platform": "bili", "room_id": "555",
+            "room_id_missing": False,
+            "detail": "B站已就绪：房间 555，登录态已保存",
+        })
+        QApplication.processEvents()
+        assert page.danmaku_platform_select.currentData() == "bili"
+        assert page.danmaku_bili_room_edit.text() == "555"
+        assert "已自动切换到B站" in page.danmaku_status_label.text()
+        assert cfg.data[settings_page.BILI_ROOM_KEY] == "555"
     finally:
         page.close()

@@ -318,6 +318,8 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chat_danmaku_enabled",
             "voice_chat_danmaku_platform",
             "voice_chat_danmaku_room_id",
+            "voice_chat_danmaku_bili_room_id",
+            "voice_chat_danmaku_douyin_live_id",
             "voice_chat_danmaku_cli_path",
             "voice_chat_danmaku_douyinlive_dir",
             "voice_chat_danmaku_batch_window_ms",

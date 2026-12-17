@@ -178,6 +178,8 @@ RELOAD_WHITELIST_SNAPSHOT = frozenset(
         "voice_chat_danmaku_enabled",
         "voice_chat_danmaku_platform",
         "voice_chat_danmaku_room_id",
+        "voice_chat_danmaku_bili_room_id",
+        "voice_chat_danmaku_douyin_live_id",
         "voice_chat_danmaku_cli_path",
         "voice_chat_danmaku_douyinlive_dir",
         "voice_chat_danmaku_batch_window_ms",
@@ -359,6 +361,8 @@ VOICE_CHAT_KEYS = frozenset({
     "voice_chat_danmaku_enabled",
     "voice_chat_danmaku_platform",
     "voice_chat_danmaku_room_id",
+    "voice_chat_danmaku_bili_room_id",
+    "voice_chat_danmaku_douyin_live_id",
     "voice_chat_danmaku_cli_path",
     "voice_chat_danmaku_douyinlive_dir",
     "voice_chat_danmaku_batch_window_ms",
@@ -406,6 +410,8 @@ def test_voice_chat_keys_default_to_inert_values(tmp_path):
     assert cfg.data["voice_chat_danmaku_enabled"] is False
     assert cfg.data["voice_chat_danmaku_platform"] == "off"
     assert cfg.data["voice_chat_danmaku_room_id"] == ""
+    assert cfg.data["voice_chat_danmaku_bili_room_id"] == ""
+    assert cfg.data["voice_chat_danmaku_douyin_live_id"] == ""
     assert cfg.data["voice_chat_danmaku_cli_path"] == ""
     assert cfg.data["voice_chat_danmaku_batch_window_ms"] == 2000
     assert cfg.data["voice_chat_danmaku_cooldown_ms"] == 3000
@@ -434,6 +440,8 @@ def test_dirty_voice_chat_keys_are_normalized(tmp_path):
         "voice_chat_danmaku_enabled": "false",
         "voice_chat_danmaku_platform": ["bili"],
         "voice_chat_danmaku_room_id": 123,
+        "voice_chat_danmaku_bili_room_id": 123,
+        "voice_chat_danmaku_douyin_live_id": ["x"],
         "voice_chat_danmaku_cli_path": 123,
         "voice_chat_danmaku_batch_window_ms": "x",
         "hotkey_voice_chat": "p",
@@ -462,6 +470,8 @@ def test_dirty_voice_chat_keys_are_normalized(tmp_path):
     assert cfg.data["voice_chat_danmaku_enabled"] is False
     assert cfg.data["voice_chat_danmaku_platform"] == "off"
     assert cfg.data["voice_chat_danmaku_room_id"] == ""
+    assert cfg.data["voice_chat_danmaku_bili_room_id"] == ""
+    assert cfg.data["voice_chat_danmaku_douyin_live_id"] == ""
     assert cfg.data["voice_chat_danmaku_cli_path"] == ""
     assert cfg.data["voice_chat_danmaku_batch_window_ms"] == 2000
     # 显式 null 不是合法取值（不在 _NULL_ACCEPTING_KEYS）：保留默认
@@ -488,6 +498,8 @@ def test_voice_chat_legal_values_are_kept(tmp_path):
         voice_chat_endpoint_rms=500,
         voice_chat_danmaku_platform="bili",
         voice_chat_danmaku_room_id=" 123456 ",
+        voice_chat_danmaku_bili_room_id=" 123456 ",
+        voice_chat_danmaku_douyin_live_id=" 777888 ",
         voice_chat_danmaku_cli_path=r"  D:\tools\bit.exe  ",
         hotkey_voice_chat="ctrl+shift+v",
     )
@@ -562,6 +574,51 @@ def test_voice_chat_keys_survive_save_and_reload(tmp_path):
     assert loaded.data["voice_chat_danmaku_room_id"] == "88888"
     assert loaded.data["voice_chat_danmaku_cli_path"] == r"D:\tools\bit.exe"
     assert loaded.data["hotkey_voice_chat"] == "Ctrl+Alt+V"
+
+
+def test_legacy_room_id_migrates_to_platform_key(tmp_path):
+    """旧键读到旧值 → 按当前平台回填对应平台键；旧值保留为兼容镜像。"""
+    bili = _load_with(
+        tmp_path / "bili",
+        voice_chat_danmaku_platform="bili",
+        voice_chat_danmaku_room_id=" 12345 ",
+    )
+    assert bili.data["voice_chat_danmaku_bili_room_id"] == "12345"
+    assert bili.data["voice_chat_danmaku_douyin_live_id"] == ""
+    assert bili.data["voice_chat_danmaku_room_id"] == "12345"
+
+    douyin = _load_with(
+        tmp_path / "douyin",
+        voice_chat_danmaku_platform="douyin",
+        voice_chat_danmaku_room_id="722967869145",
+    )
+    assert douyin.data["voice_chat_danmaku_douyin_live_id"] == "722967869145"
+    assert douyin.data["voice_chat_danmaku_bili_room_id"] == ""
+    assert douyin.data["voice_chat_danmaku_room_id"] == "722967869145"
+
+
+def test_switching_platform_does_not_copy_legacy_bili_room_to_douyin(tmp_path):
+    cfg = _load_with(
+        tmp_path,
+        voice_chat_danmaku_platform="bili",
+        voice_chat_danmaku_room_id="12345",
+    )
+    assert cfg.data["voice_chat_danmaku_bili_room_id"] == "12345"
+    cfg.set("voice_chat_danmaku_platform", "douyin")
+    assert cfg.data["voice_chat_danmaku_bili_room_id"] == "12345"
+    assert cfg.data["voice_chat_danmaku_douyin_live_id"] == ""
+    assert cfg.data["voice_chat_danmaku_room_id"] == ""
+
+
+def test_existing_platform_room_key_beats_legacy(tmp_path):
+    cfg = _load_with(
+        tmp_path,
+        voice_chat_danmaku_platform="bili",
+        voice_chat_danmaku_room_id="old",
+        voice_chat_danmaku_bili_room_id="new",
+    )
+    assert cfg.data["voice_chat_danmaku_bili_room_id"] == "new"
+    assert cfg.data["voice_chat_danmaku_room_id"] == "new"
 
 
 def test_voice_chat_tts_service_keys_survive_save_and_reload(tmp_path):
