@@ -83,6 +83,22 @@ recovery
 
 ## 变更记录
 
+### 2026-12-18（第七笔）— 启动服务编排器 + 右下角逐项进度弹窗（+2 键）
+
+主代理裁定：启动时逐项检查语音对话依赖（模块开关 / 密钥 / TTS / 弹幕 / 显卡），
+全就绪自动收起右下角持久通知，缺服务/失败保留汇总并给「去设置」出路；弹幕朗读开关
+预留给 S2 消费。
+
+| 项 | 本笔口径 |
+|---|---|
+| 新增配置键（2） | `voice_chat_startup_dialog_seen`（默认 `False`，`_bool_or_default`；启动进度弹窗首启标记，全就绪后由编排器写 `True`，有 fail/warn 不写） / `voice_chat_danmaku_speak`（默认 `True`，`_bool_or_default`；弹幕回复是否语音朗读，S2 消费） |
+| 作用域 / 归属 | 进程级全局键，归「语音对话」独立域（`voice_chat`）；`pet/config.py` 默认值 / reload 白名单 / `set()` 归一触发集合 / `_normalize_pet_settings` 四处同步；`pet/features.py` 的 `voice_chat.config_keys` 登记两键；`tests/test_config_schema.py` 两份快照与 `VOICE_CHAT_KEYS` 同步 |
+| default / 迁移 | 新键：老配置缺省 → 取默认（未见标记、弹幕朗读开）；显式 `null` 不采纳（不在 `_NULL_ACCEPTING_KEYS`）；脏字符串布尔按字面语义归一。回滚：从默认值/白名单摘除后磁盘值作为表外键丢弃 |
+| capability / 平台 | 三端同建、无新 `sys.platform` 分支；编排器只读现有 status API（`GptSovitsServiceManager.status` / `DouyinLiveServiceManager.status` / `danmaku_login.status` 或 `DanmakuLoginManager.status` / `hw_cache_ready`），不启动不杀外部进程 |
+| 新模块 API | `pet/startup_orchestrator.py`：`StartupOrchestrator(config, *, tts_manager=None, douyinlive_manager=None, voice_service=None, notify=None, open_settings=None, scheduler=None, dismiss=None, danmaku_manager=None, poll_interval_ms=500, timeout_ms=25000, clock=None, secrets=None)`；固定五步 `STEP_IDS=("voice","keys","tts","danmaku","gpu")`，每步 `{id,label,state,detail,action}`；`start()/poll()/snapshot()/stop()/should_show()/needs_attention()/summary_text()/open_settings()/on_click()/dismiss()`。进度经 `notify(label,state,detail)`；全终态且无 fail/warn → 置 seen + `dismiss`；有 fail/warn → 保留、`action="settings"`、文案「缺少 X：去设置安装/配置」；scheduler 500ms 轮询到全终态或超时（默认 25s，本地 TTS ~18s） |
+| 通知组件扩展 | `pet/desktop_notify.py`：`DesktopNotification(..., persistent=False, progress="")`；`persistent=True` 不启自动关闭定时器；新增 `set_progress()/set_message()/set_title()/progress_text()/is_persistent()/dismiss()`；保持右下角堆叠、不抢焦点、点击 action 后关闭 |
+| 文档 / 测试 | 新增 `tests/test_startup_orchestrator.py`（步骤状态机/全 ok dismiss + 首启标记/本地 TTS pending→running/超时/缺密钥缺服务提示/fail 保留 + action/弹幕三门/显卡在飞/通知持久与进度）；`tests/test_config_schema.py` 快照与 2 键往返同步；`tests/test_feature_modules_gating.py` 归属守卫通过；ruff 全绿 |
+
 ### 2026-12-18（第六笔）— 语音设置页平台分离重构：房间号按平台分键（+2 键，旧键迁移）
 
 用户指令（UX overhaul / 小白友好）：直播弹幕区按平台驱动分离（启用开关 + 平台选择，

@@ -1098,6 +1098,9 @@ class Config:
             "voice_chat_danmaku_douyinlive_dir": "",
             "voice_chat_danmaku_batch_window_ms": 2000,  # 批处理聚合窗口
             "voice_chat_danmaku_cooldown_ms": 3000,  # 弹幕回复冷却（限流）
+            "voice_chat_danmaku_speak": True,  # 弹幕回复是否语音朗读（S2 消费）
+            # 启动进度弹窗首启标记：全就绪写入 True 后不再弹（失败/警告仍会显示）
+            "voice_chat_startup_dialog_seen": False,
             # 节日提醒（农历/24 节气/西方节日；命中当日用气泡告知并附氛围匹配文案）。
             # 总开关默认关闭：属"主动打扰"型功能，升级后不应突然冒出来，由用户显式开启。
             "festival_reminder_enabled": False,  # 节日提醒总开关
@@ -1413,6 +1416,8 @@ class Config:
             "voice_chat_danmaku_douyinlive_dir",
             "voice_chat_danmaku_batch_window_ms",
             "voice_chat_danmaku_cooldown_ms",
+            "voice_chat_danmaku_speak",
+            "voice_chat_startup_dialog_seen",
             "festival_reminder_enabled",
             "festival_reminder_cn",
             "festival_reminder_solar_terms",
@@ -1912,6 +1917,12 @@ class Config:
         self.data["voice_chat_danmaku_cooldown_ms"] = int(_float_or_default(
             self.data.get("voice_chat_danmaku_cooldown_ms"), 3000.0, 0.0,
             VOICE_CHAT_DANMAKU_MAX_COOLDOWN_MS))
+        # 弹幕是否朗读（默认开，S2 消费）与启动进度弹窗首启标记（默认未见）：
+        # 布尔一律走标准闸，防手改字符串布尔误开/误关。
+        self.data["voice_chat_danmaku_speak"] = _bool_or_default(
+            self.data.get("voice_chat_danmaku_speak"), True)
+        self.data["voice_chat_startup_dialog_seen"] = _bool_or_default(
+            self.data.get("voice_chat_startup_dialog_seen"), False)
         # 免打扰（issue #208）：默认时长归一到一个合法档位（手改成 7 分钟不该让
         # 菜单里一个勾选项都对不上）；布尔键同族同规，防手改字符串布尔误开。
         self.data["quiet_minutes_default"] = normalize_quiet_minutes(
@@ -2113,6 +2124,8 @@ class Config:
             "voice_chat_danmaku_douyinlive_dir",
             "voice_chat_danmaku_batch_window_ms",
             "voice_chat_danmaku_cooldown_ms",
+            "voice_chat_danmaku_speak",
+            "voice_chat_startup_dialog_seen",
             "quiet_minutes_default",
             "quiet_also_on_fullscreen",
             "agent_cost_enabled",

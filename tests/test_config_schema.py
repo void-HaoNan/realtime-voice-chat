@@ -184,6 +184,8 @@ RELOAD_WHITELIST_SNAPSHOT = frozenset(
         "voice_chat_danmaku_douyinlive_dir",
         "voice_chat_danmaku_batch_window_ms",
         "voice_chat_danmaku_cooldown_ms",
+        "voice_chat_danmaku_speak",
+        "voice_chat_startup_dialog_seen",
         "voice_chime_custom_quotes_en",
         "voice_chime_custom_quotes_zh",
         "voice_chime_custom_times",
@@ -367,6 +369,8 @@ VOICE_CHAT_KEYS = frozenset({
     "voice_chat_danmaku_douyinlive_dir",
     "voice_chat_danmaku_batch_window_ms",
     "voice_chat_danmaku_cooldown_ms",
+    "voice_chat_danmaku_speak",
+    "voice_chat_startup_dialog_seen",
 })
 
 
@@ -415,6 +419,9 @@ def test_voice_chat_keys_default_to_inert_values(tmp_path):
     assert cfg.data["voice_chat_danmaku_cli_path"] == ""
     assert cfg.data["voice_chat_danmaku_batch_window_ms"] == 2000
     assert cfg.data["voice_chat_danmaku_cooldown_ms"] == 3000
+    # 弹幕是否朗读默认开（S2 消费）；启动进度弹窗首启标记默认未见
+    assert cfg.data["voice_chat_danmaku_speak"] is True
+    assert cfg.data["voice_chat_startup_dialog_seen"] is False
 
 
 def test_dirty_voice_chat_keys_are_normalized(tmp_path):
@@ -444,6 +451,8 @@ def test_dirty_voice_chat_keys_are_normalized(tmp_path):
         "voice_chat_danmaku_douyin_live_id": ["x"],
         "voice_chat_danmaku_cli_path": 123,
         "voice_chat_danmaku_batch_window_ms": "x",
+        "voice_chat_danmaku_speak": "false",
+        "voice_chat_startup_dialog_seen": "false",
         "hotkey_voice_chat": "p",
     })
     cfg = Config(base=tmp_path)
@@ -476,6 +485,9 @@ def test_dirty_voice_chat_keys_are_normalized(tmp_path):
     assert cfg.data["voice_chat_danmaku_batch_window_ms"] == 2000
     # 显式 null 不是合法取值（不在 _NULL_ACCEPTING_KEYS）：保留默认
     assert cfg.data["voice_chat_danmaku_cooldown_ms"] == 3000
+    # 字符串布尔按字面语义归一（'false' 不得被 bool() 误开）
+    assert cfg.data["voice_chat_danmaku_speak"] is False
+    assert cfg.data["voice_chat_startup_dialog_seen"] is False
     assert cfg.data["hotkey_voice_chat"] == "", "无修饰键不得注册成全局热键"
 
 
@@ -550,6 +562,10 @@ def test_set_normalizes_voice_chat_keys(tmp_path):
     assert cfg.data["voice_chat_danmaku_cli_path"] == ""
     cfg.set("voice_chat_danmaku_cli_path", r"  D:\tools\bit.exe  ")
     assert cfg.data["voice_chat_danmaku_cli_path"] == r"D:\tools\bit.exe"
+    cfg.set("voice_chat_danmaku_speak", "false")
+    assert cfg.data["voice_chat_danmaku_speak"] is False
+    cfg.set("voice_chat_startup_dialog_seen", "yes")
+    assert cfg.data["voice_chat_startup_dialog_seen"] is True
 
 
 def test_voice_chat_keys_survive_save_and_reload(tmp_path):
@@ -563,6 +579,8 @@ def test_voice_chat_keys_survive_save_and_reload(tmp_path):
     cfg.set("voice_chat_danmaku_room_id", "88888")
     cfg.set("voice_chat_danmaku_cli_path", r"D:\tools\bit.exe")
     cfg.set("hotkey_voice_chat", "Ctrl+Alt+V")
+    cfg.set("voice_chat_danmaku_speak", False)
+    cfg.set("voice_chat_startup_dialog_seen", True)
     assert cfg.save() is True
 
     loaded = Config(base=tmp_path)
@@ -573,6 +591,8 @@ def test_voice_chat_keys_survive_save_and_reload(tmp_path):
     assert loaded.data["voice_chat_danmaku_platform"] == "douyin"
     assert loaded.data["voice_chat_danmaku_room_id"] == "88888"
     assert loaded.data["voice_chat_danmaku_cli_path"] == r"D:\tools\bit.exe"
+    assert loaded.data["voice_chat_danmaku_speak"] is False
+    assert loaded.data["voice_chat_startup_dialog_seen"] is True
     assert loaded.data["hotkey_voice_chat"] == "Ctrl+Alt+V"
 
 

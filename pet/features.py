@@ -324,6 +324,8 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chat_danmaku_douyinlive_dir",
             "voice_chat_danmaku_batch_window_ms",
             "voice_chat_danmaku_cooldown_ms",
+            "voice_chat_danmaku_speak",
+            "voice_chat_startup_dialog_seen",
         ),
         needs_network=True,  # 云 ASR/TTS + chat provider 都是网络请求
         needs_paid=True,  # 主路径要自备豆包云/模型服务凭据（本地后端可绕开）

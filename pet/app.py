@@ -1988,6 +1988,61 @@ class AppShell:
         except Exception:
             logging.exception("打开语音设置失败")
 
+    def _start_voice_startup_orchestrator(self) -> None:
+        """启动服务编排器：首启/有缺项时右下角逐项进度，全就绪自动消失（S1）。"""
+        try:
+            from . import tts_secrets
+            from .startup_orchestrator import StartupOrchestrator
+            svc = getattr(self, "voice_chat_service", None)
+            orch = StartupOrchestrator(
+                self.config,
+                tts_manager=getattr(self, "_tts_service_manager", None),
+                douyinlive_manager=getattr(svc, "_danmaku_service_manager", None),
+                voice_service=svc,
+                notify=self._startup_notify,
+                open_settings=self._open_voice_chat_settings,
+                dismiss=self._startup_dismiss,
+                secrets=tts_secrets,
+            )
+            if not orch.should_show():
+                return
+            self._startup_orchestrator = orch
+            self._startup_toast = None
+            orch.start()
+        except Exception:
+            logging.exception("启动服务编排器初始化失败（不阻断启动）")
+
+    def _startup_notify(self, label: str, state: str, detail: str = ""):
+        """编排器进度回调：复用一条持久通知，逐步刷新进度文本（返回供编排器接管关闭）。"""
+        from .desktop_notify import DesktopNotification, position_stack
+        toast = getattr(self, "_startup_toast", None)
+        if toast is None or getattr(toast, "_closed", True):
+            self._prune_toasts()
+            toast = DesktopNotification(
+                "语音服务启动", "正在检查语音服务…",
+                on_click=getattr(getattr(self, "_startup_orchestrator", None), "on_click", None),
+                persistent=True,
+            )
+            self._startup_toast = toast
+            self._toast_windows.append(toast)
+            toast.destroyed.connect(lambda _obj=None: self._prune_toasts())
+            toast.show()
+        marks = {"ok": "✓", "warn": "⚠", "fail": "✗", "pending": "…", "skip": "·"}
+        toast.set_progress(f"{marks.get(state, '')} {label}：{detail or state}")
+        position_stack(self._toast_windows)
+        return toast
+
+    def _startup_dismiss(self) -> None:
+        """编排器收尾：关闭并移除启动进度通知。"""
+        toast = getattr(self, "_startup_toast", None)
+        self._startup_toast = None
+        if toast is not None:
+            try:
+                toast.dismiss()
+            except Exception:
+                pass
+        self._prune_toasts()
+
     def _voice_chat_bubble_targets(self):
         """气泡落点（overlay 壳优先，其次主窗；与 slot0 降级提示同口径）。"""
         overlay = getattr(self, "_overlay_shell", None)
@@ -2967,6 +3022,8 @@ class AppShell:
         self._sync_voice_chat_service()
         # 主音量：在语音服务就绪之后下发（点音设备的池此前已由 _build_window 预热）。
         self._apply_pet_volume()
+        # 启动服务状态弹窗：逐项进度（右下角），全就绪自动消失，仅首启/有缺项时显示。
+        self._start_voice_startup_orchestrator()
         # 每日一签：**启动就同步**，让「抽签中...」与今天那段签文在后台先合好。
         # 挂在点击那一刻已经晚了一拍——实测她点下去之后 1.2 秒合成才完成，
         # 那 1.2 秒就是她说的"合成还是太慢"。必须排在 _sync_chime_service 之后：

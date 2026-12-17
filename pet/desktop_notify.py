@@ -4,6 +4,10 @@
 QSystemTrayIcon.showMessage 在 Windows 托盘图标被收进“隐藏的图标”时可能不会
 弹窗。为了确保“切走窗口也能在右下角看到通知”，这里提供一个轻量置顶自绘气泡，
 点击可跳回调用方指定的页面。
+
+扩展：``persistent=True`` 时不启动自动关闭定时器（由调用方 ``dismiss()`` 手动
+关闭），可带一行 ``progress`` 进度文本（如“正在启动本地合成服务…”），用于启动
+编排器的逐项进度弹窗。
 """
 from __future__ import annotations
 
@@ -21,10 +25,14 @@ class DesktopNotification(QWidget):
     _MARGIN = 16
     _GAP = 10
 
-    def __init__(self, title: str, message: str, *, on_click=None, duration_ms: int = 5000, parent=None):
+    def __init__(self, title: str, message: str, *, on_click=None,
+                 duration_ms: int = 5000, persistent: bool = False,
+                 progress: str = "", parent=None):
         super().__init__(parent)
         self._title = str(title or "")
         self._message = str(message or "")
+        self._progress = str(progress or "")
+        self._persistent = bool(persistent)
         self._on_click = on_click
         self.setObjectName("desktop-notification")
         flags = (
@@ -43,7 +51,8 @@ class DesktopNotification(QWidget):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.close)
-        self._timer.start(max(1500, int(duration_ms)))
+        if not self._persistent:
+            self._timer.start(max(1500, int(duration_ms)))
 
         self._resize_for_text()
 
@@ -54,15 +63,57 @@ class DesktopNotification(QWidget):
             try:
                 self._on_click()
             finally:
-                self.close()
+                self.dismiss()
+        else:
+            self.dismiss()
+
+    def dismiss(self) -> None:
+        """手动关闭（persistent 通知的收尾入口；重复调用安全）。"""
+        self._timer.stop()
+        self._closed = True
+        self.close()
+
+    def is_persistent(self) -> bool:
+        return self._persistent
+
+    def progress_text(self) -> str:
+        return self._progress
+
+    def set_progress(self, text: str) -> None:
+        """更新进度文本行（空串 = 收起该行）。"""
+        value = str(text or "")
+        if value == self._progress:
+            return
+        self._progress = value
+        self._resize_for_text()
+        self.update()
+
+    def set_message(self, text: str) -> None:
+        value = str(text or "")
+        if value == self._message:
+            return
+        self._message = value
+        self._resize_for_text()
+        self.update()
+
+    def set_title(self, text: str) -> None:
+        value = str(text or "")
+        if value == self._title:
+            return
+        self._title = value
+        self._resize_for_text()
+        self.update()
 
     # ------------------------------------------------------------ 尺寸与绘制
     def _resize_for_text(self) -> None:
         fm = self.fontMetrics()
+        line_h = fm.height()
         title_w = fm.horizontalAdvance(self._title) if self._title else 0
         message_w = fm.horizontalAdvance(self._message) if self._message else 0
-        width = max(240, min(420, max(title_w, message_w) + 48))
-        self.setFixedSize(width, self._HEIGHT)
+        progress_w = fm.horizontalAdvance(self._progress) if self._progress else 0
+        width = max(240, min(420, max(title_w, message_w, progress_w) + 48))
+        extra = (line_h + 2) if self._progress else 0
+        self.setFixedSize(width, self._HEIGHT + extra)
 
     def _style_colors(self):
         return QColor(30, 32, 38, 242), QColor(240, 244, 250), QColor(160, 170, 190)
@@ -83,11 +134,11 @@ class DesktopNotification(QWidget):
         painter.setPen(QPen(QColor(255, 255, 255, 26), 1))
         painter.drawRoundedRect(rect, 13, 13)
 
+        fm = self.fontMetrics()
         x = 16.0
         y = 12.0
         painter.setPen(fg)
         if self._title:
-            fm = self.fontMetrics()
             painter.drawText(
                 QRectF(x, y, self.width() - 32, fm.height()),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -95,12 +146,19 @@ class DesktopNotification(QWidget):
             )
             y += fm.height() + 2
         if self._message:
-            fm = self.fontMetrics()
             painter.setPen(secondary)
             painter.drawText(
                 QRectF(x, y, self.width() - 32, fm.height() * 2),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
                 self._message,
+            )
+            y += fm.height() * 2
+        if self._progress:
+            painter.setPen(secondary)
+            painter.drawText(
+                QRectF(x, y, self.width() - 32, fm.height()),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                self._progress,
             )
         painter.end()
 
