@@ -1,0 +1,321 @@
+# -*- coding: utf-8 -*-
+"""factory 组装契约 + service 气泡缝（offscreen，密钥/设备边界 mock）。"""
+import pytest
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QApplication
+
+from pet import voice_factory as factory
+from realtime_voice_chat.service import VoiceChatService
+from realtime_voice_chat.tts import DoubaoCloudTts, GptSovitsLocalTts
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+class StubConfig:
+    def __init__(self, data=None):
+        self.data = data or {}
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+
+@pytest.fixture
+def keys(monkeypatch):
+    store = {"voice_chat/doubao_key": "asr-key", "voice_chat/llm_key": "llm-key"}
+    monkeypatch.setattr(factory.tts_secrets, "get", lambda ref: store.get(ref))
+    return store
+
+
+@pytest.fixture
+def fake_player(monkeypatch):
+    class P:
+        sample_rate = 0
+
+        def open(self, *a, **k):
+            pass
+
+        def write(self, pcm):
+            pass
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(factory, "StreamPlayer", P)
+    return P
+
+
+def test_missing_asr_key_raises(qapp, monkeypatch, fake_player):
+    monkeypatch.setattr(factory.tts_secrets, "get", lambda ref: None)
+    with pytest.raises(factory.VoiceChatUnavailable, match="豆包云密钥"):
+        factory.build_voice_chat_service(StubConfig())
+
+
+def test_missing_llm_key_raises(qapp, monkeypatch, fake_player):
+    monkeypatch.setattr(factory.tts_secrets, "get",
+                        lambda ref: "k" if ref == "voice_chat/doubao_key" else None)
+    with pytest.raises(factory.VoiceChatUnavailable, match="LLM"):
+        factory.build_voice_chat_service(StubConfig())
+
+
+def test_build_cloud_default(qapp, keys, fake_player):
+    svc = factory.build_voice_chat_service(StubConfig())
+    assert isinstance(svc, VoiceChatService)
+    assert isinstance(svc._tts, DoubaoCloudTts)
+    assert svc._mic_device is None  # -1/缺省 → 系统默认
+    assert svc._asr_key == "asr-key"
+
+
+def test_local_sovits_without_ref_audio_fails_fast(qapp, keys, fake_player):
+    """本地后端缺参考音频：构建即可见原因，不等到每句 HTTP 400 静默失败。"""
+    cfg = StubConfig({"voice_chat_tts_backend": "gpt_sovits"})
+    with pytest.raises(factory.VoiceChatUnavailable, match="参考音频"):
+        factory.build_voice_chat_service(cfg)
+
+
+def test_build_local_sovits_and_device(qapp, keys, fake_player):
+    cfg = StubConfig({
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_tts_url": "http://127.0.0.1:9880",
+        "voice_chat_tts_ref_audio": r"D:\ref.wav",
+        "voice_chat_tts_ref_text": "参考文本",
+        "voice_chat_input_device": 1,
+        "voice_chat_endpoint_short_ms": 200,
+        "voice_chat_endpoint_long_ms": 500,
+        "voice_chat_endpoint_rms": 400,
+        "voice_chat_interrupt_enabled": False,
+    })
+    svc = factory.build_voice_chat_service(cfg)
+    assert isinstance(svc._tts, GptSovitsLocalTts)
+    assert svc._mic_device == 1
+    assert svc._det._short_ms == 200 and svc._det._long_ms == 500
+    assert svc._barge_enabled is False
+
+
+def test_barge_disabled_keeps_endpoint_live_during_playback(qapp, keys, fake_player):
+    svc = factory.build_voice_chat_service(StubConfig({"voice_chat_interrupt_enabled": False}))
+    svc._playing.set()
+    from tests.test_voice_chat_barge_in import VOICE
+    svc._mic._queue.put(VOICE)
+    svc._mic._queue.put(VOICE)
+    svc._pump()
+    assert svc._det._speaking is True  # 关闭打断→播放期端点照常（无门控）
+
+
+class FakeTts:
+    def open_stream(self, text, plan=None):
+        from realtime_voice_chat.tts import StreamFormat, TtsStream
+        return TtsStream(StreamFormat(32000), [b"\x00\x01" * 1600])
+
+
+class FakeChat(QObject):
+    delta = Signal(str, str)
+    finished = Signal(str, str)
+    error = Signal(str, str)
+
+    def __init__(self):
+        super().__init__()
+        self._n = 0
+        self.stops = 0
+
+    def send(self, messages, config, request_id=None):
+        self._n += 1
+        return f"rid{self._n}"
+
+    def stop(self):
+        self.stops += 1
+
+
+def _run_play(svc, qapp, predicate, timeout=3.0):
+    import threading
+    import time
+    svc._play_stop.clear()
+    t = threading.Thread(target=svc._play_loop, daemon=True)
+    t.start()
+    t0 = time.perf_counter()
+    while not predicate() and time.perf_counter() - t0 < timeout:
+        svc._pump()
+        qapp.processEvents()
+        time.sleep(0.005)
+    svc._play_stop.set()
+    svc._sentences.put(None)
+    t.join(3.0)
+
+
+def test_bubble_announced_per_segment_in_playback_order(qapp, keys, fake_player):
+    """字幕式分批显示（2026-12-17 用户指令）：气泡=当前播出的那段，随音频切换，
+    不是入队即显、也不是累计全文。"""
+    svc = factory.build_voice_chat_service(StubConfig())
+    svc._tts = FakeTts()
+    seen = []
+    svc.on_sentence = seen.append
+    gen = svc.generation
+    svc._sentences.put((gen, "第一句。"))
+    svc._sentences.put((gen, "第二句。"))
+    _run_play(svc, qapp, lambda: len(seen) >= 2)
+    assert seen == ["第一句。", "第二句。"]
+
+
+def test_bubble_not_announced_at_enqueue(qapp, keys, fake_player):
+    svc = factory.build_voice_chat_service(StubConfig())
+    seen = []
+    svc.on_sentence = seen.append
+    svc._enqueue_sentence("你好。")
+    svc._pump()
+    assert seen == []  # 入队不显：投机句可能被作废，播出才显
+
+
+def test_speculative_bubble_held_until_confirm(qapp, keys, fake_player):
+    import threading
+    import time
+    svc = factory.build_voice_chat_service(StubConfig())
+    svc._tts = FakeTts()
+    svc._chat = FakeChat()
+    seen = []
+    svc.on_sentence = seen.append
+    svc._latest_partial = "你好"
+    svc._on_endpoint("probable_end")
+    rid = svc._llm_rid
+    svc._on_delta(rid, "你好呀。")
+    svc._play_stop.clear()
+    t = threading.Thread(target=svc._play_loop, daemon=True)
+    t.start()
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < 0.3:
+        svc._pump()
+        qapp.processEvents()
+        time.sleep(0.005)
+    assert seen == []  # 投机未确认：扣住不显
+    svc._on_final("你好")  # 全等放行
+    t0 = time.perf_counter()
+    while not seen and time.perf_counter() - t0 < 3.0:
+        svc._pump()
+        qapp.processEvents()
+        time.sleep(0.005)
+    assert seen == ["你好呀。"]
+    svc._play_stop.set()
+    svc._sentences.put(None)
+    t.join(3.0)
+
+
+def test_bubble_resets_on_new_turn(qapp, keys, fake_player):
+    svc = factory.build_voice_chat_service(StubConfig())
+    svc._chat = FakeChat()  # 真 ChatService.send 会起 QThread worker，GC 时炸进程
+    svc._bubble_text = "旧回合。"
+    svc._on_final("新问题")
+    assert svc._bubble_text == ""
+
+
+def test_on_sentence_exception_does_not_break(qapp, keys, fake_player):
+    svc = factory.build_voice_chat_service(StubConfig())
+
+    def boom(text):
+        raise RuntimeError("气泡炸了")
+
+    svc._tts = FakeTts()
+    svc.on_sentence = boom
+    gen = svc.generation
+    svc._sentences.put((gen, "你好。"))
+    _run_play(svc, qapp, lambda: svc._sentences.empty(), timeout=1.0)
+    # 气泡回调炸了不影响出声链路：句已被播放线程消费
+    assert svc._sentences.empty()
+
+
+def test_on_interrupt_seam_called(qapp, keys, fake_player):
+    svc = factory.build_voice_chat_service(StubConfig())
+    svc._rearm_asr_async = lambda: None  # 不打真 ASR 网络
+    hits = []
+    svc.on_interrupt = lambda: hits.append(1)
+    svc._interrupt_playback()
+    assert hits == [1]
+
+
+def test_custom_persona_flows_to_voice_with_style(qapp, keys, fake_player):
+    """人设入口接线：设置页人设提示词自定义后，语音 system prompt 跟随 + 风格约束。"""
+    cfg = StubConfig({"chat": {"default_system_prompt": "你是傲娇的猫娘小咪"}})
+    svc = factory.build_voice_chat_service(cfg)
+    assert svc._system_prompt.startswith("你是傲娇的猫娘小咪")
+    assert "两三句以内" in svc._system_prompt  # 语音风格约束恒定追加
+
+
+def test_generic_persona_uses_default_pack(qapp, keys, fake_player):
+    from realtime_voice_chat.service import DEFAULT_SYSTEM_PROMPT, GENERIC_DEFAULT_PERSONA
+    for persona in ("", GENERIC_DEFAULT_PERSONA):
+        svc = factory.build_voice_chat_service(StubConfig({"chat": {"default_system_prompt": persona}}))
+        assert svc._system_prompt == DEFAULT_SYSTEM_PROMPT
+
+
+# ---------------------------------------------------------------- 弹幕采集/仲裁接线
+
+def _danmaku_cfg(**overrides):
+    data = {
+        "voice_chat_danmaku_enabled": True,
+        "voice_chat_danmaku_platform": "bili",
+        "voice_chat_danmaku_room_id": "2233",
+        "voice_chat_danmaku_batch_window_ms": 1500,
+        "voice_chat_danmaku_cooldown_ms": 2500,
+    }
+    data.update(overrides)
+    return StubConfig(data)
+
+
+def test_danmaku_source_and_arbiter_built_from_config(qapp, keys, fake_player, monkeypatch):
+    from realtime_voice_chat import danmaku_source as ds_mod
+    from realtime_voice_chat.arbiter import InputArbiter
+
+    made = {}
+
+    class FakeSource:
+        def __init__(self, *, on_event, log=print):
+            made["source"] = self
+            made["on_event"] = on_event
+            made["log"] = log
+
+    monkeypatch.setattr(ds_mod, "DanmakuSource", FakeSource)
+    keys["voice_chat/danmaku_cookie"] = "SESSDATA=fake"
+    svc = factory.build_voice_chat_service(_danmaku_cfg())
+
+    assert isinstance(svc._arbiter, InputArbiter)
+    assert svc._arbiter._batch_window_ms == 1500.0
+    assert svc._arbiter._cooldown_ms == 2500.0
+    assert svc._arbiter._relevance is not None  # 默认放行钩子留缝
+    assert svc._danmaku_source is made["source"]
+    assert svc._danmaku_cfg["room_id"] == "2233"
+    assert svc._danmaku_cfg["cookie"] == "SESSDATA=fake"
+
+    evt = {"type": "chat", "who": "甲", "text": "你好", "ts": 0.0,
+           "user_id": "1", "native_id": "n1", "priority": 3}
+    made["on_event"](evt)
+    assert svc._danmaku_queue.get_nowait() == evt
+
+
+@pytest.mark.parametrize("overrides", [
+    {"voice_chat_danmaku_enabled": False},
+    {"voice_chat_danmaku_platform": "off"},
+    {"voice_chat_danmaku_room_id": ""},
+])
+def test_danmaku_not_built_when_gated(qapp, keys, fake_player, overrides):
+    svc = factory.build_voice_chat_service(_danmaku_cfg(**overrides))
+    assert svc._arbiter is None
+    assert svc._danmaku_source is None
+
+
+# ---------------------------------------------------------------- C7 弹幕独立 chat
+
+
+def test_factory_builds_separate_danmaku_chat_and_history_path(
+        qapp, keys, fake_player, tmp_path):
+    from realtime_voice_chat.context import CONTEXT_FILE_NAME
+
+    cfg = StubConfig()
+    cfg.dir = tmp_path
+    svc = factory.build_voice_chat_service(cfg)
+
+    assert svc._danmaku_chat is not None
+    assert svc._danmaku_chat is not svc._chat
+    assert svc._chat.broadcast_finished is False
+    assert svc._danmaku_chat.broadcast_finished is False
+    assert svc._history_path == tmp_path / CONTEXT_FILE_NAME

@@ -1,0 +1,178 @@
+# -*- coding: utf-8 -*-
+"""流式播放：winmm waveOut 边收边写（复用 realtime_voice_chat.winmm.WinmmApi）。
+
+独立通道——不碰 VoiceChimeService/QMediaPlayer（报时/朗读），出声仲裁属阶段 5（C4）。
+write 非阻塞（~0.2ms 级），reset 立即截断（打断用），close 收尾。
+"""
+from __future__ import annotations
+
+import array
+import logging
+import math
+
+log = logging.getLogger("realtime_voice_chat.player")
+
+
+def clamp_percent(value) -> int:
+    """把任意输入收敛成 0–100 的整数百分比（非法输入按 100，与 config 默认一致）。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 100
+    if number != number:  # NaN
+        return 100
+    return int(round(max(0.0, min(100.0, number))))
+
+
+def trim_leading_silence(chunks, sample_rate: int, *,
+                         threshold_dbfs: float = -45.0, preroll_ms: int = 50):
+    """剪掉 TTS 起音静音，保留 preroll（Amadeus speech_onset 同思路）。
+
+    GPT-SoVITS 每请求前固定生成一段起音静音（本机 v5 实测 ~0.18s，Amadeus v3 ~0.8–1.0s）。
+    按 10ms 帧 RMS 找首个有声帧（-45dBFS），从其前 preroll_ms 处开始 yield，其余直通。
+    纯逻辑可单测；只缓冲到首个有声样本（几十 KB），不破坏后续流式。
+    """
+    threshold = (10 ** (threshold_dbfs / 20.0)) * 32768.0
+    frame = max(1, sample_rate // 100)  # 10ms
+    preroll = sample_rate * preroll_ms // 1000
+    pending = array.array("h")
+    scanned = 0
+    started = False
+    for chunk in chunks:
+        if started:
+            yield chunk
+            continue
+        pending.frombytes(chunk[: len(chunk) - len(chunk) % 2])
+        while scanned + frame <= len(pending):
+            seg = pending[scanned:scanned + frame]
+            rms = math.sqrt(sum(x * x for x in seg) / frame)
+            if rms > threshold:
+                cut = max(0, scanned - preroll)
+                started = True
+                yield pending[cut:].tobytes()
+                pending = array.array("h")
+                break
+            scanned += frame
+    # 全静音：不 yield（无有声内容）
+
+
+def _normalize_device_id(value) -> int:
+    """设备序号归整：None/非法/负数 → -1（系统默认 WAVE_MAPPER）。"""
+    if value is None or isinstance(value, bool):
+        return -1
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return -1
+    return number if number >= 0 else -1
+
+
+class PlayerError(RuntimeError):
+    """播放设备不可用/状态错误。"""
+
+
+class StreamPlayer:
+    """waveOut 流式播放器。open(fmt) 后才能 write；reset 截断当前播放。
+
+    ``set_volume`` 是**主音量**（0–100 百分比）的设备级设置：waveOut 的
+    ``waveOutSetVolume`` 按设备生效，与 ``click_sound.set_audio_volume`` 同一口径，
+    不做逐样本 PCM 缩放。未 open 时只记值，open（含换格式重开）后立即重应用。
+    """
+
+    def __init__(self, api=None, volume: int = 100, device_id: int = -1):
+        # 惰性导入：winmm 顶层是 ctypes stdlib，但保持核心包顶层最轻
+        if api is None:
+            from .winmm import default_api
+            api = default_api()
+            if api is None:
+                raise PlayerError("winmm 不可用（default_api 探测失败）")
+        self._api = api
+        self._handle: int | None = None
+        self._rate = 0
+        self._volume = clamp_percent(volume)
+        self._device_id = _normalize_device_id(device_id)
+
+    @property
+    def device_id(self) -> int:
+        """当前输出设备序号（-1 = 系统默认 WAVE_MAPPER）。"""
+        return self._device_id
+
+    @property
+    def sample_rate(self) -> int:
+        return self._rate
+
+    @property
+    def volume(self) -> int:
+        """当前主音量百分比（0–100）。"""
+        return self._volume
+
+    def set_volume(self, percent) -> int:
+        """设置主音量（0–100），返回收敛后的值。
+
+        **PCM 级缩放**（write 时乘系数），不碰 waveOutSetVolume——设备级会改
+        系统默认输出音量、连带其他程序（2026-12-17 主代理纠偏）。
+        """
+        self._volume = clamp_percent(percent)
+        return self._volume
+
+    def open(self, sample_rate: int, channels: int = 1, bits: int = 16,
+             device_id: int | None = None) -> None:
+        if device_id is not None:
+            self._device_id = _normalize_device_id(device_id)
+        if self._handle is not None:
+            self.close()
+        try:
+            if self._device_id >= 0:
+                self._handle = self._api.open(
+                    channels=channels, sample_rate=sample_rate, bits=bits,
+                    device_id=self._device_id)
+            else:
+                self._handle = self._api.open(
+                    channels=channels, sample_rate=sample_rate, bits=bits)
+        except Exception as exc:
+            self._handle = None
+            raise PlayerError(f"waveOut 打开失败：{exc}") from exc
+        self._rate = sample_rate
+
+    def write(self, pcm: bytes) -> None:
+        if self._handle is None:
+            raise PlayerError("未 open 就 write")
+        if pcm:
+            if self._volume <= 0:
+                return  # 静音：不写（句柄保留，打断/reset 语义不变）
+            if self._volume < 100:
+                from .winmm import scale_pcm16
+
+                pcm = scale_pcm16(pcm, self._volume / 100.0)
+            self._api.write(self._handle, pcm)
+
+    def reset(self) -> None:
+        """立即截断（打断）；设备未开时安全空操作。"""
+        if self._handle is not None:
+            self._api.reset(self._handle)
+
+    def busy(self) -> bool:
+        if self._handle is None:
+            return False
+        return self._api.pending_count(self._handle) > 0
+
+    def pending_count(self) -> int:
+        """设备在飞的 buffer 数（未 open 时为 0）。背压按它判断是否该等。"""
+        if self._handle is None:
+            return 0
+        return int(self._api.pending_count(self._handle))
+
+    def reap(self) -> int:
+        """回收已播完的 buffer（未 open 时为 0）。不回收就会只增不减。"""
+        if self._handle is None:
+            return 0
+        return int(self._api.reap(self._handle))
+
+    def close(self) -> None:
+        if self._handle is not None:
+            try:
+                self._api.reset(self._handle)
+                self._api.close(self._handle)
+            finally:
+                self._handle = None
+                self._rate = 0
