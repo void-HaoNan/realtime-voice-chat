@@ -1,60 +1,102 @@
-# HANDOFF-PROMPT.md — 新仓接管入口（realtime-voice-chat）
+# 交接文档 — realtime-voice-chat（唯一接管入口）
 
-> **唯一状态入口**：每批实际改动完成后回写本文件「当前进度」一节。其余文档描述能力时以代码与测试为准。
-> 基线：新仓 `void-HaoNan/realtime-voice-chat`，版本 **v0.1.0**（2026-12-18 新仓重定位起点）。
-> 代码继承自旧仓 `dsh-pet-voice`（1.0.2），其基线为上游 `MerZlin/dsh-pet-indesktop` v4.4.0 MIT 快照；
-> 旧仓 PR 报告 / 审计 / 验收 / 发布稿已归档在 `docs/history/`，只作历史参考。
+> 给接手智能体：读完本文即可无缝接管。本文是状态唯一入口，每次改动后回写。
+> 最后更新：2026-12-18 05:30（交接时 S1/S2 完善批进行中）。
 
-## 1. 项目定位
+## 一、项目定位（用户定稿，不得擅改）
 
-- **产品 = 实时语音聊天引擎**：麦 → 能量端点 → 流式 ASR → LLM 抢跑 → 分句 → 流式 TTS → 播放 → 打断 → 弹幕仲裁 → 多轮上下文。
-- **桌宠（PySide6 悬浮窗 + 气泡字幕）是默认输出适配器**，不是产品本体；同一核心可被 headless 宿主复用。
-- 面向个人桌面与直播场景：低延迟对话、可打断、能接入直播弹幕并按麦优先仲裁。
+**产品是实时语音聊天引擎，桌宠只是输出形象。** 核心链路：
+麦 → 能量端点(160/450ms) → 流式 ASR → LLM 抢跑(投机 pending 轮) → 奈飞口径分句(32字) → 流式 TTS → waveOut 播放 → 打断(barge-in) → 弹幕仲裁 → 多轮上下文 → 相关性筛选。
 
-## 2. 架构边界（红线）
+- 新仓 `void-HaoNan/realtime-voice-chat`（公开 MIT）取代旧仓 `void-HaoNan/dsh-pet-voice`（**待用户确认后删除**）。
+- 基于上游 MerZlin/dsh-pet-indesktop v4.4.0 MIT 快照；字幕切分参考 D:\AI-video；语感参考 aigengtu.com/persona；抖音弹幕经 jwwsjlm/douyinLive（MIT）。
+- 版本 **v0.1.0**（新项目诚实起步；`pet/__init__.py` 唯一来源）。
 
-| 层 | 路径 | 约束 |
-|---|---|---|
-| 核心引擎 | `realtime_voice_chat/` | **只依赖 Python 标准库 + aiohttp（惰性导入）**；不 import `PySide6` / `pet.*`。Qt 调度器、聊天信号接线、密钥存储（`secrets` 协议）、配置与 provider 均由调用方注入。顶层保持轻 import。 |
-| 桌宠适配器 | `pet/`（装配：`pet/voice_factory.py`；Qt 界面：`pet/voice_chat/settings_page.py`、`danmaku_login_dialog.py`） | PySide6/Qt 只存在于此；通过 `QtScheduler` / `qt_connect_chat` / `pet.tts_secrets` 注入核心。桌宠本体（动画、气泡、菜单、打包、更新）继续沿用上游框架。 |
-| 设置 / 配置 | `pet/config.py`、`docs/SETTINGS-CHANGE-GATES.md` | 任何持久设置键须先登记准入/准出；密钥只进 keyring，不进 `config.json`。 |
-| 打包 / 更新 | `packaging/`、`scripts/`、`pet/updater.py`、`update.json` | 仓库指向 `void-HaoNan/realtime-voice-chat`；版本唯一来源 `pet/__init__.py` 的 `__version__`（当前 `0.1.0`）。 |
+## 二、架构
 
-**数据目录兼容**：`pet/config.py` 的 `APP_DIR_NAME` 仍为 `dsh-pet-standalone`（打包变体加后缀），这是历史数据目录名，**不要随仓库更名修改**，否则老用户升级后读不到 `config.json`、会话与语音缓存。
+```
+realtime_voice_chat/   核心包：只依赖 stdlib + aiohttp，Qt-free
+  ├─ scheduler/connect_chat/secrets 三协议注入（宿主提供 Qt 实现）
+  ├─ mic/endpoint/asr/tts/player/barge_in/arbiter/relevance/context
+  ├─ danmaku_source(B站轻客户端+抖音DouyinAdapter)/danmaku_login(bit扫码)/
+  │  douyinlive_service/cli_install(一键安装)/tts_service/hwprobe
+  └─ service.py 编排器（非 QObject，注入 scheduler 泵）
+pet/                   桌宠输出适配器（PySide6）
+  ├─ voice_factory.py 装配入口（QtScheduler/qt_connect_chat/密钥/双ChatService）
+  ├─ voice_chat/settings_page.py + danmaku_login_dialog.py（Qt 设置/扫码界面）
+  ├─ settings_voice_chat_domain.py（独立侧边栏域「语音对话」）
+  └─ app.py AppShell（启停/外部配置双挂钩/气泡缝/音量/通知）
+```
 
-## 3. 行为定稿（不得擅改）
+- 核心红线：**不 import PySide6/pet.***；宿主特性全注入。
+- 数据目录沿用 `dsh-pet-standalone`（历史名，不改以免丢用户数据）；密钥在 keyring（voice_chat/llm_key、doubao_key、danmaku_cookie、douyin_account_id）。
+- 行为不变量（AGENTS.md）：**麦绝对优先**、麦打断弹幕、混合回复、相关性筛选+限流。
 
-1. **麦绝对优先**：麦回合进行中，弹幕进入 pending 而非抢占。
-2. **麦打断弹幕**：用户开口即取消当前弹幕回合，并把未消费弹幕收集进混合回复。
-3. **弹幕相关性**：只回提问 / 互动 / 礼物 / 醒目留言，水弹幕不逐条回（批窗口按首条计时聚合去重，冷却 3000ms，默认批窗口 2000ms）。
-4. **打断**：播放期能量阈 ×3、连续 200ms、尾 guard 300ms；打断即 `gen++` → 取消当前轮 → 重置播放 → 异步重臂 ASR。
-5. **多轮上下文**：内存滚动窗口 12 轮 / 2000 字成对裁剪，**播出才入史**（被打断只记已播部分），人设 system prompt 恒在首位。
-6. **主音量**：`pet_volume` 0–100 为 PCM 级缩放，不碰系统音量。
-7. **外部服务边界**：已运行的 GPT-SoVITS / douyinLive 只作客户端使用，所有权不在本次启动时不接管、不杀；`bit` 不随包、不安装、不 logout。
-8. **密钥红线**：豆包 / LLM / 弹幕 cookie 只进 keyring；不进日志、不进配置文件。
+## 三、当前状态
 
-## 4. 工作纪律
+### 已完成（提交链，master HEAD 045b668）
+- `03d0009` 新仓迁移：核心抽取 Qt-free + 桌宠降适配器 + 品牌 v0.1.0 + README + 147 历史文档归档 docs/history/。
+- `179df21` UX overhaul：设置平台驱动分离/删 cookie 冗余/账号区(徽章+更换退出确认)/一键安装(下载校验进度重试)/房间号分键/共用节奏区/四态徽章/文案去黑话/一键不吞编辑/破坏动作确认（13 缺陷全修，参考 AI-video）。
+- `068623c` 永久关循环 GC（缓解 Qt 析构竞态堆腐蚀）。
+- `6279853` 测试分层（快门禁 `pytest -m core` 158 例 6s）+ 验证流程改用户实测先行。
+- `045b668` **关闭语音服务卡死根治**：waveOutReset(GUI) 与 waveOutWrite(播放线程) 并发死锁 → StreamPlayer RLock 串行化。
 
-- **文档先行**：改任何实际行为前先更新相关文档，改完立即回写；新文档必须按 `docs/INDEX.md` 规则登记并互链。
-- **交付证据**：PR/功能批次报告写进 `docs/PR-REPORT-<主题>-<YYYY-MM-DD>.md`（模板 `docs/PR-REPORT-TEMPLATE.md`），必备「修改文件说明 / 性能分析 / 实机运行记录」三节；`tests/test_pr_report_discipline.py` 机器化校验。
-- **测试**：核心纯逻辑用聚焦单测；Qt/线程/进程边界用真实事件循环与真实边界，不靠固定 sleep 赌时序；写时序测试用事件同步 + 宽预算。全量套件按批次跑（攒批制），推送前过 ruff + 全量 pytest + 受影响时序族高负载复跑。
-- **禁止事项**：未经用户要求不做 `git commit` / `git push`；不擅自改动行为定稿；不删用户数据目录兼容名。
-- **中文优先**：面向用户的文档与交接用中文；代码风格与相邻代码一致。
+### 进行中（S1/S2 完善批，未提交）
+- **S1**：pet/startup_orchestrator.py 启动服务编排器 + 右下角状态弹窗（逐项进度/全就绪自动消失/仅首启 voice_chat_startup_dialog_seen）+ 缺服务提示带「去设置」on_click + desktop_notify 常驻/进度扩展 + config 键(startup_dialog_seen/danmaku_speak)。
+- **S2**：service.py on_sentence 载荷带来源(mic/danmaku) + danmaku_speak 开关(关=弹幕只气泡不朗读) + status()/on_error 回调缝 + voice_factory 传参。
+- **主代理待接**：app.py  wiring（start() 挂编排器弹窗、_voice_chat_show_bubble 按来源加「【弹幕】」前缀/副标题、通知 on_click→打开语音设置、on_error→通知）。
 
-## 5. 文档入口
+### 待办（收口序列）
+1. S1/S2 完成 → 主代理接 app.py → 聚焦验证。
+2. **用户本人实测验收**（流程硬要求：实测先行，避免返工）。
+3. 验收 OK → 统一全量门禁（GC 已永久关 + test_chat_themes 隔离单跑）+ 族×3（空载，勿与门禁并发）+ ruff。
+4. 构建 onedir + 便携 zip（frameseq 门需先 `tools/convert_frameseq.py --character shenshen --include random,events`；PyInstaller 6.22.3 已装旧 venv）。
+5. 安装冒烟 → 首推 origin master + tag v0.1.0 + GitHub Release（远程仓已建，**尚无任何推送**）。
+6. **跟用户单独确认后删旧仓 dsh-pet-voice**（不可逆外部动作）。
 
-- `README.md` — 产品定位、架构图、快速开始（headless / 桌宠）、Provider、延迟实测、许可。
-- `AGENTS.md` — 工程指南与 Context pointers。
-- `docs/INDEX.md` — 全部活跃文档索引；`docs/history/README.md` — 旧仓历史归档说明与清单。
-- 延迟/行为先例可查 `docs/history/`：阶段 2（麦+ASR）、阶段 3（出声链+TTFO 优化）、阶段 4（打断）、阶段 5+6（UI/设置/仲裁）、v1.0.2 开源发版与功能补全、2026-12-18 架构审计。
+## 四、环境与运行
 
-## 6. 当前进度（2026-12-18，新仓 v0.1.0 重定位）
+- 仓库：`D:\Users\21903\Documents\realtime-voice-chat`（新）；旧仓 `D:\Users\21903\Documents\dsh-pet-indesktop`（待删）。
+- **新仓无 .venv**：用旧仓解释器 `D:\Users\21903\Documents\dsh-pet-indesktop\.venv\Scripts\python.exe`（Python 3.12.10，含 PySide6/aiohttp/PyInstaller/py-spy/pytest-xdist），跑测试设 `PYTHONPATH=新仓根`（**Windows 路径**，Git Bash 的 /d/ 路径 Python 不认）+ `QT_QPA_PLATFORM=offscreen`。
+- 跑桌宠：`pythonw.exe -m pet`，cwd=新仓根，PYTHONPATH=新仓根。
+- 外部服务：GPT-SoVITS v5 `D:\GPT-SoVITS-v5`（9880，随桌宠启停）；douyinLive `D:\douyinLive`（1088，v2.4.1）；bit CLI（提取台受控副本或桌宠私有受控目录）。
+- 网络：GitHub/豆包需 Clash 代理（FlClashX，端口可能变，查 FlClashCore 监听；必要时经 9090 API 设 mixed-port）。
+- 用户抖音房间 722967869145（常开播，可实测弹幕）；B站测试房 545068。
+- 干净门禁用 APPDATA 隔离：`旧仓\.scratch\stage3\clean-appdata`（防角色包 active.json 污染基线测试）。
 
-- [x] 代码从旧仓拷入新仓（`pet/`、`assets/`、`resources/`、`scripts/`、`tests/`、`packaging/` 等）。
-- [x] 品牌/文档/打包重定位 R2：新 `README.md`、版本号 `0.1.0`（`pet/__init__.py` / `packaging/dsh-pet.iss` / `update.json` / `scripts/build_character_pack.py` 默认 app_min）、updater `REPO=void-HaoNan/realtime-voice-chat`、`docs/history/` 归档与 `docs/INDEX.md` 重建、本接管入口重写、`AGENTS.md` 适配新仓、`LICENSE` 保留上游署名、`.gitignore` 核对。
-- [ ] 架构拆分 R1（同批进行中）：核心 `realtime_voice_chat/` 与桌宠适配器 `pet/` 解耦、import 改线、适配器工厂与测试收口。
-- [ ] 旧仓遗留可跟进项（见 `docs/history/ARCHITECTURE-AUDIT-2026-12-18.md` 与 v1.0.2 补全报告）：
-  - `realtime_voice_chat/asr.py` 中 WebSocket `uid` 仍写 `"dsh-pet-voice"`（无行为影响，待与核心测一并改为 `"realtime-voice-chat"`）。
-  - 根级旧仓设计文档（`ARCHITECTURE-DIRECTION.md`、`IMPLEMENTATION-BLUEPRINT.md`、`WORK-PACKAGES.md`、`GPT-SOVITS-安装指引.md`）未随代码拷入新仓；设置页「安装指引」按钮引用的 `GPT-SOVITS-安装指引.md` 需补回根目录（`tests/test_voice_chat_hwprobe_wiring.py` 校验路径存在性）。
-  - `THIRD_PARTY_NOTICES.md` 未拷入新仓（`.gitignore` 与 docs 仍提及它），需要时从旧仓补入。
-  - 本地 ASR（qwen3/whisper）尚未接入；首句音频缓存、真 AEC+VAP 等为后续路线。
+## 五、纪律（硬要求）
+
+1. **验证流程：开发 → 用户实测验收到 → 才跑门禁/构建/发版**（2026-12-18 用户指令，避免在未确认代码上白跑门禁）。
+2. **门禁攒批**：不逐小功能跑全量；攒齐一次跑。门禁期间冻结代码；重载串行（门禁→族×3→构建），**不并发**（并发抢 CPU/Qt 触发原生堆腐蚀崩溃→返工）。
+3. **测试分层**：日常核心改跑 `pytest -m core`（6s）；发版全量 `pytest -q`（~7852 例 ~20min）。循环 GC 已永久关；xdist 实测更慢+时序假红**不采用**；test_chat_themes 等重 Qt 族套件中崩属环境性，隔离单跑。
+4. **文档先行**：改动前更新相关文档，改动后回写；本文 §三 状态每次回写。新文档登记 docs/INDEX.md。
+5. **交付三证据**：修改文件说明(numstat)/性能分析(实测数字)/实机运行记录 → docs/PR-REPORT-*.md + INDEX 登记（tests/test_pr_report_discipline.py 强制）。
+6. **测试先行**：公开缝红→绿；Qt 回归真事件循环/进程边界，只 mock OS/网络边界；时序测试事件同步+宽预算，禁固定 sleep 赌时序。
+7. **轻量红线**：核心不引重依赖（torch/Qt/bilibili-api/brotli/V8）；新依赖登记 requirements+构建守卫+slim 三表+test_runtime_dependencies。
+8. **集群协作**：子代理文件集互斥、禁 git 写（主代理集中提交）、只跑聚焦。**后台子代理会被会话迁移杀**——长任务用前台并行（一条消息多 Agent 调用）或被杀后 resume。
+
+## 六、关键技术坑与决策（踩过的，别重踩）
+
+- **winmm 死锁**：waveOutReset 与 waveOutWrite 并发→死锁（关服务卡死根因）。StreamPlayer 已 RLock 串行化，改 player 务必保持锁。
+- **Qt 析构竞态堆腐蚀**（0xc0000374）：重 Qt 族套件中崩/单跑绿。conftest 永久 gc.disable 缓解；状态行 worker 用 queue 投递+GUI QTimer 取（**worker 绝不碰 Qt 对象**，isValid+emit 挡不住析构竞态）。
+- **配置键真源**：人设在 config 的 `chat` 嵌套段（default_system_prompt），顶层键被 reload 白名单丢弃；弹幕房间号分平台键(bili_room_id/douyin_live_id)，旧 room_id 兼容镜像。
+- **音量 PCM 级**（scale_pcm16/播放因子），**不碰 waveOutSetVolume**（设备级会改系统音量连带其他程序）。
+- **更新源指本仓**（updater.REPO=void-HaoNan/realtime-voice-chat），无 release 时「已是最新」不推上游；版本 0.1.0 < 上游 4.4.0 务必别指上游。
+- **相关性筛选**：relevance.rule_scorer 阈值 0.3（问句/互动/礼物/醒目过，水弹幕滤）；service 构造时 set_relevance 覆盖 factory 默认放行。
+- **弹幕登录**：B站 bit 扫码（cookie 只读 %APPDATA%\bit\cookies.json 5 键入钥匙串）；桌宠 logout 只清桌宠侧不调 bit auth logout（会清提取台登录态）。抖音 douyinLive HTTP 扫码（OpenAPI token，非网页 cookie）。
+- **首句音频缓存**：内容寻址 LRU 8 条 ≤1.5s；上下文持久化 voice-chat-context.json（自有 JSON 非 SessionStore，原子写后台线程）。
+
+## 七、接管顺序与文档指针
+
+1. 本文（状态唯一入口）→ AGENTS.md（架构红线/纪律/不变量）→ README.md（定位/快速开始）。
+2. docs/INDEX.md 全文档入口；docs/history/ 旧仓 147 份归档（PR 报告/审计/验收/蓝图历史）。
+3. 关键活跃文档：docs/ARCHITECTURE-AUDIT-2026-12-18.md（需求vs实现审计，在 history/）、docs/DANMAKU-BIT-LOGIN-2026-12-18.md、docs/SETTINGS-CHANGE-GATES.md（配置准入）、docs/PR-REPORT-VOICE-V1.0.2-COMPLETION-2026-12-18.md。
+4. 根级 ARCHITECTURE-DIRECTION.md / IMPLEMENTATION-BLUEPRINT.md / WORK-PACKAGES.md / VERIFICATION-CHAIN-VOICE.md（行为定稿/蓝图/工单/验证链，历史口径以新仓为准）。
+5. 探针/证据：.scratch/（gitignore）——stop_hang_probe*.py（死锁复现）、gate*.log（门禁）、fam*.log（族×3）、danmaku-*.log（真房弹幕）、relevance.log。
+
+## 八、用户偏好（沟通）
+
+- 全程中文回复。
+- 用户要小白式交互、清晰状态提示、完善到没提到的缺点也补。
+- 用户实测先行；集群并行提效；门禁攒批避免返工。
+- 删旧仓等不可逆外部动作须单独确认。
