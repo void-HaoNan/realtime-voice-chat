@@ -550,6 +550,12 @@ def _diag_sweep(widget, phase):
 def pytest_configure(config):
     global _diag_crumb
     _diag_crumb = _diag_open()
+    # 关闭循环 GC：Qt C++ 包装对象的 cyclic GC 与析构竞态会触发 Windows 堆腐蚀
+    # （0xc0000374，test_chat_themes/session_store 等重 Qt 族在套件中崩、单跑全绿）。
+    # 引用计数仍即时释放绝大多数对象；关 GC 只延迟环回收，换取套件稳定。
+    # 2026-12-18 实测：xdist -n4 反而更慢且引 2 例时序假红（Qt 争用），不采用并行。
+    import gc
+    gc.disable()
 
 
 def pytest_runtest_logstart(nodeid, location):
