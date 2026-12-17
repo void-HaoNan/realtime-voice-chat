@@ -577,3 +577,7 @@ def test_ws_close_frame_triggers_reconnect():
     source._thread.join(timeout=8.0)
     assert not source._thread.is_alive()
     assert delays == [3.0]
+
+
+# 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
+pytestmark = pytest.mark.core

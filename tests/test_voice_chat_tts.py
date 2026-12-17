@@ -132,3 +132,6 @@ def test_cloud_error_event_raises(monkeypatch):
     monkeypatch.setattr(tts_mod.urllib.request, "urlopen", lambda *a, **k: resp)
     with pytest.raises(TtsUnavailable, match="45000030"):
         list(DoubaoCloudTts("k").open_stream("测试"))
+
+# 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
+pytestmark = pytest.mark.core

@@ -1,3 +1,4 @@
+import pytest
 # -*- coding: utf-8 -*-
 """GptSovitsServiceManager：本地 TTS 服务生命周期（Popen/TCP/状态文件边界 mock，纯逻辑真测）。
 
@@ -413,3 +414,7 @@ def test_default_probe_uses_real_tcp_connect(tmp_path):
     assert manager.probe() is True
     server.close()
     assert manager.probe() is False
+
+
+# 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
+pytestmark = pytest.mark.core

@@ -134,3 +134,6 @@ def test_stop_without_start_is_safe():
     asr = DoubaoCloudAsr(api_key="k")
     asr.stop()
     asr.join(timeout=0.1)
+
+# 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
+pytestmark = pytest.mark.core

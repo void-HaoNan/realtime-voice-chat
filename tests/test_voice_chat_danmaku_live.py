@@ -125,3 +125,7 @@ def test_disable_voice_chat_stops_service_and_clears_signature(tmp_path, monkeyp
     assert shell.voice_chat_service is None
     assert shell._voice_chat_started is False
     assert shell._voice_chat_danmaku_signature is None
+
+
+# 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
+pytestmark = pytest.mark.core

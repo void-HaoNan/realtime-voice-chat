@@ -250,3 +250,7 @@ def test_injected_clock_makes_scenario_deterministic():
     assert first[0][3] is None            # C 在跑链路期间只缓冲
     assert first[0][4] == (MIC, "麦")     # 麦立即返回并取消在跑弹幕
     assert first[1] == 1
+
+
+# 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
+pytestmark = pytest.mark.core

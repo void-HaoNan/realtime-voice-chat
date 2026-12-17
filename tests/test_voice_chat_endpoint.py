@@ -1,3 +1,4 @@
+import pytest
 # -*- coding: utf-8 -*-
 """能量端点状态机：纯逻辑测试（无硬件/Qt/网络）。
 
@@ -89,3 +90,6 @@ def test_new_utterance_after_definite():
     det.feed(_ms(700))
     assert det.feed(VOICE) == [SPEECH_START]
     assert det.feed(_ms(300)) == [PROBABLE_END]
+
+# 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
+pytestmark = pytest.mark.core

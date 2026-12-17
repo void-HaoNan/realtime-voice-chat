@@ -212,3 +212,17 @@ Use the single-context layout: root `CONTEXT.md` and system ADRs under `docs/adr
 For unfinished multi-ticket work, read and refresh the feature's
 `.scratch/<feature-slug>/HANDOFF.md` before ending or resuming work. Keep the exact
 breakpoint there; see `docs/agents/handoff.md`.
+
+## 验证流程（2026-12-18 用户指令：实测先行，避免返工）
+
+**开发 → 用户本人实测验收到 → 才跑门禁/构建/发版**。不在用户未确认的代码上跑全量门禁
+（避免改来改去白跑 20 分钟门禁）。门禁期间冻结代码，攒齐一次跑；重载串行（门禁→族×3→构建），
+不并发抢 CPU/Qt（并发会触发原生堆腐蚀崩溃→返工）。
+
+## 测试分层（快门禁）
+
+- **核心层** `pytest -m core`：纯逻辑无 Qt（realtime_voice_chat 的端点/仲裁/弹幕codec/TTS协议/
+  播放器/服务管理等 10 文件 158 例，~6s）。日常开发改核心先跑这个。
+- **全量** `pytest -q`：含桌宠 Qt 层（~7852 例，~20min），发版前跑。
+- 循环 GC 已在 conftest 永久关闭（缓解 Qt 析构竞态堆腐蚀）；xdist 实测更慢+时序假红，不采用。
+- test_chat_themes 等重 Qt 族若套件中崩，隔离单跑（单跑全绿属环境性，非代码缺陷）。

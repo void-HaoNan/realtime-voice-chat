@@ -263,3 +263,7 @@ def test_parse_wmi_json_picks_largest_nvidia_adapter():
         {"Name": "NVIDIA GeForce RTX 4090", "AdapterRAM": 25757220864, "DriverVersion": "552.22"},
     ])
     assert parse_wmi_json(wmi)["gpu_name"] == "NVIDIA GeForce RTX 4090"
+
+
+# 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
+pytestmark = pytest.mark.core
