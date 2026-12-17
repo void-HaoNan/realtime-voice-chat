@@ -2008,6 +2008,7 @@ class AppShell:
                 return
             self._startup_orchestrator = orch
             self._startup_toast = None
+            self._startup_t0 = time.monotonic()
             orch.start()
         except Exception:
             logging.exception("启动服务编排器初始化失败（不阻断启动）")
@@ -2033,7 +2034,23 @@ class AppShell:
         return toast
 
     def _startup_dismiss(self) -> None:
-        """编排器收尾：关闭并移除启动进度通知。"""
+        """编排器收尾：保证最小显示时长（全就绪可能 0.06s 完成，一闪即逝用户看不到），
+        到时显示「全部就绪」再关。"""
+        from PySide6.QtCore import QTimer
+        elapsed_ms = (time.monotonic() - getattr(self, "_startup_t0", 0)) * 1000
+        min_ms = 3000
+        toast = getattr(self, "_startup_toast", None)
+        if toast is not None and not getattr(toast, "_closed", True):
+            try:
+                toast.set_progress("✓ 语音服务全部就绪")
+            except Exception:
+                pass
+        if elapsed_ms < min_ms:
+            QTimer.singleShot(int(min_ms - elapsed_ms), self._startup_dismiss_now)
+        else:
+            self._startup_dismiss_now()
+
+    def _startup_dismiss_now(self) -> None:
         toast = getattr(self, "_startup_toast", None)
         self._startup_toast = None
         if toast is not None:
