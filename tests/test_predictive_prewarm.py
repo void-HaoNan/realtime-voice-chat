@@ -671,3 +671,12 @@ def test_finished_signal_of_abandoned_clip_reclears_slots(tmp_path, app):
     finally:
         win.close()
         app.processEvents()
+
+
+def test_consume_rejects_prediction_while_gap_is_active():
+    pp = PredictivePrewarm(roll=lambda exclude: "吃白饭",
+                           warm=lambda name: None, should_predict=lambda name: True)
+    assert pp.on_frame("写代码", 8, 10, 10.0, 1, 0.35, exclude="写代码") is True
+    assert pp.consume(context_anim="写代码", exclude="写代码", gap_active=True) is None
+    assert pp.counts["miss_invalid"] == 1
+    assert pp.counts["hit"] == 0

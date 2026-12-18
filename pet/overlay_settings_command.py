@@ -448,13 +448,19 @@ def _load_entries_report(path, *, now, max_age_s):
         logger.warning("指令通道：指令文件损坏，已跳过")
         return [], True
     source = document.get("pending", [document]) if isinstance(document, dict) else [document]
-    if not isinstance(source, list) or len(source) > MAX_PENDING_COMMANDS:
+    if not isinstance(source, list):
         logger.warning("指令通道：pending 非法，已跳过")
         return [], True
+    truncated = len(source) > MAX_PENDING_COMMANDS
+    if truncated:
+        logger.warning("指令通道：pending 超长 (%d)，最多保留 %d 条合法指令",
+                       len(source), MAX_PENDING_COMMANDS)
     entries = []
     seen = set()
-    changed = False
+    changed = truncated
     for item in source:
+        if len(entries) >= MAX_PENDING_COMMANDS:
+            break
         parsed = _parse(json.dumps(item), now=now, max_age_s=max_age_s)
         if parsed is None:
             changed = True
@@ -560,17 +566,31 @@ def claim_command(config_dir: Path | str, *, now: float | None = None,
         return None
 
 
-def finish_command(config_dir: Path | str, command: dict, *, retry=False) -> bool:
+def finish_command(config_dir: Path | str, command: dict, *, retry=False,
+                   now: float | None = None,
+                   max_age_s: float = DEFAULT_MAX_AGE_S) -> bool:
     """只确认已领取的 id/claim；失败重试移队尾，最多三次，过期失败有日志。"""
+    current = time.time() if now is None else float(now)
     path = command_path(config_dir)
+    target_id = command.get("id")
+    target_claim = command.get("claim")
+
+    def _find_index(entries):
+        return next((i for i, entry in enumerate(entries)
+                     if entry["id"] == target_id
+                     and entry.get("claim") == target_claim), None)
+
     try:
         with cwl.config_write_lock(config_dir):
-            entries = _load_entries(path, now=time.time(), max_age_s=DEFAULT_MAX_AGE_S)
+            entries = _load_entries(path, now=current, max_age_s=max_age_s)
             if entries is None:
                 return False
-            index = next((i for i, entry in enumerate(entries)
-                          if entry["id"] == command.get("id")
-                          and entry.get("claim") == command.get("claim")), None)
+            index = _find_index(entries)
+            if index is None:
+                entries = _load_entries(path, now=current, max_age_s=float("inf"))
+                if entries is None:
+                    return False
+                index = _find_index(entries)
             if index is None:
                 return False
             entry = entries.pop(index)

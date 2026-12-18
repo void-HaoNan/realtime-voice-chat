@@ -107,7 +107,7 @@ def test_bubble_and_speech_carry_the_same_text() -> None:
 
 def test_reveal_scheduled_after_the_reading_gap() -> None:
     """等「抽签中...」念完，再静 READING_GAP_MS 才揭签（不是从点击起算的固定延时）。"""
-    service, app = _service()
+    service, app = _service(divination_speak=True)
     calls: list[int] = []
     service._after = lambda ms, fn: calls.append(ms)
     service.draw_now(_day("2026-10-16"))
@@ -117,11 +117,14 @@ def test_reveal_scheduled_after_the_reading_gap() -> None:
 
 def test_reveal_waits_while_the_channel_is_busy() -> None:
     """通道还占着（「抽签中...」在响）就先轮询，不揭签。"""
-    service, app = _service()
+    service, app = _service(divination_speak=True)
     polls: list[int] = []
 
     class _Busy:
         channel_idle = False
+
+        def speak(self, text, *, log_tag=""):
+            pass
 
     app.channel = _Busy()
     service._after = lambda ms, fn: (polls.append(ms), None)[1]
@@ -352,3 +355,133 @@ def test_speak_survives_missing_channel() -> None:
     service, app = _service(divination_speak=True)
     app.ensure_audio_channel = lambda: None
     assert service.draw_now(_day("2026-10-16")) is not None
+
+
+def test_speak_off_does_not_create_channel_or_wait() -> None:
+    """语音关着时没有「抽签中...」要等：不创建音频通道、不轮询，直接下一拍揭签。"""
+    app = _App(divination_enabled=True)
+    service = DivinationService(app)
+    calls: list[int] = []
+    service._after = lambda ms, fn: calls.append(ms)
+    service.apply_config()
+
+    def _forbidden():
+        raise AssertionError("语音关着时不得创建音频通道")
+
+    app.ensure_audio_channel = _forbidden
+    result = service.draw_now(_day("2026-10-16"))
+    assert result is not None
+    assert calls == [0]
+
+
+def test_bubble_not_shown_falls_back_to_desktop_notice() -> None:
+    """show_bubble 返回 False（提醒占着气泡位）时不得静默丢失，改道桌面通知。"""
+    app = _App(divination_enabled=True)
+    notices: list[tuple[str, str]] = []
+    app.system_notify = lambda title, message, **_kw: notices.append((title, message))
+
+    class _OccupiedWin(_Win):
+        def show_bubble(self, text, duration_ms=0):  # noqa: N802
+            return False
+
+    app.win = _OccupiedWin()
+    service = DivinationService(app)
+    service._after = lambda _ms, fn: fn()
+    service.apply_config()
+    service._bubble("签文")
+
+    assert notices == [("每日一签", "签文")]
+
+
+def test_suppressed_bubble_does_not_clobber_an_alert() -> None:
+    """设置页抑制期也不能覆盖正挂在气泡位上的提醒，写不进去就改道通知。"""
+    app = _App(divination_enabled=True)
+    notices: list[tuple[str, str]] = []
+    app.system_notify = lambda title, message, **_kw: notices.append((title, message))
+    clobbered: list[str] = []
+
+    class _AlertBubble:
+        _interactive_active = True
+
+        def show_text(self, text, *_args, **_kwargs):
+            clobbered.append(text)
+
+    app.win._bubble_suppressed = True
+    app.win._alert_current = {"alertType": "approval"}
+    app.win._speech_bubble = _AlertBubble()
+    app.win.visible_content_rect = lambda: object()
+    service = DivinationService(app)
+    service._after = lambda _ms, fn: fn()
+    service.apply_config()
+    service._bubble("签文")
+
+    assert clobbered == []
+    assert notices == [("每日一签", "签文")]
+
+
+def test_draw_now_dedupes_while_reveal_is_pending() -> None:
+    """揭签在途时快速连点只保留一条链：不重复冒起手、不重复排揭签。"""
+    service, app = _service()
+    pending: list = []
+    service._after = lambda _ms, fn: pending.append(fn)
+
+    first = service.draw_now(_day("2026-10-16"))
+    second = service.draw_now(_day("2026-10-16"))
+
+    assert len(pending) == 1, "进行中不得再排第二条揭签链"
+    assert second["quote"].id == first["quote"].id
+    assert second["newly"] is False
+    assert app.win.bubbles == [divination.WAITING_TEXT]
+    pending[0]()
+    assert len(app.win.bubbles) == 2
+
+
+def test_precache_retry_budget_resets_across_days_and_config_changes() -> None:
+    """重试次数耗尽后，跨天或配置变更必须重新获得完整重试预算。"""
+    app = _App(divination_enabled=True, divination_speak=True)
+    app.channel.precache = lambda text, log_tag="": False
+    service = DivinationService(app)
+    scheduled: list[int] = []
+    service._after = lambda ms, fn: scheduled.append(ms)
+
+    service.apply_config()
+    assert service._precache_tries == 1
+    assert len(scheduled) == 1
+
+    service._precache_today(_day("2026-10-16"))
+    assert service._precache_tries == 1, "跨天应重置重试计数"
+    assert len(scheduled) == 2
+
+    service.apply_config()
+    assert service._precache_tries == 1, "配置变更应重置重试计数"
+    assert len(scheduled) == 3
+
+
+def test_standalone_preview_uses_todays_locked_quote(monkeypatch) -> None:
+    """独立设置进程试听必须念今天已锁定的那一支（与右键抽签一致，不改签号）。"""
+    import pet.settings_standalone as standalone
+    from pet.divination import settings as divination_settings
+
+    today = dt.date.today().isoformat()
+    locked = divination.quote_by_id(43)
+    assert locked is not None
+
+    class _Cfg:
+        def get(self, key, default=None):
+            return {"divination_state": {
+                "date": today, "quote_id": 43, "drawn": [43],
+            }}.get(key, default)
+
+    class _Dialog:
+        config = _Cfg()
+        standalone = True
+
+        def parent(self):
+            return None
+
+    recorded: list[str] = []
+    monkeypatch.setattr(standalone, "preview_voice_chime",
+                        lambda _dialog, text="": recorded.append(text))
+
+    divination_settings._preview_today(_Dialog())
+    assert recorded == [divination.speech_text(locked)]

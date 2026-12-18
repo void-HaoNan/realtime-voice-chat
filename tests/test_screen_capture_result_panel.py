@@ -1385,3 +1385,21 @@ def test_empty_primary_hides_the_copy_button(qapp):
                                    loading=True))
     assert panel.copy_button().isVisibleTo(panel) is False
     panel.close_panel()
+
+
+def test_user_width_is_used_for_text_slot_measurement(qapp):
+    panel = ScreenResultPanel()
+    panel.show_result(ScreenResult(title="截图提取文字", primary="第一张"))
+    panel.show()
+    panel.resize(420, 260)
+    seen: list[int] = []
+    real_fit = panel._fit_view_height
+
+    def spy(view, min_h, max_h, panel_width):
+        seen.append(int(panel_width))
+        return real_fit(view, min_h, max_h, panel_width)
+
+    panel._fit_view_height = spy
+    panel.show_result(ScreenResult(title="截图问答", primary="第二张更长的内容" * 20))
+    assert seen and set(seen) == {420}, f"文本槽仍按旧宽度测量：{seen}"
+    panel.close_panel()

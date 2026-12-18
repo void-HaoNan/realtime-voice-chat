@@ -493,3 +493,19 @@ def test_eat_paths_budget_covers_dropped_file_list(tmp_path, monkeypatch):
     assert (result["files"], result["bytes"]) == (2, 10)
     assert result["truncated"] is True
     assert result["scanned"] == 2
+
+
+def test_eat_paths_survives_unwritable_stats_directory(tmp_path):
+    """统计目录不可写时只丢统计，不能反抛 UnboundLocalError 打断投喂。"""
+    pet = _make_pet(tmp_path)
+    blocked = tmp_path / "not-a-dir"
+    blocked.write_text("x", encoding="utf-8")
+    pet.cfg_dir = blocked
+    handler = FileEaterDropHandler(pet)
+    target = tmp_path / "junk.txt"
+    target.write_text("hi", encoding="utf-8")
+
+    result = handler.eat_paths([str(target)])
+
+    assert result["files"] == 1
+    assert len(pet.bubbles) == 1

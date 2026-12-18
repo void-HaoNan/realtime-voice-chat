@@ -909,3 +909,155 @@ def test_reaper_start_failure_does_not_break_playback(
         "已退出的句柄必须被下次播放前的同步收割拿走（永久滞留 = 句柄泄漏）"
     assert len(system_player_registry) <= 1, \
         f"收割 + 登记各一次，表里最多剩新拉起的那一个：{len(system_player_registry)}"
+
+
+def test_decoder_error_clears_registry_and_retries_next_click(monkeypatch, tmp_path):
+    pool = click_sound.ClickSoundPool()
+    created = []
+
+    class Decoder(FakeQtDecoder):
+        def __init__(self):
+            super().__init__()
+            created.append(self)
+
+        def start(self):
+            self.error.callback("decode failed")
+
+    pool.qt_multimedia_classes = lambda: (
+        Decoder, FakeQtAudio, FakeQtAudio, FakeQtPlayer, FakeQtEffect)
+    src = _make_file(tmp_path, "bad.mp3")
+    cache = tmp_path / "cache" / "bad.wav"
+    assert pool.decode_to_wav(src, cache, 0.0) is True
+    assert pool._qt_decoders == {}, "解码出错后必须清理注册项，后续点击才能重试"
+    assert pool.decode_to_wav(src, cache, 0.0) is True
+    assert len(created) == 2, "出错后的下一次点击应重新启动解码"
+
+
+def test_decode_to_wav_deduplicates_inflight_decoder(tmp_path):
+    pool = click_sound.ClickSoundPool()
+    created = []
+
+    class Decoder(FakeQtDecoder):
+        def __init__(self):
+            super().__init__()
+            created.append(self)
+
+        def start(self):
+            pass
+
+    pool.qt_multimedia_classes = lambda: (
+        Decoder, FakeQtAudio, FakeQtAudio, FakeQtPlayer, FakeQtEffect)
+    src = _make_file(tmp_path, "slow.mp3")
+    cache = tmp_path / "cache" / "slow.wav"
+    assert pool.decode_to_wav(src, cache, 0.0) is True
+    assert pool.decode_to_wav(src, cache, 0.0) is True
+    assert len(created) == 1, "同源在途解码不得被重复启动/覆盖"
+    assert str(src.resolve()) in pool._qt_decoders
+
+
+def test_cache_path_survives_stat_and_cache_dir_errors(tmp_path, monkeypatch):
+    src = tmp_path / "ding.mp3"
+    src.write_bytes(b"x")
+    click_sound._DIGEST_MEMO.clear()
+    real_stat = type(src).stat
+
+    def boom(self, *args, **kwargs):
+        if self == src:
+            raise OSError("gone")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(src), "stat", boom)
+    monkeypatch.setattr(
+        click_sound, "_sound_cache_dir",
+        lambda: (_ for _ in ()).throw(OSError("no dir")),
+    )
+    path = click_sound._cache_path(src)
+    assert path.suffix == ".wav"
+    click_sound._DIGEST_MEMO.clear()
+
+
+def test_sound_cache_dir_falls_back_when_mkdir_fails(tmp_path, monkeypatch):
+    from PySide6.QtCore import QStandardPaths
+
+    click_sound._reset_caches_for_tests()
+    blocked = tmp_path / "blocked" / "sounds_cache"
+    monkeypatch.setattr(
+        QStandardPaths, "writableLocation",
+        staticmethod(lambda location: str(tmp_path / "blocked")),
+    )
+    monkeypatch.setattr(click_sound.tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    real_mkdir = type(tmp_path).mkdir
+
+    def mkdir(self, *args, **kwargs):
+        if self == blocked:
+            raise OSError("denied")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "mkdir", mkdir)
+    result = click_sound._sound_cache_dir()
+    assert result == tmp_path / "tmp" / "dsh-pet" / "sounds_cache"
+    click_sound._reset_caches_for_tests()
+
+
+def test_release_sound_resets_state_when_timer_import_fails(monkeypatch, tmp_path):
+    press = tmp_path / "press.wav"
+    release = tmp_path / "release.wav"
+    for path in (press, release):
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(1000)
+            out.writeframes(b"\0\0" * 1000)
+    calls = []
+    monkeypatch.setattr(
+        click_sound._pool, "play_sound",
+        lambda path, volume=1.0: calls.append((path, volume)) or True,
+    )
+    monkeypatch.setattr(click_sound.time, "monotonic", lambda: 0.2)
+    monkeypatch.setitem(sys.modules, "PySide6.QtCore", None)
+    assert click_sound.play_release_sound((press, release), 0.5, press_started_at=0.0) is True
+    assert calls == [(release, 0.5)]
+    state = click_sound._pool._click_pair_state[(str(press), str(release))]
+    assert state["release_scheduled"] is False
+    assert state["release_played"] is True
+
+
+def test_warm_click_sound_effects_is_non_blocking_for_stuck_decoder(monkeypatch, tmp_path):
+    monkeypatch.setattr(click_sound, "os", SimpleNamespace(name="nt"))
+    pool = click_sound.ClickSoundPool()
+    pool.qt_available = lambda: True
+
+    class StuckDecoder(FakeQtDecoder):
+        def start(self):
+            pass
+
+    pool.qt_multimedia_classes = lambda: (
+        StuckDecoder, FakeQtAudio, FakeQtAudio, FakeQtPlayer, FakeQtEffect)
+    monkeypatch.setattr(click_sound, "_sound_cache_dir", lambda: tmp_path / "cache")
+    scheduled = []
+    monkeypatch.setattr(
+        QTimer, "singleShot",
+        lambda delay, callback: scheduled.append((delay, callback)),
+    )
+    src = _make_file(tmp_path, "slow.mp3")
+    started = time.monotonic()
+    pool.warm_click_sound_effects(
+        {"kind": "file", "id": "custom", "path": str(src)}, data_dir=tmp_path)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, "预热不得在 GUI 线程同步等待解码"
+    assert scheduled and scheduled[0][0] == 50
+
+
+def test_play_sound_skips_traceback_when_info_logging_disabled(monkeypatch, tmp_path):
+    import traceback
+
+    src = _make_file(tmp_path, "x.wav")
+    pool = click_sound.ClickSoundPool()
+    pool.play_with_winmm = lambda *args, **kwargs: True
+    monkeypatch.setattr(click_sound.log, "isEnabledFor", lambda level: False)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("INFO 关闭时不得构造 traceback")
+
+    monkeypatch.setattr(traceback, "extract_stack", boom)
+    assert pool.play_sound(src, 0.5) is True

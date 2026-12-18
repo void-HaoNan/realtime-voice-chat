@@ -1241,3 +1241,39 @@ def test_categories_cache_invalidates_on_playable_stamp_change():
     cats = c._categories(lib)
     assert cats["turns"] == ["东张西望"], "版本号变了必须重建分类池"
     assert c._categories(lib) is cats, "同一版本要命中缓存（不每次重建）"
+
+
+# ---------------------------------------------------------------- 预测产物朝向闸门
+def test_predicted_turn_without_correction_degrades_to_idle():
+    """预测产物与现场掷骰共用朝向闸门：无需纠正时掷中转向降级待机，绝不翻朝向。"""
+    lib = _library_with_acts()
+    sprite = _make_sprite(lib, pos=(900, 400), facing="left")  # 中线带内
+    c = BehaviorController(BOUNDS, rng=ScriptedRng(rolls=(0.35,)))
+    _run(c, sprite, 0.75)
+    st = c._states[sprite]
+    assert st.predictor.counts["made"] == 1
+    _run(c, sprite, 0.5)
+    assert st.predictor.counts["hit"] == 1
+    assert c.state_of(sprite) == STATE_IDLE
+    assert lib.clip("turn1").start_count == 0
+    assert sprite.facing == "left"
+
+
+def test_predicted_idle_facing_outward_turns_inward():
+    """预测产物掷中待机但朝外：改播转向纠朝向（与 _roll_next 同口径）。"""
+    lib = _library_with_acts()
+    lib.idles.append("idle2")                  # 预测名不能与当前动画撞名（撞名按 exclude 弃）
+    lib._clips["idle2"] = FakeClip("idle2", 24)
+    sprite = _make_sprite(lib, pos=(0, 400), facing="left")  # 贴左缘朝外
+    c = BehaviorController(BOUNDS, rng=ScriptedRng(rolls=(0.1,)))
+    _run(c, sprite, 0.75)
+    st = c._states[sprite]
+    assert st.predictor.counts["made"] == 1
+    _run(c, sprite, 0.5)
+    assert st.predictor.counts["hit"] == 1
+    assert c.state_of(sprite) == STATE_TURN
+    assert lib.clip("turn1").start_count == 1
+    assert sprite.facing == "left"              # turn 播完前不翻
+    _run(c, sprite, lib.duration("turn1") + 0.1)
+    assert sprite.facing == "right"
+    assert c.state_of(sprite) == STATE_IDLE

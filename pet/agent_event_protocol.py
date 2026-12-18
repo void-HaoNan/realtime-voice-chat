@@ -225,6 +225,37 @@ def _first(record: Mapping[str, Any], *names: str, default: Any = None) -> Any:
         if name in record and record[name] is not None: return record[name]
     return default
 
+_ENVELOPE_KEYS = frozenset({
+    "schema", "ts", "timestamp", "source", "agent", "agentName", "agent_name",
+    "projectId", "project_id", "projectName", "project_name", "sessionId", "session_id",
+    "sessionName", "session_name", "turn", "step", "event", "type", "callId", "call_id",
+    "requestId", "request_id", "data",
+})
+
+_TRUE_OK = frozenset({"true", "1", "ok", "success", "succeeded", "yes", "on"})
+_FALSE_OK = frozenset({"false", "0", "error", "failed", "fail", "failure", "no", "off"})
+
+
+def ok_flag(data: Mapping[str, Any]) -> bool:
+    """事件负载的 ok 判决：缺失默认成功，显式失败值（大小写/0/failed/None）一律判失败。"""
+    if "ok" not in data:
+        return True
+    value = data.get("ok")
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_OK:
+            return True
+        if text in _FALSE_OK:
+            return False
+        return False
+    return bool(value)
+
 @dataclass(frozen=True)
 class AgentEvent:
     schema: str
@@ -265,9 +296,11 @@ class AgentEvent:
         try: timestamp = float(timestamp)
         except (TypeError, ValueError): timestamp = time.time()
         data = _first(record, "data", default=None)
-        if not isinstance(data, Mapping):
-            excluded = {"schema", "ts", "timestamp", "source", "agent", "agentName", "agent_name", "projectId", "project_id", "projectName", "project_name", "sessionId", "session_id", "sessionName", "session_name", "turn", "step", "event", "type", "callId", "call_id", "requestId", "request_id"}
-            data = {k: v for k, v in record.items() if k not in excluded}
+        extras = {k: v for k, v in record.items() if k not in _ENVELOPE_KEYS}
+        if isinstance(data, Mapping):
+            data = {**extras, **data}
+        else:
+            data = extras
         return cls(schema, timestamp, source, name, project_id, project_name, session, session_name, _first(record, "turn"), _first(record, "step"), event, bounded_data(data), str(_first(record, "callId", "call_id", default="") or ""), str(_first(record, "requestId", "request_id", default="") or ""))
 
 def parse_agent_event(record: Mapping[str, Any], *, source_hint: str = "", agent_name_hint: str = "") -> AgentEvent:

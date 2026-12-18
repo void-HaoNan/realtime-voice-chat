@@ -134,3 +134,62 @@ def test_model_access_error_itself_does_not_reset():
     tracker.consume(_norm("agent/request-error", errorCode="RATE_LIMIT", errorMessage="429 too many requests"))
     streak = tracker.consume(_norm("llm/retry", retry=2, errorCode="RATE_LIMIT", errorMessage="429"))
     assert streak["consecutiveRetryCount"] == 2
+
+
+def test_rate_limit_variants_in_message_are_recognized():
+    """rate_limit / ratelimit 等写法不得漏计。"""
+    for message in ("rate_limit exceeded", "ratelimit hit", "rate-limit", "RATE LIMIT"):
+        tracker = ModelAccessTracker()
+        out = tracker.consume(_norm("llm/retry", retry=1, errorMessage=message))
+        assert out is not None, f"{message!r} 必须识别为模型访问失败"
+        assert out["consecutiveRetryCount"] == 1
+
+
+def test_normalized_retry_event_fields_are_used_when_data_is_empty():
+    """消费端读取归一化 RetryEvent 的 code/message，而非只看 event.data。"""
+    from pet.agent_event_normalizer import RetryEvent
+
+    tracker = ModelAccessTracker()
+    event = RetryEvent(source="dsh", agent_name="dsh", session_id="s-1",
+                       event="llm/retry", code="429", message="too many requests", data={})
+    out = tracker.consume(event)
+    assert out is not None and out["consecutiveRetryCount"] == 1
+    assert ModelAccessTracker.is_model_access(
+        RetryEvent(source="dsh", agent_name="dsh", session_id="s-1",
+                   event="llm/retry", code="", message="rate_limit", data={}))
+
+
+def test_streak_table_is_bounded_for_long_running_sessions():
+    from pet import model_access_tracker
+
+    tracker = ModelAccessTracker()
+    for i in range(model_access_tracker.MAX_STREAKS * 4):
+        tracker.consume(_norm("llm/retry", retry=1, errorCode="RATE_LIMIT",
+                              errorMessage="429", sessionId=f"s-{i}"))
+    assert len(tracker._streaks) <= model_access_tracker.MAX_STREAKS
+    # 最近会话保留，最老会话已淘汰（重新计数从 1 开始）
+    out = tracker.consume(_norm("llm/retry", retry=1, errorCode="RATE_LIMIT",
+                                errorMessage="429", sessionId="s-0"))
+    assert out["consecutiveRetryCount"] == 1
+
+
+def test_session_end_clears_streak():
+    tracker = ModelAccessTracker()
+    assert tracker.consume(_norm("llm/retry", retry=1, errorCode="RATE_LIMIT",
+                                 errorMessage="429"))["consecutiveRetryCount"] == 1
+    tracker.consume(_norm("session/disposed"))
+    out = tracker.consume(_norm("llm/retry", retry=2, errorCode="RATE_LIMIT",
+                                errorMessage="429"))
+    assert out["consecutiveRetryCount"] == 1, "会话结束必须清理该会话 streak"
+
+
+def test_tool_result_ok_variants_reset_only_on_success():
+    """tool/result 的 ok 判定与 normalizer 同口径：'0'/None 等失败值不复位。"""
+    tracker = ModelAccessTracker()
+    tracker.consume(_norm("llm/retry", retry=1, errorCode="RATE_LIMIT", errorMessage="429"))
+    tracker.consume(_norm("tool/result", tool="write", ok="0"))
+    out = tracker.consume(_norm("llm/retry", retry=2, errorCode="RATE_LIMIT", errorMessage="429"))
+    assert out["consecutiveRetryCount"] == 2, "ok='0' 被误判成功导致计数被复位"
+    tracker.consume(_norm("tool/result", tool="write", ok="true"))
+    out = tracker.consume(_norm("llm/retry", retry=3, errorCode="RATE_LIMIT", errorMessage="429"))
+    assert out["consecutiveRetryCount"] == 1

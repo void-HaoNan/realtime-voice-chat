@@ -194,6 +194,7 @@ class ProactiveLimiter:
         self.cfg = effective_proactive_config(cfg)
         self._clock = clock
         self._today_fn = today or (lambda: datetime.date.today().isoformat())
+        self._state_read_failed = False
 
     def update_config(self, cfg: dict | None, dry_run: bool | None = None) -> None:
         """更新内部缓存的有效配置与 dry_run 模式。"""
@@ -263,16 +264,23 @@ class ProactiveLimiter:
                     pass
                 fh.close()
 
-    def _load_state(self) -> dict[str, Any]:
-        """读取状态，跨天自动重置，损坏/字段类型非法一律回退默认状态。"""
+    def _read_state(self) -> dict[str, Any] | None:
+        """读取状态；读取/探测失败返回 None（与文件损坏区分）。"""
         current_today = self._today_fn()
+        try:
+            exists = self.state_path.is_file()
+        except OSError as exc:
+            logging.warning('主动识屏状态读取失败: %s (%s)', self.state_path, exc)
+            return None
         raw_state: Any = None
-
-        if self.state_path.is_file():
+        if exists:
             try:
                 raw_state = json.loads(self.state_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raw_state = None  # 文件损坏或不可读，使用默认状态
+            except OSError as exc:
+                logging.warning('主动识屏状态读取失败: %s (%s)', self.state_path, exc)
+                return None
+            except ValueError:
+                raw_state = None  # 文件损坏，使用默认状态
 
         state = self._coerce_state(raw_state)
 
@@ -283,6 +291,24 @@ class ProactiveLimiter:
             state["consecutive_failures"] = 0
             state["paused_until_date"] = ""
 
+        return state
+
+    def _load_state(self) -> dict[str, Any]:
+        """读取状态，跨天自动重置，损坏/字段类型非法一律回退默认状态。"""
+        state = self._read_state()
+        if state is None:
+            self._state_read_failed = True
+            logging.warning('主动识屏状态读取失败，回退默认状态: %s', self.state_path)
+            return self._default_state()
+        self._state_read_failed = False
+        return state
+
+    def _load_state_strict(self) -> dict[str, Any] | None:
+        """内部写路径/门禁使用：读取失败返回 None（fail-closed），损坏仍回退默认。"""
+        self._state_read_failed = False
+        state = self._load_state()
+        if self._state_read_failed:
+            return None
         return state
 
     def _coerce_state(self, raw: Any) -> dict[str, Any]:
@@ -345,8 +371,11 @@ class ProactiveLimiter:
         with self._locked():
             return self._allow_unlocked()
 
-    def _allow_unlocked(self) -> tuple[bool, str]:
-        state = self._load_state()
+    def _allow_unlocked(self, state: dict[str, Any] | None = None) -> tuple[bool, str]:
+        if state is None:
+            state = self._load_state_strict()
+        if state is None:
+            return False, "state_unreadable"
         now = self._clock()
         current_today = self._today_fn()
 
@@ -373,17 +402,22 @@ class ProactiveLimiter:
         """原子版 allow + record_attempt：判定与盖章在同一把锁内完成，
         多开实例不会同时通过判定后再互相覆盖 last_request（lost update）。"""
         with self._locked():
-            ok, reason = self._allow_unlocked()
+            state = self._load_state_strict()
+            if state is None:
+                return False, "state_unreadable"
+            ok, reason = self._allow_unlocked(state)
             if ok:
-                state = self._load_state()
                 state["last_request"] = self._clock()
-                self._save_state(state)
+                if not self._save_state(state):
+                    return False, "state_write_failed"
             return ok, reason
 
     def record_attempt(self) -> None:
         """记录一次请求尝试（更新 last_request 时戳）。"""
         with self._locked():
-            state = self._load_state()
+            state = self._load_state_strict()
+            if state is None:
+                return
             state["last_request"] = self._clock()
             self._save_state(state)
 
@@ -398,7 +432,9 @@ class ProactiveLimiter:
         钩子）按既有的「预算不可用」分支抛 VisionError 停止本次请求。
         """
         with self._locked():
-            state = self._load_state()
+            state = self._load_state_strict()
+            if state is None:
+                return False
             now = self._clock()
             daily_cap = int(self.cfg.get("daily_cap", 15))
             if int(state.get("count", 0)) >= daily_cap:
@@ -414,7 +450,9 @@ class ProactiveLimiter:
         此处不再累加，避免一次请求被重复计费。
         """
         with self._locked():
-            state = self._load_state()
+            state = self._load_state_strict()
+            if state is None:
+                return
             now = self._clock()
             state["last_trigger"] = now
             state["last_request"] = now
@@ -428,7 +466,9 @@ class ProactiveLimiter:
         返回: 是否触发了当日熔断。
         """
         with self._locked():
-            state = self._load_state()
+            state = self._load_state_strict()
+            if state is None:
+                return False
             now = self._clock()
             state["last_request"] = now
             fails = int(state.get("consecutive_failures", 0)) + 1

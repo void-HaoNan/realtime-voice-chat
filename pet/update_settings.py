@@ -6,6 +6,8 @@ from __future__ import annotations
 import logging
 import threading
 
+import shiboken6
+
 from PySide6.QtCore import QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
@@ -20,6 +22,17 @@ from PySide6.QtWidgets import (
 
 from . import __version__, updater
 from .settings_about import build_author_section
+
+_DEFAULT_NOTES_TEXT = "检查到新版本后，这里会显示版本说明。"
+
+
+def _safe_emit(owner, signal_name: str, *args) -> None:
+    try:
+        if not shiboken6.isValid(owner):
+            return
+        getattr(owner, signal_name).emit(*args)
+    except Exception:
+        pass
 
 
 class UpdatePage(QWidget):
@@ -100,7 +113,7 @@ class UpdatePage(QWidget):
         notes_layout.setSpacing(6)
         notes_title = QLabel("新版本说明", notes_card)
         notes_title.setObjectName("updateNotesTitle")
-        self.notes_label = QLabel("检查到新版本后，这里会显示版本说明。", notes_card)
+        self.notes_label = QLabel(_DEFAULT_NOTES_TEXT, notes_card)
         self.notes_label.setObjectName("updateNotes")
         self.notes_label.setWordWrap(True)
         self.notes_label.setTextInteractionFlags(
@@ -127,7 +140,7 @@ class UpdatePage(QWidget):
             except Exception as exc:  # noqa: BLE001
                 logging.exception("设置页检查更新失败")
                 result = exc
-            self.check_finished.emit(result)
+            _safe_emit(self, "check_finished", result)
 
         threading.Thread(target=worker, daemon=True, name="pet-settings-update-check").start()
 
@@ -135,6 +148,10 @@ class UpdatePage(QWidget):
         self._busy = False
         if isinstance(result, Exception) or result is None:
             self.release = None
+            self.install_button.setEnabled(False)
+            self.progress.setValue(0)
+            self.progress.hide()
+            self.notes_label.setText(_DEFAULT_NOTES_TEXT)
             self._set_state("无法连接更新服务，请检查网络后重试。", checking=False)
             self.manual_button.setEnabled(True)
             return
@@ -180,12 +197,13 @@ class UpdatePage(QWidget):
                 path = updater.download_asset(
                     asset,
                     updater.update_cache_dir(self.config.dir),
-                    progress=lambda current, total: self.download_progress.emit(current, total or 0),
+                    progress=lambda current, total: _safe_emit(
+                        self, "download_progress", current, total or 0),
                 )
-                self.download_finished.emit(path)
+                _safe_emit(self, "download_finished", path)
             except Exception as exc:  # noqa: BLE001
                 logging.exception("下载更新失败")
-                self.download_finished.emit(exc)
+                _safe_emit(self, "download_finished", exc)
 
         threading.Thread(target=worker, daemon=True, name="pet-settings-update-download").start()
 

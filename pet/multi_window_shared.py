@@ -326,15 +326,33 @@ class MultiWindowProxy:
     def hidden_bubble_redirect(self):
         """隐藏期气泡改道面（``window_alerts.redirect_hidden_bubble`` 读它）。
 
-        **仅 overlay 拓扑转发**：sprite 世界的壳（OverlayShell）提供该面，
-        agent_link 的联动气泡在隐藏期才能落到灵动岛反馈面（4.3 后半）。
-        legacy 拓扑返回 None——共享 proxy 此前不转发该属性，转发就是 legacy
-        行为变化（PetWindow 的注入面由各窗自持），不在本刀范围。
+        仅 overlay 拓扑转发：优先使用 sprite 壳自带的改道面；壳未提供时
+        回退到应用级系统通知，保证隐藏期联动气泡仍有可见落点。
+        legacy 拓扑返回 None（PetWindow 的注入面由各窗自持）。
         """
         overlay_shell = getattr(self._shell, "_overlay_shell", None)
         if overlay_shell is None:
             return None
-        return getattr(overlay_shell, "hidden_bubble_redirect", None)
+        redirect = getattr(overlay_shell, "hidden_bubble_redirect", None)
+        if callable(redirect):
+            return redirect
+        return self._system_notify_hidden_bubble
+
+    def _system_notify_hidden_bubble(self, text: str, *, subtitle: str = "",
+                                     duration_ms: int = 3200) -> bool:
+        notify = getattr(self._shell, "system_notify", None)
+        if not callable(notify):
+            return False
+        try:
+            message = str(text or "")
+            sub = str(subtitle or "")
+            if sub:
+                message = f"{sub}\n{message}" if message else sub
+            notify("桌宠提醒", message, duration_ms=max(1500, int(duration_ms)))
+            return True
+        except Exception:
+            log.exception("隐藏期气泡改道系统通知失败")
+            return False
 
 
 class SharedAgentLinkManager(AgentLinkManager):
@@ -435,19 +453,34 @@ class SharedFullscreenWatcher(QObject):
         self._shell = shell
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
         self._fs_last = False
         self._fs_polls = 0
+
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._loop, daemon=True, name="pet-shared-fs-watch")
-        self._thread.start()
+        with self._lock:
+            old = self._thread
+            if old is not None and old.is_alive() and not self._stop.is_set():
+                return
+            if old is not None and old.is_alive():
+                self._stop.set()
+                if old is not threading.current_thread():
+                    old.join(timeout=0.2)
+            self._stop = threading.Event()
+            self._thread = threading.Thread(
+                target=self._loop, daemon=True, name="pet-shared-fs-watch")
+            self._thread.start()
         log.info("共享全屏监视线程已启动")
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
+        with self._lock:
+            if self._thread is thread and thread is not None and not thread.is_alive():
+                self._thread = None
 
     def _windows(self) -> list:
         # overlay 拓扑下返回 sprite 世界的壳（presentation_targets 的注释）；
@@ -457,22 +490,41 @@ class SharedFullscreenWatcher(QObject):
         # 双倍轮询（硬指标③回退）。三个 getattr 缺省为假 → ``_any_wants()``
         # 恒 False → 探测线程保持 1s 空转，与 overlay 壳构造前（instances
         # 为空）逐位等价。
-        return presentation_targets(self._shell)
+        try:
+            return list(presentation_targets(self._shell))
+        except Exception:
+            log.exception("共享全屏监视读取窗口列表失败")
+            return []
 
     def _any_wants(self) -> bool:
         # 任一窗需要全屏自动隐藏或光标穿透（_watch_required 已含 Windows 平台判定）
-        return any(
-            getattr(w, "_watch_required", lambda: False)()
-            for w in self._windows())
+        for w in self._windows():
+            try:
+                check = getattr(w, "_watch_required", None)
+                if callable(check) and check():
+                    return True
+            except Exception:
+                log.debug("共享全屏监视跳过失效窗口", exc_info=True)
+        return False
 
     def _any_fullscreen_wants(self) -> bool:
-        return any(
-            getattr(w, "auto_hide_fullscreen", False) for w in self._windows())
+        for w in self._windows():
+            try:
+                if getattr(w, "auto_hide_fullscreen", False):
+                    return True
+            except Exception:
+                log.debug("共享全屏监视跳过失效窗口", exc_info=True)
+        return False
 
     def _any_cursor_wants(self) -> bool:
-        return any(
-            getattr(w, "_cursor_hidden_passthrough_enabled", lambda: False)()
-            for w in self._windows())
+        for w in self._windows():
+            try:
+                check = getattr(w, "_cursor_hidden_passthrough_enabled", None)
+                if callable(check) and check():
+                    return True
+            except Exception:
+                log.debug("共享全屏监视跳过失效窗口", exc_info=True)
+        return False
 
     def _probe_fullscreen(self) -> bool:
         try:
@@ -502,22 +554,39 @@ class SharedFullscreenWatcher(QObject):
                 log.debug("共享光标状态降级发射瞬时异常 (%s)", exc)
 
     def _loop(self) -> None:
+        stop = self._stop
         next_fullscreen = time.monotonic() + 1.0
-        while not self._stop.wait(0.05):
-            if not self._any_wants():
-                # 无人需要则低频空转（1s 一醒），避免 20Hz 空转
-                self._stop.wait(1.0)
-                continue
-            # 光标可见性：20Hz（每循环一次）
-            if self._any_cursor_wants():
-                self._poll_cursor()
-            # 全屏探测：1Hz 节拍
+        while not stop.is_set():
+            try:
+                any_wants = self._any_wants()
+                cursor_wants = bool(any_wants and self._any_cursor_wants())
+                fullscreen_wants = bool(any_wants and self._any_fullscreen_wants())
+            except Exception:
+                log.exception("共享全屏/光标监视状态读取异常")
+                any_wants = cursor_wants = fullscreen_wants = False
+            if any_wants:
+                if cursor_wants:
+                    try:
+                        self._poll_cursor()
+                    except Exception:
+                        log.exception("共享光标探测异常")
+                now = time.monotonic()
+                if now >= next_fullscreen:
+                    next_fullscreen = now + 1.0
+                    if fullscreen_wants:
+                        try:
+                            self._probe_fullscreen()
+                        except Exception:
+                            log.exception("共享全屏探测异常")
             now = time.monotonic()
-            if now < next_fullscreen:
-                continue
-            next_fullscreen = now + 1.0
-            if self._any_fullscreen_wants():
-                self._probe_fullscreen()
+            if not any_wants:
+                delay = 1.0
+            elif cursor_wants:
+                delay = 0.05
+            else:
+                delay = min(1.0, max(0.05, next_fullscreen - now))
+            if stop.wait(delay):
+                break
 
 
 class SharedSubsystems:

@@ -423,3 +423,52 @@ def test_start_failure_leaves_clip_retryable_and_reaps_reader():
         clip.stop()
         clip.cleanup()
         app.processEvents()
+
+
+# ---------------------------------------------------------------- 结束标记超时兜底
+def test_put_end_marker_timeout_drops_oldest_frame_and_delivers_marker(
+        monkeypatch):
+    """结束标记放入超时不得永久停在最后一帧：丢弃最旧帧腾位后仍交付 None。"""
+    app = QApplication.instance() or QApplication([])
+    clip = WebMClip("dummy.webm")
+    q = queue.Queue(maxsize=8)
+    for i in range(8):
+        q.put_nowait((b"f", i))
+    monkeypatch.setattr(webm_clip_module, "_END_MARKER_PUT_TIMEOUT", 0.05)
+    try:
+        assert clip._put_end_marker(q, threading.Event(), clip._generation) is True
+        items = []
+        while not q.empty():
+            items.append(q.get_nowait())
+        assert items.count(None) == 1, "超时后结束标记仍必须入队"
+        assert len(items) == 8, "腾位丢弃一帧后队列保持满且含结束标记"
+    finally:
+        clip.cleanup()
+        app.processEvents()
+
+
+# ---------------------------------------------------------------- reader 异常兜底
+def test_reader_thread_exception_does_not_leave_fake_running():
+    """reader 线程异常逃逸（feed 分支等）不得留下 _running=True 的假在播状态。"""
+    app = QApplication.instance() or QApplication([])
+    clip = WebMClip("dummy.webm")
+
+    class _ExplodingFeed:
+        budget_ms = 10
+
+        @property
+        def ready(self):
+            raise RuntimeError("feed 炸了")
+
+    clip._feed_source = _ExplodingFeed()
+    errors = []
+    clip.errorOccurred.connect(errors.append)
+    try:
+        clip.start()
+        assert _wait_until(lambda: clip._thread is None), "reader 线程必须退出并清空"
+        app.processEvents()
+        assert clip._running is False, "reader 异常后不得假装仍在播"
+        assert errors and "feed 炸了" in errors[0]
+    finally:
+        clip.cleanup()
+        app.processEvents()

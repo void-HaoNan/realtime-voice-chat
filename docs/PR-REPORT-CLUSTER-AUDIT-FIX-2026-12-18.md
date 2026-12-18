@@ -359,3 +359,39 @@
 ### 第二轮未完成 / 后续
 
 - 仍保留审查 P2/P3 清单中未纳入本批的低优先级项（`.scratch/swarm-p2.txt` / `swarm-test-p2.txt`）；`pet/chat/memory.py` 需同步使用 `_entry_key` 缺 id 回退键（跨包记录）；`pet/hotkeys.py` 系统级重复注册失败原因仍由设置页预检兜底。
+
+## 第三轮：第三批集群清理（WP22–WP30）
+
+### 第三轮修改文件说明
+
+- **WP22 Agent 事件协议与模型访问**：`pet/agent_event_protocol.py`（顶层与嵌套 `data` 合并）、`pet/agent_event_normalizer.py`（工具结果失败判定统一、根级 failure/message、缺失审批不默认 approved）、`pet/model_access_tracker.py`（`_streaks` 有界 OrderedDict、rate_limit 正则、session 清理）、`pet/agent_link/dsh_state.py`（锁存期 turn/end、user/message 不误判开始、恢复边沿 source）。
+- **WP23 聊天语音/搜索/记忆/设置**：`pet/chat_reply_voice.py`（pump 重排/日志、feed 不叠定时器、`_hard_split` 上限、英文句点断句、通道连续拒绝 3 次后丢弃防无限重试）、`pet/chat/web_search.py`、`pet/chat/ai_settings_page.py`、`pet/chat/crop_dialog.py`、`pet/chat/memory.py`。
+- **WP24 精灵/动画/覆盖层**：`pet/sprite_behavior.py`（预测产物朝向闸门）、`pet/sprite_slingshot.py`（多窗 owner 路由/当次坐标）、`pet/sprite_sound.py`、`pet/sprite_throw_egg.py`（逐 sprite 有效边界）、`pet/overlay_window.py`（脏区/逐屏 DPI/异常隔离）、`pet/pet_sprite.py`（GIF 暂停/帧脏/旋转 finally/挤压初始化顺序/paint_bounds）。
+- **WP25 设置控件/音效/杂项**：`pet/settings_widgets.py`、`pet/click_sound.py`、`pet/config_write_lock.py`、`pet/context_menus/icons.py`、`pet/slot_manager.py`、`pet/file_interpret/*`、`pet/weather/*`、`pet/update_settings.py`。
+- **WP26 WebM/帧序列/素材库**：`pet/webm_clip.py`、`pet/frameseq_provision.py`、`pet/library.py`（首帧副本、meta 锁缓存、取消/超时/回收有界）。
+- **WP27 多窗/Overlay/窗口/通知**：`pet/multi_window_shared.py`、`pet/window_screen.py`、`pet/overlay_settings_command.py`、`pet/node_runtime.py`、`pet/window.py`、`pet/desktop_notify.py`（全屏 watcher 竞态、overlay 转发回退、隐藏/重试/切换收口）。
+- **WP28 截屏/主动识屏/安静/清理**：`pet/screen_capture/actions.py`、`translate.py`、`result_panel.py`、`pet/proactive/__init__.py`、`pet/proactive_limiter.py`、`pet/quiet_mode.py`、`pet/predictive_prewarm.py`、`pet/runtime_cleanup.py`。
+- **WP29 设置指南/主题/节日/抽签/功能激活**：`pet/settings_page_guide.py`、`pet/settings_theme_qss.py`、`pet/festival/*`、`pet/divination/*`、`pet/feature_activation.py`。
+- **WP30 假通过测试治理**：`tests/test_agent_link.py`、`test_bundle_encoding_check.py`、`test_chat_attachments.py`、`test_edge_reachability.py`、`test_proactive.py`、`test_overlay_spawn.py`、`test_overlay_tray_routing.py`、`test_sprite_menu_facade.py`。
+- 新增 `tests/test_settings_widgets.py`；同步更新 56 个既有测试文件；本批共 107 个文件变更（+7277/-1299）。
+
+### 第三轮性能分析
+
+**方法**：Windows 11 / Python 3.12.10 / 旧仓 venv / Qt offscreen；全量 4 分块顺序执行（每块独立进程，APPDATA 隔离）。
+
+| 指标 | 实测 | 说明 |
+|---|---|---|
+| 全量测试（4 分块首跑） | 2163+1697+2405+2096 = **8361 passed / 83 skipped**；10 例失败已定位修复 | 耗时 369.26s + 292.95s + 433.27s + 177.99s = 1273.47s |
+| 失败簇复测 | `tests/test_sprite_visibility.py`、`test_session_lock_suspend.py`、`test_idle_low_fps.py`、`test_background_service_gates.py`、`test_chat_reply_voice.py` = **113 passed / 1 skipped** | EXIT:0 |
+| 静态检查/编译 | ruff All checks passed；py_compile COMPILE_OK | 修改的 Python 文件 |
+| 稳态开销 | `ChatReplyReader` 通道持续拒绝改为 3 次后丢弃，消除 250ms 日志/重试风暴；`OverlayWindow._sync_sprite_screen_watch` 仅在 sprite/屏变化时接线；`PetSprite.paint_bounds` 常规路径保持无额外分支成本 | 无新增常驻线程/网络/磁盘调用 |
+| 内存/缓存 | `model_access_tracker._streaks` 有界 256；meta 缓存加锁；spawn/reader 池有界清理；无新增持久数据 | 缓存有界 |
+
+### 第三轮实机运行记录
+
+- 全量首跑发现并修复：
+  - `test_background_service_gates`：`SharedFullscreenWatcher.stop()` 现正确清空 `_thread`，测试改为先保存线程引用再 join。
+  - `test_idle_low_fps`：`_switch` 新增停止旧 movie 时判断 `_running`，避免与 `_on_anim_ended` 重复 stop。
+  - `test_session_lock_suspend` / `test_sprite_visibility`（6 例）：`OverlayShell._screen_of_sprite` 对无 `body_rect` 的替身回退 `rect()`，修复 `_sync_sprite_screen_watch` 触发的 AttributeError。
+  - 其余集成修复：QSS 焦点规则多行化与测试声明解析；`config_write_lock` 深层嵌套测试深度；`settings_page_guide` `_height_for` 真实实例化；`sprite_behavior` 预测待机测试补第二个待机避免撞名；`sprite_slingshot` 使用真实 `anchor_cursor`；`sprite_throw_egg` 修复 `body_rect` 二次加 `pos`；`webm_first_frame_lock` 非别名断言比较原始像素值；`frameseq_provision` 不再改全局 `QTimer` 类，避免 GC/monkeypatch 撤销期原生崩溃；`runtime_cleanup` 测试改用模块级 os 代理不改全局 `os.name`。
+- 证据定位：`.scratch/chunk3-{0,1,2,3}.log`、`.scratch/b3-fix*.log`；未实机验证项仍为真实麦克风/扬声器/桌面交互与真房弹幕（待用户实测验收）。

@@ -390,6 +390,7 @@ class MovieLibrary(QObject):
         self._shutdown = False
         # 首跑帧序列供给（B 档）：排期幂等标志 + library 拥有的供给线程句柄
         self._frameseq_provision_requested = False
+        self._frameseq_provision_deferred = False
         self._frameseq_worker = None
         # 锁被占时的有界重试计数（见 _retry_frameseq_provision_after_lock）：三宠三库
         # 抢同一把素材根锁，抢不到的那个若就此收手就再也不会供给。
@@ -731,6 +732,7 @@ class MovieLibrary(QObject):
         shared.paths = self._paths
         shared.frameseq_dirs = self._frameseq_dirs
         shared.pack_index = self._pack_index
+        shared.priority = self._build_priority_names()
 
     def _register_high_priority(self) -> None:
         """建高优先级（瞬时交互核）clip 并 pinned 其首帧。
@@ -958,6 +960,7 @@ class MovieLibrary(QObject):
             self.pause_warm()
         elif visible is not False:
             self._warm_paused = False
+            self._resume_deferred_frameseq_provision()
             self.schedule_high_priority_warm()
             self.schedule_low_priority_warm()
 
@@ -1072,17 +1075,20 @@ class MovieLibrary(QObject):
                 # 预取线程，绝不能在 GUI 线程被 GC 析构（跨线程销毁的 AV 前科见
                 # frameseq_clip :84-92）；漏掉这一步旧 clip 的 worker 就失去受控退役
                 # 路径，也永远等不到回收（钉表只增不减）。
-                close = getattr(clip, 'close', None)
-                if callable(close):
-                    close()
-                    continue
-                cleanup = getattr(clip, 'cleanup', None)
-                if callable(cleanup):
-                    cleanup()
-                else:
-                    stop = getattr(clip, 'stop', None)
-                    if callable(stop):
-                        stop()
+                # 任一步抛错仍降级尝试下一步（cleanup/stop），保证收口尽力而为。
+                for step in ("close", "cleanup", "stop"):
+                    fn = getattr(clip, step, None)
+                    if not callable(fn):
+                        continue
+                    try:
+                        fn()
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            '素材库关闭时 clip.%s() 失败（降级尝试下一收口）',
+                            step, exc_info=True,
+                        )
+                        continue
+                    break
             except Exception:
                 logging.getLogger(__name__).debug(
                     '素材库关闭时收口 clip 失败', exc_info=True,
@@ -1126,9 +1132,10 @@ class MovieLibrary(QObject):
         责任：责任持有者退出后（_hand_off_shared_warm 交出的令牌）本库随下一次
         隐藏/恢复即接手，不必额外轮询。
         """
+        self._warm_paused = False
+        self._resume_deferred_frameseq_provision()
         if not self._prewarm_enabled:
             return  # Phase 2：动画预热关闭时，隐藏/恢复都不再自动拉起预热
-        self._warm_paused = False
         # 池级残留回收随隐藏/恢复成对（与 schedule_low_priority_warm 同款判断）：
         # pause_warm 停掉它，恢复显示时这里必须重启——它的唯一启动点在建库/角色
         # 交接的那次排期，不在这里补上就是"首次隐藏后终身停摆"，已停播 clip 的
@@ -1276,7 +1283,19 @@ class MovieLibrary(QObject):
                 # 交互结束（end_interaction）后下一次触发立即起批。
                 self._low_warm_retry_timer.start()
                 return
-            clips = [self.movie(name) for name in low]  # 主线程创建 QObject
+            clips = []
+            failed_names: list[str] = []
+            for name in low:  # 主线程创建 QObject
+                try:
+                    clips.append(self.movie(name))
+                except Exception:
+                    failed_names.append(name)
+                    logging.getLogger(__name__).debug(
+                        '低优先级预热 clip 创建失败，跳过该段: %s', name, exc_info=True)
+            if not clips:
+                if not self._warm_paused and not self._shutdown:
+                    self._low_warm_timer.start()
+                return
             self._low_warm_retry_timer.stop()
             with self._warm_state_lock:
                 self._low_warm_in_flight = True
@@ -1287,6 +1306,7 @@ class MovieLibrary(QObject):
                 generation = self._warm_generation
 
             def run() -> None:
+                ok = False
                 try:
                     self._warm_objects(
                         clips, 1,
@@ -1294,14 +1314,21 @@ class MovieLibrary(QObject):
                         generation=generation,
                         include_frames=(self._prewarm_policy == "full"),
                     )
+                    ok = True
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        '低优先级预热批次异常，保留未完成状态待重排', exc_info=True)
                 finally:
                     # 记录首帧预热是否完整跑完：中途 pause/换代会跳过首帧阶段，
                     # resume_warm 据此决定是否重新排期（避免"clip 已建但首帧永缺"）。
                     # 完成标志与在飞标志在同一锁内更新：批次唯一（去重）且
-                    # 旧批次收尾不可能覆盖新批次的结果。
+                    # 旧批次收尾不可能覆盖新批次的结果。异常批次同样不算完成，
+                    # 由 low_warm_batch_finished 槽重新排期。
                     with self._warm_state_lock:
                         self._low_first_frames_done = (
-                            not self._warm_paused
+                            ok
+                            and not failed_names
+                            and not self._warm_paused
                             and generation == self._warm_generation
                         )
                         self._low_warm_in_flight = False
@@ -1312,12 +1339,22 @@ class MovieLibrary(QObject):
                 threading.Thread(target=run, daemon=True).start()
             except Exception:
                 # 认领后线程启动失败（如系统资源耗尽）：回滚在飞标志，
-                # 否则后续排期被永久去重、低优先级预热彻底停摆（N3 回归）。
+                # 否则后续排期被永久去重、低优先级预热彻底停摆（N3 回归）；
+                # 同时重新排期，别让整批就此消失。
                 with self._warm_state_lock:
                     self._low_warm_in_flight = False
+                if not self._warm_paused and not self._shutdown:
+                    self._low_warm_timer.start()
+                return
+            if failed_names and not self._warm_paused and not self._shutdown:
+                # 有段创建失败：本批先跑成功的，失败的段稍后重排补跑。
+                self._low_warm_timer.start()
         except Exception:
-            # 预热失败不致命，后续按需读取时会再尝试
-            pass
+            # 预热失败不致命，后续按需读取时会再尝试；批次异常也要重排。
+            logging.getLogger(__name__).debug(
+                '低优先级预热排期异常，稍后重试', exc_info=True)
+            if not self._warm_paused and not self._shutdown:
+                self._low_warm_timer.start()
 
     def _on_low_warm_batch_finished(self) -> None:
         """后台批次收尾（GUI 线程槽）：批次被 pause 作废后恢复排期。
@@ -1352,7 +1389,7 @@ class MovieLibrary(QObject):
         等于不花 ffmpeg），但先认领一次预热责任：认领失败即标记兄弟库，
         预热期据此跳过"重复代价可忽略"的帧 0 预热（见 _warm_objects）。
         """
-        if not self._paths or not self._prewarm_enabled:
+        if not self.names() or not self._prewarm_enabled:
             return
         self._warm_peer = not self.claim_shared_warm()
         threading.Thread(target=self._warm_all_meta_background, daemon=True).start()
@@ -1623,11 +1660,11 @@ class MovieLibrary(QObject):
         """
         if self._frameseq_provision_requested:
             return
-        if frameseq_provision.provision_disabled() or session_ending():
+        if frameseq_provision.provision_disabled() or session_ending() or self._shutdown:
             return
         self._frameseq_provision_requested = True
         QTimer.singleShot(frameseq_provision.PROVISION_DELAY_MS,
-                          self._start_frameseq_provision)
+                          self, self._start_frameseq_provision)
 
     def _start_frameseq_provision(self) -> None:
         """延迟回调（GUI 线程）：只起 worker，**"有没有活干"的判定全留给 worker 线程**。
@@ -1640,10 +1677,19 @@ class MovieLibrary(QObject):
         交给 worker：无事可做时 worker 立刻结束并在 ``report.idle`` 留痕，收尾也不做
         rescan（见 ``_on_frameseq_provision_finished``）。删除目录这类 I/O 依旧只在
         worker 线程发生，GUI 线程不碰。
+
+        暂停态（隐藏/挂起）：不启动供给，记下待办，恢复显示（resume_warm）时补起；
+        库已收尾/会话结束则直接放弃。
         """
         try:
-            if self._shutdown or self._frameseq_worker is not None:
+            if self._shutdown or session_ending():
                 return
+            if self._warm_paused:
+                self._frameseq_provision_deferred = True
+                return
+            if self._frameseq_worker is not None:
+                return
+            self._frameseq_provision_deferred = False
             root = self._asset_dir.parent / 'frameseq'
             worker = frameseq_provision.FrameseqProvisionWorker(
                 self._asset_dir, root, parent=self)
@@ -1658,6 +1704,18 @@ class MovieLibrary(QObject):
         except Exception:
             self._frameseq_worker = None
             logging.getLogger(__name__).debug('帧序列供给线程启动失败', exc_info=True)
+
+    def _resume_deferred_frameseq_provision(self) -> None:
+        """恢复显示时补起被暂停态推迟的首跑帧序列供给（幂等）。"""
+        if not self._frameseq_provision_deferred:
+            return
+        if self._shutdown:
+            self._frameseq_provision_deferred = False
+            return
+        if self._warm_paused:
+            return
+        self._frameseq_provision_deferred = False
+        self._start_frameseq_provision()
 
     def _on_frameseq_provision_finished(self) -> None:
         """供给收尾（GUI 线程槽）：**确有变化时**重建映射，此后新 clip 走 FrameSeqClip。
@@ -1807,7 +1865,8 @@ class MovieLibrary(QObject):
                 fn()
             except Exception:
                 logging.getLogger(__name__).debug(
-                    "退役旧 clip 时 %s() 失败", step, exc_info=True)
+                    "退役旧 clip 时 %s() 失败（降级尝试下一收口）", step, exc_info=True)
+                continue
             break
         later = getattr(clip, "deleteLater", None)
         if callable(later):

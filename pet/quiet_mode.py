@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -49,8 +50,8 @@ TICK_INTERVAL_MS = 1000
 
 
 def format_remaining(seconds: float) -> str:
-    """剩余时长的菜单文案（``12:34`` / ``1:02:03``）。"""
-    total = int(max(0.0, float(seconds)))
+    """剩余时长的菜单文案（``12:34`` / ``1:02:03``），秒数向上取整。"""
+    total = int(math.ceil(max(0.0, float(seconds))))
     hours, rest = divmod(total, 3600)
     minutes, secs = divmod(rest, 60)
     if hours:
@@ -139,7 +140,7 @@ class QuietState:
 
     def started_minutes(self) -> int:
         """当前（或刚结束的）这一轮手动免打扰的档位；未开启过为 0。"""
-        return self._minutes if self._until is not None else 0
+        return self._minutes
 
     def remaining_seconds(self) -> float:
         if self._until is None:

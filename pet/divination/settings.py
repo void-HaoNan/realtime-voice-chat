@@ -43,12 +43,32 @@ def create_divination_controls(dialog) -> None:
     dialog.divination_hint_check.setChecked(bool(cfg.get("divination_hint", True)))
 
 
+def _today_quote(config):
+    """今天会展示的那一支签（只读状态，不写签号）：已锁定用锁定号，否则按本轮排除算。"""
+    import datetime as _d
+
+    from .. import divination
+
+    try:
+        raw_state = config.get("divination_state", {})
+    except Exception:
+        raw_state = {}
+    state = divination.clean_divination_state(raw_state)
+    day = _d.date.today()
+    if state.get("date") == day.isoformat():
+        kept = divination.quote_by_id(state.get("quote_id") or 0)
+        if kept is not None:
+            return kept
+    return divination.draw_for_day(day, state.get("drawn") or [])
+
+
 def _preview_today(dialog) -> None:
     """「试听今天的签」：走与右键同一条路径出声+出气泡。
 
     接法与语音报时的试听一致——设置页只碰**父级的公开钩子**（`on_divination_draw`
     由 `app.py` 接到 `AppShell.trigger_divination_draw`），不碰窗口私有成员；
-    独立设置进程没有父级 AppShell 时退到本地合成播放。
+    独立设置进程没有父级 AppShell 时退到本地合成播放（念今天锁定/会抽到的那一支，
+    不改签号）。
     """
     parent = dialog.parent() if hasattr(dialog, "parent") else None
     cb = getattr(parent, "on_divination_draw", None)
@@ -56,20 +76,18 @@ def _preview_today(dialog) -> None:
         cb()
         return
     if getattr(dialog, "standalone", False):
-        import datetime as _d
-
         from .. import divination
         from ..settings_standalone import preview_voice_chime
 
         preview_voice_chime(dialog, divination.speech_text(
-            divination.draw_for_day(_d.date.today())))
+            _today_quote(dialog.config)))
 
 
 def build_divination_rows(dialog) -> list[SettingRow]:
     """本页设置行（objectName 前缀 `settingRow_divination_`，可被设置搜索索引）。"""
     create_divination_controls(dialog)
     preview_btn = QPushButton("试听今天的签", dialog)
-    preview_btn.setToolTip("按当前配置立刻抽一次并出声（不动签号：还是今天那一支）")
+    preview_btn.setToolTip("念一遍今天那一支签（不改签号：还是今天那一支）")
     preview_btn.clicked.connect(lambda: _preview_today(dialog))
     return [
         SettingRow(
@@ -89,8 +107,7 @@ def build_divination_rows(dialog) -> list[SettingRow]:
         SettingRow(
             "divination_preview",
             "试听今天的签",
-            "按当前配置立刻走一遍抽签（含「抽签中...」与念签文）。不改签号："
-            "还是今天那一支，只是让你先听听声音。",
+            "按当前配置念一遍今天那一支签；不改签号。",
             preview_btn,
         ),
         SettingRow(

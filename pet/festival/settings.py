@@ -11,27 +11,28 @@
     festival_custom_quotes_west
 
 语音播报（``festival_reminder_speak``）复用语音报时服务的音频通道，不新增音色/
-语速/音调/音量键；同一分钟两者都到点时由报时让位（见 ``pet/festival_service.py``
-的 ``should_speak_at``）。
+语速/音调/音量键；同一分钟两者都到点时由报时让位（见 ``pet/festival/service.py``，
+即旧 ``festival_service`` 的 ``should_speak_at``）。
 
 **呈现整理（2026-10-13）**：常用项平铺在最上面，按心智分三段——何时提醒
 （方式/次数/时间）、提醒哪些日子（中国节日/24 节气/西方节日）、怎么提醒（语音/
 节日动画）；生日单列一组（它是个人日期）；少用项（自定义中文/西文文案、立即试听）
-收进一个折叠头行（默认收起，可展开）。折叠的编排在 ``pet/festival_settings_panel``，
+收进一个折叠头行（默认收起，可展开）。折叠的编排在 ``pet/festival/settings_panel.py``，
 它只碰可见性与行序——配置键、读写、调度语义、动画/音效链路一行没动。
 
-界面上**不出现**配置键名与实现细节，那些留在本文件、``pet/festival.py`` 与
-``pet/festival_service.py`` 的注释里。例如：语音播报走的是报时服务的同一条音频
+界面上**不出现**配置键名与实现细节，那些留在本文件、``pet/festival/__init__.py`` 与
+``pet/festival/service.py`` 的注释里。例如：语音播报走的是报时服务的同一条音频
 通道（``AppShell.ensure_audio_channel()``，底层是 ``edge-tts`` 合成、失败自动
-回退）；节日动画的素材名形如「中秋赏月吃月饼」「端蛋糕送礼物」，当前角色素材池里
-没有对应动作时静默跳过、只出气泡；「附带文案」的引文来自内置古诗词/名言库，
-西文库只收录公有领域作品（莎士比亚、狄更斯、KJV 圣经等），影视/游戏台词等受
-版权保护的内容由用户自行添加。
+回退）；节日动画按节日映射到素材动作（如中秋「中秋赏月吃月饼」、圣诞「堆雪人」、
+生日「端蛋糕送礼物」），当前角色素材池里没有对应动作时静默跳过、只出气泡；
+「附带文案」的引文来自内置库——中文库为公有领域古诗词/名言，西文库按
+「公有领域 → 电影 → 游戏 → 歌曲」拼接（后三段是受版权保护的短句引用，物理隔离
+在独立模块，可剥离）；用户自定义文案一律追加在内置库之后。
 
 **从界面收起来的调度细节**（改调度时看这里）：次数模式的 1–6 次由
-``festival.py`` 均匀铺在 09:00–21:00；时间模式按用户填写的 ``HH:MM``（逗号分隔，
+``pet/festival/__init__.py`` 均匀铺在 09:00–21:00；时间模式按用户填写的 ``HH:MM``（逗号分隔，
 非法值由 ``clean_custom_times`` 丢弃）、留空回落 09:00；生日（``festival_birthday``）
-不受三个类别开关约束，但同样需要总开关开启；「立即试听」只演示一次、不写调度状态。
+不受三个类别开关约束，但同样需要总开关开启；生日与节日动画由服务层消费；「立即试听」只演示一次、不写调度状态。
 
 **生日是个人信息**：界面只提供输入框与一句说明（``festival_birthday``，``MM-DD``；
 空 = 不提醒；2 月 29 日仅在闰年提醒）。仓库、测试与文档里**不得**出现任何真实
@@ -75,6 +76,7 @@ from pet.festival import (
     clean_count,
     clean_mode,
 )
+from .service import clean_birthday
 from .settings_panel import (
     EXPAND_TEXT,
     FOLD_HINT,
@@ -157,7 +159,7 @@ class FestivalSettingsPage(QWidget):
         self.animation_check.setChecked(flag("festival_reminder_animation", True))
 
         # 用户生日（MM-DD；空 = 不提醒）。宽容 10-24 / 10/24 / 10月24日 等写法；
-        # 非法或不存在（02-30）由 clean_birthday 静默落空。
+        # 非法或不存在（02-30）由 service.clean_birthday 静默落空。
         # 界面只留输入与说明：真实日期不写进仓库（测试用合成值）。
         self.birthday_edit = QLineEdit(self)
         self.birthday_edit.setText(str(self.config.get("festival_birthday", "") or ""))
@@ -182,7 +184,7 @@ class FestivalSettingsPage(QWidget):
         self.custom_west_edit.setMaximumHeight(180)
         self.custom_west_edit.setPlaceholderText(
             "One quote per line, appended to the built-in Western library.\n"
-            "内置库只收录公有领域作品；其余（如影视/游戏台词）请自行在此添加。"
+            "内置库含公有领域引文与影视/游戏/歌曲短句（可剥离）；自己的句子追加在后面。"
         )
         self.custom_west_edit.setPlainText(
             str(self.config.get("festival_custom_quotes_west", "") or "")
@@ -216,7 +218,7 @@ class FestivalSettingsPage(QWidget):
 
         # ---- 折叠编排 ----
         # 少用项（自定义文案 + 试听）收进一个折叠头行；常用项平铺。折叠只能落在行上
-        # （行会被「语音」域搬进平卡，容器会散架），见 festival_settings_panel。
+        # （行会被「语音」域搬进平卡，容器会散架），见 pet/festival/settings_panel.py。
         self._festival_panel = FestivalFoldPanel()
         self.fold_toggle = QPushButton(EXPAND_TEXT, self)
         self.fold_row = notice_row(FOLD_KEY, FOLD_TITLE, FOLD_HINT, self.fold_toggle)
@@ -224,7 +226,7 @@ class FestivalSettingsPage(QWidget):
 
         # ---- 行与分组 ----
         # 行不挂在页面的容器里：它们会被「语音」域的平卡整块收走（容器会散架），
-        # 所以分组标题与卡片由 festival_settings_panel.build_domain_page 建，本页只
+        # 所以分组标题与卡片由 pet/festival/settings_panel.py 的 build_domain_page 建，本页只
         # 负责登记行序与文案（见该模块文档）。
         self._rows_by_group: list[tuple[str, list[SettingRow]]] = [
             (
@@ -292,7 +294,7 @@ class FestivalSettingsPage(QWidget):
                     SettingRow(
                         "festival_reminder_animation",
                         "节日动画",
-                        "当天第一次顺带播一段节日动作。",
+                        "当天第一次顺带播节日动作（有素材时）。",
                         self.animation_check,
                     ),
                     SettingRow(
@@ -358,7 +360,10 @@ class FestivalSettingsPage(QWidget):
         self.apply_to_config()
         callback = self._resolve_preview_callback()
         if callback is not None:
-            callback()
+            from .service import preview_config
+
+            with preview_config(self.config):
+                callback()
         self.preview_requested.emit()
 
     def _resolve_preview_callback(self):
@@ -407,7 +412,7 @@ class FestivalSettingsPage(QWidget):
         self.config.set("festival_reminder_show_quote", self.quote_check.isChecked())
         self.config.set("festival_reminder_speak", self.speak_check.isChecked())
         self.config.set("festival_reminder_animation", self.animation_check.isChecked())
-        self.config.set("festival_birthday", self.birthday_edit.text().strip())
+        self.config.set("festival_birthday", clean_birthday(self.birthday_edit.text()))
         self.config.set("festival_custom_quotes_cn", self.custom_cn_edit.toPlainText().strip())
         self.config.set("festival_custom_quotes_west", self.custom_west_edit.toPlainText().strip())
 

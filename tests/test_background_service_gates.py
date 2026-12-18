@@ -249,8 +249,9 @@ def test_legacy_topology_still_starts_shared_fullscreen_watcher(tmp_path, monkey
     fs = shell._shared.fs
     assert fs._thread is not None and fs._thread.is_alive()
     assert fs._any_wants() is True, "legacy 窗 _watch_required 为真时必须真探测"
+    thread = fs._thread
     fs.stop()
-    fs._thread.join(timeout=5.0)
+    thread.join(timeout=5.0)
 
 
 # ------------------------------------------------ 捕获模式的启动期拓扑分流（T4 Phase A）

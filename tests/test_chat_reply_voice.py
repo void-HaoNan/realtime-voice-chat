@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -94,6 +95,40 @@ def test_split_sentences_hard_splits_overlong_piece():
     assert sum(len(s) for s in sentences) == 300, "硬切不许丢字"
 
 
+def test_split_sentences_hard_split_respects_max_for_long_ascii():
+    long_ascii = "a" * 300
+    sentences = split_sentences(long_ascii)
+    assert sentences
+    assert all(len(s) <= MAX_SENTENCE_CHARS for s in sentences)
+    assert "".join(sentences) == long_ascii
+
+
+def test_split_sentences_splits_english_periods_but_guards_decimals_and_urls():
+    assert split_sentences("First sentence. Second sentence! Third?") == [
+        "First sentence.", "Second sentence!", "Third?"
+    ]
+    assert split_sentences("Version 4.1 is out. Visit https://example.com/a. Done.") == [
+        "Version 4.1 is out.", "Visit https://example.com/a.", "Done."
+    ]
+    assert split_sentences("e.g. this stays together. Next.") == [
+        "e.g. this stays together.", "Next."
+    ]
+
+
+def test_feed_reentry_does_not_stack_duplicate_pump_timers():
+    channel = FakeChannel(idle=False)
+    clock = FakeClock()
+    reader = _reader(channel, clock)
+    reader.feed("旧句一。旧句二。")
+    reader.feed("新句一。新句二。")
+    assert len(clock.pending) == 1, "重入 feed 不得叠加第二个同代泵定时器"
+    assert reader.pending == 2
+    channel.idle = True
+    clock.tick()
+    assert channel.heard == ["新句一。"]
+    assert len(clock.pending) == 1
+
+
 # --------------------------------------------------------------- 滴灌
 def test_sends_one_sentence_at_a_time():
     channel = FakeChannel(idle=True)
@@ -145,6 +180,47 @@ def test_disabled_reader_speaks_nothing():
     reader.feed("这句不该被念。")
     assert channel.heard == []
     assert reader.pending == 0
+    assert not clock.pending
+
+
+def test_speak_false_is_logged_and_sentence_retried(caplog):
+    class FlakyChannel(FakeChannel):
+        def __init__(self):
+            super().__init__(idle=True)
+            self.fail_once = True
+
+        def speak(self, sentence: str) -> bool:
+            if self.fail_once:
+                self.fail_once = False
+                return False
+            return super().speak(sentence)
+
+    channel = FlakyChannel()
+    clock = FakeClock()
+    reader = _reader(channel, clock)
+    with caplog.at_level(logging.WARNING, logger="pet.chat_reply_voice"):
+        reader.feed("第一句。")
+    assert channel.heard == []
+    assert reader.pending == 1, "speak 返回 False 时句子必须放回队列"
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+    clock.tick()
+    assert channel.heard == ["第一句。"]
+    assert reader.pending == 0
+
+
+def test_speak_false_persistent_is_dropped_after_bounded_retries(caplog):
+    class RefusingChannel(FakeChannel):
+        def speak(self, sentence: str) -> bool:
+            return False
+
+    channel = RefusingChannel(idle=True)
+    clock = FakeClock()
+    reader = _reader(channel, clock)
+    with caplog.at_level(logging.WARNING, logger="pet.chat_reply_voice"):
+        reader.feed("永不接收。")
+        for _ in range(10):
+            clock.tick()
+    assert reader.pending == 0, "持续拒绝必须在上限后丢弃该句，不得无限重试"
     assert not clock.pending
 
 

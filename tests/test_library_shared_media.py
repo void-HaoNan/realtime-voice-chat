@@ -556,3 +556,21 @@ def test_child_character_switch_rebuilds_and_can_re_adopt(tmp_path):
         assert back_lib._warm_peer is True
     finally:
         _teardown(shell)
+
+
+def test_shared_media_refresh_updates_priority(tmp_path, monkeypatch):
+    """共享媒体视图刷新（_sync_shared_media）必须同步更新 priority，
+    兄弟库之后读到的优先级不是旧表。"""
+    monkeypatch.setattr(library_mod, "WebMClip", FakeClip)
+    videos = _make_videos(tmp_path)
+    lib1 = MovieLibrary(asset_dir=videos)
+    lib2 = MovieLibrary(asset_dir=videos)
+    try:
+        assert lib2._shared is lib1._shared
+        lib1._build_priority_names = lambda: (["新高"], ["新低"])
+        lib1._prune_to_playable()
+        assert lib1._shared.priority == (["新高"], ["新低"])
+        assert lib2._priority_names() == (["新高"], ["新低"])
+    finally:
+        lib1.shutdown()
+        lib2.shutdown()

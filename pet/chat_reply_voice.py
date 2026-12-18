@@ -34,6 +34,8 @@ MAX_SENTENCE_CHARS = 80
 #: 排队重试间隔：通道忙（合成在飞 / 正在出声）时多久再问一次。与报时的 20s tick
 #: 无关——朗读要尽快接上下一句，但不能空转。
 PUMP_INTERVAL_MS = 250
+#: 朗读通道对同一句连续拒绝的上限：达到即丢弃该句，避免 250ms 重试风暴无限循环。
+SPEAK_REJECT_MAX_RETRIES = 3
 
 _CODE_BLOCK = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
 _IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
@@ -49,6 +51,30 @@ _SPACES = re.compile(r"[ \t]{2,}")
 _SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?；;…])")
 #: 硬切时的"就近切"位置：逗号、顿号、冒号、破折号、空格。
 _SOFT_BREAK = re.compile(r"[，,、：:\u2014\-—\s]")
+
+
+def _dot_breaks(text: str, index: int) -> bool:
+    """英文句点断句守卫：小数/版本号、缩写、URL 内部的点号不断。"""
+    prev = text[index - 1] if index > 0 else ""
+    nxt = text[index + 1] if index + 1 < len(text) else ""
+    if prev.isdigit() and nxt.isdigit():
+        return False
+    if nxt and not nxt.isspace():
+        return False
+    if prev.isascii() and prev.isalpha() and (index < 2 or text[index - 2] in ". "):
+        return False
+    return True
+
+
+def _split_periods(text: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    for index, char in enumerate(text):
+        if char == "." and _dot_breaks(text, index):
+            parts.append(text[start:index + 1])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
 
 
 def clean_for_speech(text: str) -> str:
@@ -110,7 +136,7 @@ def _hard_split(piece: str, max_chars: int) -> Iterable[str]:
             cut = match.end()
         if cut is None or cut < target // 3:
             cut = target
-        cut = _word_safe_cut(piece, cut)
+        cut = min(_word_safe_cut(piece, cut), max_chars)
         chunk = piece[:cut].strip()
         if chunk:
             yield chunk
@@ -131,14 +157,15 @@ def split_sentences(text: str, *, max_chars: int = MAX_SENTENCE_CHARS) -> list[s
     sentences: list[str] = []
     for raw in _SENTENCE_SPLIT.split(cleaned):
         for paragraph in raw.splitlines():
-            piece = paragraph.strip()
-            if not piece:
-                continue
-            if not any(ch.isalnum() for ch in piece):
-                # 只有标点/装饰字符（例如单独一个"。"或"---"）：不念。
-                continue
-            for chunk in _hard_split(piece, max_chars):
-                sentences.append(chunk)
+            for part in _split_periods(paragraph.strip()):
+                piece = part.strip()
+                if not piece:
+                    continue
+                if not any(ch.isalnum() for ch in piece):
+                    # 只有标点/装饰字符（例如单独一个"。"或"---"）：不念。
+                    continue
+                for chunk in _hard_split(piece, max_chars):
+                    sentences.append(chunk)
     return sentences
 
 
@@ -174,6 +201,7 @@ class ChatReplyReader:
         self._queue: deque[str] = deque()
         self._subscribed = False
         self._pump_scheduled = False
+        self._reject_repeats = 0
         self._generation = 0
 
     # ---------------------------------------------------------------- 状态
@@ -212,6 +240,7 @@ class ChatReplyReader:
         """退订并清空队列。``generation`` 让还在飞的延迟回调自动作废。"""
         self._generation += 1
         self._pump_scheduled = False
+        self._reject_repeats = 0
         if self._subscribed:
             service = self._chat_service()
             if service is not None:
@@ -234,25 +263,47 @@ class ChatReplyReader:
         # 免得用户听到的是两轮对话交叉的句子）。
         self._queue.clear()
         self._queue.extend(sentences)
-        self.pump()
+        self._reject_repeats = 0
+        # 已有泵定时器在飞时由它继续负责下一拍；这里立即尝试一次，但不再排第二个同代定时器。
+        if self._pump_scheduled:
+            self._pump_once(keep_scheduled=True)
+        else:
+            self.pump()
 
     def pump(self) -> None:
         """通道空闲就送下一句；忙就排一次重试。"""
         self._pump_scheduled = False
+        self._pump_once()
+
+    def _pump_once(self, *, keep_scheduled: bool = False) -> None:
         if not self.enabled:
             self._queue.clear()
             return
         if not self._queue:
             return
         if not self._channel_idle():
-            self._schedule_pump()
+            if not keep_scheduled:
+                self._schedule_pump()
             return
         sentence = self._queue.popleft()
         try:
-            self._speak(sentence)
+            accepted = self._speak(sentence)
         except Exception:
             logger.exception("送朗读句失败：%s", sentence[:20])
-        if self._queue:
+        else:
+            if accepted is False:
+                self._reject_repeats += 1
+                if self._reject_repeats >= SPEAK_REJECT_MAX_RETRIES:
+                    logger.warning(
+                        "朗读通道连续拒绝 %d 次，丢弃该句：%s",
+                        self._reject_repeats, sentence[:20])
+                    self._reject_repeats = 0
+                else:
+                    logger.warning("朗读通道未接收该句，放回队列稍后重试：%s", sentence[:20])
+                    self._queue.appendleft(sentence)
+            else:
+                self._reject_repeats = 0
+        if self._queue and not keep_scheduled:
             self._schedule_pump()
 
     # ---------------------------------------------------------------- 内部

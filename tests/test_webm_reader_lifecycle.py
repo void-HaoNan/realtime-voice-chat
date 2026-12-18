@@ -700,3 +700,71 @@ def test_reader_register_race_never_leaves_untracked_live_proc(app, monkeypatch)
     assert proc.poll() is not None, "最终进程必须确认退出"
     clip.cleanup()
     app.processEvents()
+
+
+# ============================================================================
+# 缺陷 21 / 诊断：abandoned 退役 reader 终局清出追踪 + reap 异常/慢阻塞留痕
+# ============================================================================
+def test_reap_retired_abandoned_is_disposed_and_released_from_registry(
+        app, monkeypatch, caplog):
+    """标注 abandoned 的退役 reader 下一轮 sweep 终局清出退役池 + 审计日志，
+    clip 可被注册表 discard（不再永久钉住注册表/空转 sweep）。"""
+    clip = WebMClip("dummy.webm")
+    proc = _UnkillableProc()
+    r = webm_clip_mod._Reader(thread=_dead_thread(), proc=proc)
+    clip._retired.append(r)
+    webm_clip_mod._register_orphan(clip)
+    limit = webm_clip_mod._CONFIRM_KILL_MAX
+    for _ in range(limit):
+        clip._reap_retired(join_timeout=0)
+    assert r.abandoned is True
+    assert r in clip._retired
+
+    with caplog.at_level("WARNING"):
+        webm_clip_mod._ORPHAN_REGISTRY.reap()
+
+    assert r not in clip._retired, "abandoned 记录必须终局清出退役池"
+    assert clip._retired == []
+    assert clip not in webm_clip_mod._ORPHAN_REGISTRY.holders(), \
+        "退役池清空后 clip 必须被注册表释放（不永久钉住）"
+    audit = [rec for rec in caplog.records if "退役 reader 终局处置" in rec.getMessage()]
+    assert len(audit) == 1, "终局处置必须留一条审计日志"
+    text = audit[0].getMessage()
+    assert str(clip.path) in text and "追踪时长" in text
+    clip.cleanup()
+    webm_clip_mod._ORPHAN_REGISTRY._clips.discard(clip)
+    app.processEvents()
+
+
+class _ExplodingReapClip:
+    path = "exploding.webm"
+    _retired: list = []
+
+    def _reap_retired(self, join_timeout=0):
+        raise RuntimeError("reap 炸了")
+
+    def _sweep_unconfirmed_procs(self):
+        return None
+
+    def _has_unconfirmed_procs(self):
+        return False
+
+
+def test_registry_reap_logs_clip_exception_and_slow_duration(
+        app, monkeypatch, caplog):
+    """reap 内的 clip 异常与慢阻塞必须留诊断日志（不再静默 pass）。"""
+    clip = _ExplodingReapClip()
+    monkeypatch.setattr(webm_clip_mod, "_REAP_SLOW_WARN_S", 0.0)
+    monkeypatch.setattr(webm_clip_mod._ORPHAN_REGISTRY, "_ensure_timer", lambda: None)
+    webm_clip_mod._register_orphan(clip)
+    try:
+        with caplog.at_level("WARNING"):
+            webm_clip_mod._ORPHAN_REGISTRY.reap()
+        messages = [rec.getMessage() for rec in caplog.records]
+        assert any("孤儿回收失败" in m and "exploding.webm" in m for m in messages), \
+            f"clip 异常必须留 warning 诊断: {messages}"
+        assert any("耗时异常" in m for m in messages), \
+            f"慢阻塞必须留 warning 诊断: {messages}"
+    finally:
+        webm_clip_mod._ORPHAN_REGISTRY._clips.discard(clip)
+        app.processEvents()

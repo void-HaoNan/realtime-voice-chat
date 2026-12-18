@@ -51,7 +51,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from .controller import ScreenCaptureController, _weak_slot
 from .overlay import (
@@ -85,6 +85,9 @@ __all__ = [
 ]
 
 ACTIONS = (ACTION_OCR, ACTION_TRANSLATE, ACTION_ASK, ACTION_COPY)
+
+#: 后台步骤看门狗：短于翻译网络调用最长阻塞，超时即释放 busy 并丢弃迟到结果。
+STAGE_TIMEOUT_SECONDS = 90.0
 
 TITLE_OCR = "截图提取文字"
 TITLE_TRANSLATE = "截图翻译"
@@ -239,12 +242,23 @@ class _WatcherGate:
         if watcher is None:
             return
         try:
-            self._was_running = bool(watcher.is_running())
-            watcher.pause()
+            was_running = bool(watcher.is_running())
         except Exception:  # 隔离失败不能连累截图本身
-            log.exception("快速识屏：暂停主动识屏失败")
-            self._was_running = False
+            log.exception("快速识屏：查询主动识屏状态失败")
             return
+        if not was_running:
+            # 未运行的 watcher 不施加 pause 副作用（否则代次/worker 标志被翻却无人恢复）
+            return
+        try:
+            watcher.pause()
+        except Exception:
+            log.exception("快速识屏：暂停主动识屏失败")
+            try:
+                watcher.resume()
+            except Exception:
+                log.exception("快速识屏：回滚主动识屏暂停失败")
+            return
+        self._was_running = True
         self._paused_watcher = watcher
 
     def restore(self) -> None:
@@ -351,6 +365,7 @@ class ScreenCapturePresenter:
         #: 带编号的轮次到过）。生产里轮次身份就是 ``actions._op_seq`` 那个单调递增
         #: 整数，所以一份 O(1) 状态足够——不按身份记历史，也不淘汰（见类文档）。
         self._accepted_round: int | None = None
+        self._last_show_claimed = True
 
     # ------------------------------------------------------------ 对外
     def status(self, text: str) -> None:
@@ -381,9 +396,11 @@ class ScreenCapturePresenter:
         推过去就是一条空消息把正在说的话刷没（round 3 实机观感修正）。
         """
         if not self._claims_display(round_key):
+            self._last_show_claimed = False
             log.debug("快速识屏：丢弃已经被更新的那一轮顶下去的卡片 (round_key=%r)",
                       round_key)
             return None
+        self._last_show_claimed = True
         if not result.loading:
             self._notify(result.summary or result.status, "reply")
         long_text = len(result.primary.strip()) > SHORT_RESULT_LIMIT
@@ -492,6 +509,7 @@ class ScreenCaptureActions(QObject):
 
     _stage_done = Signal(int, object, object)   # 私有：后台线程 → GUI（代号, 值, 错误）
     _retranslate_done = Signal(int, object, object)   # 重翻独立槽（见 _submit 的 channel）
+    _copy_done = Signal(int, object, object, object)   # 复制：编码完成 → GUI 线程落剪贴板
 
     def __init__(self, host=None, *, controller=None, ocr=None, translator=None,
                  ask_dialog=None, presenter=None, watcher=None, release=None,
@@ -538,8 +556,12 @@ class ScreenCaptureActions(QObject):
         #: 与 ``_last_ocr_source`` **同源**的那次操作的上下文快照：重翻吃的是"这段原文
         #: 那次采集"的图与选区，不取"最近一次"（那时可能已经换成用户新截的那张了）。
         self._last_source_context: _OpContext | None = None
+        self._stage_timeout_override: float | None = None
+        self._stage_timers: dict[str, QTimer] = {}
+        self._copy_seq = 0
         self._stage_done.connect(self._on_stage_done)
         self._retranslate_done.connect(self._on_retranslate_done)
+        self._copy_done.connect(self._on_copy_done)
         # 两处连接的**判据**不同，别混着读（2026-10-13 交叉审查 nit 要的就是这条区分）：
         #
         # - 上面那条是**自连**（发出者与接收者是同一个对象）：不存在 ``宿主 ↔ 发出者``
@@ -553,6 +575,16 @@ class ScreenCaptureActions(QObject):
         self._controller.failed.connect(_weak_slot(self, "_on_failed"))
 
     # ------------------------------------------------------------ 只读视图
+
+    @property
+    def _stage_timeout_seconds(self) -> float:
+        if self._stage_timeout_override is not None:
+            return float(self._stage_timeout_override)
+        return float(STAGE_TIMEOUT_SECONDS)
+
+    @_stage_timeout_seconds.setter
+    def _stage_timeout_seconds(self, value: float | None) -> None:
+        self._stage_timeout_override = None if value is None else float(value)
 
     @property
     def busy(self) -> bool:
@@ -608,14 +640,20 @@ class ScreenCaptureActions(QObject):
         # 用户在等待期间又截一张，也不会串到这一张上来（见 _OpContext）。
         context = _OpContext(round_key=self._capture_round, image=image,
                              selection=selection)
-        if action == ACTION_OCR:
-            self._run_ocr(context)
-        elif action == ACTION_TRANSLATE:
-            self._run_translate(context)
-        elif action == ACTION_COPY:
-            self._run_copy(context)
-        else:
-            self._run_ask(context)
+        try:
+            if action == ACTION_OCR:
+                self._run_ocr(context)
+            elif action == ACTION_TRANSLATE:
+                self._run_translate(context)
+            elif action == ACTION_COPY:
+                self._run_copy(context)
+            else:
+                self._run_ask(context)
+        except Exception as exc:
+            log.exception("快速识屏：动作分发失败")
+            self._finish()
+            self.status(f"截图处理失败（{exc}）")
+            self.failed.emit(str(exc) or type(exc).__name__)
 
     def _on_cancelled(self, reason) -> None:
         if not self._busy:
@@ -642,30 +680,87 @@ class ScreenCaptureActions(QObject):
         ``CF_DIB`` 位图（实测 ``mimeData().formats() == ['application/x-qt-image']``），
         Electron 系应用（Kimi/微信/浏览器）对 DIB 的转换常出软化/偏色；显式带一份
         ``image/png`` 让它们优先取无损 PNG——PixPin 等工具粘出来清晰靠的就是这条。
+        非 inline 模式下 PNG 编码放到后台线程，GUI 线程只做 ``setMimeData``。
         """
         image = context.image
         self._finish()
+        if self._run_inline:
+            try:
+                png = self._encode_png(image)
+                self._set_clipboard(image, png)
+            except Exception as exc:
+                log.exception("快速识屏：写入剪贴板失败")
+                self.status(f"没能复制（{exc}）")
+                self.failed.emit(str(exc))
+                return
+            self.status("已复制到剪贴板")
+            return
+        self._copy_seq += 1
+        seq = self._copy_seq
         try:
-            from PySide6.QtCore import QBuffer, QIODevice
-            from PySide6.QtWidgets import QApplication
+            threading.Thread(
+                target=self._copy_worker, args=(seq, image), daemon=True,
+                name="pet-screen-capture-copy",
+            ).start()
+        except Exception as exc:
+            log.exception("快速识屏：启动复制线程失败")
+            self.status(f"没能复制（{exc}）")
+            self.failed.emit(str(exc) or type(exc).__name__)
 
-            clipboard = QApplication.clipboard()
-            if clipboard is None:
-                raise RuntimeError("剪贴板不可用")
-            from PySide6.QtCore import QMimeData
+    @staticmethod
+    def _encode_png(image) -> bytes | None:
+        from PySide6.QtCore import QBuffer, QIODevice
 
-            mime = QMimeData()
-            mime.setImageData(image)
-            buffer = QBuffer()
-            if buffer.open(QIODevice.OpenModeFlag.WriteOnly):
-                if image.save(buffer, "PNG"):
-                    mime.setData("image/png", bytes(buffer.data()))
-                buffer.close()
-            clipboard.setMimeData(mime)
+        buffer = QBuffer()
+        if not buffer.open(QIODevice.OpenModeFlag.WriteOnly):
+            return None
+        try:
+            if image.save(buffer, "PNG"):
+                return bytes(buffer.data())
+            return None
+        finally:
+            buffer.close()
+
+    @staticmethod
+    def _set_clipboard(image, png: bytes | None) -> None:
+        from PySide6.QtCore import QMimeData
+        from PySide6.QtWidgets import QApplication
+
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            raise RuntimeError("剪贴板不可用")
+        mime = QMimeData()
+        mime.setImageData(image)
+        if png:
+            mime.setData("image/png", png)
+        clipboard.setMimeData(mime)
+
+    def _copy_worker(self, seq: int, image) -> None:
+        try:
+            png = self._encode_png(image)
+            error = None
+        except BaseException as exc:
+            log.exception("快速识屏：PNG 编码失败")
+            png = None
+            error = str(exc) or type(exc).__name__
+        try:
+            self._copy_done.emit(seq, image, png, error)
+        except Exception:
+            log.exception("快速识屏：投递复制结果失败")
+
+    def _on_copy_done(self, seq, image, png, error) -> None:
+        if seq != self._copy_seq:
+            return
+        if error is not None:
+            self.status(f"没能复制（{error}）")
+            self.failed.emit(str(error))
+            return
+        try:
+            self._set_clipboard(image, png)
         except Exception as exc:
             log.exception("快速识屏：写入剪贴板失败")
             self.status(f"没能复制（{exc}）")
-            self.failed.emit(str(exc))
+            self.failed.emit(str(exc) or type(exc).__name__)
             return
         self.status("已复制到剪贴板")
 
@@ -702,6 +797,12 @@ class ScreenCaptureActions(QObject):
 
     def _run_translate(self, context: _OpContext) -> None:
         ocr = self._ocr if self._ocr is not None else resolve_ocr_engine()
+        if ocr is None:
+            self._finish()
+            self._emit_result(ScreenResult(
+                title=TITLE_TRANSLATE, status=OCR_PENDING_REASON, force_panel=True,
+            ), context)
+            return
         if not self._chat_ready(injected=self._translator is not None):
             translator = None
         elif self._translator is not None:
@@ -714,7 +815,7 @@ class ScreenCaptureActions(QObject):
         ), context)
 
         def work_ocr() -> str:
-            return str(ocr(context.image) or "").strip() if ocr is not None else ""
+            return str(ocr(context.image) or "").strip()
 
         self._submit(
             work_ocr,
@@ -794,11 +895,10 @@ class ScreenCaptureActions(QObject):
                     raise RuntimeError("AI 服务已关闭")
                 return injected(None, source)
         else:
-            from .translate import translate_text
-
             def work():
                 if not self._chat_ready(injected=False):
                     raise RuntimeError("AI 服务已关闭")
+                from .translate import translate_text
                 return translate_text(source, config, target=target)
         self._submit(
             work,
@@ -884,7 +984,7 @@ class ScreenCaptureActions(QObject):
         if self._run_inline:
             try:
                 value = work()
-            except Exception as exc:
+            except BaseException as exc:
                 log.exception("快速识屏：本步失败")
                 on_err(str(exc) or type(exc).__name__)
             else:
@@ -896,16 +996,67 @@ class ScreenCaptureActions(QObject):
             self._pending_retranslate = (seq, on_ok, on_err)
         else:
             self._pending = (seq, on_ok, on_err)
-        threading.Thread(
-            target=self._stage_worker, args=(seq, work, channel), daemon=True,
-            name="pet-screen-capture",
-        ).start()
+        self._start_stage_timer(channel)
+        try:
+            threading.Thread(
+                target=self._stage_worker, args=(seq, work, channel), daemon=True,
+                name="pet-screen-capture",
+            ).start()
+        except Exception as exc:
+            log.exception("快速识屏：启动后台步骤失败")
+            self._stop_stage_timer(channel)
+            if channel == "retranslate":
+                if self._pending_retranslate is not None and self._pending_retranslate[0] == seq:
+                    self._pending_retranslate = None
+            elif self._pending is not None and self._pending[0] == seq:
+                self._pending = None
+            try:
+                on_err(str(exc) or type(exc).__name__)
+            except Exception:
+                log.exception("快速识屏：后台步骤启动失败收口失败")
+
+    def _stage_timer(self, channel: str) -> QTimer:
+        timer = self._stage_timers.get(channel)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda channel=channel: self._on_stage_timeout(channel))
+            self._stage_timers[channel] = timer
+        return timer
+
+    def _start_stage_timer(self, channel: str) -> None:
+        timer = self._stage_timer(channel)
+        timer.stop()
+        timer.start(max(1, int(round(self._stage_timeout_seconds * 1000.0))))
+
+    def _stop_stage_timer(self, channel: str) -> None:
+        timer = self._stage_timers.get(channel)
+        if timer is not None:
+            timer.stop()
+
+    def _on_stage_timeout(self, channel: str) -> None:
+        if channel == "retranslate":
+            pending = self._pending_retranslate
+            self._pending_retranslate = None
+        else:
+            pending = self._pending
+            self._pending = None
+        if pending is None:
+            return
+        seq, _on_ok, on_err = pending
+        self._stop_stage_timer(channel)
+        log.warning("快速识屏：后台步骤超时 (channel=%s, seq=%s)", channel, seq)
+        message = f"超时（超过 {self._stage_timeout_seconds:g} 秒）"
+        try:
+            on_err(message)
+        except Exception:
+            log.exception("快速识屏：超时收口失败")
 
     def _stage_worker(self, seq: int, work: Callable, channel: str) -> None:
         signal = self._retranslate_done if channel == "retranslate" else self._stage_done
         try:
             value = work()
-        except Exception as exc:
+        except BaseException as exc:
             log.exception("快速识屏：本步失败")
             signal.emit(seq, None, str(exc) or type(exc).__name__)
             return
@@ -921,6 +1072,7 @@ class ScreenCaptureActions(QObject):
             log.debug("快速识屏：丢弃串台的后台结果 (seq=%s 槽位=%s)", seq, pending_seq)
             return
         self._pending = None
+        self._stop_stage_timer("main")
         if error is not None:
             on_err(str(error))
             return
@@ -936,6 +1088,7 @@ class ScreenCaptureActions(QObject):
             log.debug("快速识屏：丢弃串台的重翻结果 (seq=%s 槽位=%s)", seq, pending_seq)
             return
         self._pending_retranslate = None
+        self._stop_stage_timer("retranslate")
         if error is not None:
             on_err(str(error))
             return
@@ -946,6 +1099,7 @@ class ScreenCaptureActions(QObject):
     def _finish(self) -> None:
         self._busy = False
         self._pending = None
+        self._stop_stage_timer("main")
         # 会话收口＝本轮加载也收口：失败/取消这种出口只有一个"失败理由"、没有终态
         # 结果可摆到面板上，不显式收口的话加载卡会一直转，下一独立操作还会接着上一轮
         # 的脸（抽签失灵）。收口带**本会话的轮次身份**——重翻那一轮不是我的，收不得
@@ -966,8 +1120,11 @@ class ScreenCaptureActions(QObject):
         if self._run_inline:
             self._release_worker(release)
             return
-        threading.Thread(target=self._release_worker, args=(release,), daemon=True,
-                         name="pet-screen-capture-unload").start()
+        try:
+            threading.Thread(target=self._release_worker, args=(release,), daemon=True,
+                             name="pet-screen-capture-unload").start()
+        except Exception:
+            log.exception("快速识屏：启动释放线程失败（不影响本次结果）")
 
     @staticmethod
     def _release_worker(release: Callable) -> None:
@@ -993,7 +1150,26 @@ class ScreenCaptureActions(QObject):
         不给缺省值——每条终态都必须说清自己属于哪一次操作。
         """
         self._presenter.show(result, below=context.selection, round_key=context.round_key)
+        if not getattr(self._presenter, "_last_show_claimed", True):
+            log.debug("快速识屏：展示层已丢弃陈旧卡片，不再发 result_ready (round_key=%r)",
+                      context.round_key)
+            return
         self.result_ready.emit(result)
+
+    def cancel(self) -> bool:
+        """取消进行中的截图会话/重翻：立即释放 _busy，在飞结果按槽位代号丢弃。"""
+        cancelled = False
+        if self._busy:
+            self._watcher_gate.restore()
+            self._finish()
+            self.status("已取消")
+            cancelled = True
+        if self._pending_retranslate is not None:
+            self._pending_retranslate = None
+            self._stop_stage_timer("retranslate")
+            self._presenter.end_loading(self._retranslate_round)
+            cancelled = True
+        return cancelled
 
     def _show_progress(self, result: ScreenResult, context: _OpContext) -> None:
         """过程态也上面板（识别/翻译这种秒级等待不许白屏干等）。

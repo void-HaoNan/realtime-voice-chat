@@ -804,3 +804,104 @@ def test_mac_set_hides_on_deactivate_is_safe_off_cocoa():
     from pet.platform_mac import _mac_set_hides_on_deactivate
 
     assert _mac_set_hides_on_deactivate(0) is False
+
+
+# ---------------------------------------------------------------- 脏区 paint_bounds / 逐只屏监听 / fanout 隔离
+class _FakeScreen(QObject):
+    logicalDotsPerInchChanged = Signal(float)
+    physicalDotsPerInchChanged = Signal(float)
+    geometryChanged = Signal(QRect)
+    availableGeometryChanged = Signal(QRect)
+    refreshRateChanged = Signal(float)
+
+    def __init__(self, geo=(0, 0, 1920, 1080), *, dpr=1.0):
+        super().__init__()
+        self._geo = QRect(*geo)
+        self._dpr = float(dpr)
+
+    def devicePixelRatio(self):
+        return self._dpr
+
+    def geometry(self):
+        return QRect(self._geo)
+
+    def set_dpr(self, dpr):
+        self._dpr = float(dpr)
+
+
+def test_add_and_remove_sprite_dirty_region_uses_paint_bounds():
+    overlay = CountingOverlay()
+    clip = FakeClip()
+    sprite = PetSprite(FakeLibrary(clip), pos=QPointF(100, 100), scale=0.5)
+    sprite.bind_clip("fake")
+    sprite._rebuild_pixmap()
+    sprite.set_throw_rotation(45.0)
+    bounds = sprite.paint_bounds()
+    assert bounds != sprite.rect()
+    overlay.show()
+    try:
+        overlay.update_regions.clear()
+        overlay.add_sprite(sprite)
+        assert overlay.update_regions, "add_sprite 必须按绘制外接矩形报脏"
+        assert QRegion(bounds).subtracted(
+            overlay.update_regions[-1]).isEmpty()
+
+        overlay.update_regions.clear()
+        overlay.remove_sprite(sprite)
+        assert overlay.update_regions, "remove_sprite 必须按绘制外接矩形报脏"
+        assert QRegion(bounds).subtracted(
+            overlay.update_regions[-1]).isEmpty()
+    finally:
+        overlay.close()
+
+
+def test_watches_dpi_and_geometry_of_each_sprite_screen():
+    primary = _FakeScreen(dpr=1.0)
+    secondary = _FakeScreen((1920, 0, 1920, 1080), dpr=1.0)
+    overlay = CountingOverlay(screen=primary)
+    sprite_p = PetSprite(FakeLibrary(FakeClip()), pos=QPointF(100, 100), scale=0.5)
+    sprite_s = PetSprite(FakeLibrary(FakeClip()), pos=QPointF(2000, 100), scale=0.5)
+    overlay._screen_of_sprite = lambda s: secondary if s is sprite_s else primary
+    overlay.add_sprite(sprite_p)
+    overlay.add_sprite(sprite_s)
+    overlay._arm_dpr_change_watch()
+    assert primary in overlay._dpr_watch_screens
+    assert secondary in overlay._dpr_watch_screens
+
+    secondary.set_dpr(1.5)
+    secondary.logicalDotsPerInchChanged.emit(144.0)
+    assert sprite_s.dpr == 1.5
+    assert sprite_p.dpr == 1.0
+
+    secondary.set_dpr(2.0)
+    secondary.geometryChanged.emit(secondary.geometry())
+    assert sprite_s.dpr == 2.0
+
+    overlay._disarm_dpr_change_watch()
+    assert overlay._dpr_watch_screen is None
+    assert overlay._dpr_watch_screens == []
+
+
+def test_tick_fanout_isolates_listener_exception_and_still_updates():
+    overlay = CountingOverlay()
+    sprite = FakeSprite((10, 10), (40, 40), movable=True)
+    sprite.velocity = QPointF(600, 0)
+    overlay.add_sprite(sprite)
+    seen = []
+
+    def bad(_sprite):
+        raise RuntimeError("listener dead")
+
+    def good(target):
+        seen.append(target)
+
+    overlay.add_position_listener(sprite, bad)
+    overlay.add_position_listener(sprite, good)
+    overlay.update_calls = 0
+    overlay.update_regions.clear()
+
+    overlay.tick_advance(0.016)
+
+    assert seen == [sprite]
+    assert overlay.update_calls >= 1
+    assert overlay.update_regions, "fanout 异常不得跳过脏区 update"

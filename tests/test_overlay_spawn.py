@@ -140,13 +140,13 @@ def test_spawn_and_clear_pets(tmp_path):
         for s in shell._spawned:
             assert s._clip_name == "idle1"
         libs = [s.library for s in shell._spawned]
+        spawned = list(shell._spawned)
         shell.clear_spawned_pets()
         assert shell.overlay.sprites == [shell.sprite]
         assert shell._spawned == []
         assert all(lib.shutdown_calls == 1 for lib in libs)
         # 行为状态已注销（V-9 挂点）
-        for s in libs:
-            pass
+        assert all(shell.behavior.state_of(sprite) is None for sprite in spawned)
     finally:
         shell._delete_runtime_marker()
 
@@ -389,8 +389,8 @@ def test_corrupt_active_list_revives_only_main(tmp_path):
         shell._delete_runtime_marker()
 
 
-def test_active_entry_without_slot_config_is_dropped(tmp_path):
-    """清单里指向已消失身份的条目：跳过复活并摘除（不让坏条目永久留下）。"""
+def test_active_entry_without_slot_config_is_autoseeded(tmp_path):
+    """清单里指向缺失档案的活跃身份：按首次生成语义补种档案并复活（当前产品契约）。"""
     config_dir = tmp_path / APP_DIR_NAME
     config_dir.mkdir(parents=True, exist_ok=True)
     ovs.save_active_slots(config_dir, [1, 2])
@@ -401,13 +401,16 @@ def test_active_entry_without_slot_config_is_dropped(tmp_path):
     try:
         assert [shell._spawned_slots[s] for s in shell._spawned] == [1, 2]
         assert ovs.load_active_slots(config_dir) == [1, 2]
+        seeded = config_dir / "config-slot-2.json"
+        assert seeded.is_file(), "缺失档案的活跃 slot 应按首次生成补种档案"
+        assert "version" in json.loads(seeded.read_text(encoding="utf-8"))
     finally:
         shell._delete_runtime_marker()
 
 
 # ---------------------------------------------------------------- 4.2b 主实例提升
-def test_main_exit_promotes_first_spawned_pet(tmp_path):
-    """主宠退出 → 活跃清单列表头提升为主（app.py P1-3 等价语义）。"""
+def test_main_exit_closes_main_and_keeps_children(tmp_path):
+    """主宠关闭是可逆关闭：主宠资源收口，子宠原样保留（不提升、不退出应用）。"""
     config_dir = tmp_path / APP_DIR_NAME
     shell, _ = _make_persistent_shell(tmp_path)
     try:
@@ -423,6 +426,7 @@ def test_main_exit_promotes_first_spawned_pet(tmp_path):
         assert shell._spawned == [first, second]
         assert list(shell._spawned_slots.values()) == [1, 2]
         assert old_main not in shell.overlay.sprites
+        assert first in shell.overlay.sprites and second in shell.overlay.sprites
         assert old_lib.shutdown_calls == 1
         assert ovs.load_active_slots(config_dir) == [1, 2]
         assert _center_ratios(shell, first) == want
@@ -430,7 +434,8 @@ def test_main_exit_promotes_first_spawned_pet(tmp_path):
         shell._delete_runtime_marker()
 
 
-def test_promoted_pet_takes_over_main_identity_after_restart(tmp_path):
+def test_closed_main_does_not_promote_after_restart(tmp_path):
+    """关闭主宠后重启：子宠仍以各自 slot 身份复活，不会被提升成主宠。"""
     shell, _ = _make_persistent_shell(tmp_path)
     shell.spawn_pet()
     promoted = shell._spawned[0]
@@ -452,7 +457,7 @@ def test_promoted_pet_takes_over_main_identity_after_restart(tmp_path):
         shell._delete_runtime_marker()
 
 
-def test_main_exit_without_spawned_pets_quits_app(tmp_path):
+def test_main_exit_without_spawned_pets_does_not_quit_app(tmp_path):
     shell, _ = _make_persistent_shell(tmp_path)
     quits: list = []
     shell.app = SimpleNamespace(quit=lambda: quits.append(1))

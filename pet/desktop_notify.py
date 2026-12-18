@@ -24,6 +24,7 @@ class DesktopNotification(QWidget):
     _HEIGHT = 68
     _MARGIN = 16
     _GAP = 10
+    _MAX_MESSAGE_LINES = 4
 
     def __init__(self, title: str, message: str, *, on_click=None,
                  duration_ms: int = 5000, persistent: bool = False,
@@ -34,6 +35,11 @@ class DesktopNotification(QWidget):
         self._progress = str(progress or "")
         self._persistent = bool(persistent)
         self._on_click = on_click
+        self._display_message = self._message
+        self._message_height = 0
+        self._anchor_screen = None
+        self._anchor_stack_index = 0
+        self._positioned = False
         self.setObjectName("desktop-notification")
         flags = (
             Qt.WindowType.Tool
@@ -105,6 +111,29 @@ class DesktopNotification(QWidget):
         self.update()
 
     # ------------------------------------------------------------ 尺寸与绘制
+    def _fit_message(self, fm, width: int, line_h: int) -> tuple[str, int]:
+        if not self._message:
+            return "", 0
+        flags = int(Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextExpandTabs)
+        max_h = max(1, self._MAX_MESSAGE_LINES) * line_h
+        bounds = fm.boundingRect(0, 0, width, 100000, flags, self._message)
+        if bounds.height() <= max_h:
+            return self._message, int(bounds.height())
+        ellipsis = "…"
+        lo, hi = 0, len(self._message)
+        best = ellipsis
+        best_h = fm.boundingRect(0, 0, width, 100000, flags, best).height()
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = self._message[:mid].rstrip() + ellipsis
+            height = fm.boundingRect(0, 0, width, 100000, flags, candidate).height()
+            if height <= max_h:
+                best, best_h = candidate, height
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best, int(best_h)
+
     def _resize_for_text(self) -> None:
         fm = self.fontMetrics()
         line_h = fm.height()
@@ -112,8 +141,28 @@ class DesktopNotification(QWidget):
         message_w = fm.horizontalAdvance(self._message) if self._message else 0
         progress_w = fm.horizontalAdvance(self._progress) if self._progress else 0
         width = max(240, min(420, max(title_w, message_w, progress_w) + 48))
-        extra = (line_h + 2) if self._progress else 0
-        self.setFixedSize(width, self._HEIGHT + extra)
+        content_w = max(80, width - 32)
+        self._display_message, self._message_height = self._fit_message(
+            fm, content_w, line_h)
+        height = 24
+        if self._title:
+            height += line_h + 2
+        if self._message:
+            height += max(self._message_height, line_h)
+        if self._progress:
+            height += line_h + 2
+        self.setFixedSize(width, max(self._HEIGHT, height))
+        tip = "\n".join(p for p in (self._title, self._message, self._progress) if p)
+        self.setToolTip(tip)
+        self._reposition_after_resize()
+
+    def _reposition_after_resize(self) -> None:
+        if not self._positioned:
+            return
+        screen = self._anchor_screen or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        self.position_bottom_right(screen, self._anchor_stack_index)
 
     def _style_colors(self):
         return QColor(30, 32, 38, 242), QColor(240, 244, 250), QColor(160, 170, 190)
@@ -137,28 +186,34 @@ class DesktopNotification(QWidget):
         fm = self.fontMetrics()
         x = 16.0
         y = 12.0
+        content_w = max(1.0, self.width() - 32.0)
         painter.setPen(fg)
         if self._title:
+            title = fm.elidedText(
+                self._title, Qt.TextElideMode.ElideRight, int(content_w))
             painter.drawText(
-                QRectF(x, y, self.width() - 32, fm.height()),
+                QRectF(x, y, content_w, fm.height()),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                self._title,
+                title,
             )
             y += fm.height() + 2
         if self._message:
             painter.setPen(secondary)
             painter.drawText(
-                QRectF(x, y, self.width() - 32, fm.height() * 2),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-                self._message,
+                QRectF(x, y, content_w, max(self._message_height, fm.height())),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+                    | Qt.TextFlag.TextWordWrap),
+                self._display_message,
             )
-            y += fm.height() * 2
+            y += max(self._message_height, fm.height())
         if self._progress:
             painter.setPen(secondary)
+            progress = fm.elidedText(
+                self._progress, Qt.TextElideMode.ElideRight, int(content_w))
             painter.drawText(
-                QRectF(x, y, self.width() - 32, fm.height()),
+                QRectF(x, y, content_w, fm.height()),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                self._progress,
+                progress,
             )
         painter.end()
 
@@ -179,11 +234,15 @@ class DesktopNotification(QWidget):
         return self._closed
 
     def position_bottom_right(self, screen=None, stack_index: int = 0) -> None:
-        screen = screen or QGuiApplication.primaryScreen()
+        screen = screen or self._anchor_screen or QGuiApplication.primaryScreen()
         if screen is None:
             return
+        self._anchor_screen = screen
+        self._anchor_stack_index = int(stack_index)
+        self._positioned = True
         available = screen.availableGeometry()
         x = available.right() - self.width() - self._MARGIN
+        x = max(available.left() + self._MARGIN, x)
         y = available.bottom() - self.height() - self._MARGIN
         if stack_index:
             y -= (self.height() + self._GAP) * stack_index

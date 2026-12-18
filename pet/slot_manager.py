@@ -96,9 +96,11 @@ def seed_slot_config_from_main(config_dir: Path | str, slot_id: int) -> bool:
         try:
             existing = json.loads(slot_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            existing = {}
+            backup_corrupt_config(slot_path)
+            return False
         if not isinstance(existing, dict):
-            existing = {}
+            backup_corrupt_config(slot_path)
+            return False
         if _bool_or_default(existing.get("user_customized"), False):
             return False  # 用户在该子肥鱼自己的设置界面保存过 -> 整个跳过
         existing_position = {k: existing.get(k) for k in _SEED_EXCLUDE_KEYS}
@@ -132,6 +134,10 @@ def seed_slot_config_from_main(config_dir: Path | str, slot_id: int) -> bool:
                 if isinstance(provider, dict):
                     provider.pop("api_key", None)
                     provider.pop("vision_api_key", None)
+        web_search = chat.get("web_search")
+        if isinstance(web_search, dict):
+            web_search.pop("api_key", None)
+    _strip_seed_secrets(seed)
     # 落种/刷新永不写位置键：剔除从主配置继承的位置键，再还原本 slot 自存的位置。
     for key in _SEED_EXCLUDE_KEYS:
         seed.pop(key, None)
@@ -146,6 +152,19 @@ def seed_slot_config_from_main(config_dir: Path | str, slot_id: int) -> bool:
     return True
 
 
+def _strip_seed_secrets(value) -> None:
+    """递归剔除落种副本里的明文密钥字段（keyring 引用保留）。"""
+    if isinstance(value, dict):
+        for key in list(value):
+            if key in ("api_key", "vision_api_key", "chat_api_key"):
+                value.pop(key, None)
+            else:
+                _strip_seed_secrets(value[key])
+    elif isinstance(value, list):
+        for item in value:
+            _strip_seed_secrets(item)
+
+
 def get_sessions_dir_for_slot(config_dir: Path | str, slot_id: int) -> Path:
     """获取槽位对应的会话目录。"""
     config_path = Path(config_dir)
@@ -158,6 +177,11 @@ def backup_corrupt_config(config_file: Path) -> Path | None:
         return None
     timestamp = int(time.time() * 1000)
     backup_file = config_file.with_name(f"{config_file.name}.corrupt-{timestamp}-{os.getpid()}")
+    suffix = 1
+    while backup_file.exists():
+        backup_file = config_file.with_name(
+            f"{config_file.name}.corrupt-{timestamp}-{os.getpid()}-{suffix}")
+        suffix += 1
     try:
         shutil.copy2(config_file, backup_file)
         return backup_file
@@ -336,25 +360,39 @@ def pid_alive(pid: int) -> bool:
         import ctypes
         from ctypes import wintypes
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        open_process.restype = wintypes.HANDLE
+        get_exit_code = kernel32.GetExitCodeProcess
+        get_exit_code.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        get_exit_code.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
         # PROCESS_QUERY_LIMITED_INFORMATION（Vista+ 即可查退出码）
-        handle = kernel32.OpenProcess(0x1000, False, pid)
+        handle = open_process(0x1000, False, int(pid))
         if not handle:
-            return False
+            # ERROR_ACCESS_DENIED：进程存在但无权查询（受保护/高权限）——判活
+            return ctypes.get_last_error() == 5
         try:
             # 句柄打得开 ≠ 进程还活着：进程被 TerminateProcess 后，只要还有人
             # 持着它的句柄（如父进程的 Popen 尚未 reap），进程对象不会销毁，
             # OpenProcess 一路成功。只有退出码仍是 STILL_ACTIVE 才算存活。
             # 同 pet/harness_launcher.py::_windows_pid_alive 的既有判定口径。
             code = wintypes.DWORD()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return False
+            if not get_exit_code(handle, ctypes.byref(code)):
+                return ctypes.get_last_error() == 5
             return code.value == 259  # STILL_ACTIVE
         finally:
-            kernel32.CloseHandle(handle)
+            close_handle(handle)
     try:
         os.kill(pid, 0)
         return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
     except OSError:
         return False
 

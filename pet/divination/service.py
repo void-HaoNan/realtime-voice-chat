@@ -73,6 +73,16 @@ class DivinationService:
         # 对不上就整条丢弃。
         self._disabled = False
         self._generation = 0
+        # 揭签在途去重：窗口期内重复点击只返回当前结果，不重复冒泡/排链。
+        self._reveal_pending = False
+        self._reveal_token = 0
+        self._pending_quote: divination.DivinationQuote | None = None
+        # 预合成状态：按「天」与配置代次重置重试预算（跨天/改配置后重新获得满额度）。
+        self._precached_day: str | None = None
+        self._precache_day: str | None = None
+        self._precache_tries = 0
+        self._precache_pending = False
+        self._precache_epoch = 0
 
     # ------------------------------------------------------------ 生命周期
     def is_running(self) -> bool:
@@ -83,8 +93,12 @@ class DivinationService:
         self._cfg = self._read_cfg()
         # 读一次配置即视为"可用"（停用后再启用走的就是这里）
         self._disabled = False
-        # 音色/语速/开关可能刚被改过 → 缓存键变了，允许重预合成
+        # 音色/语速/开关可能刚被改过 → 缓存键变了，允许重预合成并重置重试预算
         self._precached_day = None
+        self._precache_day = None
+        self._precache_tries = 0
+        self._precache_pending = False
+        self._precache_epoch += 1
         self.ensure_roll_timer()
         self._precache_today()
 
@@ -131,6 +145,8 @@ class DivinationService:
         self._cfg = self._read_cfg()
         if not self._cfg["enabled"]:
             return None
+        if self._reveal_pending and self._pending_quote is not None:
+            return {"quote": self._pending_quote, "newly": False}
         day = today or _dt.date.today()
         quote, newly = self._resolve_today(day)
         # 起手：气泡先冒「抽签中...」，语音也把它作为整段播报的开头（见 speech_text）。
@@ -139,7 +155,19 @@ class DivinationService:
         self._bubble(divination.WAITING_TEXT)
         self._speak(divination.WAITING_TEXT)      # 命中预合成 → 立刻出声
         detail = " / ".join(divination.card_lines(quote))
-        self._schedule_reveal(lambda: self._reveal(quote, detail, newly))
+        self._reveal_pending = True
+        self._pending_quote = quote
+        self._reveal_token += 1
+        token = self._reveal_token
+
+        def reveal() -> None:
+            if token != self._reveal_token:
+                return
+            self._reveal_pending = False
+            self._pending_quote = None
+            self._reveal(quote, detail, newly)
+
+        self._schedule_reveal(reveal)
         return {"quote": quote, "newly": newly}
 
     def _schedule_reveal(self, fn) -> None:
@@ -148,7 +176,11 @@ class DivinationService:
         判据是通道真的空了（``channel_idle``），不是从点击起算固定毫秒——音色或语速
         一变，固定延时会把"间隔"吃掉。拿不到空闲判据（测试桩 / 通道不存在）或等超时
         （``WAITING_MAX_WAIT_MS``）都直接进下一拍：宁可间隔短，也不能把抽签卡住。
+        语音关着时没有「抽签中...」要等：不创建音频通道、不轮询，直接下一拍揭签。
         """
+        if not self._cfg.get("speak"):
+            self._after(0, fn)
+            return
         state = {"polls": 0}
         deadline = time.monotonic() + WAITING_MAX_WAIT_MS / 1000.0
 
@@ -254,27 +286,48 @@ class DivinationService:
         if win is not None and win.isVisible():
             if window_alerts.sprite_in_flight(win):
                 return
-            if not window_alerts.bubble_blocked(win):
-                try:
-                    win.show_bubble(text, duration_ms=_bubble_ms(text))
+            if window_alerts.bubble_blocked(win):
+                if self._bubble_in_slot(win, text):
                     return
+                logger.warning("抽签气泡未上屏（气泡位被占或抑制期直写失败），改道桌面通知：%s", text)
+            else:
+                try:
+                    shown = win.show_bubble(text, duration_ms=_bubble_ms(text))
+                    if shown is not False:
+                        return
                 except Exception:
                     logger.exception("抽签气泡展示失败")
-            try:
-                bubble = getattr(win, "_speech_bubble", None)
-                rect = win.visible_content_rect()
-                scale = getattr(win, "scale", 1.0)
-                if bubble is not None and rect is not None:
-                    bubble.show_text(text, rect, _bubble_ms(text), pet_scale=scale, subtitle="")
-                    return
-            except Exception:
-                logger.exception("抽签气泡降级展示失败")
+                logger.warning("抽签气泡未上屏（多半是提醒占着气泡位），改道桌面通知：%s", text)
         notify = getattr(app, "system_notify", None)
         if callable(notify):
             try:
                 notify("每日一签", text)
             except Exception:
                 logger.exception("抽签桌面通知失败")
+
+    def _bubble_in_slot(self, win, text: str) -> bool:
+        """设置页抑制期直写桌宠气泡位；提醒/粘滞气泡占用时绝不抢占。"""
+        try:
+            if (getattr(win, "_alert_current", None) is not None
+                    or getattr(win, "_sticky_bubble_active", False)):
+                return False
+            bubble = getattr(win, "_speech_bubble", None)
+            if bubble is not None and getattr(bubble, "_interactive_active", False):
+                return False
+            rect = win.visible_content_rect()
+            scale = getattr(win, "scale", 1.0)
+            if bubble is not None and rect is not None:
+                bubble.show_text(text, rect, _bubble_ms(text), pet_scale=scale, subtitle="")
+                visible = getattr(bubble, "isVisible", None)
+                if callable(visible):
+                    try:
+                        return bool(visible())
+                    except Exception:
+                        pass
+                return True
+        except Exception:
+            logger.exception("抽签气泡降级展示失败")
+        return False
 
     def _channel(self):
         """进程内唯一的音频通道（报时服务）。取不到就返回 None，只降级不出错。"""
@@ -322,10 +375,14 @@ class DivinationService:
         """
         self._disabled = True
         self._generation += 1
+        self._reveal_pending = False
+        self._pending_quote = None
+        self._reveal_token += 1
         # 在飞的那条预热重试链同样已被代次作废，标记要一起复位：留着 True 会让
         # 复活后的 `_precache_today` 一直以为"已有一条链在跑"而不再挂新的，当天那段
         # 签文就再也没人补合成（停用是终态、复活走 `apply_config`）。
         self._precache_pending = False
+        self._precache_epoch += 1
         timer = getattr(self, "_roll_timer", None)
         self._roll_timer = None
         if timer is not None:
@@ -357,7 +414,13 @@ class DivinationService:
             logger.info("[抽签] 语音关着，跳过预合成")
             return
         day = today or _dt.date.today()
-        if getattr(self, "_precached_day", None) == day.isoformat():
+        day_key = day.isoformat()
+        if self._precache_day != day_key:
+            self._precache_day = day_key
+            self._precache_tries = 0
+            self._precache_pending = False
+            self._precache_epoch += 1
+        if self._precached_day == day_key:
             return
         channel = self._channel()
         precache = getattr(channel, "precache", None)
@@ -375,15 +438,15 @@ class DivinationService:
         # 通道忙时第二段会被跳掉，打早了当天就再也不会补（真事故）。
         # 下一次调用通常在点击那一刻，离揭签还有 2.8 秒，够它合完。
         if first and second:
-            self._precached_day = day.isoformat()
+            self._precached_day = day_key
             self._precache_tries = 0
             self._precache_pending = False
             logger.info("[抽签] 语音已预热（起手 + 今天的签文）")
             return
-        if getattr(self, "_precache_pending", False):
+        if self._precache_pending:
             return          # 已经有一条重试链在跑，别再挂第二条（日志里曾每 3 秒两条）
-        tries = getattr(self, "_precache_tries", 0) + 1
-        self._precache_tries = tries
+        self._precache_tries += 1
+        tries = self._precache_tries
         if tries > PRECACHE_MAX_TRIES:
             logger.info("[抽签] 语音预热放弃（已试 %s 次），点下去可能等一次冷合成", tries)
             return
@@ -392,8 +455,11 @@ class DivinationService:
         # **必须重试**：启动时两段只能成一段（另一段撞"通道忙"），不补的话签文那段
         # 当天一直缺着，点下去仍要等一次冷合成——那正是她说的"还是太慢"。
         self._precache_pending = True
+        epoch = self._precache_epoch
 
         def _retry() -> None:
+            if epoch != self._precache_epoch:
+                return
             self._precache_pending = False
             self._precache_today(day)
 

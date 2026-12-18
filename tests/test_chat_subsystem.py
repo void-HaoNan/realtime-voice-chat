@@ -3261,6 +3261,85 @@ def test_crop_dialog_title_carries_style_name():
         app.processEvents()
 
 
+@pytest.mark.parametrize(
+    "bad_box",
+    [None, [], [0.1, 0.2], "bad", ["x", 0.0, 0.5, 0.5], [float("nan"), 0.0, 0.5, 0.5]],
+)
+def test_crop_dialog_empty_pixmap_or_damaged_box_does_not_crash(bad_box):
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import QApplication
+    from pet.chat.crop_dialog import CropDialog
+
+    app = QApplication.instance() or QApplication([])
+    dlg = CropDialog(QPixmap(), bad_box, None, "肥鱼版 DeepSeek")
+    try:
+        x, y, w, h = dlg.canvas.box()
+        assert all(0.0 <= value <= 1.0 for value in (x, y, w, h))
+        assert x + w <= 1.0 + 1e-9 and y + h <= 1.0 + 1e-9
+        assert dlg.canvas._disp_rect().isEmpty() is True
+        assert dlg.canvas._box_rect().isEmpty() is True
+    finally:
+        dlg.deleteLater()
+        app.processEvents()
+
+
+def test_crop_dialog_damaged_box_on_valid_pixmap_falls_back_to_default():
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import QApplication
+    from pet.chat.crop_dialog import CropDialog
+
+    app = QApplication.instance() or QApplication([])
+    pix = QPixmap(400, 400)
+    dlg = CropDialog(pix, ["broken"], None, "肥鱼版 DeepSeek")
+    try:
+        x, y, w, h = dlg.canvas.box()
+        assert 0.0 < w <= 1.0 and 0.0 < h <= 1.0
+        assert 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0
+    finally:
+        dlg.deleteLater()
+        app.processEvents()
+
+
+def test_crop_entry_handles_damaged_chat_bg_crops_and_null_pixmap(tmp_path, monkeypatch):
+    from PySide6.QtGui import QPixmap
+
+    app, cfg, page = _make_ai_page(tmp_path, monkeypatch)
+    import pet.chat.crop_dialog as crop_mod
+    import pet.chat.widgets as widgets_mod
+
+    opened = []
+
+    class FakeDlg:
+        def __init__(self, pix, initial, parent, style_name='', view_aspect=None):
+            opened.append(initial)
+
+        def exec(self):
+            return False
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(crop_mod, "CropDialog", FakeDlg)
+    try:
+        cfg.set("chat_bg_crops", ["not", "a", "dict"])
+        cfg.save()
+        page._crop_background()
+        assert len(opened) == 1
+
+        cfg.set("chat_bg_crops", {"builtin:whale": ["bad", 0.2]})
+        cfg.save()
+        page._crop_background()
+        assert len(opened) == 2
+
+        monkeypatch.setattr(widgets_mod, "resolve_bg_pixmap", lambda _value: QPixmap())
+        page._crop_background()
+        assert len(opened) == 2
+        assert page.background_crop_btn.isEnabled() is False
+    finally:
+        page.close()
+        app.processEvents()
+
+
 def test_chat_ui_view_aspect_table_matches_window_defaults():
     """比例表锚点：数值必须等于各风格窗口默认尺寸比，表值被改必红。"""
     from pet.chat.themes import CHAT_UI_VIEW_ASPECT

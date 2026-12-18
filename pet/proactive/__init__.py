@@ -13,8 +13,11 @@ ProactiveScreenWatcher（Qt 观察器 / 截图 worker / provider 解析 / 请求
 from __future__ import annotations
 
 import fnmatch
+import logging
 import sys
+import threading
 import time
+from collections import deque
 from typing import Any
 
 # 拆分后组件 re-export（维持既有 import 兼容；外部调用点本批不改）
@@ -250,6 +253,9 @@ class ProactiveScreenWatcher:
                 self._watcher._on_frame_ready(img, app_str, hwnd, cur_hash, info_dict)
 
             def _forward_bubble(self, text: str, duration_ms: int) -> None:
+                gen = self._watcher._pop_signal_generation(self._watcher._bubble_gens)
+                if gen is not None and gen >= 0 and gen != self._watcher._generation:
+                    return
                 from .. import window_alerts as _alerts
 
                 if _alerts.quiet_blocked(self._watcher.win):
@@ -262,11 +268,17 @@ class ProactiveScreenWatcher:
                     self._watcher.win.show_bubble(text, duration_ms=duration_ms)
 
             def _forward_reply_sync(self, user_text: str, reply: str) -> None:
+                gen = self._watcher._pop_signal_generation(self._watcher._reply_gens)
+                if gen is not None and gen >= 0 and gen != self._watcher._generation:
+                    return
                 self._watcher._on_reply_synced(user_text, reply)
 
         self.win = window
         self.cfg = config
         self._identity_provider = identity_provider if callable(identity_provider) else None
+        self._emit_lock = threading.Lock()
+        self._bubble_gens: deque[int] = deque()
+        self._reply_gens: deque[int] = deque()
         parent_obj = self.win if hasattr(self.win, "winId") else None
         self._bridge = _WatcherBridge(self, parent=parent_obj)
         self._bridge.frame_ready.connect(self._bridge._forward_frame)
@@ -282,6 +294,7 @@ class ProactiveScreenWatcher:
         self._entered_ts: float = 0.0
         self._last_dhash: int | None = None  # None = 尚无基线（dHash 可能合法为 0）
         self._worker_busy: bool = False
+        self._worker_busy_gen: int | None = None
         self._request_in_flight: bool = False  # 视觉请求进行中：同时只允许一条完整 pipeline
         self._generation: int = 0  # 代次令牌：pause/关闭 时自增，使已派发/排队的任务失效
 
@@ -324,21 +337,31 @@ class ProactiveScreenWatcher:
         else:
             self._generation += 1  # 关闭 = 作废在飞任务
             self._timer.stop()
+            self._current_hwnd = 0
+            self._entered_ts = 0.0
+            self._last_dhash = None
+            self._worker_busy = False
+            self._worker_busy_gen = None
 
     def pause(self) -> None:
         """窗口隐藏或活动暂停时停止定时器，并作废在飞/已排队的任务。"""
         self._timer.stop()
         self._current_hwnd = 0
         self._entered_ts = 0.0
+        self._last_dhash = None
         self._generation += 1  # 代次翻转：此后到达的 frame_ready 一律丢弃
         # 截图 worker 标志清掉是安全的（迟到帧被代次丢弃）；
         # 但 _request_in_flight 不能清：网络请求线程仍在跑，清了会让恢复后
         # 重复发起第二条请求。它的 finally 一定会把标志复位（有超时兜底），
         # 其迟到答复被代次检查丢弃，不会冒泡/计费/写记忆。
         self._worker_busy = False
+        self._worker_busy_gen = None
 
     def resume(self) -> None:
         """窗口恢复显示时按最新配置重新评估启停。"""
+        self._current_hwnd = 0
+        self._entered_ts = 0.0
+        self._last_dhash = None
         self.apply_config()
 
     def _on_tick(self) -> None:
@@ -415,14 +438,44 @@ class ProactiveScreenWatcher:
 
         # G1~G4 全部通过，派发后台 worker 执行 G5（截图 + dHash 计算）
         self._worker_busy = True
-        import threading
+        self._worker_busy_gen = self._generation
+        try:
+            threading.Thread(
+                target=self._worker_capture,
+                args=(rect, info, eff, self._generation),
+                daemon=True,
+                name="proactive-screen-worker",
+            ).start()
+        except Exception:
+            logging.exception("主动识屏：启动截图线程失败")
+            self._release_worker_busy(self._generation)
 
-        threading.Thread(
-            target=self._worker_capture,
-            args=(rect, info, eff, self._generation),
-            daemon=True,
-            name="proactive-screen-worker",
-        ).start()
+    def _release_worker_busy(self, gen: int | None) -> None:
+        token = self._worker_busy_gen
+        if token is not None and token != gen:
+            return
+        self._worker_busy = False
+        self._worker_busy_gen = None
+
+    def _queue_signal_generation(self, queue: deque, gen: int) -> None:
+        with self._emit_lock:
+            queue.append(gen)
+
+    def _pop_signal_generation(self, queue: deque) -> int | None:
+        with self._emit_lock:
+            return queue.popleft() if queue else None
+
+    def _emit_with_generation(self, signal: Any, queue: deque, args: tuple, gen: int) -> None:
+        self._queue_signal_generation(queue, gen)
+        try:
+            signal.emit(*args)
+        except Exception:
+            with self._emit_lock:
+                try:
+                    queue.remove(gen)
+                except ValueError:
+                    pass
+            raise
 
     def _bridge_alive(self) -> bool:
         """桥接 QObject 是否仍存活（窗口销毁后 daemon 线程的 emit 会崩）。"""
@@ -481,21 +534,23 @@ class ProactiveScreenWatcher:
             pass
         finally:
             # 未送达（含 TOCTOU 提前返回/抓图失败/编码异常）→ 这里释放 worker 位；
-            # 已送达 → 由 _on_frame_ready 的 finally 释放。
+            # 已送达 → 由 _on_frame_ready 的 finally 释放。只释放本代次令牌。
             if not emitted:
-                self._worker_busy = False
+                self._release_worker_busy(gen)
 
     def _on_frame_ready(
         self, img: Any, app_str: str, hwnd: int, cur_hash: int, info: dict | None = None
     ) -> None:
         """主线程槽：接收后台截图计算结果，执行 dHash 差异与频控，进入真实请求或日志模式。"""
+        gen: int | None = None
         try:
             info = info or {}
+            gen = info.get("_gen")
             eff = effective_proactive_config(self.cfg.get("proactive_screen", {}))
 
             # 代次/开关复核：截图派发后用户可能已关闭功能或窗口被隐藏（pause 翻转代次），
             # 这类"迟到帧"一律丢弃，绝不再发请求。
-            if info.get("_gen") is not None and info["_gen"] != self._generation:
+            if gen is not None and gen != self._generation:
                 return
             if not eff["enabled"]:
                 return
@@ -506,8 +561,6 @@ class ProactiveScreenWatcher:
             if self._last_dhash is not None:
                 dist = hamming_distance(self._last_dhash, cur_hash)
                 if dist < threshold:
-                    import logging
-
                     logging.debug(
                         "主动识屏: 画面变化未达阈值 (dist=%d, thresh=%d)",
                         dist,
@@ -515,34 +568,23 @@ class ProactiveScreenWatcher:
                     )
                     return
 
-            # G6 严格频控门禁二次确认（原子判定+盖章，多开不互相踩冷却）
-            ok, reason = self.limiter.try_acquire()
-            if not ok:
-                return
-
-            self._last_dhash = cur_hash
-
-            # 判断是否处于 dry_run 模式
             if self.limiter.dry_run:
-                import logging
-
+                # G6 严格频控门禁二次确认（原子判定+盖章，多开不互相踩冷却）
+                ok, _reason = self.limiter.try_acquire()
+                if not ok:
+                    return
+                if gen is not None and gen != self._generation:
+                    return
+                self._last_dhash = cur_hash
                 logging.info(
                     "主动识屏 [dry-run 模式]: 条件满足已触发! 前台: %s, 窗口: %s, dHash: %s",
                     str(info.get("process", "")) or app_str.split(" | ")[0],  # 只记进程名，标题不落日志
                     hwnd,
                     hex(cur_hash),
                 )
-                # last_request 已在 try_acquire 原子盖章，无需再 record_attempt
                 return
 
-            # 真实模式：触发先兆提示 + 派发后台视觉请求（同上，盖章已完成）
-            # 先兆 → 模型答复整个窗口期内占用气泡位，自言自语让路（防连环顶掉）
-            hold = getattr(self.win, "hold_bubble", None)
-            if callable(hold):
-                hold(30.0)
-            if eff.get("pre_cue", True) and hasattr(self.win, "show_bubble"):
-                self.win.show_bubble("让我看看……", duration_ms=2500)
-
+            # 真实模式：先把所有可能失败的准备做完（此时不盖章、不展示先兆）
             # 纯内存 JPEG bytes（严禁写临时文件）；worker 线程已完成编码，
             # 直接调用（测试）传入 PIL Image 时在此兼容编码
             if isinstance(img, (bytes, bytearray)):
@@ -564,17 +606,51 @@ class ProactiveScreenWatcher:
             last_entry = self.memory.latest()
             memory_ctx = build_memory_context(last_entry, current_act) or ""
 
-            import threading
+            try:
+                pet_name = self.pet_name()
+            except Exception:
+                logging.warning("主动识屏：解析宠物名失败", exc_info=True)
+                pet_name = ""
+
+            if gen is not None and gen != self._generation:
+                return
+
+            # G6 严格频控门禁二次确认（原子判定+盖章，多开不互相踩冷却）
+            ok, _reason = self.limiter.try_acquire()
+            if not ok:
+                return
+            if gen is not None and gen != self._generation:
+                return
+            self._last_dhash = cur_hash
+
+            # 真实模式：触发先兆提示 + 派发后台视觉请求（同上，盖章已完成）
+            # 先兆 → 模型答复整个窗口期内占用气泡位，自言自语让路（防连环顶掉）
+            hold = getattr(self.win, "hold_bubble", None)
+            if callable(hold):
+                hold(30.0)
+            if eff.get("pre_cue", True) and hasattr(self.win, "show_bubble"):
+                self.win.show_bubble("让我看看……", duration_ms=2500)
 
             self._request_in_flight = True  # 请求完成前不再派新 pipeline
-            threading.Thread(
-                target=self._worker_request_vision,
-                args=(jpeg_bytes, app_str, system_prompt, provider, memory_ctx, proc_name, win_title, current_act, self._generation),
-                daemon=True,
-                name="proactive-vision-requester",
-            ).start()
+            try:
+                threading.Thread(
+                    target=self._worker_request_vision,
+                    args=(jpeg_bytes, app_str, system_prompt, provider, memory_ctx,
+                          proc_name, win_title, current_act, self._generation, pet_name),
+                    daemon=True,
+                    name="proactive-vision-requester",
+                ).start()
+            except Exception:
+                self._request_in_flight = False
+                logging.exception("主动识屏：启动视觉请求线程失败")
+                try:
+                    self.limiter.record_failure()
+                except Exception:
+                    logging.exception("主动识屏：记录请求失败失败")
+        except Exception:
+            logging.exception("主动识屏：处理截图结果失败")
         finally:
-            self._worker_busy = False
+            self._release_worker_busy(gen)
 
     def _on_reply_synced(self, user_text: str, reply: str) -> None:
         """主线程槽：把主动识屏回复全文转发给 app 层同步进 AI 对话会话。
@@ -635,45 +711,61 @@ class ProactiveScreenWatcher:
         win_title: str = "",
         current_act: str = "",
         gen: int = -1,
+        pet_name: str | None = None,
     ) -> None:
         """后台线程：发起大模型视觉请求，处理重试/熔断，并通过桥接信号在桌宠冒泡。"""
         try:
             from .. import vision
 
-            pet_name = self.pet_name()
+            if pet_name is None:
+                pet_name = self.pet_name()
             reply = vision._post_vision_request(
                 jpeg_bytes, app_str, system_prompt, provider, memory_context=memory_ctx,
                 consume_budget=self.limiter.consume_budget, pet_name=pet_name,
             )
             # 代次隔离：请求在飞期间用户关闭功能/隐藏窗口（pause 翻转代次）时，
-            # 迟到答复一律丢弃——不冒泡、不耗额度计数、不写陪伴记忆。
+            # 迟到答复一律丢弃——不冒泡、不写陪伴记忆（当日额度已在 HTTP 请求前
+            # 由 consume_budget 记账，无法回退）。
             if gen >= 0 and gen != self._generation:
                 return
             if reply and reply.strip() and self._bridge_alive():
                 # 按时长按内容长度缩放：太短读不完。6s 起步，每字 +150ms，封顶 20s
                 duration = max(6000, min(20000, 4000 + len(reply) * 150))
-                self._bridge.bubble_requested.emit(reply, duration)
+                if gen >= 0 and gen != self._generation:
+                    return
+                self._emit_with_generation(
+                    self._bridge.bubble_requested, self._bubble_gens,
+                    (reply, duration), gen,
+                )
+                if gen >= 0 and gen != self._generation:
+                    return
                 self.limiter.record_success()
+                if gen >= 0 and gen != self._generation:
+                    return
                 # 陪伴记忆只存 进程名+活动分类，不落窗口标题（可能含文档/网页敏感信息）
                 if proc_name or current_act:
                     self.memory.record(proc_name, "", current_act)
+                if gen >= 0 and gen != self._generation:
+                    return
                 # 回复全文落日志 + 同步进 AI 对话会话（issue #24：被气泡省略/分页的
                 # 内容从此可在聊天历史/pet.log 里回看）。标记同样不含窗口标题，
                 # 与陪伴记忆的隐私约定一致。
-                import logging
                 logging.info(
                     "主动识屏回复全文: 前台进程=%s 活动=%s | %s",
                     proc_name, current_act, reply,
                 )
-                self._bridge.reply_synced.emit(
-                    build_sync_marker(proc_name, current_act), reply
-                )
+                if gen >= 0 and gen != self._generation:
+                    return
+                if self._bridge_alive():
+                    self._emit_with_generation(
+                        self._bridge.reply_synced, self._reply_gens,
+                        (build_sync_marker(proc_name, current_act), reply), gen,
+                    )
             else:
                 # 空回复视为失败（计入熔断，不冒泡、不写记忆）
-                self.limiter.record_failure()
+                if gen < 0 or gen == self._generation:
+                    self.limiter.record_failure()
         except Exception as exc:
-            import logging
-
             logging.warning("主动识屏请求失败: %s", exc)
             # 代次已翻转（用户关闭/隐藏）的失败不计入熔断，避免误伤当日额度
             if gen < 0 or gen == self._generation:

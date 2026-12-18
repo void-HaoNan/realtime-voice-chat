@@ -81,3 +81,53 @@ def test_settings_process_page_deep_link_is_passed(tmp_path, monkeypatch):
     instance = object()
     assert shell.open_settings_process(instance, page="更新") is True
     assert calls == [(instance, "更新")]
+
+
+def test_failed_recheck_disables_install_and_resets_notes(tmp_path):
+    from pet import __version__ as current
+    from pet.config import Config
+    from pet.update_settings import UpdatePage, _DEFAULT_NOTES_TEXT
+
+    _qapp()
+    page = UpdatePage(Config(tmp_path), include_chat=False)
+    parts = [int(x) for x in current.split(".")]
+    parts[-1] += 1
+    newer = ".".join(str(x) for x in parts)
+    page._on_check_finished({
+        "version": newer,
+        "notes": "新版本说明",
+        "assets": {},
+        "asset_details": {},
+        "html_url": "https://github.com/MerZlin/dsh-pet-indesktop/releases",
+    })
+    page.install_button.setEnabled(True)
+    page.progress.show()
+
+    page._on_check_finished(RuntimeError("offline"))
+
+    assert page.release is None
+    assert page.install_button.isEnabled() is False
+    assert page.notes_label.text() == _DEFAULT_NOTES_TEXT
+    assert page.progress.isHidden()
+    page.close()
+
+
+def test_safe_emit_ignores_deleted_or_exploding_receiver(monkeypatch):
+    from PySide6.QtCore import QObject
+
+    import pet.update_settings as update_mod
+
+    obj = QObject()
+    obj.deleteLater()
+    _qapp().processEvents()
+    update_mod._safe_emit(obj, "destroyed")
+
+    class _Signal:
+        def emit(self, *args):
+            raise RuntimeError("already deleted")
+
+    class _Owner:
+        check_finished = _Signal()
+
+    monkeypatch.setattr(update_mod.shiboken6, "isValid", lambda owner: True)
+    update_mod._safe_emit(_Owner(), "check_finished", None)

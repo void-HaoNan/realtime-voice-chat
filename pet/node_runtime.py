@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -206,6 +207,29 @@ def _safe_glob(parent: Path, pattern: str) -> list[Path]:
         return []
 
 
+def _version_sort_key(path: Path) -> tuple:
+    parts = re.findall(r"\d+", path.name)
+    return tuple(int(part) for part in parts)
+
+
+def _version_dirs(parent: Path, pattern: str) -> list[Path]:
+    try:
+        items = list(parent.glob(pattern))
+    except OSError:
+        return []
+    return sorted(items, key=lambda p: (_version_sort_key(p), p.name), reverse=True)
+
+
+def _windows_appdata_root(env: Mapping[str, str], home: Path) -> Path:
+    raw = _env_get(env, "APPDATA").strip()
+    return Path(raw) if raw else home / "AppData" / "Roaming"
+
+
+def _windows_localappdata_root(env: Mapping[str, str], home: Path) -> Path:
+    raw = _env_get(env, "LOCALAPPDATA").strip()
+    return Path(raw) if raw else home / "AppData" / "Local"
+
+
 # ----------------------------------------------------------------------
 # 各平台的额外目录
 # ----------------------------------------------------------------------
@@ -223,9 +247,7 @@ def _nvm_roots(env: Mapping[str, str], home: Path, *, windows: bool) -> list[Pat
         if value:
             roots.append(Path(value))
     if windows:
-        appdata = _env_get(env, "APPDATA").strip()
-        if appdata:
-            roots.append(Path(appdata) / "nvm")
+        roots.append(_windows_appdata_root(env, home) / "nvm")
     else:
         roots.extend([home / ".nvm", home / "nvm"])
     seen: set[str] = set()
@@ -251,27 +273,28 @@ def _version_manager_bin_dirs(env: Mapping[str, str], home: Path, *, windows: bo
         # nvm-windows：%NVM_HOME%\v<版本>\ 里同时有 node.exe 与全局包 shim
         for root in _nvm_roots(env, home, windows=True):
             dirs.append(root)
-            dirs.extend(_safe_glob(root, "v*"))
+            dirs.extend(_version_dirs(root, "v*"))
     else:
         for nvm_root in _nvm_roots(env, home, windows=False):
-            for version in _safe_glob(nvm_root / "versions" / "node", "*"):
+            for version in _version_dirs(nvm_root / "versions" / "node", "*"):
                 dirs.append(version / "bin")
 
-    fnm_dir = _env_get(env, "FNM_DIR").strip()
     if windows:
-        fnm_root = Path(fnm_dir) if fnm_dir else (
-            home / "AppData" / "Roaming" / "fnm"
-        )
+        fnm_root = _env_root_or_default(
+            env, "FNM_DIR", _windows_appdata_root(env, home) / "fnm")
     else:
         fnm_root = _env_root_or_default(env, "FNM_DIR", home / ".local" / "share" / "fnm")
-    for version in _safe_glob(fnm_root / "node-versions", "*"):
+    for version in _version_dirs(fnm_root / "node-versions", "*"):
         dirs.append(version / "installation" / "bin")
         if windows:
             dirs.append(version / "installation")
 
-    volta_home = _env_get(env, "VOLTA_HOME").strip()
-    if volta_home:
-        dirs.append(Path(volta_home) / "bin")
+    volta_default = (
+        _windows_localappdata_root(env, home) / "Volta"
+        if windows else home / ".volta"
+    )
+    volta_root = _env_root_or_default(env, "VOLTA_HOME", volta_default)
+    dirs.append(volta_root / "bin")
 
     bun_install = _env_get(env, "BUN_INSTALL").strip()
     if bun_install:
@@ -288,6 +311,13 @@ def _windows_extra_bin_dirs(env: Mapping[str, str], home: Path) -> list[Path]:
     candidates: list[Path] = list(_version_manager_bin_dirs(env, home, windows=True))
     for name, suffix in _WINDOWS_ENV_BIN_DIRS:
         base = _env_get(env, name).strip()
+        if not base:
+            if name == "APPDATA":
+                base = str(_windows_appdata_root(env, home))
+            elif name == "LOCALAPPDATA":
+                base = str(_windows_localappdata_root(env, home))
+            elif name == "USERPROFILE":
+                base = str(home)
         if base:
             candidates.append(Path(base) / Path(suffix))
     return _existing_dirs(candidates)
@@ -329,7 +359,11 @@ _MANAGER_ENV_NAMES = (
 
 
 def _windows_registry_env(names: Iterable[str] = _MANAGER_ENV_NAMES) -> dict[str, str]:
-    """从注册表读最新环境变量（进程环境块可能停留在登录时刻）。"""
+    """从注册表读最新环境变量（进程环境块可能停留在登录时刻）。
+
+    ``Path`` 按 Windows 语义合并 HKLM（系统）与 HKCU（用户），其余同名变量
+    保持用户覆盖系统。
+    """
     if not _is_windows():
         return {}
     try:
@@ -337,7 +371,8 @@ def _windows_registry_env(names: Iterable[str] = _MANAGER_ENV_NAMES) -> dict[str
     except Exception:
         return {}
     wanted = {str(name).lower() for name in names}
-    values: dict[str, str] = {}
+    raw_values: dict[str, str] = {}
+    raw_paths: dict[str, str] = {}
     for hive_name, subkey in _WINDOWS_REGISTRY_KEYS:
         hive = getattr(winreg, hive_name, None)
         if hive is None:
@@ -351,41 +386,95 @@ def _windows_registry_env(names: Iterable[str] = _MANAGER_ENV_NAMES) -> dict[str
                     except OSError:
                         break
                     index += 1
-                    if str(name).lower() in wanted and str(value).strip():
-                        values.setdefault(
-                            str(name), _expand_windows_vars(str(value), {**values, **os.environ})
-                        )
+                    if not str(value).strip():
+                        continue
+                    lower = str(name).lower()
+                    if lower == "path" and "path" in wanted:
+                        raw_paths[hive_name] = str(value)
+                    elif lower in wanted:
+                        raw_values.setdefault(str(name), str(value))
         except OSError:
             continue
+    env_for_expand = {**raw_values, **os.environ}
+    values: dict[str, str] = {}
+    for name, value in raw_values.items():
+        values[name] = _expand_windows_vars(value, env_for_expand)
+    path_parts: list[str] = []
+    for hive_name in ("HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER"):
+        raw_path = raw_paths.get(hive_name, "").strip()
+        if raw_path:
+            path_parts.append(_expand_windows_vars(raw_path, {**values, **env_for_expand}))
+    if path_parts:
+        values["Path"] = ";".join(path_parts)
     return values
 
 
-def _windows_registry_path_entries() -> list[str]:
+def _windows_registry_path_entries(registry_env: dict[str, str] | None = None) -> list[str]:
     """注册表里配置的 PATH 条目（含 ``%VAR%`` 展开）。"""
-    env = _windows_registry_env()
-    return _split_path_entries(_env_get(env, "Path"), {**env, **os.environ})
+    env = _windows_registry_env() if registry_env is None else registry_env
+    return _split_path_entries(_env_get(env, "Path"), {**env, **os.environ}, sep=";")
 
 
 # ----------------------------------------------------------------------
 # 公开 API
 # ----------------------------------------------------------------------
+_PATH_CACHE_ENV_NAMES = tuple(dict.fromkeys((
+    "Path",
+    *_MANAGER_ENV_NAMES,
+    "NVM_HOME",
+    "NVM_SYMLINK",
+    "NVM_DIR",
+    "PNPM_HOME",
+    "VOLTA_HOME",
+    "FNM_DIR",
+    "BUN_INSTALL",
+    "HOME",
+)))
+_AUGMENTED_PATH_CACHE_TTL_S = 5.0
+_AUGMENTED_PATH_CACHE: tuple[tuple, float, str] | None = None
+
+
+def _augmented_path_cache_key(home: Path) -> tuple:
+    env_sig = tuple(
+        (name.lower(), _env_get(os.environ, name))
+        for name in _PATH_CACHE_ENV_NAMES
+    )
+    return (_is_windows(), str(home), env_sig)
+
+
+def _registry_path_entries_for(registry_env: dict[str, str]) -> list[str]:
+    try:
+        return _windows_registry_path_entries(registry_env)
+    except TypeError:
+        return _windows_registry_path_entries()
+
+
 def augmented_path() -> str:
     """Return PATH plus common Node package-manager locations."""
+    global _AUGMENTED_PATH_CACHE
     home = _home()
+    key = _augmented_path_cache_key(home)
+    cached = _AUGMENTED_PATH_CACHE
+    if cached is not None and cached[0] == key:
+        if time.monotonic() - cached[1] <= _AUGMENTED_PATH_CACHE_TTL_S:
+            return cached[2]
     process_entries = _split_path_entries(os.environ.get("PATH", ""), os.environ)
     if _is_windows():
         registry_env = _windows_registry_env()
         env = {**registry_env, **os.environ}
-        registry_entries = _windows_registry_path_entries()
+        registry_entries = _registry_path_entries_for(registry_env)
         manager_entries = [str(path) for path in _windows_extra_bin_dirs(env, home)]
-        return _joined_path(
+        result = _joined_path(
             process_entries,
             _existing_dirs(Path(entry) for entry in registry_entries),
             manager_entries,
             case_insensitive=True,
         )
-    extra = [str(path) for path in _posix_extra_bin_dirs(os.environ, home)]
-    return _joined_path(extra, process_entries, case_insensitive=False)
+    else:
+        extra = [str(path) for path in _posix_extra_bin_dirs(os.environ, home)]
+        result = _joined_path(extra, process_entries, case_insensitive=False)
+    _AUGMENTED_PATH_CACHE = (key, time.monotonic(), result)
+    return result
 
 
 def which(name: str) -> str | None:
@@ -400,8 +489,16 @@ def static_node_modules_roots() -> list[Path]:
     """静态候选全局 node_modules 根（不要求存在，调用方自行判定）。"""
     if _is_windows():
         roots: list[Path] = []
+        home = _home()
         for name, suffix in _WINDOWS_NODE_MODULES:
             base = _env_get(os.environ, name).strip()
+            if not base:
+                if name == "APPDATA":
+                    base = str(_windows_appdata_root(os.environ, home))
+                elif name == "LOCALAPPDATA":
+                    base = str(_windows_localappdata_root(os.environ, home))
+                elif name == "USERPROFILE":
+                    base = str(home)
             if base:
                 roots.append(Path(base) / Path(suffix))
         return roots
@@ -424,27 +521,28 @@ def global_node_modules_roots() -> list[Path]:
     roots: list[Path] = list(static_node_modules_roots())
     if _is_windows():
         for root in _nvm_roots(env, home, windows=True):
-            for version in _safe_glob(root, "v*"):
+            for version in _version_dirs(root, "v*"):
                 roots.append(version / "node_modules")
         nvm_symlink = _env_get(env, "NVM_SYMLINK").strip()
         if nvm_symlink:
             roots.append(Path(nvm_symlink) / "node_modules")
-        volta_root = _env_root_or_default(env, "VOLTA_HOME", home / ".volta")
-        for image in _safe_glob(volta_root / "tools" / "image" / "node", "*"):
+        volta_root = _env_root_or_default(
+            env, "VOLTA_HOME", _windows_localappdata_root(env, home) / "Volta")
+        for image in _version_dirs(volta_root / "tools" / "image" / "node", "*"):
             roots.append(image / "node_modules")
-        fnm_dir = _env_get(env, "FNM_DIR").strip()
-        fnm_root = Path(fnm_dir) if fnm_dir else home / "AppData" / "Roaming" / "fnm"
-        for version in _safe_glob(fnm_root / "node-versions", "*"):
+        fnm_root = _env_root_or_default(
+            env, "FNM_DIR", _windows_appdata_root(env, home) / "fnm")
+        for version in _version_dirs(fnm_root / "node-versions", "*"):
             roots.append(version / "installation" / "node_modules")
     else:
         for nvm_root in _nvm_roots(env, home, windows=False):
-            for version in _safe_glob(nvm_root / "versions" / "node", "*"):
+            for version in _version_dirs(nvm_root / "versions" / "node", "*"):
                 roots.append(version / "lib" / "node_modules")
         volta_root = _env_root_or_default(env, "VOLTA_HOME", home / ".volta")
-        for image in _safe_glob(volta_root / "tools" / "image" / "node", "*"):
+        for image in _version_dirs(volta_root / "tools" / "image" / "node", "*"):
             roots.append(image / "lib" / "node_modules")
         fnm_root = _env_root_or_default(env, "FNM_DIR", home / ".local" / "share" / "fnm")
-        for version in _safe_glob(fnm_root / "node-versions", "*"):
+        for version in _version_dirs(fnm_root / "node-versions", "*"):
             roots.append(version / "installation" / "lib" / "node_modules")
         bun_root = _env_root_or_default(env, "BUN_INSTALL", home / ".bun")
         roots.append(bun_root / "install" / "global" / "node_modules")

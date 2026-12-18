@@ -521,13 +521,13 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self.auto_hide_fullscreen: bool = bool(config.get('auto_hide_fullscreen', True))
         self._auto_hidden = False  # 只恢复"由本 watcher 隐藏"的状态，尊重手动隐藏
         self._fs_stop = threading.Event()
+        self._fs_stop_ref = [self._fs_stop]
         self._fs_thread: threading.Thread | None = None
         self._fs_last = False
         # Qt 可能在测试/退出路径中先销毁 C++ 窗口，再来不及进入
         # closeEvent；destroyed 信号先置位纯 Python 闸门，让 watcher 在
         # 下一次 wait 返回时退出，避免后台线程继续触碰已销毁的 QObject。
-        _fs_stop = self._fs_stop
-        self.destroyed.connect(lambda *_args, stop=_fs_stop: stop.set())
+        self.destroyed.connect(lambda *_args, ref=self._fs_stop_ref: ref[0].set())
         self.fullscreen_changed.connect(self._on_fullscreen_changed)
         self.cursor_visibility_changed.connect(self._on_cursor_visibility_changed)
 
@@ -1108,12 +1108,14 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             QTimer.singleShot(delay, self, apply_current_native_window)
 
     def set_on_top(self, on: bool) -> None:
+        was_visible = self.isVisible()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
         self.cfg.set('on_top', on)
         self.cfg.save()
-        self.show()
+        if was_visible:
+            self.show()
         self._schedule_macos_window_level(on)
-        if on:
+        if on and was_visible:
             self.raise_()
         bubble = getattr(self, '_speech_bubble', None)
         if bubble is not None:
@@ -1121,6 +1123,8 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
 
     def _restore_on_top_after_context_menu(self) -> None:
         """Reassert the native floating level after menus/app activation changes."""
+        if getattr(self, '_closing', False):
+            return
         if not bool(self.cfg.get('on_top', True)):
             return
         _keep_macos_tool_window_visible(self)
@@ -1130,11 +1134,15 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         # Opening a native menu and then clicking another application can make
         # Cocoa reorder its owner Tool window. Reapply the level after the
         # activation transition without activating or stealing keyboard focus.
+        if getattr(self, '_closing', False):
+            return
         QTimer.singleShot(0, self, self._restore_on_top_after_context_menu)
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt 命名)
         """窗口显示时校正层级（延迟执行，避免被 Qt 窗口重建覆盖）。"""
         super().showEvent(event)
+        if getattr(self, '_auto_hidden', False):
+            self._auto_hidden = False
         logging.info("[VIS] 桌宠显示 anim=%s", getattr(self, 'anim', '?'))  # 频闪排查观测
         # 原生窗口此刻已就绪：接线 DPR 变化信号（跨屏/显示缩放 → 强制重建）。
         # 幂等；QWindow 被重建后再次 show 会重挂到新 handle。
@@ -1159,6 +1167,10 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             # 恢复显示 = 用户重新看着桌宠：重置闲置计时，重新以全帧率呈现
             # （只有再闲置 idle_low_fps_threshold 秒才进入降帧）
             self.mark_activity()
+        if (getattr(self, "_awaiting_saved_screen", None)
+                and not getattr(self, "_closing", False)
+                and hasattr(self, "_screen_retry_timer")):
+            self._arm_screen_restore_retry()
         self._effects_on_shown()
 
     def hide(self, *, notify: bool = True) -> None:
@@ -1198,12 +1210,23 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._squash_timer.stop()
         self._squash_active = False
         self._physics_timer.stop()
-        screen_retry = getattr(self, "_screen_retry_timer", None)
-        if screen_retry is not None:
-            screen_retry.stop()
+        self._suspend_screen_restore_retry()
         jank = getattr(self, "_jank_timer", None)  # 仅 perfstats 观测模式存在
         if jank is not None:
             jank.stop()
+
+    def _suspend_screen_restore_retry(self) -> None:
+        timer = getattr(self, "_screen_retry_timer", None)
+        if timer is not None:
+            timer.stop()
+        if getattr(self, "_screen_restore_armed", False):
+            self._screen_restore_armed = False
+            app = QApplication.instance()
+            if app is not None:
+                try:
+                    app.screenAdded.disconnect(self._screen_retry_tick)
+                except (RuntimeError, TypeError):
+                    pass
 
     def _settle_hidden_physics(self) -> None:
         """隐藏/暂停时收口物理与交互状态，避免恢复后状态机卡在拖拽/抛掷。"""
@@ -1484,6 +1507,8 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         app.applicationStateChanged.connect(self._restore_on_dock_reactivate)
 
     def _restore_on_dock_reactivate(self, state) -> None:
+        if getattr(self, "_closing", False):
+            return
         if state != Qt.ApplicationState.ApplicationActive:
             return
         if not getattr(self, "_dock_reactivate_armed", False):
@@ -1512,6 +1537,13 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         movie.frameChanged.connect(lambda n, name=name: self._on_frame(name, n))
         movie.finished.connect(lambda name=name: self._on_clip_finished(name))
         self._connected_movies.add(name)
+
+    def _start_movie(self, movie) -> bool:
+        try:
+            return movie.start() is not False
+        except Exception:
+            logger.exception("动画启动异常，按启动被拒降级")
+            return False
 
     def _switch(self, name: str, _link_request: bool = False) -> bool:
         """切换到指定动画（链式模型：全部一次性播放）。
@@ -1590,7 +1622,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         # 共享解码：shareable（idle 类）素材 start() 前注册——facade 按源存活/
         # 速度匹配分流 publish/feed；非 shareable/关 = no-op。
         self._broker_register(name, movie)
-        if movie.start() is False:
+        if not self._start_movie(movie):
             # 启动被拒：先撤销刚注册的 broker 会话（movie 未真正起播），再降级
             self._broker_unregister(name, movie, natural=False)
             self._switch_fallback(
@@ -1598,10 +1630,15 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
                 is_link=_link_request,
             )
             return False
-        # 批12（A1，复审修订）：切走成功 —— 旧 clip 不再是显示对象，清空其
-        # 显示槽（~1.84MB/段原生位图）。park 续圈不切窗不经此处；hold 路径
-        #（不切走）绝不清——窗口是唯一权威显示判定（REVIEW_batch12 P1-1）。
+        # 批12（A1，复审修订）：切走成功 —— 旧 clip 不再是显示对象，停止解码
+        # 并清空其显示槽（~1.84MB/段原生位图）。park 续圈不切窗不经此处；hold
+        # 路径（不切走）绝不清——窗口是唯一权威显示判定（REVIEW_batch12 P1-1）。
         if prev_movie is not None and prev_movie is not movie:
+            if getattr(prev_movie, '_running', True):
+                try:
+                    prev_movie.stop()
+                except Exception:
+                    logger.debug("停止旧动画失败", exc_info=True)
             _clear = getattr(prev_movie, 'clear_display_frame', None)
             if callable(_clear):  # 测试替身可无此方法（纯优化，非正确性调用）
                 _clear()
@@ -1644,7 +1681,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
                     and not getattr(prev_movie, '_running', False)):
                 self._broker_register(prev_anim, prev_movie)
                 registered_prev = True
-            restored = prev_movie.start() is not False
+            restored = self._start_movie(prev_movie)
             if not restored and registered_prev:
                 # 重播也被拒（病态退役池）：撤销刚注册的会话，交给 idle 回退
                 self._broker_unregister(prev_anim, prev_movie, natural=False)
@@ -1691,7 +1728,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._rebuild_frame()
         # 共享解码：回退到可共享 idle 起播前注册（hub 按源存活分流）。
         self._broker_register(idle_name, movie)
-        if movie.start() is False:
+        if not self._start_movie(movie):
             # 极端：idle 也被拒——保留最后渲染帧，释放 hold，等重试恢复
             logging.warning('idle 回退也被拒绝（其退役池卡死）: %s', idle_name)
             self._broker_unregister(idle_name, movie, natural=False)
@@ -1706,6 +1743,9 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         is_link 标记请求来源（Agent 联动）：联动重试随 Agent 回到 idle /
         新联动请求取消（B7 复审 R2）。
         """
+        if self._pending_switch is not None and self._pending_switch != requested:
+            self._switch_retry_timer.stop()
+            self._switch_retry_count = 0
         self._pending_switch = requested
         self._pending_switch_link = is_link
         if self._switch_retry_count >= _SWITCH_RETRY_MAX:
@@ -1847,7 +1887,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._push_recycle(movie)   # 批11-B1 P2-2：不经 _switch 的重启要补推回收阈值
         movie.jumpToFrame(0)
         self._ended_fired = False   # 末帧收口已置位；不复位则下一圈末帧被挡住
-        if movie.start() is False:
+        if not self._start_movie(movie):
             return False
         if self._pending_switch == name:  # 只清「正是本动画」的待重试（B7 R2）
             self._pending_switch = None
@@ -4548,6 +4588,14 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         if getattr(self, "_interaction_state", IDLE) == SLINGSHOT_AIMING:
             self._cancel_slingshot_to_anchor()
         self._disarm_screen_restore_retry()  # 窗口销毁前摘掉 screenAdded 监听/超时回调
+        app = QApplication.instance()
+        if app is not None:
+            for slot in (self._on_application_state_changed,
+                         self._restore_on_dock_reactivate):
+                try:
+                    app.applicationStateChanged.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
         self._stop_fs_watch()
         self.detach_decode_sessions()
         if self._input_controller is not None:

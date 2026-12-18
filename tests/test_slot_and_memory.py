@@ -539,3 +539,66 @@ def test_app_main_validates_slot_arg():
     # 缺少值
     assert app_mod.main(["dsh-pet", "--slot"]) == 1
 
+
+
+def test_pid_alive_permission_denied_counts_as_alive(monkeypatch):
+    monkeypatch.setattr(sm.sys, "platform", "linux")
+    monkeypatch.setattr(
+        sm.os, "kill",
+        lambda pid, sig: (_ for _ in ()).throw(PermissionError()),
+    )
+    assert sm.pid_alive(12345) is True
+    monkeypatch.setattr(
+        sm.os, "kill",
+        lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()),
+    )
+    assert sm.pid_alive(12345) is False
+
+
+def test_seed_slot_config_strips_all_plaintext_secret_fields(tmp_path):
+    config_dir = tmp_path / APP_DIR_NAME
+    config_dir.mkdir(parents=True, exist_ok=True)
+    main = {
+        "character": "shenshen",
+        "chat": {
+            "providers": {
+                "p1": {
+                    "model": "m",
+                    "api_key": "sk-secret",
+                    "api_key_ref": "provider/p1",
+                    "vision_api_key": "vk-secret",
+                },
+            },
+            "web_search": {"api_key": "ws-secret", "api_key_ref": "websearch/api"},
+        },
+        "web_search": {"api_key": "top-secret"},
+        "chat_api_key": "legacy-secret",
+    }
+    (config_dir / "config.json").write_text(json.dumps(main), encoding="utf-8")
+
+    assert sm.seed_slot_config_from_main(config_dir, 1) is True
+    raw = (config_dir / "config-slot-1.json").read_text(encoding="utf-8")
+    for secret in ("sk-secret", "vk-secret", "ws-secret", "top-secret", "legacy-secret"):
+        assert secret not in raw
+    data = json.loads(raw)
+    assert data["chat"]["providers"]["p1"]["api_key_ref"] == "provider/p1"
+
+
+def test_seed_slot_config_backs_up_corrupt_slot_and_refuses_overwrite(tmp_path):
+    config_dir = tmp_path / APP_DIR_NAME
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "config.json").write_text(json.dumps({"character": "shenshen"}),
+                                            encoding="utf-8")
+    slot_path = sm.get_config_path_for_slot(config_dir, 1)
+    slot_path.write_text("{broken", encoding="utf-8")
+
+    assert sm.seed_slot_config_from_main(config_dir, 1) is False
+    assert slot_path.read_text(encoding="utf-8") == "{broken"
+    backups = list(config_dir.glob("config-slot-1.json.corrupt-*"))
+    assert backups and backups[0].read_text(encoding="utf-8") == "{broken"
+
+    slot2 = sm.get_config_path_for_slot(config_dir, 2)
+    slot2.write_text("[]", encoding="utf-8")
+    assert sm.seed_slot_config_from_main(config_dir, 2) is False
+    assert slot2.read_text(encoding="utf-8") == "[]"
+    assert list(config_dir.glob("config-slot-2.json.corrupt-*"))

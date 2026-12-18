@@ -150,6 +150,8 @@ def map_event_to_state(record: dict) -> Optional[DshState]:
             return DshState.IDLE
         if reason_kind in _TURN_END_ERROR_REASONS:
             return DshState.ERROR
+    if event == "user/message" and not is_human_user_message(record):
+        return None
     return _EVENT_TO_STATE.get(event)
 
 
@@ -335,6 +337,8 @@ class TurnCompletionTracker:
         （原判据 + 发号）。
         """
         step = str(record.get("step") or "")
+        if event == "user/message" and not is_human_user_message(record):
+            return
         if session and source_turn:
             if self._bound_token(session, source_turn) is not None:
                 # 已绑定的回合 = 同一回合的另一份副本（镜像 / 迟到重投）：不发新号，
@@ -399,6 +403,8 @@ class TurnCompletionTracker:
             return False
         event = str(record.get("event") or "")
         if event not in _TURN_START_EVENTS:
+            return False
+        if event == "user/message" and not is_human_user_message(record):
             return False
         session = str(record.get("sessionId") or record.get("session_id") or "")
         source_turn = str(record.get(_SOURCE_TURN_FIELD) or "")
@@ -823,7 +829,7 @@ class DshStateConverger:
             if was_latched:
                 scope.state = DshState.WORKING
                 scope.seq = self._next_seq()
-            self._emit_edge(out, before)
+            self._emit_edge(out, before, source=event)
             return out
 
         # question/resolved：解除**本写者**的问题锁存，回到 working
@@ -834,7 +840,7 @@ class DshStateConverger:
             if was_latched:
                 scope.state = DshState.WORKING
                 scope.seq = self._next_seq()
-            self._emit_edge(out, before)
+            self._emit_edge(out, before, source=event)
             return out
 
         if event == "turn/end" and state is DshState.IDLE:
@@ -878,6 +884,21 @@ class DshStateConverger:
             out.append(("state", "" if before is None else before.value, after.value, event))
             return out
 
+        if event == "turn/end":
+            # 正常收尾同样终结整轮：锁存期间到达时不得被锁存闸吞掉（否则迟到的
+            # decided/resolved 会把状态推回 working 后永久停在那里）。
+            scope.pending_approval = False
+            scope.approval_since = None
+            scope.pending_question = False
+            scope.question_since = None
+            scope.state = state
+            scope.seq = self._next_seq()
+            after = self._fold()
+            if after is before:
+                return out
+            out.append(("state", "" if before is None else before.value, after.value, event))
+            return out
+
         # 审批类权威事件（cordis/request-run、旧式 approval/request、显式
         # AgentStatus.waiting_approval）：进入本写者的审批锁存
         if state is DshState.WAITING_APPROVAL:
@@ -905,7 +926,7 @@ class DshStateConverger:
 
         scope.state = state
         scope.seq = self._next_seq()
-        self._emit_edge(out, before)
+        self._emit_edge(out, before, source=event)
         return out
 
     # ------------------------------------------------------------ 在线基线

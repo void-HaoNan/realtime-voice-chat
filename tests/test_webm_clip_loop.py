@@ -692,6 +692,38 @@ def test_readrate_scales_with_playback_speed(app, monkeypatch, tmp_path):
         app.processEvents()
 
 
+def test_dynamic_speed_up_restarts_loop_reader_with_new_readrate(
+        app, monkeypatch, tmp_path):
+    """动态提速：运行中 speed 超过当前 reader 的 -readrate 时重拉 reader（新
+    readrate 生效）；降速不重拉，再次提速超过当前 readrate 才再拉。"""
+    clip = _make_clip(tmp_path, frame_count=3)
+    spawns = []
+    _install_fake_ffmpeg(monkeypatch, clip, spawns)
+    try:
+        assert clip.start() is True
+        assert clip._reader_ready.wait(5.0)
+        assert spawns[0][2][spawns[0][2].index('-readrate') + 1] == '1.0'
+
+        clip.set_playback_speed(2.0)
+        assert clip._running is True
+        assert clip._reader_ready.wait(5.0)
+        assert len(spawns) == 2, "提速必须重拉 reader 以更新 -readrate"
+        params2 = spawns[1][2]
+        assert params2[params2.index('-readrate') + 1] == '2.0'
+
+        clip.set_playback_speed(1.0)
+        assert len(spawns) == 2, "降速不得重拉 reader"
+        clip.set_playback_speed(3.0)
+        assert clip._reader_ready.wait(5.0)
+        assert len(spawns) == 3
+        params3 = spawns[2][2]
+        assert params3[params3.index('-readrate') + 1] == '3.0'
+    finally:
+        _close_all(spawns)
+        clip.cleanup()
+        app.processEvents()
+
+
 def test_first_frame_decode_never_loops(app, monkeypatch, tmp_path):
     """参数拆分：首帧解码（_decode_first_qimage）用共享基础参数表，
     绝不带 -stream_loop/-readrate（只读一帧即关）。"""
@@ -1112,15 +1144,19 @@ def test_park_rearm_keeps_display_frame(app, monkeypatch, tmp_path):
 
 def test_switch_restart_same_clip_sets_first_frame(app, tmp_path):
     """A1：_switch 重启同 clip（stop→jumpToFrame(0)→start）后，显示槽必须被
-    jumpToFrame 重写为首帧——stop 清空无害，重启后显示槽=首帧非 None。"""
+    jumpToFrame 重写为首帧——stop 清空无害，重启后显示槽=首帧非 None。
+    显示槽必须是首帧缓存的独立副本（绝不别名同一 QImage，崩溃消融不变量）。"""
     clip = _make_clip(tmp_path, frame_count=3)
     first = QImage(2, 2, QImage.Format.Format_RGBA8888)
+    first.fill(0xFF112233)
     clip._first_image = first  # 模拟已缓存的 _first_image（warm/同步解码）
     try:
         clip.stop()          # _switch 的 movie.stop()
         clip.jumpToFrame(0)  # _switch 的 movie.jumpToFrame(0)
         assert clip._current_pixmap is not None, "重启后显示槽必须为首帧"
-        assert clip._current_image is first, "重启后显示槽必须复用首帧缓存"
+        assert clip._current_image is not first, \
+            "显示槽不得与首帧缓存别名同一 QImage"
+        assert clip._current_image == first, "显示槽像素必须等于首帧"
         assert not clip._current_pixmap.isNull()
     finally:
         clip.cleanup()

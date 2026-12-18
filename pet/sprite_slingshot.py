@@ -239,7 +239,7 @@ class SlingshotController:
 
     # ---------------------------------------------------------------- 会话进入/退出
     def maybe_enter_on_right_press(self, grab_sprite, cursor_pos=None, *,
-                                   owner=None) -> bool:
+                                   owner=None, source=None) -> bool:
         """拖拽中收到右键按下：进瞄准（已在瞄准 = 取消并就地恢复拖拽）。
 
         返回 True = 本次右键被弹弓消费（overlay 不再合成 release / 不弹菜单）；
@@ -259,8 +259,11 @@ class SlingshotController:
         取消手势仍然必须有效（否则会话会失去退出路径）。
         """
         if self.aiming:
+            # 非 owner 窗的局部坐标不参与会话（消费掉右键，但不改状态）
+            if not self._accepts_source(source):
+                return True
             # 再点右键 = 取消（就地，恢复拖拽）——旧 _cancel_slingshot_to_drag
-            self.cancel(resume_drag=True)
+            self.cancel(resume_drag=True, source=source)
             return True
         if not self.enabled:
             return False
@@ -280,9 +283,12 @@ class SlingshotController:
         grab_sprite.interaction_state = INTERACTION_DRAG
         return True
 
-    def update_pull(self, cursor_pos) -> None:
-        """瞄准中光标移动：更新拉拽矢量（钳制到上限；sprite 一步不动）。"""
-        if self._sprite is None:
+    def update_pull(self, cursor_pos, *, source=None) -> None:
+        """瞄准中光标移动：更新拉拽矢量（钳制到上限；sprite 一步不动）。
+
+        ``source`` = 坐标所属窗口（多窗时只接受 owner 窗局部坐标）。
+        """
+        if self._sprite is None or not self._accepts_source(source):
             return
         cursor = _point(cursor_pos)
         pull = self._anchor_cursor - cursor
@@ -295,7 +301,7 @@ class SlingshotController:
         self._pull = pull
         self._geometry_cache = None   # 拉拽变化：瞄准 UI 几何缓存作废
 
-    def cancel(self, *, resume_drag: bool = False) -> bool:
+    def cancel(self, *, resume_drag: bool = False, source=None) -> bool:
         """取消瞄准。返回是否真的取消了一个会话。
 
         ``resume_drag=False``（Esc）：sprite 回锚点 + 回 "normal"
@@ -305,7 +311,7 @@ class SlingshotController:
         背靠背：位置不变、grab 偏移按当前光标重建）。
         """
         sprite = self._sprite
-        if sprite is None:
+        if sprite is None or not self._accepts_source(source):
             return False
         anchor = QPointF(self._anchor)
         cursor = QPointF(self._cursor)
@@ -335,19 +341,23 @@ class SlingshotController:
             self._write(sprite, "squash")            # 旧 _start_slingshot_rebound 回弹反馈
         return True
 
-    def fire(self, cursor_pos=None) -> bool:
+    def fire(self, cursor_pos=None, *, source=None) -> bool:
         """松左键发射：按当前拉拽矢量写初速并置 "thrown"（既有 sprite_physics 通道）。
 
         返回 True = 真的弹射出去了；False = 拉拽不足最小距离，已回锚点
         （旧 ``_launch_slingshot`` 同：低于 SLINGSHOT_MIN_DISTANCE 视为取消）。
+        ``cursor_pos`` 为本次松手坐标（owner 窗局部系）：先刷新拉拽矢量，
+        快松手/移动事件被合并时也不会用陈旧 ``_pull`` 发射。
         """
         sprite = self._sprite
-        if sprite is None:
+        if sprite is None or not self._accepts_source(source):
             return False
+        if cursor_pos is not None:
+            self.update_pull(cursor_pos, source=source)
         distance = min(self.pull_length(), self._max_distance())
         scale = self._sprite_scale()
         if distance < physics_mod.SLINGSHOT_MIN_DISTANCE * scale:
-            self.cancel()
+            self.cancel(source=source)
             return False
         pull = QPointF(self._pull)
         length = self.pull_length() or 1.0
@@ -531,6 +541,10 @@ class SlingshotController:
         y1 = int(math.ceil(bottom)) + VISUAL_MARGIN
         return band, points, QRect(x0, y0, x1 - x0, y1 - y0)
     # ---------------------------------------------------------------- 内部
+    def _accepts_source(self, source) -> bool:
+        """多窗坐标归属闸门：非 owner 窗的局部坐标不进入会话。"""
+        return source is None or self._owner is None or source is self._owner
+
     def _clear_session(self) -> None:
         self._sprite = None
         self._owner = None

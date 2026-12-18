@@ -2,7 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
-from .agent_event_protocol import AgentEvent, parse_agent_event
+from .agent_event_protocol import AgentEvent, ok_flag, parse_agent_event
 
 @dataclass(frozen=True)
 class SemanticEvent:
@@ -71,6 +71,16 @@ _ACTION = {"edit", "write", "patch", "shell", "pwsh", "bash", "pytest", "npm tes
 # （model_access_tracker._resets）按 "agent/status" 判定。归一化点负责统一成规范名，
 # 使产物字段 event 与消费端词表严格一致（原始写法仍留在协议层 AgentEvent.event）。
 _EVENT_ALIASES = {"agentstatus": "agent/status"}
+_LIFECYCLE_LOWER = frozenset(name.lower() for name in _LIFECYCLE)
+
+def _failure_fields(data: dict[str, Any]) -> tuple[str, str]:
+    failure = data.get("failure")
+    nested = failure if isinstance(failure, dict) else {}
+    code = nested.get("code") or data.get("errorCode") or data.get("code") or ""
+    message = (nested.get("message")
+               or (failure if isinstance(failure, str) and failure else "")
+               or data.get("errorMessage") or data.get("message") or "")
+    return str(code), str(message)
 
 def _data(ev: AgentEvent) -> dict[str, Any]:
     return ev.data
@@ -96,9 +106,10 @@ def normalize_event(record: AgentEvent | dict, *, source_hint: str = "", agent_n
     data = _data(ev)
     typ = ev.event
     lower = typ.lower()
+    canonical = _EVENT_ALIASES.get(lower, lower)
     common = dict(source=ev.source, agent_name=ev.agent_name, session_id=ev.session_id, step=ev.step, data=data,
-                  event=_EVENT_ALIASES.get(lower, lower))
-    if typ in _LIFECYCLE or lower in _LIFECYCLE:
+                  event=canonical)
+    if canonical in _LIFECYCLE_LOWER:
         return LifecycleEvent(**common)
     if lower in {"assistant/message", "assistant/chunk", "agent_reasoning", "agent_reasoning_raw_content", "reasoning"}:
         return ReasoningEvent(**common, summary=str(data.get("summary") or data.get("text") or data.get("content") or "")[:300], delta=lower.endswith("chunk") or "delta" in data)
@@ -109,21 +120,22 @@ def normalize_event(record: AgentEvent | dict, *, source_hint: str = "", agent_n
         typ_cls = ActionEvent if cls == "ACTION" else ToolCallEvent
         return typ_cls(**common, tool=tool, target=target, action_class=cls)
     if lower in {"tool/result", "exec_command_end", "mcp_tool_call_end"}:
-        ok = data.get("ok", True) not in (False, 0, "false", "error")
+        ok = ok_flag(data)
         result = ToolResultEvent(**common, tool=str(data.get("tool") or data.get("toolName") or ""), ok=ok, target=str(data.get("target") or data.get("path") or "")[:300])
         return result if not ok else EvidenceEvent(**common, tool=result.tool, target=result.target, status=str(data.get("evidenceStatus") or "new"))
     if lower == "llm/retry":
-        failure = data.get("failure") if isinstance(data.get("failure"), dict) else data
-        return RetryEvent(**common, code=str(failure.get("code") or data.get("errorCode") or ""), message=str(failure.get("message") or data.get("errorMessage") or "")[:300], retry=data.get("retry"))
+        code, message = _failure_fields(data)
+        return RetryEvent(**common, code=code, message=message[:300], retry=data.get("retry"))
     if lower in {"agent/request-error", "execution/failed", "llm_error", "error"}:
-        return ErrorEvent(**common, code=str(data.get("errorCode") or data.get("code") or ""), message=str(data.get("errorMessage") or "")[:300])
+        code, message = _failure_fields(data)
+        return ErrorEvent(**common, code=code, message=message[:300])
     # 具体收尾判定必须排在 approval/* 、question/* 前缀匹配**之前**：
     # approval/decided、approval/resolved、question/resolved 是收尾帧，被前缀
     # 分支吃掉（ApprovalEvent/QuestionEvent(status=...)）会让语义层的交互收尾
     # （``_on_normalized_event`` 按身份配对关闭）对这三种旧名全程失效。
     if lower in {"approval/decided", "approval/resolved", "question/resolved"}:
         kind = "question" if lower == "question/resolved" else "approval"
-        outcome = str(data.get("outcome") or data.get("decision") or ("answered" if kind == "question" else "approved"))
+        outcome = str(data.get("outcome") or data.get("decision") or "")
         return InteractionResolvedEvent(**common, kind=kind, **_resolved_ids(ev, data), outcome=outcome)
     if lower == "interaction/resolved":
         return InteractionResolvedEvent(**common, kind=str(data.get("kind") or ""), **_resolved_ids(ev, data), outcome=str(data.get("outcome") or ""))

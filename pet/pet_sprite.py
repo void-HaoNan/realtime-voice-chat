@@ -113,6 +113,9 @@ class PetSprite(QObject):
         # 就位——构造期 set_pos 会读它选钳制域。
         self._probe_angle = 0.0
         self._probe_exposure = 1.0
+        # Q 弹挤压进度先于首次 set_pos 就位：构造期 set_pos 会调 paint_bounds()
+        # 统一算脏区（含挤压外扩），迟初始化会让 paint_bounds 读不到它。
+        self._squash_progress: float | None = None
         self.pos = QPointF(0, 0)
         self.set_pos(pos if pos is not None else QPointF(0, 0))
         self._clip = None
@@ -154,9 +157,6 @@ class PetSprite(QObject):
         # `_sync_sprite_settings` 按设置写入，bind_clip 起播时推给新 clip。
         # 归一/夹取（0=关、[2,120]）在 webm_clip.set_recycle_minutes，不在此重复。
         self.ffmpeg_recycle_minutes = 10
-        # Q 弹挤压（点击/碰撞反馈，window.py _squash_geometry 语义）：
-        # None = 未激活；否则 0..1 进度，advance 按 220ms 推进
-        self._squash_progress: float | None = None
         # 拖动物理开关（菜单「拖动物理」）：False 时松手原地放下（不抛掷）、
         # 拖拽 1:1 直跟。缺省 False 对齐 config 默认值与集成层同步口径
         #（overlay_shell._sync_sprite_settings 按设置显式写入）；弹簧跟随
@@ -211,20 +211,28 @@ class PetSprite(QObject):
         if self._clip_paused:
             return
         self._clip_paused = True
-        clip = self._clip
-        pause = getattr(clip, "pause", None)
-        if callable(pause):
-            pause()
+        self._apply_clip_paused(self._clip, True)
 
     def resume_clip(self) -> None:
         """恢复播放节拍（从暂停处续播，不重置播放位置）。幂等。"""
         if not self._clip_paused:
             return
         self._clip_paused = False
-        clip = self._clip
-        resume = getattr(clip, "resume", None)
-        if callable(resume):
-            resume()
+        self._apply_clip_paused(self._clip, False)
+
+    @staticmethod
+    def _apply_clip_paused(clip, paused: bool) -> None:
+        """向 clip 下推暂停/恢复：优先 pause()/resume()，GifClip 走 QMovie.setPaused。"""
+        if clip is None:
+            return
+        method = getattr(clip, "pause" if paused else "resume", None)
+        if callable(method):
+            method()
+            return
+        movie = getattr(clip, "_movie", None)
+        set_paused = getattr(movie, "setPaused", None)
+        if callable(set_paused):
+            set_paused(bool(paused))
 
     @property
     def clip_paused(self) -> bool:
@@ -293,8 +301,8 @@ class PetSprite(QObject):
         """
         self._frame_sig = None
         self._hit_image = None
-        self._frame_dirty = True
         self._rebuild_pixmap()
+        self._frame_dirty = True
 
     def rect(self) -> QRect:
         """sprite 在 overlay 局部逻辑坐标系下的外接矩形（整数化后的绘制矩形）。
@@ -692,28 +700,27 @@ class PetSprite(QObject):
         )
 
     def paint_bounds(self) -> QRect:
-        """当前绘制外接矩形（含探头旋转溢出）：角度 0 时恒等于 rect()。
+        """当前绘制外接矩形（含探头/抛掷旋转溢出与挤压外扩）：角度 0 时恒等于 rect()。
 
         脏上报与 advance 的 old/new 都用它——旋转让绘制溢出 rect()，只报
         rect() 会在 45° 姿态的旋转角上留残影；同时它恒包含 rect()，保证
         overlay.paintEvent 的 ``region.intersects(sprite.rect())`` 闸门不会
         漏画。角度 0 时无额外计算成本。
         """
+        rect = self.rect()
+        base = rect
+        if self._squash_progress is not None:
+            base = rect.united(self._squashed_rect())
         # 热路径直接读惰性字段（一次属性访问，省去 property 调用；见
         # set_throw_rotation）：抛掷角为 0 时与改造前路径同成本。
         throw = self._throw_angle
-        if abs(throw) >= 1e-6:
+        angle = self._probe_angle + throw if abs(throw) >= 1e-6 else self._probe_angle
+        if abs(angle) >= 1e-6:
             # 抛掷旋转（pet/sprite_throw_egg 彩蛋，纯加法通道）：与探头旋转同轴
             # （同一旋转中心 = 帧绘制矩形中心），两次同轴旋转的合成就是角度
-            # 相加，故投影外接矩形直接按 (探头角 + 抛掷角) 算。抛掷角为 0 时
-            # 不进本分支，下面保持改造前的零成本路径。
-            rect = self.rect()
-            return rotated_region_bounds(
-                rect, rect, self._probe_angle + throw).united(rect)
-        rect = self.rect()
-        if abs(self._probe_angle) < 1e-6:
-            return rect
-        return rotated_region_bounds(rect, rect, self._probe_angle).united(rect)
+            # 相加，故投影外接矩形直接按 (探头角 + 抛掷角) 算。
+            return rotated_region_bounds(base, rect, angle).united(base)
+        return base
 
     def set_probe_pose(self, angle_deg: float, exposure: float) -> None:
         """写入探头姿态（角度 + 曝光）并按既有脏矩形通道上报。
@@ -899,18 +906,14 @@ class PetSprite(QObject):
         if self._clip_paused:
             # 隐藏中换绑（行为链照常推进）：新 clip 立刻回到暂停——否则隐藏
             # 的那只又开始按帧率解码，"隐藏期零推进"的契约被换绑悄悄破坏。
-            pause = getattr(clip, "pause", None)
-            if callable(pause):
-                pause()
+            self._apply_clip_paused(clip, True)
         else:
             # 暂停契约归 sprite 持有，clip 的 _paused 不得跨绑定滞留：暂停期
             # 被换绑掉的 clip 在库缓存里一直揣着 _paused（恢复路径只续当前
             # clip），下次 start() 看到滞留标记不起定时器 = 画面永久冻在首帧
             # （拖拽悬空/走路动画变静态图的根因）。sprite 未暂停 = 契约不
             # 成立，必须清掉滞留；未暂停的 clip 上 resume() 是 no-op。
-            resume = getattr(clip, "resume", None)
-            if callable(resume):
-                resume()
+            self._apply_clip_paused(clip, False)
         return accepted
 
     def restart_clip(self) -> bool:
@@ -946,17 +949,13 @@ class PetSprite(QObject):
         if self._clip_paused:
             # 圈末续圈（行为链）打断不了"隐藏期零推进"：重新压回暂停（口径
             # 与 bind_clip 同点，见那里的注释）。
-            pause = getattr(clip, "pause", None)
-            if callable(pause):
-                pause()
+            self._apply_clip_paused(clip, True)
         else:
             # 与 bind_clip 的 else 分支对称：本 clip 被 pause 过、又被 stop
             # 过（半暂停态：stop 只停表，不清 _paused）时，restart 的 start()
             # 看到滞留标记不起定时器 = 续圈之后画面冻在首帧。sprite 未暂停
             # = 暂停契约不成立，清掉滞留（未暂停时 resume() 是 no-op）。
-            resume = getattr(clip, "resume", None)
-            if callable(resume):
-                resume()
+            self._apply_clip_paused(clip, False)
         return accepted
 
     def _on_clip_finished(self) -> None:
@@ -990,7 +989,8 @@ class PetSprite(QObject):
         if not callable(setter):
             return
         target = float(self.playback_speed) * float(factor)
-        if abs(float(getattr(clip, "playback_speed", target)) - target) > 0.05:
+        current = getattr(clip, "playback_speed", None)
+        if current is None or abs(float(current) - target) > 0.05:
             setter(target)
 
     def reset_playback_speed(self) -> None:
@@ -1008,6 +1008,8 @@ class PetSprite(QObject):
             setter(float(self.playback_speed))
 
     def _on_frame_changed(self, _frame: int) -> None:
+        if self._clip_paused:
+            return  # 隐藏/挂起期迟到帧不推进画面也不报脏（O3）
         self._frame_dirty = True
         # V-4：帧到达直驱重绘，不经过 tick——tick 降档后动画帧率不随之掉
         rect = self.paint_bounds()
@@ -1141,6 +1143,7 @@ class PetSprite(QObject):
         # 后台解码线程写缓冲时命中图被跨线程改。一帧一次 memcpy，成本可忽略
         self._hit_image = img.copy()
         self._frame_sig = sig
+        self._frame_dirty = False
         return True
 
     def squash(self) -> None:
@@ -1180,17 +1183,19 @@ class PetSprite(QObject):
         throw_angle = self._throw_angle
         if abs(throw_angle) >= 1e-6:
             self._begin_throw_rotation(painter, throw_angle)
-        angle = self._probe_angle
-        begin_rotation(painter, self.rect(), angle)
         try:
-            if self._squash_progress is not None:
-                painter.drawPixmap(self._squashed_rect(), self._pixmap)
-            else:
-                painter.drawPixmap(self.pos, self._pixmap)
+            angle = self._probe_angle
+            begin_rotation(painter, self.rect(), angle)
+            try:
+                if self._squash_progress is not None:
+                    painter.drawPixmap(self._squashed_rect(), self._pixmap)
+                else:
+                    painter.drawPixmap(self.pos, self._pixmap)
+            finally:
+                end_rotation(painter, angle)
         finally:
-            end_rotation(painter, angle)
-        if abs(throw_angle) >= 1e-6:  # 与上面的 begin 配对出栈
-            self._end_throw_rotation(painter, throw_angle)
+            if abs(throw_angle) >= 1e-6:  # 与上面的 begin 配对出栈
+                self._end_throw_rotation(painter, throw_angle)
 
     def alpha_at(self, local: QPoint | QPointF) -> int:
         """sprite 局部**逻辑**坐标处的 alpha（0-255）。镜像已烘焙进缓存帧，无需再翻转。

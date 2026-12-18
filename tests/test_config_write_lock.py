@@ -506,3 +506,29 @@ def test_child_wait_helpers_are_bounded_and_kill_the_child(tmp_path):
     elapsed = time.monotonic() - started
     assert elapsed < 20.0, f"等待不受控: {elapsed:.2f}s"
     assert child.proc.poll() is not None, "超时后必须 kill 掉子进程"
+
+
+def test_read_json_dict_treats_deep_nesting_as_corrupt(tmp_path):
+    path = tmp_path / "deep.json"
+    path.write_text("[" * 20000 + "]" * 20000, encoding="utf-8")
+    assert cwl.read_json_dict(path) == (None, "corrupt")
+    before = path.read_text(encoding="utf-8")
+    with pytest.raises(cwl.JsonStateError):
+        cwl.locked_update_json(path, lambda d: {"fresh": True})
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_lock_key_resolves_directory_aliases(tmp_path):
+    alias_parent = tmp_path / "alias"
+    alias_parent.mkdir()
+    target = tmp_path / "real"
+    target.mkdir()
+    alias = alias_parent / "link"
+    try:
+        os.symlink(target, alias, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前环境不允许创建目录符号链接")
+    assert cwl._lock_key(alias) == cwl._lock_key(target)
+    with cwl.config_write_lock(target, timeout=2.0):
+        with cwl.config_write_lock(alias, timeout=2.0):
+            pass

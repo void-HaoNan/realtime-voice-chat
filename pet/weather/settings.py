@@ -109,7 +109,7 @@ def save_weather_settings(dialog) -> None:
     config.set("weather_enabled", bool(check.isChecked()))
     city = normalize_city_name(dialog.weather_city_edit.text())
     listed = normalize_city_list(dialog.weather_city_list_edit.toPlainText().splitlines())
-    if city and city not in listed:
+    if city and not any(same_city(city, name) for name in listed):
         # 当前城市必须落在列表里，否则菜单里勾不到它（列表满了也不挤掉别人：
         # 当前城市是"指针"，列表只是可选集合）。
         if len(listed) < MAX_CITIES:

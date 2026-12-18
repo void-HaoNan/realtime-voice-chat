@@ -54,7 +54,10 @@ QPushButton#settingsTaskTab:checked {
     color: #ffffff;
     font-weight: 600;
 }
-QPushButton#settingsTaskTab:focus { border: 2px solid #0a84ff; }
+QPushButton#settingsTaskTab:focus {
+    border: 2px solid #0a84ff;
+    padding: 0 15px;
+}
 QPushButton#settingsPageAnchor {
     min-height: 24px;
     padding: 0 10px;
@@ -118,7 +121,10 @@ QPushButton#advancedSectionToggle {
     color: #e4e4e9; font-size: 13px; font-weight: 600;
 }
 QPushButton#advancedSectionToggle:hover { background: #303036; border-color: #45454d; }
-QPushButton#advancedSectionToggle:focus { border: 2px solid #0a84ff; }
+QPushButton#advancedSectionToggle:focus {
+    border: 2px solid #0a84ff;
+    padding: 0 37px 0 13px;
+}
 QLabel#disclosureChevron { color: #a8a8b0; font-size: 18px; background: transparent; }
 QToolButton { color: #e4e4e9; }
 QCheckBox, QRadioButton, QComboBox, QListWidget, QTreeWidget, QTableView { color: #e4e4e9; }
@@ -268,7 +274,10 @@ QPushButton#settingsTaskTab:checked {
     color: #202020;
     font-weight: 600;
 }
-QPushButton#settingsTaskTab:focus { border: 2px solid #0a84ff; }
+QPushButton#settingsTaskTab:focus {
+    border: 2px solid #0a84ff;
+    padding: 0 15px;
+}
 QPushButton#settingsPageAnchor {
     min-height: 24px;
     padding: 0 10px;
@@ -449,6 +458,9 @@ QPushButton#advancedSectionToggle {
     font-weight: 600;
 }
 QPushButton#advancedSectionToggle:hover { background: #f7f7f8; border-color: #d7d9dd; }
-QPushButton#advancedSectionToggle:focus { border: 2px solid #0a84ff; }
+QPushButton#advancedSectionToggle:focus {
+    border: 2px solid #0a84ff;
+    padding: 0 37px 0 13px;
+}
 QLabel#disclosureChevron { color: #777b80; font-size: 18px; background: transparent; }
 """

@@ -1338,3 +1338,78 @@ def test_old_words_still_find_the_rewritten_rows(tmp_path, monkeypatch):
                 f"搜「{query}」找不到 {key}（旧词要进 settings_search.ROW_ALIASES）；实得 {hits}")
     finally:
         dialog.close()
+
+
+# ------------------------------------------------------- 页尾留白 / 描述 / 高度缓存
+def test_past_end_padding_sees_the_last_block_inside_a_plain_container():
+    """尾组包在普通容器层里时，页尾留白也要按真实尾组位置算（不能为 0）。"""
+    from PySide6.QtCore import QSize
+
+    class _Root(QWidget):
+        def minimumSizeHint(self):  # noqa: N802 - Qt API
+            return QSize(400, 500)
+
+        def heightForWidth(self, _width):  # noqa: N802 - Qt API
+            return 500
+
+    root = _Root()
+    layout = QVBoxLayout(root)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    for index in range(4):
+        section = SettingsSection(
+            f"前{index}", [SettingRow(f"r{index}", "标题", "", QWidget(), root)], root)
+        section.setFixedHeight(100)
+        layout.addWidget(section)
+    wrapper = QWidget(root)
+    wrapper_layout = QVBoxLayout(wrapper)
+    wrapper_layout.setContentsMargins(0, 0, 0, 0)
+    wrapper_layout.setSpacing(0)
+    tail = SettingsSection("尾组", [SettingRow("tail", "尾组", "", QWidget(), wrapper)], wrapper)
+    tail.setFixedHeight(100)
+    wrapper_layout.addWidget(tail)
+    wrapper.setFixedHeight(100)
+    layout.addWidget(wrapper)
+    root.resize(400, 500)
+    layout.activate()
+
+    scroll = QScrollArea()
+    scroll.setWidget(root)
+    padding = settings_page_guide._PastEndPadding(scroll)
+    height = padding._height_for(root, QSize(400, 200))
+    assert height > 0, "尾组在普通容器层里时页尾留白不能算成 0"
+
+
+def test_apply_descriptions_never_overwrites_explicit_descriptions():
+    root = QWidget()
+    layout = QVBoxLayout(root)
+    explicit = SettingsSection(
+        "显示", [SettingRow("display", "标题", "", QWidget(), root)], root,
+        description="显式说明")
+    guided = SettingsSection(
+        "抽签", [SettingRow("divination", "标题", "", QWidget(), root)], root)
+    dynamic = CollapsibleGroup("分件明细（3 个）", root, description="动态说明")
+    for widget in (explicit, guided, dynamic):
+        layout.addWidget(widget)
+
+    settings_page_guide.apply_descriptions(root)
+
+    assert explicit.description_label.text() == "显式说明"
+    assert guided.description_label.text() == settings_page_guide.SECTION_GUIDE["抽签"]
+    assert dynamic.description_label.text() == "动态说明"
+
+
+def test_current_page_height_explicit_none_skips_the_tab_lookup(monkeypatch):
+    """调用方已经确认不是标签域时传 None，不得每拍再做一次 findChild。"""
+    scroll = QScrollArea()
+    content = QWidget()
+    QVBoxLayout(content)
+    scroll.setWidget(content)
+    calls: list[int] = []
+    monkeypatch.setattr(settings_page_guide, "tab_container",
+                        lambda _widget: calls.append(1) or None)
+
+    settings_page_guide.current_page_height(scroll, None)
+    assert calls == []
+    settings_page_guide.current_page_height(scroll)
+    assert calls == [1]

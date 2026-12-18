@@ -154,13 +154,32 @@ class TestAttachmentPromptBudget:
     def test_text_total_capped_in_prompt(self, tmp_path):
         _app()
         composer = ChatComposer()
-        t1 = _text(tmp_path, "a.txt", MAX_TEXT_TOTAL_CHARS)
-        t2 = _text(tmp_path, "b.txt", MAX_TEXT_TOTAL_CHARS // 2)
+        t1 = tmp_path / "a.txt"
+        t1.write_text("甲" * MAX_TEXT_TOTAL_CHARS, encoding="utf-8")
+        t2 = tmp_path / "b.txt"
+        t2.write_text("乙" * (MAX_TEXT_TOTAL_CHARS // 2), encoding="utf-8")
         composer.attachment_paths = [t1, t2]
         prompt = composer.attachment_prompt()
-        # 全部预算被第一个文件占满，第二个文件内容被截断到 0
-        assert "x" * MAX_TEXT_TOTAL_CHARS in prompt
-        assert "y" * (MAX_TEXT_TOTAL_CHARS // 2) not in prompt
+        # 全部预算被第一个文件占满，第二个文件内容被截断到 0，但 header 仍在
+        assert "甲" * MAX_TEXT_TOTAL_CHARS in prompt
+        assert "乙" not in prompt
+        assert "附件：b.txt" in prompt
+        assert prompt.count("甲") <= MAX_TEXT_TOTAL_CHARS
+
+    def test_second_text_attachment_partially_truncated(self, tmp_path):
+        _app()
+        composer = ChatComposer()
+        half = MAX_TEXT_TOTAL_CHARS // 2
+        t1 = tmp_path / "a.txt"
+        t1.write_text("甲" * half, encoding="utf-8")
+        t2 = tmp_path / "b.txt"
+        t2.write_text("乙" * MAX_TEXT_TOTAL_CHARS, encoding="utf-8")
+        composer.attachment_paths = [t1, t2]
+        prompt = composer.attachment_prompt()
+        assert "甲" * half in prompt
+        assert "乙" * (MAX_TEXT_TOTAL_CHARS - half) in prompt
+        assert "乙" * (MAX_TEXT_TOTAL_CHARS - half + 1) not in prompt
+        assert prompt.count("乙") == MAX_TEXT_TOTAL_CHARS - half
 
 
 # --------------------------------------------------------------------------

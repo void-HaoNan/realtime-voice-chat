@@ -31,6 +31,7 @@ from pet.chat.memory import (
     _hit_queue_for,
     injection_text,
     memory_path,
+    memory_payload,
     parse_remember_command,
     render_injection,
 )
@@ -277,6 +278,70 @@ def test_note_recalled_hit_increments_persisted_hits(tmp_path):
         e for e in json.loads(path.read_text(encoding="utf-8"))["entries"]
         if e["id"] == topic["id"])
     assert persisted["hits"] == 2
+
+
+def test_missing_id_entry_hit_uses_memory_recall_fallback_key(tmp_path):
+    """旧条目缺 id：召回上报 text:<sha1>，命中回填也必须按同一键生效。"""
+    from pet.chat.models import ChatMessage
+    from pet.chat.memory_recall import _entry_key
+
+    path = tmp_path / "memory.json"
+    now = datetime.now().astimezone()
+    legacy = {
+        "text": "周三有课",
+        "source": "manual",
+        "layer": "fact",
+        "keywords": ["周三", "有课"],
+        "created_at": now.isoformat(),
+        "updated_at": now.isoformat(),
+        "hits": 1,
+    }
+    path.write_text(
+        json.dumps({"version": 1, "entries": [legacy]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    mem = ChatMemory(path, clock=lambda: now)
+    payload = memory_payload(mem, True)
+    builder = PromptBuilder()
+    messages = builder.build_messages(
+        _settings(),
+        "cat",
+        [ChatMessage("user", "上一轮"), ChatMessage("assistant", "回复")],
+        "周三有课吗",
+        memory_payload=payload,
+    )
+    assert "周三有课" in messages[0]["content"]
+    assert _entry_key(legacy).startswith("text:")
+    assert mem.flush_hits(5.0) is True
+    persisted = json.loads(path.read_text(encoding="utf-8"))["entries"][0]
+    assert persisted["hits"] == 2
+
+
+def test_missing_id_topic_cached_hit_is_visible_before_flush(tmp_path):
+    from pet.chat.memory_recall import _entry_key
+
+    path = tmp_path / "memory.json"
+    now = datetime.now().astimezone()
+    legacy = {
+        "text": "旧话题",
+        "source": "manual",
+        "layer": "topic",
+        "keywords": ["旧话", "话题"],
+        "created_at": now.isoformat(),
+        "updated_at": now.isoformat(),
+        "hits": 1,
+    }
+    path.write_text(
+        json.dumps({"version": 1, "entries": [legacy]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    mem = ChatMemory(path, clock=lambda: now)
+    hit_at = now + timedelta(seconds=30)
+    mem.note_recalled([_entry_key(legacy)], now=hit_at)
+    assert mem.flush_hits(5.0) is True
+    loaded = mem.load()[0]
+    assert loaded["last_hit_at"] == hit_at.isoformat()
+    assert loaded["hits"] == 2
 
 
 # ---------------------------------------------------------------- v2c M1/M3

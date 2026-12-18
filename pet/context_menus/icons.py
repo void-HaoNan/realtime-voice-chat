@@ -15,6 +15,10 @@ CUSTOM_ICON_SUFFIXES = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff",
 })
 CUSTOM_ICON_MAX_BYTES = 5 * 1024 * 1024
+CUSTOM_ICON_MAX_DIMENSION = 4096
+CUSTOM_ICON_MAX_PIXELS = 16 * 1024 * 1024
+_CUSTOM_ICON_CACHE: dict[tuple, QPixmap] = {}
+_CUSTOM_ICON_CACHE_LIMIT = 64
 
 #: 设置窗导航图标的**静息 / 禁用**描边色，按**设置窗自己的主题**（浅/深）取值。
 #: 静息沿用聊天窗/菜单共有的那枚「静息灰」；禁用取静息色与表面的中间值——降对比但仍可读，
@@ -49,8 +53,15 @@ def custom_icon_file_error(path: str | Path) -> str:
     except OSError:
         return "无法读取图片文件"
     reader = QImageReader(str(candidate))
-    if not reader.canRead() or not reader.size().isValid():
+    size = reader.size()
+    if not reader.canRead() or not size.isValid():
         return "图片内容无效或无法解码"
+    if (
+        size.width() > CUSTOM_ICON_MAX_DIMENSION
+        or size.height() > CUSTOM_ICON_MAX_DIMENSION
+        or size.width() * size.height() > CUSTOM_ICON_MAX_PIXELS
+    ):
+        return "图片尺寸过大（最大 4096×4096）"
     return ""
 
 
@@ -59,22 +70,40 @@ def custom_file_menu_icon(widget, spec: dict, size: int = 18) -> QIcon:
     path = Path(str(spec.get("path") or "")).expanduser()
     if custom_icon_file_error(path):
         return QIcon()
-    reader = QImageReader(str(path))
-    image = reader.read()
-    if image.isNull():
-        return QIcon()
     mode = "cover" if spec.get("display") == "cover" else "contain"
     dpr = widget.devicePixelRatioF() or 1.0
+    try:
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return QIcon()
+    cache_key = (str(path), stamp, mode, int(size), round(float(dpr), 3))
+    cached = _CUSTOM_ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return QIcon(cached)
     pixels = max(1, round(size * dpr))
-    canvas = QPixmap(pixels, pixels)
-    canvas.setDevicePixelRatio(dpr)
-    canvas.fill(Qt.GlobalColor.transparent)
-    source = QPixmap.fromImage(image)
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    source_size = reader.size()
+    if not source_size.isValid():
+        return QIcon()
     target_mode = (
         Qt.AspectRatioMode.KeepAspectRatioByExpanding
         if mode == "cover"
         else Qt.AspectRatioMode.KeepAspectRatio
     )
+    scaled_size = source_size.scaled(pixels, pixels, target_mode)
+    scaled_size.setWidth(max(1, scaled_size.width()))
+    scaled_size.setHeight(max(1, scaled_size.height()))
+    if scaled_size != source_size:
+        reader.setScaledSize(scaled_size)
+    image = reader.read()
+    if image.isNull():
+        return QIcon()
+    canvas = QPixmap(pixels, pixels)
+    canvas.setDevicePixelRatio(dpr)
+    canvas.fill(Qt.GlobalColor.transparent)
+    source = QPixmap.fromImage(image)
     scaled = source.scaled(
         pixels, pixels, target_mode, Qt.TransformationMode.SmoothTransformation,
     )
@@ -88,6 +117,9 @@ def custom_file_menu_icon(widget, spec: dict, size: int = 18) -> QIcon:
         scaled,
     )
     painter.end()
+    if len(_CUSTOM_ICON_CACHE) >= _CUSTOM_ICON_CACHE_LIMIT:
+        _CUSTOM_ICON_CACHE.pop(next(iter(_CUSTOM_ICON_CACHE)), None)
+    _CUSTOM_ICON_CACHE[cache_key] = canvas
     return QIcon(canvas)
 
 

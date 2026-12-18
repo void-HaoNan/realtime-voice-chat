@@ -43,6 +43,8 @@ from __future__ import annotations
 import logging
 import threading
 
+import shiboken6
+
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
@@ -147,7 +149,7 @@ def switch_city(pet, city) -> None:
         return
     cfg.set("weather_city", selected)
     cities = normalize_city_list(cfg.get("weather_city_list"))
-    if selected not in cities:
+    if not any(same_city(selected, city) for city in cities):
         updated, error = add_city(cities, selected)
         if not error:
             cfg.set("weather_city_list", updated)
@@ -164,6 +166,10 @@ def remove_city_from_config(pet, city) -> None:
         return
     cities = normalize_city_list(cfg.get("weather_city_list"))
     remaining, new_current = remove_city(cities, city, current_city(cfg))
+    if not remaining:
+        new_current = ""
+    elif not new_current or not any(same_city(new_current, name) for name in remaining):
+        new_current = remaining[0]
     cfg.set("weather_city_list", remaining)
     cfg.set("weather_city", new_current)
     codes = normalize_city_codes(cfg.get("weather_city_codes"))
@@ -352,6 +358,11 @@ class _SearchBridge(QObject):
         self._epoch = int(epoch)
 
     def _apply(self, results, error) -> None:
+        try:
+            if isinstance(self._dialog, QObject) and not shiboken6.isValid(self._dialog):
+                return
+        except Exception:
+            pass
         # 带上发起时的查询版本：对话框据此丢弃"这一版查询已被用户改掉"的结果
         self._dialog.set_search_results(results, error, epoch=self._epoch)
 
@@ -403,10 +414,28 @@ def open_add_city_dialog(pet, *, dialog_factory=None, search=None, run_async=Non
     dialog.search_requested.connect(
         lambda query: start_search(dialog, query, searcher, runner=run_async)
     )
-    if dialog.exec() != QDialog.DialogCode.Accepted:
-        return {}
-    entry = dialog.chosen_entry()
-    return dict(entry) if isinstance(entry, dict) and entry.get("name") else {}
+    try:
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if not accepted:
+            return {}
+        entry = dialog.chosen_entry()
+        return dict(entry) if isinstance(entry, dict) and entry.get("name") else {}
+    finally:
+        try:
+            dialog.search_requested.disconnect()
+        except Exception:
+            pass
+        if hasattr(dialog, "_search_bridge"):
+            try:
+                dialog._search_bridge = None
+            except Exception:
+                pass
+        delete_later = getattr(dialog, "deleteLater", None)
+        if callable(delete_later):
+            try:
+                delete_later()
+            except Exception:
+                pass
 
 
 def add_city_flow(pet, *, dialog_factory=None, search=None, run_async=None,
@@ -497,7 +526,7 @@ def add_weather_cities(menu: QMenu, pet, *, icons: bool = True):
     for city in cities:
         action = submenu.addAction(city)
         action.setCheckable(True)
-        action.setChecked(city == current)
+        action.setChecked(same_city(city, current))
         action.setProperty("closeOnTrigger", True)
         connect_action(action, lambda city=city: _on_city_picked(pet, city))
     submenu.addSeparator()

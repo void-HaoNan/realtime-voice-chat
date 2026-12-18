@@ -17,6 +17,13 @@ import shiboken6
 
 _fs_monotonic = time.monotonic
 
+def _replace_fs_stop(host, event: threading.Event) -> None:
+    host._fs_stop = event
+    ref = getattr(host, "_fs_stop_ref", None)
+    if isinstance(ref, list) and ref:
+        ref[0] = event
+
+
 def start_fs_watch(host) -> None:
     """启动全屏监视线程（幂等）。
 
@@ -26,9 +33,17 @@ def start_fs_watch(host) -> None:
     """
     if getattr(host, "shared_fullscreen_watcher_active", False):
         return
-    if host._fs_thread is not None and host._fs_thread.is_alive():
-        return
-    host._fs_stop.clear()
+    thread = getattr(host, "_fs_thread", None)
+    stop = getattr(host, "_fs_stop", None)
+    if thread is not None and thread.is_alive():
+        if stop is not None and not stop.is_set():
+            return
+        if stop is not None:
+            stop.set()
+        if thread is not threading.current_thread():
+            thread.join(timeout=0.2)
+    event = threading.Event()
+    _replace_fs_stop(host, event)
     host._fs_thread = threading.Thread(
         target=host._fs_watch_loop, daemon=True, name="pet-fs-watch")
     host._fs_thread.start()
@@ -37,11 +52,13 @@ def start_fs_watch(host) -> None:
 
 def stop_fs_watch(host) -> None:
     """停止全屏监视线程，并等待其退出（线程不会触碰 Qt UI）。"""
-    host._fs_stop.set()
-    thread = host._fs_thread
+    stop = getattr(host, "_fs_stop", None)
+    if stop is not None:
+        stop.set()
+    thread = getattr(host, "_fs_thread", None)
     if thread is not None and thread is not threading.current_thread():
         thread.join(timeout=0.2)
-        if not thread.is_alive():
+        if not thread.is_alive() and getattr(host, "_fs_thread", None) is thread:
             host._fs_thread = None
 
 

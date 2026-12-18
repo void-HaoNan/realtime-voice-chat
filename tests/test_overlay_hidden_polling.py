@@ -238,3 +238,127 @@ def test_tray_hide_and_screen_migration_stay_paired(tmp_path):
     finally:
         shell.stop()
         shell._delete_runtime_marker()
+
+
+# ---------------------------------------------------------------- 共享全屏 watcher
+class _SharedShell:
+    _overlay_shell = None
+    instances = []
+    config = {}
+
+
+class _FakeStopEvent:
+    def __init__(self):
+        self.flag = False
+        self.waits = []
+
+    def is_set(self):
+        return self.flag
+
+    def set(self):
+        self.flag = True
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        return False
+
+
+def test_shared_fullscreen_watcher_stop_start_restarts_live_thread():
+    import threading
+
+    from pet.multi_window_shared import SharedFullscreenWatcher
+
+    watcher = SharedFullscreenWatcher(_SharedShell())
+    blocker = threading.Event()
+    old = threading.Thread(target=lambda: blocker.wait(2.0), daemon=True)
+    old.start()
+    watcher._thread = old
+    watcher._stop.set()
+    watcher._any_wants = lambda: False
+    try:
+        watcher.start()
+        assert watcher._thread is not old, "旧线程未退出时必须启动新线程"
+        assert watcher._thread.is_alive()
+        assert watcher._stop.is_set() is False, "新线程不得沿用已置位的停止标志"
+    finally:
+        blocker.set()
+        watcher.stop()
+        old.join(1.0)
+
+
+def test_shared_fullscreen_watcher_survives_state_exception():
+    from pet.multi_window_shared import SharedFullscreenWatcher
+
+    watcher = SharedFullscreenWatcher(_SharedShell())
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("dead window wrapper")
+        watcher._stop.set()
+        return False
+
+    fake = _FakeStopEvent()
+    watcher._stop = fake
+    watcher._any_wants = flaky
+    watcher._loop()
+    assert len(calls) >= 2, "单轮状态读取异常不得让监视线程退出"
+
+
+def test_shared_fullscreen_watcher_waits_on_demand():
+    from pet.multi_window_shared import SharedFullscreenWatcher
+
+    watcher = SharedFullscreenWatcher(_SharedShell())
+    fake = _FakeStopEvent()
+    watcher._stop = fake
+    watcher._any_wants = lambda: True
+    watcher._any_cursor_wants = lambda: False
+    watcher._any_fullscreen_wants = lambda: True
+    watcher._probe_fullscreen = lambda: None
+    fake.wait = lambda timeout: (fake.waits.append(timeout), True)[1]
+    watcher._loop()
+    assert fake.waits and fake.waits[0] >= 0.5, "仅全屏探测时不应 50ms 空转"
+
+    watcher._stop = _FakeStopEvent()
+    watcher._any_cursor_wants = lambda: True
+    watcher._any_fullscreen_wants = lambda: False
+    watcher._poll_cursor = lambda: None
+    watcher._stop.wait = lambda timeout: (
+        watcher._stop.waits.append(timeout), True)[1]
+    watcher._loop()
+    assert watcher._stop.waits and watcher._stop.waits[0] <= 0.06
+
+
+def test_proxy_hidden_bubble_redirect_overlay_and_legacy():
+    from types import SimpleNamespace
+
+    from pet.multi_window_shared import MultiWindowProxy
+
+    class _Overlay:
+        def hidden_bubble_redirect(self, text, *, subtitle="", duration_ms=3200):
+            return ("overlay", text, subtitle, duration_ms)
+
+    overlay = MultiWindowProxy(SimpleNamespace(
+        _overlay_shell=_Overlay(), instances=[], config={}))
+    assert overlay.hidden_bubble_redirect("x", subtitle="s") == (
+        "overlay", "x", "s", 3200)
+
+    legacy = MultiWindowProxy(SimpleNamespace(instances=[], config={}))
+    assert legacy.hidden_bubble_redirect is None
+
+    calls = []
+
+    class _NotifyShell:
+        _overlay_shell = object()
+        instances = []
+        config = {}
+
+        def system_notify(self, title, message, **kwargs):
+            calls.append((title, message, kwargs))
+
+    proxy = MultiWindowProxy(_NotifyShell())
+    redirect = proxy.hidden_bubble_redirect
+    assert callable(redirect)
+    assert redirect("hello", subtitle="sub", duration_ms=2000) is True
+    assert calls and "hello" in calls[0][1] and "sub" in calls[0][1]

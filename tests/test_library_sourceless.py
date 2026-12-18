@@ -265,3 +265,31 @@ def test_first_install_crash_is_recovered_before_discovery(tmp_path, monkeypatch
 
 
 
+
+
+def test_schedule_high_priority_warm_does_not_early_return_for_sourceless(
+        tmp_path, monkeypatch):
+    """无源帧序列角色（_paths 为空但有 frameseq 世代）不得在
+    schedule_high_priority_warm 早退。"""
+    import pet.library as library_mod
+
+    root = _sourceless_pack(tmp_path)
+    started: list = []
+
+    class _FakeThread:
+        def __init__(self, target=None, daemon=None, **kwargs):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    monkeypatch.setattr(library_mod.threading, "Thread", _FakeThread)
+    lib = MovieLibrary(character_id="shenshen", asset_dir=root / "videos",
+                       prewarm_enabled=True)
+    try:
+        assert lib._paths == {} and lib._frameseq_dirs, "前提：无源帧序列角色"
+        lib.schedule_high_priority_warm()
+        assert started, "无源帧序列角色不得早退（必须排期高优先级预热）"
+    finally:
+        _close_all(lib)
+        lib.shutdown()

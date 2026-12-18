@@ -69,6 +69,7 @@ from .memory_recall import (
     LAYERS,
     MAX_KEYWORDS,
     USER_CHAR_LIMIT,
+    _entry_key,
     archive_stale_topics,
     extract_keywords,
     is_archived,
@@ -637,7 +638,7 @@ class ChatMemory:
         loaded: list[dict[str, Any]] = []
         for entry in entries or []:
             item = dict(entry)
-            hit = cached.get(str(item.get("id", "")))
+            hit = cached.get(_entry_key(item))
             if hit is not None and layer_of(item) == "topic":
                 item["last_hit_at"] = hit.isoformat()
             loaded.append(_normalized_entry(item, now=moment))
@@ -991,7 +992,7 @@ class ChatMemory:
                     return None
                 changed = False
                 for entry in entries:
-                    entry_id = str(entry.get("id"))
+                    entry_id = _entry_key(entry)
                     moment = hits.get(entry_id)
                     if moment is None:
                         continue

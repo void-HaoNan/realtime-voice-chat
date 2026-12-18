@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import shiboken6
@@ -15,6 +16,7 @@ from PySide6.QtGui import QAction, QColor, QFontDatabase, QImageReader, QPainter
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractItemView,
+    QApplication,
     QBoxLayout,
     QColorDialog,
     QDoubleSpinBox,
@@ -199,8 +201,13 @@ class ClickSoundPackPicker(QWidget):
         self.mode_select.addItem("自定义单文件", "file")
         self.mode_select.addItem("自定义文件夹（随机）", "folder")
 
-        self.file_picker = ResourcePathPicker("", name_filter=AUDIO_NAME_FILTER, parent=self)
-        self.folder_picker = ResourcePathPicker("", directory=True, parent=self)
+        self.file_picker = ResourcePathPicker(
+            "", name_filter=AUDIO_NAME_FILTER,
+            dialog_title="选择音效文件", parent=self,
+        )
+        self.folder_picker = ResourcePathPicker(
+            "", directory=True, dialog_title="选择音效文件夹", parent=self,
+        )
 
         self.stack = QStackedWidget(self)
         empty_page = QWidget(self)
@@ -331,30 +338,65 @@ class MasonryLayout(QLayout):
     def minimumSize(self) -> QSize:  # noqa: N802
         return QSize(300, self.heightForWidth(300))
 
+_IMAGE_PREVIEW_MAX_ITEMS = 200
+_IMAGE_PREVIEW_BATCH = 4
+_IMAGE_PREVIEW_MAX_SIDE = 512
+
+
 class MasonryImageCard(QWidget):
     """Aspect-ratio thumbnail with an elided filename caption."""
 
     def __init__(self, path: Path, parent=None):
         super().__init__(parent)
         self.path = path
+        self.pixmap = QPixmap()
+        self._decoded = False
         reader = QImageReader(str(path))
         reader.setAutoTransform(True)
         source_size = reader.size()
-        if source_size.isValid() and max(source_size.width(), source_size.height()) > 512:
-            source_size.scale(QSize(512, 512), Qt.AspectRatioMode.KeepAspectRatio)
-            reader.setScaledSize(source_size)
-        self.pixmap = QPixmap.fromImage(reader.read())
+        self._source_size = source_size if source_size.isValid() else QSize()
         self.setObjectName("masonryImageCard")
         self.setToolTip(path.name)
         self.setAccessibleName(path.name)
+
+    def decode(self) -> bool:
+        if self._decoded:
+            return not self.pixmap.isNull()
+        self._decoded = True
+        try:
+            reader = QImageReader(str(self.path))
+            reader.setAutoTransform(True)
+            source_size = reader.size()
+            if source_size.isValid():
+                if not self._source_size.isValid():
+                    self._source_size = source_size
+                if max(source_size.width(), source_size.height()) > _IMAGE_PREVIEW_MAX_SIDE:
+                    target = QSize(source_size)
+                    target.scale(
+                        QSize(_IMAGE_PREVIEW_MAX_SIDE, _IMAGE_PREVIEW_MAX_SIDE),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                    )
+                    reader.setScaledSize(target)
+            image = reader.read()
+            if not image.isNull():
+                self.pixmap = QPixmap.fromImage(image)
+        except Exception:
+            self.pixmap = QPixmap()
+        self.updateGeometry()
+        self.update()
+        return not self.pixmap.isNull()
 
     def hasHeightForWidth(self) -> bool:  # noqa: N802
         return True
 
     def _image_height(self, width: int) -> int:
-        if self.pixmap.isNull() or self.pixmap.width() <= 0:
+        if not self.pixmap.isNull() and self.pixmap.width() > 0:
+            source_width, source_height = self.pixmap.width(), self.pixmap.height()
+        elif self._source_size.isValid() and self._source_size.width() > 0:
+            source_width, source_height = self._source_size.width(), self._source_size.height()
+        else:
             return 96
-        natural = round(width * self.pixmap.height() / self.pixmap.width())
+        natural = round(width * source_height / source_width)
         return max(72, min(230, natural))
 
     def heightForWidth(self, width: int) -> int:  # noqa: N802
@@ -393,8 +435,13 @@ class MasonryFlow(QWidget):
         self.setObjectName("imageMasonryFlow")
         self.layout = MasonryLayout(self, column_count=column_count)
         self.cards: list[MasonryImageCard] = []
+        self._pending_decode: list[MasonryImageCard] = []
+        self._decode_generation = 0
 
     def set_paths(self, paths: list[Path]) -> None:
+        self._decode_generation += 1
+        generation = self._decode_generation
+        self._pending_decode = []
         while self.layout.count():
             item = self.layout.takeAt(0)
             if item.widget() is not None:
@@ -403,6 +450,24 @@ class MasonryFlow(QWidget):
         for card in self.cards:
             self.layout.addWidget(card)
         self._sync_height()
+        self._pending_decode = list(self.cards)
+        if self._pending_decode:
+            QTimer.singleShot(0, self, lambda: self._decode_next_batch(generation))
+
+    def _decode_next_batch(self, generation: int) -> None:
+        if generation != self._decode_generation or not shiboken6.isValid(self):
+            return
+        decoded = 0
+        while self._pending_decode and decoded < _IMAGE_PREVIEW_BATCH:
+            card = self._pending_decode.pop(0)
+            if not shiboken6.isValid(card):
+                continue
+            card.decode()
+            decoded += 1
+        if decoded:
+            self._sync_height()
+        if self._pending_decode:
+            QTimer.singleShot(0, self, lambda: self._decode_next_batch(generation))
 
     def _sync_height(self) -> None:
         width = max(300, self.width())
@@ -505,7 +570,7 @@ class ImagePreviewDrawer(QFrame):
                     path for path in directory.iterdir()
                     if path.is_file() and path.suffix.lower() in CUSTOM_ICON_SUFFIXES
                 )
-                paths = [path for path in candidates if QImageReader(str(path)).canRead()]
+                paths = candidates[:_IMAGE_PREVIEW_MAX_ITEMS]
             except OSError:
                 paths = []
         self.path_label.setText(str(directory))
@@ -700,17 +765,22 @@ class SettingsPopupAction(QAction):
 
     def setCheckable(self, checkable: bool) -> None:  # noqa: N802
         self._settings_checkable = bool(checkable)
+        super().setCheckable(self._settings_checkable)
+        if self._settings_checkable:
+            super().setChecked(self._settings_checked)
         self.changed.emit()
 
     def isCheckable(self) -> bool:  # noqa: N802
-        return self._settings_checkable
+        return bool(super().isCheckable())
 
     def setChecked(self, checked: bool) -> None:  # noqa: N802
         self._settings_checked = bool(checked)
+        if self._settings_checkable:
+            super().setChecked(self._settings_checked)
         self.changed.emit()
 
     def isChecked(self) -> bool:  # noqa: N802
-        return self._settings_checked
+        return bool(super().isChecked()) if self._settings_checkable else self._settings_checked
 
 class SettingsPopupMenu(QMenu):
     """Shared menu surface for selectors and commands, including right checks."""
@@ -1068,9 +1138,13 @@ class SettingRow(QFrame):
         if control is None:
             return
         description = control.accessibleDescription()
-        if not note or note in description:
-            return
-        control.setAccessibleDescription(f"{description}{note}" if description else note)
+        previous_note = getattr(self, "_accessible_note", "")
+        if previous_note and description.endswith(previous_note):
+            description = description[: -len(previous_note)]
+        if note and not description.endswith(note):
+            description = f"{description}{note}" if description else note
+        control.setAccessibleDescription(description)
+        self._accessible_note = note
 
     def set_default_state(self, default_text: str | None, *, can_reset: bool) -> None:
         """切换本行的「已修改」呈现；``default_text=None`` 表示当前值就是默认值。
@@ -1824,6 +1898,17 @@ class QuickLaunchItemRow(QWidget):
         copy.addWidget(self.name_label)
         copy.addWidget(self.detail_label)
 
+MAX_QUICK_LAUNCH_ITEMS = 20
+
+
+def _application_dialog_options() -> tuple[str, str]:
+    if sys.platform.startswith("win"):
+        return "", "应用程序 (*.exe *.lnk *.bat);;所有文件 (*)"
+    if os.path.isdir("/Applications"):
+        return "/Applications", "应用程序 (*.app);;所有文件 (*)"
+    return "", "所有文件 (*)"
+
+
 class QuickLaunchEditor(QWidget):
     """Small application picker persisted into the modern menu."""
 
@@ -1831,6 +1916,10 @@ class QuickLaunchEditor(QWidget):
 
     def __init__(self, apps: list[dict], parent=None):
         super().__init__(parent)
+        self._press_pos: QPoint | None = None
+        self._press_item: QListWidgetItem | None = None
+        self._press_on_check = False
+        self._dragging = False
         self.list = QListWidget(self)
         self.list.setObjectName("quickLaunchList")
         self.list.setMinimumHeight(116)
@@ -1879,6 +1968,8 @@ class QuickLaunchEditor(QWidget):
         self._sync_content_height()
 
     def add_app(self, app: dict) -> None:
+        if self.list.count() >= MAX_QUICK_LAUNCH_ITEMS:
+            return
         app = dict(app)
         # 矢量图标（默认浏览器 / 取不到系统图标时的兜底）要记下请求：列表项不是控件，换主题
         # 时只能靠这一格重画（见 ``refresh_settings_icons``）。系统图标不记——那是别人画的。
@@ -1915,11 +2006,14 @@ class QuickLaunchEditor(QWidget):
         return [dict(self.list.item(index).data(Qt.ItemDataRole.UserRole)) for index in range(self.list.count())]
 
     def _choose_application(self) -> None:
+        if self.list.count() >= MAX_QUICK_LAUNCH_ITEMS:
+            return
+        start_dir, name_filter = _application_dialog_options()
         path, _ = QFileDialog.getOpenFileName(
             self,
             "选择需要快捷启动的应用",
-            "/Applications" if os.path.isdir("/Applications") else "",
-            "应用程序 (*.app);;所有文件 (*)",
+            start_dir,
+            name_filter,
         )
         if path:
             self.add_app({"name": Path(path).stem, "path": path, "kind": "application"})
@@ -1941,17 +2035,69 @@ class QuickLaunchEditor(QWidget):
         self.list.setVisible(count > 0)
         if count:
             self.list.setFixedHeight(min(226, count * 56 + 10))
+        at_limit = count >= MAX_QUICK_LAUNCH_ITEMS
+        self.add_button.setEnabled(not at_limit)
+        self.add_button.setToolTip(
+            f"最多添加 {MAX_QUICK_LAUNCH_ITEMS} 个快捷项" if at_limit else ""
+        )
         self.changed.emit()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is not self.list.viewport():
+            return super().eventFilter(watched, event)
+        event_type = event.type()
         if (
-            watched is self.list.viewport()
-            and event.type() == QEvent.Type.MouseButtonRelease
+            event_type == QEvent.Type.MouseButtonPress
             and event.button() == Qt.MouseButton.LeftButton
         ):
             point = event.position().toPoint()
             item = self.list.itemAt(point)
-            if item is not None:
+            self._press_pos = point
+            self._press_item = item
+            self._dragging = False
+            self._press_on_check = bool(
+                item is not None
+                and point.x() <= self.list.visualItemRect(item).left() + 36
+            )
+            return super().eventFilter(watched, event)
+        if (
+            event_type == QEvent.Type.MouseMove
+            and event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            if self._press_pos is not None:
+                if (event.position().toPoint() - self._press_pos).manhattanLength() >= (
+                    QApplication.startDragDistance()
+                ):
+                    self._dragging = True
+            if self.list.state() == QAbstractItemView.State.DraggingState:
+                self._dragging = True
+            return super().eventFilter(watched, event)
+        if event_type in (QEvent.Type.Drop, QEvent.Type.DragLeave):
+            self._dragging = True
+            return super().eventFilter(watched, event)
+        if (
+            event_type == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            dragging = (
+                self._dragging
+                or self.list.state() == QAbstractItemView.State.DraggingState
+            )
+            press_item = self._press_item
+            press_on_check = self._press_on_check
+            self._press_pos = None
+            self._press_item = None
+            self._press_on_check = False
+            self._dragging = False
+            if dragging:
+                return super().eventFilter(watched, event)
+            point = event.position().toPoint()
+            item = self.list.itemAt(point)
+            if (
+                item is not None
+                and item is press_item
+                and press_on_check
+            ):
                 row = self.list.visualItemRect(item)
                 if point.x() <= row.left() + 36:
                     checked = item.checkState() == Qt.CheckState.Checked
@@ -1959,4 +2105,5 @@ class QuickLaunchEditor(QWidget):
                         Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked
                     )
                     return True
+            return super().eventFilter(watched, event)
         return super().eventFilter(watched, event)

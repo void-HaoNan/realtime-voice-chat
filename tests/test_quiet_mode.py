@@ -1082,3 +1082,20 @@ def test_quiet_controls_are_editable_on_the_child_page(qapp, tmp_path):
             dialog.close()
             dialog.deleteLater()
         qapp.processEvents()
+
+
+def test_started_minutes_survives_end_and_remaining_rounds_up():
+    clock = FakeClock()
+    state = quiet_mode.QuietState(clock=clock)
+    state.start(15)
+    assert state.started_minutes() == 15
+    assert state.remaining_seconds() == pytest.approx(15 * 60)
+    assert quiet_mode.format_remaining(899.999) == "15:00"
+    assert quiet_mode.format_remaining(0.001) == "00:01"
+    clock.advance(15 * 60)
+    assert state.manual_active() is False
+    assert state.started_minutes() == 15, "刚结束后档位语义应保留"
+
+    state.start(30)
+    assert state.end_now() is True
+    assert state.started_minutes() == 30

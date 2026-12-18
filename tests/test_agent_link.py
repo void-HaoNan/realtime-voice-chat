@@ -759,8 +759,7 @@ class TestRealFileTailEndToEnd:
         mon = CursorMonitor(cfg_dir, base_dir=tmp_path / ".cursor" / "projects")
         mon.state_changed.connect(lambda k, s: received_states.append((k, s)))
 
-        mon.start()
-        mon._poll()  # 初始化 tailer
+        mon._poll()  # 初始化 tailer（不启动 worker，避免与手工 poll 并发）
 
         # 模拟 Cursor 追加写入事件行
         with open(transcript_file, "a", encoding="utf-8") as f:
@@ -1098,7 +1097,6 @@ class TestOpenCodeSqliteTail:
         received = []
         mon = OpenCodeMonitor(cfg_dir, db_path=db_path)
         mon.state_changed.connect(lambda k, s: received.append(s))
-        mon.start()
         mon._poll()  # 首次 = backfill，不产生事件
         assert received == []
 
@@ -2397,7 +2395,6 @@ class TestOpenCodeSubagentFilter:
         mon = OpenCodeMonitor(cfg_dir, db_path=db_path)
         mon.state_changed.connect(lambda k, s: received.append(s))
         mon.activity.connect(lambda k, t: tools.append(t))
-        mon.start()
         mon._poll()  # backfill
 
         db = sqlite3.connect(db_path)
@@ -2439,7 +2436,6 @@ class TestOpenCodeSubagentFilter:
         received = []
         mon = OpenCodeMonitor(cfg_dir, db_path=db_path)
         mon.state_changed.connect(lambda k, s: received.append(s))
-        mon.start()
         mon._poll()
         db = sqlite3.connect(db_path)
         db.execute("INSERT INTO event VALUES ('s1', 1, 'message.part.updated.1', "
@@ -2546,7 +2542,6 @@ class TestCustomAgentMonitor:
         mon = CustomAgentMonitor("gemini", tmp_path / "cfg", str(events))
         mon.state_changed.connect(lambda k, s: states.append((k, s)))
         mon.activity.connect(lambda k, t: tools.append((k, t)))
-        mon.start()
         mon._poll()  # backfill 初始化
 
         with open(events, "a", encoding="utf-8") as f:
@@ -2567,7 +2562,6 @@ class TestCustomAgentMonitor:
         mon = CustomAgentMonitor("gemini", tmp_path / "cfg", str(missing))
         states = []
         mon.state_changed.connect(lambda k, s: states.append((k, s)))
-        mon.start()
         mon._poll()
         mon._poll()
         assert states == []
@@ -2589,7 +2583,6 @@ class TestCustomAgentMonitor:
             "gemini", tmp_path / "cfg", str(tmp_path / "deep" / "nested" / "ev.jsonl"),
         )
         mon.start()
-        mon._poll()
         assert not (tmp_path / "deep").exists()
         mon.stop()
 
@@ -2725,11 +2718,27 @@ class TestApprovalStickyBubble:
                 self.hidden_calls = 0
                 self._alert_current = None
                 self._alert_queue = []
+                self.shown_buttons: list = []
+                self.alert_calls: list[dict] = []
+
+            def _record_buttons(self, buttons):
+                for button in buttons or ():
+                    label = button[0] if isinstance(button, (tuple, list)) else button
+                    self.shown_buttons.append(label)
 
             def show_bubble(self, text, duration_ms=3200, sticky=False, buttons=None):
+                self._record_buttons(buttons)
                 self._sticky_bubble_active = bool(sticky)
                 self.sticky_shown.append((str(text), bool(sticky)))
-            def show_alert(self, text, *, subtitle="", duration_ms=0, buttons=None, sticky=True, alert_id=""):
+            def show_alert(self, text, *, subtitle="", duration_ms=0, buttons=None,
+                           sticky=True, alert_id="", priority=3,
+                           alert_type="watchdog", metadata=None):
+                self._record_buttons(buttons)
+                self.alert_calls.append({
+                    "text": str(text), "sticky": bool(sticky),
+                    "alert_id": str(alert_id), "priority": int(priority),
+                    "alert_type": str(alert_type), "buttons": buttons,
+                })
                 self._alert_queue.append({"id": alert_id, "text": str(text), "sticky": sticky})
                 if self._alert_current is None and self._alert_queue:
                     self._alert_current = self._alert_queue.pop(0)
@@ -2753,7 +2762,6 @@ class TestApprovalStickyBubble:
 
         cfg = Config(base=tmp_path)
         mgr = AgentLinkManager(FakeWin(), cfg)
-        mgr.win.shown_buttons = []
         return mgr
 
     def _single_pending(self, mgr, agent_key: str) -> dict:
@@ -2782,6 +2790,8 @@ class TestApprovalStickyBubble:
         # legacy 内置预设 approval.tool 首句：请求使用工具名（原 fallback 含「审批」字样）
         assert "请求使用工具" in text and "bash" in text
         assert mgr.win.shown_buttons == [], "减法后审批气泡永不出按钮（纯提示）"
+        assert mgr.win.alert_calls[-1]["alert_type"] == "approval"
+        assert mgr.win.alert_calls[-1]["buttons"] in (None, [])
 
     def test_approval_request_never_shows_command_text(self, tmp_path):
         """脱敏口径（#226）：桥接不再落被审批命令明文；即使旧桥/手写桩带了
@@ -2902,6 +2912,8 @@ class TestApprovalStickyBubble:
         assert "方案 A" in text and "方案 B" in text and "方案 C" in text
         assert "请到 DSH 界面选择" in text
         assert mgr.win.shown_buttons == [], "减法后问题气泡永不出按钮（纯提示）"
+        assert mgr.win.alert_calls[-1]["alert_type"] == "question"
+        assert mgr.win.alert_calls[-1]["buttons"] in (None, [])
 
     def test_question_resolved_dismisses(self, tmp_path):
         """question/resolved → 气泡收尾。"""
@@ -3116,12 +3128,27 @@ class TestInteractionIdentityGate:
                 self._alert_current = None
                 self._alert_queue = []
                 self.shown_buttons = []
+                self.alert_calls = []
                 self.sticky_shown = []
 
+            def _record_buttons(self, buttons):
+                for button in buttons or ():
+                    label = button[0] if isinstance(button, (tuple, list)) else button
+                    self.shown_buttons.append(label)
+
             def show_bubble(self, text, duration_ms=3200, sticky=False, buttons=None):
+                self._record_buttons(buttons)
                 self._sticky_bubble_active = bool(sticky)
                 self.sticky_shown.append((str(text), bool(sticky)))
-            def show_alert(self, text, *, subtitle="", duration_ms=0, buttons=None, sticky=True, alert_id=""):
+            def show_alert(self, text, *, subtitle="", duration_ms=0, buttons=None,
+                           sticky=True, alert_id="", priority=3,
+                           alert_type="watchdog", metadata=None):
+                self._record_buttons(buttons)
+                self.alert_calls.append({
+                    "text": str(text), "sticky": bool(sticky),
+                    "alert_id": str(alert_id), "priority": int(priority),
+                    "alert_type": str(alert_type), "buttons": buttons,
+                })
                 self._alert_queue.append({"id": alert_id, "text": str(text), "sticky": sticky})
                 if self._alert_current is None and self._alert_queue:
                     self._alert_current = self._alert_queue.pop(0)
@@ -3145,7 +3172,6 @@ class TestInteractionIdentityGate:
 
         cfg = Config(base=tmp_path)
         mgr = AgentLinkManager(FakeWin(), cfg)
-        mgr.win.shown_buttons = []
         return mgr
 
     def _make_mon(self, tmp_path):
@@ -3184,6 +3210,7 @@ class TestInteractionIdentityGate:
         assert item["kind"] == "approval"
         assert item["approval_id"] == "ap-x"
         assert mgr.win.shown_buttons == [], "减法后不出按钮（纯提示）"
+        assert mgr.win.alert_calls[-1]["alert_type"] == "approval"
         mgr._on_approval_resolved("dsh", {"approvalId": "ap-x"})
         assert mgr.pending_interactions_for("dsh") == {}
 
@@ -3242,6 +3269,7 @@ class TestInteractionIdentityGate:
         item = next(iter(pending.values()))
         assert item["kind"] == "question"
         assert mgr.win.shown_buttons == []
+        assert mgr.win.alert_calls[-1]["alert_type"] == "question"
         mgr._on_question_resolved("dsh", {"callId": "call-q", "sessionId": "s-1"})
         assert mgr.pending_interactions_for("dsh") == {}
 
@@ -4911,6 +4939,7 @@ class TestUnifiedEventEnvelopeSchema:
 
         assert got, f"信封版本合法，语义事件不得因嵌套 data.schema={nested_schema} 丢失"
         assert type(got[0]).__name__ == "RetryEvent", got[0]
+        assert got[0].code == "429", "顶层 failure 必须与嵌套 data 合并后保留"
 
     def test_v99_envelope_with_v1_nested_not_bypassed(self, tmp_path):
         """信封 agent-event/v99 + data.schema=agent-event/v1 不得绕过白名单。"""

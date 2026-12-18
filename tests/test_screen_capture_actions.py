@@ -837,7 +837,7 @@ def test_watcher_pause_restore_is_symmetric_with_the_previous_state():
     action = _make_actions(controller=_FakeController(), watcher=paused,
                            ocr=lambda _img: "x")
     assert action.run() is True
-    assert paused.pauses == 1
+    assert paused.pauses == 0, "未运行的 watcher 不该被施加 pause 副作用"
     assert paused.resumes == 0
     assert paused.apply_configs == 0
     assert paused.running is False
@@ -2214,3 +2214,189 @@ def test_retranslate_is_blocked_when_the_chat_service_is_turned_off():
 
     assert len(calls) == 1, "服务已关闭仍发出了重翻请求"
     assert len(presenter.results) == before, "被闸门挡住的重翻不该摆卡片"
+
+
+# ------------------------------------------------ 修复回归：取消/超时/异常收口
+
+def test_translate_reports_missing_ocr_engine_instead_of_empty_text(monkeypatch):
+    monkeypatch.setattr(actions_mod, "resolve_ocr_engine", lambda: None)
+    presenter = _RecordingPresenter()
+    calls: list = []
+    action = _make_actions(
+        controller=_FakeController(action=ACTION_TRANSLATE), ocr=None,
+        translator=lambda _img, source: calls.append(source) or "x",
+        presenter=presenter,
+    )
+
+    assert action.run() is True
+    assert action.busy is False
+    assert calls == []
+    assert _loading_cards(presenter) == []
+    result = _final(presenter)
+    assert result.status == actions_mod.OCR_PENDING_REASON
+    assert "没有识别到文字" not in result.status
+
+
+def test_retranslate_import_failure_shows_failure_card_without_stuck_spinner(monkeypatch):
+    host = _FakeHost()
+    host.cfg = {"context_menu_appearance": {"theme": "light"}}
+    presenter = _RecordingPresenter()
+    action = ScreenCaptureActions(
+        host, controller=_FakeController(action=ACTION_TRANSLATE),
+        ocr=lambda _img: "Hello world", presenter=presenter, run_inline=True,
+    )
+    action._last_ocr_source = "Hello world"
+    monkeypatch.setitem(sys.modules, "pet.screen_capture.translate", None)
+
+    action._retranslate("日本語")
+
+    result = _final(presenter)
+    assert result.loading is False
+    assert "翻译失败" in result.status
+    assert result.primary == "Hello world"
+
+
+def test_dropped_stale_card_does_not_emit_result_ready():
+    presenter = ScreenCapturePresenter(panel_factory=None)
+    presenter.show(ScreenResult(title="截图翻译", primary="新"), round_key=2)
+    action = ScreenCaptureActions(
+        _FakeHost(), controller=_FakeController(), presenter=presenter,
+        run_inline=True,
+    )
+    ready: list = []
+    action.result_ready.connect(ready.append)
+
+    stale = ScreenResult(title="截图翻译", primary="旧", force_panel=True)
+    action._emit_result(stale, actions_mod._OpContext(round_key=1))
+    assert ready == [], "被展示层丢弃的旧卡片仍发了 result_ready"
+
+    fresh = ScreenResult(title="截图翻译", primary="新2", force_panel=True)
+    action._emit_result(fresh, actions_mod._OpContext(round_key=3))
+    assert ready == [fresh]
+
+
+def test_action_dispatch_exception_releases_busy():
+    presenter = _RecordingPresenter()
+    action = _make_actions(controller=_FakeController(action=ACTION_OCR),
+                           ocr=lambda _img: "x", presenter=presenter)
+    failures: list[str] = []
+    action.failed.connect(failures.append)
+    action._run_ocr = lambda _context: (_ for _ in ()).throw(RuntimeError("dispatch boom"))
+
+    assert action.run() is True
+    assert action.busy is False
+    assert failures and "dispatch boom" in failures[0]
+
+
+def test_thread_start_failure_releases_busy(monkeypatch):
+    class _RaisingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading, "Thread", _RaisingThread)
+    presenter = _RecordingPresenter()
+    action = _make_actions(controller=_FakeController(action=ACTION_OCR),
+                           ocr=lambda _img: "识别到的文字", presenter=presenter,
+                           run_inline=False, release=lambda: True)
+    failures: list[str] = []
+    action.failed.connect(failures.append)
+
+    assert action.run() is True
+    assert action.busy is False
+    assert failures and "can't start new thread" in failures[0]
+    assert action._pending is None
+
+
+def test_stage_timeout_releases_busy_and_discards_late_result():
+    gate = threading.Event()
+    presenter = _RecordingPresenter()
+    action = _make_actions(
+        controller=_FakeController(action=ACTION_OCR),
+        ocr=lambda _img: (gate.wait(10), "迟到文字")[1],
+        presenter=presenter, run_inline=False, release=lambda: True,
+    )
+    action._stage_timeout_seconds = 0.05
+    ready: list = []
+    failures: list[str] = []
+    action.result_ready.connect(ready.append)
+    action.failed.connect(failures.append)
+
+    assert action.run() is True
+    assert _pump_until(lambda: not action.busy, timeout=5.0), "超时未释放 busy"
+    assert failures and "超时" in failures[0]
+    assert action._pending is None
+    assert ready == []
+
+    gate.set()
+    assert _pump_until(
+        lambda: not any(t.name == "pet-screen-capture" for t in threading.enumerate()))
+    assert ready == []
+    assert _finals(presenter) == []
+
+
+def test_cancel_releases_busy_and_drops_inflight_result():
+    gate = threading.Event()
+    presenter = _RecordingPresenter()
+    action = _make_actions(
+        controller=_FakeController(action=ACTION_OCR),
+        ocr=lambda _img: (gate.wait(10), "迟到文字")[1],
+        presenter=presenter, run_inline=False, release=lambda: True,
+    )
+    ready: list = []
+    action.result_ready.connect(ready.append)
+    assert action.run() is True
+    assert action.cancel() is True
+    assert action.busy is False
+    gate.set()
+    assert _pump_until(
+        lambda: not any(t.name == "pet-screen-capture" for t in threading.enumerate()))
+    assert ready == []
+
+
+def test_copy_png_encoding_runs_off_the_gui_thread(qapp, monkeypatch):
+    main_thread = threading.current_thread().name
+    seen: list[str] = []
+
+    def fake_encode(image):
+        seen.append(threading.current_thread().name)
+        return b"\x89PNG\r\n\x1a\nfake"
+
+    monkeypatch.setattr(ScreenCaptureActions, "_encode_png", staticmethod(fake_encode))
+    clipboard = QApplication.clipboard()
+    clipboard.clear()
+    presenter = _RecordingPresenter()
+    action = _make_actions(controller=_FakeController(action=ACTION_COPY),
+                           presenter=presenter, run_inline=False, release=lambda: True)
+
+    assert action.run() is True
+    assert _pump_until(lambda: any("已复制到剪贴板" in s for s in presenter.statuses))
+    assert seen and seen[0] != main_thread, "PNG 编码仍在 GUI 线程"
+    assert "image/png" in clipboard.mimeData().formats()
+    clipboard.clear()
+
+
+def test_watcher_not_running_pause_does_not_pollute_restore():
+    watcher = _FakeWatcher(running=False, allowed=True)
+    gate = actions_mod._WatcherGate(lambda: watcher)
+    gate.pause()
+    assert watcher.pauses == 0
+    watcher.running = True
+    gate.restore()
+    assert watcher.resumes == 0
+
+
+def test_watcher_pause_exception_rolls_back_resume():
+    class _FlakyWatcher(_FakeWatcher):
+        def pause(self):
+            self.pauses += 1
+            raise RuntimeError("pause boom")
+
+    watcher = _FlakyWatcher(running=True)
+    gate = actions_mod._WatcherGate(lambda: watcher)
+    gate.pause()
+    assert watcher.pauses == 1
+    assert watcher.resumes == 1, "pause 抛异常后应尝试 resume 回滚"
+    assert gate._paused_watcher is None

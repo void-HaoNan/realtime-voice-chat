@@ -26,12 +26,12 @@ arm 条件严格对齐旧机（批 A/批 D 通用约束）：只有「边缘探�
 判定口径逐条对齐旧机 ``window.py`` 的接线（``:4275`` 落地兜底 /
 ``:4453-4455`` 每 tick 驱动）：
 
-1. **触界**（``touching_boundary``）：sprite 左上角回到「身体框贴 bounds 四边」
+1. **触界**（``touching_boundary``）：sprite 左上角回到「身体框贴有效边界四边」
    的活动范围端点即算触界，与 ``ThrowPhysicsController._sprite_bounds``
-   （``sprite_physics.py:69-84``，物理反弹/落地口径）逐式同源——该口径目前
-   是私有方法、无只读状态可取，故本模块按同式重算并注释出处；旧机只把
-   左右缘与地面算触界，本移植照抄（顶边反弹后速度通常仍高，空中阈值继续
-   跟随即可）。
+   （``sprite_physics.py:69-84``，物理反弹/落地口径）逐式同源——多屏按该
+   sprite 的 ``_clamp_rects`` 并集外接 + 身体 x 带地板（``sprite_effective_bounds``），
+   否则用 sprite 自己的 bounds / 宿主 bounds；旧机只把左右缘与地面算触界，
+   本移植照抄（顶边反弹后速度通常仍高，空中阈值继续跟随即可）。
 2. **跟随分档**：触界阈值 ``THROW_EGG_RECOVER_SPEED``（贴地弹跳防抖），
    空中阈值 ``THROW_EGG_AIR_FOLLOW_SPEED``（只防近零速 atan2 抖动）；
    速度 >= 分档阈值才写角度，角度 = ``90 + degrees(atan2(vy, vx))``
@@ -67,6 +67,7 @@ from PySide6.QtCore import QRect, QRectF
 
 from .pet_sprite import INTERACTION_NORMAL, INTERACTION_THROWN
 from .throw_egg import THROW_EGG_AIR_FOLLOW_SPEED, THROW_EGG_RECOVER_SPEED
+from .window_placement import DesktopArea, band_bounds
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +92,52 @@ def sprite_activity_bounds(sprite: Any, bounds: QRectF) -> tuple[float, float, f
     right = max(left, bounds.right() - off_x - body.width())
     bottom = max(top, bounds.bottom() - off_y - body.height())
     return float(left), float(top), float(right), float(bottom)
+
+
+def sprite_effective_bounds(sprite: Any, fallback: QRect | QRectF) -> QRectF:
+    """该 sprite 本次判定的有效边界（与 ThrowPhysicsController._effective_bounds 同式）。
+
+    多屏跨屏域（``_clamp_rects``）存在时左右墙取并集外接、地板按身体 x 带取
+    相交屏的 ``band_bounds``；否则用 sprite 自己的 bounds，最后才回退宿主单矩形。
+    """
+    clamp_rects = getattr(sprite, "_clamp_rects", None)
+    if clamp_rects:
+        united = None
+        for r in clamp_rects:
+            qr = QRect(int(r.x()), int(r.y()), int(r.width()), int(r.height()))
+            united = qr if united is None else united.united(qr)
+        if united is not None:
+            rect = sprite.rect()
+            local_getter = getattr(sprite, "_body_local_rect", None)
+            if callable(local_getter):
+                body_local = local_getter()
+            else:
+                body = sprite.body_rect() if hasattr(sprite, "body_rect") else rect
+                body_local = QRect(body.x() - rect.x(), body.y() - rect.y(),
+                                   body.width(), body.height())
+            # body_rect() 是 overlay 局部坐标（已含 pos）；统一由 sprite 局部 + pos 重建，
+            # 与 ThrowPhysicsController._effective_bounds 同式（禁止二次加 pos）。
+            pos = sprite.pos
+            body_global = QRect(
+                int(pos.x() + body_local.x()),
+                int(pos.y() + body_local.y()),
+                body_local.width(), body_local.height(),
+            )
+            area = DesktopArea(
+                bounds=united,
+                screens=tuple(
+                    QRect(int(r.x()), int(r.y()), int(r.width()), int(r.height()))
+                    for r in clamp_rects),
+            )
+            band = band_bounds(area, body_global)
+            return QRectF(united.left(), band.top(),
+                          united.width(), band.bottom() - band.top() + 1)
+    own = getattr(sprite, "bounds", None)
+    if own is not None:
+        own_rect = QRectF(own)
+        if not own_rect.isNull():
+            return own_rect
+    return QRectF(fallback)
 
 
 def touching_boundary(sprite: Any, bounds: QRect | QRectF,
@@ -156,9 +203,14 @@ class SpriteThrowEggWorld:
         del dt  # 见 docstring：本世界没有时间基
         if not self._angles:
             return
-        for sprite in list(sprites):
+        current = list(sprites)
+        present = set()
+        for sprite in current:
+            present.add(sprite)
             if sprite in self._angles:
                 self._tick_sprite(sprite)
+        for sprite in [s for s in self._angles if s not in present]:
+            self.end(sprite, "missing")
 
     def _tick_sprite(self, sprite: Any) -> None:
         if getattr(sprite, "interaction_state", INTERACTION_NORMAL) != INTERACTION_THROWN:
@@ -169,7 +221,8 @@ class SpriteThrowEggWorld:
             return
         vx, vy = self._velocity_of(sprite)
         speed = math.hypot(vx, vy)
-        touching = touching_boundary(sprite, self._bounds)
+        touching = touching_boundary(
+            sprite, sprite_effective_bounds(sprite, self._bounds))
         follow_threshold = (
             THROW_EGG_RECOVER_SPEED if touching else THROW_EGG_AIR_FOLLOW_SPEED
         )
@@ -310,5 +363,6 @@ __all__ = [
     "SpriteThrowEggWorld",
     "create_throw_egg_world",
     "sprite_activity_bounds",
+    "sprite_effective_bounds",
     "touching_boundary",
 ]

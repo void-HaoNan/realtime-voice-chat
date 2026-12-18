@@ -751,6 +751,205 @@ def test_speak_hint_mentions_quiet_mode(tmp_path):
     assert "免打扰" in hint, f"节日语音播报的说明没提免打扰：{hint!r}"
 
 
+# ---------------------------------------------------------------- 休眠/跨分钟补发
+def test_tick_catches_up_after_missing_the_exact_minute_without_duplicating(tmp_path):
+    """跨过提醒分钟仍应在宽限窗口内补发；同一槽位不得重复播报。"""
+    service, app = _service(_cfg_with(tmp_path, festival_reminder_speak=False))
+    service.apply_config()
+
+    service._on_tick(dt.datetime(2026, 2, 17, 9, 3, 5))
+    assert len(app.win.bubbles) == 1, "跨过 09:00 三分钟应补发一次"
+    service._on_tick(dt.datetime(2026, 2, 17, 9, 4, 35))
+    assert len(app.win.bubbles) == 1, "同一槽位不得重复补发"
+
+
+def test_tick_does_not_fire_after_the_grace_window(tmp_path):
+    """超出宽限窗口的陈旧提醒不再补发（避免唤醒后轰炸）。"""
+    service, app = _service(_cfg_with(tmp_path, festival_reminder_speak=False))
+    service.apply_config()
+    service._on_tick(dt.datetime(2026, 2, 17, 9, 30, 0))
+    assert app.win.bubbles == []
+
+
+def test_catch_up_does_nothing_when_master_switch_is_off(tmp_path):
+    """总开关关闭时启动补提醒不得绕过开关出声/冒泡。"""
+    service, app = _service(_cfg_with(tmp_path, festival_reminder_enabled=False))
+    service.apply_config()
+    service._catch_up(dt.datetime(2026, 2, 17, 12, 0))
+    assert app.win.bubbles == []
+
+
+def test_catch_up_does_not_shift_the_later_quote_index(tmp_path):
+    """启动补报只算一次播报；晚些时候的正式提醒文案索引不得多跳一位。"""
+    config = _cfg_with(
+        tmp_path,
+        festival_reminder_speak=False,
+        festival_reminder_mode="custom",
+        festival_reminder_times="09:00, 21:00",
+    )
+    service, app = _service(config)
+    service.apply_config()
+
+    service._catch_up(dt.datetime(2026, 2, 17, 9, 0, 5))
+    service._on_tick(dt.datetime(2026, 2, 17, 21, 0, 5))
+
+    expected = F.build_festival_text(
+        dt.date(2026, 2, 17), F.normalize_festival_config(config), 1
+    )
+    assert len(app.win.bubbles) == 2
+    assert app.win.bubbles[1] == expected
+
+
+# ---------------------------------------------------------------- 生日 / 节日动画
+def test_birthday_is_wired_into_reminders(tmp_path):
+    """「我的生日」不再是死开关：当天按动态节日提醒，非法日期静默落空。"""
+    config = _cfg_with(
+        tmp_path,
+        festival_reminder_speak=False,
+        festival_reminder_mode="custom",
+        festival_reminder_times="09:00",
+        festival_birthday="10/24",
+    )
+    service, app = _service(config)
+    service.apply_config()
+    service._on_tick(dt.datetime(2026, 10, 24, 9, 0, 5))
+    assert app.win.bubbles and "生日" in app.win.bubbles[0]
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    bad_config = _cfg_with(
+        bad_dir,
+        festival_reminder_speak=False,
+        festival_reminder_mode="custom",
+        festival_reminder_times="09:00",
+        festival_birthday="02-30",
+    )
+    bad_service, bad_app = _service(bad_config)
+    bad_service.apply_config()
+    bad_service._on_tick(dt.datetime(2026, 10, 24, 9, 0, 5))
+    assert bad_app.win.bubbles == []
+
+
+def test_birthday_leap_day_only_fires_in_leap_years(tmp_path):
+    config = _cfg_with(
+        tmp_path,
+        festival_reminder_speak=False,
+        festival_reminder_mode="custom",
+        festival_reminder_times="09:00",
+        festival_birthday="02-29",
+    )
+    service, app = _service(config)
+    service.apply_config()
+    service._on_tick(dt.datetime(2026, 2, 28, 9, 0, 5))
+    assert app.win.bubbles == []
+    service._on_tick(dt.datetime(2028, 2, 29, 9, 0, 5))
+    assert len(app.win.bubbles) == 1 and "生日" in app.win.bubbles[0]
+
+
+def test_clean_birthday_accepts_tolerant_formats_and_drops_invalid():
+    from pet.festival.service import clean_birthday
+
+    assert clean_birthday("10-24") == "10-24"
+    assert clean_birthday("10/24") == "10-24"
+    assert clean_birthday("10月24日") == "10-24"
+    assert clean_birthday("02-30") == ""
+    assert clean_birthday("nonsense") == ""
+
+
+def test_festival_animation_switch_plays_matching_asset_once(tmp_path):
+    """「节日动画」接线：当天第一次提醒播放匹配动作（素材存在时），后续不重复。"""
+    class _AnimWin(_Win):
+        def __init__(self):
+            super().__init__()
+            self.played: list[str] = []
+
+        def switch_clip(self, name, *_args, **_kwargs):
+            self.played.append(name)
+            return True
+
+    service, app = _service(_cfg_with(
+        tmp_path, festival_reminder_speak=False, festival_reminder_animation=True,
+    ))
+    anim_win = _AnimWin()
+    app.win = anim_win
+    service.apply_config()
+    service._on_tick(dt.datetime(2026, 9, 25, 9, 0, 5))   # 中秋
+    service._on_tick(dt.datetime(2026, 9, 25, 21, 0, 5))
+    assert anim_win.played == ["中秋赏月吃月饼"]
+
+    off_dir = tmp_path / "off"
+    off_dir.mkdir()
+    off_service, off_app = _service(_cfg_with(
+        off_dir, festival_reminder_speak=False, festival_reminder_animation=False,
+    ))
+    off_win = _AnimWin()
+    off_app.win = off_win
+    off_service.apply_config()
+    off_service._on_tick(dt.datetime(2026, 9, 25, 9, 0, 5))
+    assert off_win.played == []
+
+
+# ---------------------------------------------------------------- 试听与气泡占位
+def test_settings_preview_uses_unsaved_form_config(tmp_path, monkeypatch):
+    """进程内试听必须用表单当前配置（不能读运行期那份保存前的旧配置）。"""
+    from PySide6.QtWidgets import QWidget
+
+    from pet.festival import service as service_mod
+
+    class _FakeDatetime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 2, 17, 12, 0, 0)
+
+    monkeypatch.setattr(service_mod, "datetime", _FakeDatetime)
+    runtime_cfg = _cfg_with(tmp_path, festival_reminder_speak=False,
+                            festival_reminder_show_quote=True)
+    service, app = _service(runtime_cfg)
+    service.apply_config()
+
+    page = _page(tmp_path)
+    page.enabled_check.setChecked(True)
+    page.quote_check.setChecked(False)      # 表单改成不附文案（未保存）
+    host = QWidget()
+    host.on_festival_now = service.remind_now
+    page.setParent(host)
+    try:
+        page.preview_btn.click()
+    finally:
+        page.deleteLater()
+        host.deleteLater()
+    assert app.win.bubbles == ["今天是春节。"]
+
+
+def test_suppressed_bubble_never_clobbers_an_alert(tmp_path):
+    """设置页抑制期也不能直写覆盖正挂着的提醒，应改道桌面通知。"""
+    service, app = _service(_cfg_with(tmp_path, festival_reminder_speak=False))
+    service.apply_config()
+    app.win._bubble_suppressed = True
+    app.win._alert_current = {"alertType": "approval"}
+    clobbered: list[str] = []
+
+    class _AlertBubble:
+        def show_text(self, text, *_args, **_kwargs):
+            clobbered.append(text)
+
+    app.win._speech_bubble = _AlertBubble()
+    app.win.visible_content_rect = lambda: object()
+    service._bubble("今天是春节。")
+
+    assert clobbered == [], "不得覆盖审批提醒"
+    assert app.notices == [("节日提醒", "今天是春节。")]
+
+
+def test_should_speak_at_reads_current_config_not_cached(tmp_path):
+    """让位判定现读配置：保存后未重新 apply_config 也要生效。"""
+    service, app = _service(_cfg_with(tmp_path, festival_reminder_speak=False))
+    service.apply_config()
+    assert service.should_speak_at("2026-02-17T09:00#hourly") is False
+    app.config.set("festival_reminder_speak", True)
+    assert service.should_speak_at("2026-02-17T09:00#hourly") is True
+
+
 # ---------------------------------------------------------------- 设置页「立即试听」
 def _page(tmp_path):
     from PySide6.QtWidgets import QApplication

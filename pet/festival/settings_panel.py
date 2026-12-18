@@ -12,7 +12,7 @@
 
 **为什么域卡片由本模块构建**（``build_domain_page``）：本页在设置对话框里不作为一个
 独立页面出现——它的行整体搬进「语音」域。若让对话框侧现造卡片（``page_content``），
-本页的四段分组标题会跟着外面的容器一起散架，整块只剩一张无标题的长卡。这里
+本页的各段分组标题会跟着外面的容器一起散架，整块只剩一张无标题的长卡。这里
 按 ``settings_interaction`` / ``settings_file_interpret`` 的先例，把**域卡片连同
 分段标题一次性建好并交给对话框**：分组标题（何时提醒 / 提醒哪些日子 / 怎么提醒 /
 生日 / 少用项）于是和行一起存活。对话框侧只剩一行调用。
@@ -22,7 +22,7 @@
 一起改，否则分隔线会挂到别的行上。
 
 本模块只碰可见性、行序与分组标题：**配置键、读写、调度语义、动画/音效链路一行没动**
-（都在 ``pet/festival_settings.py`` 与 ``pet/festival_service.py`` 里）。
+（都在 ``pet/festival/settings.py`` 与 ``pet/festival/service.py`` 里）。
 """
 
 from __future__ import annotations

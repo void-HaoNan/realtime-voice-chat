@@ -15,16 +15,66 @@
 from __future__ import annotations
 
 import logging
+import re
+import threading
+from contextlib import contextmanager
 from datetime import date, datetime
 
 from pet.festival import (
     NO_FESTIVAL_TEXT,
     build_festival_text,
+    festivals_on,
     normalize_festival_config,
-    reminder_slot,
+    pick_quote,
+    reminder_times,
     startup_slot,
 )
+from ..voice_chime import clean_flag
+
 logger = logging.getLogger(__name__)
+
+#: 错过提醒分钟后仍在宽限窗口内补发（系统休眠/事件循环卡顿跨过整分钟）。
+REMINDER_GRACE_MINUTES = 10
+
+#: 节日/生日可顺带播放的素材名（角色素材池没有时静默跳过）。
+FESTIVAL_ANIMATIONS: dict[str, str] = {
+    "zhongqiu": "中秋赏月吃月饼",
+    "christmas": "堆雪人",
+}
+BIRTHDAY_ANIMATION = "端蛋糕送礼物"
+
+_PREVIEW_LOCAL = threading.local()
+
+
+@contextmanager
+def preview_config(config):
+    """试听期间用表单当前配置覆盖服务读取的配置（不写盘、不改运行期配置）。"""
+    previous = getattr(_PREVIEW_LOCAL, "config", None)
+    _PREVIEW_LOCAL.config = config
+    try:
+        yield
+    finally:
+        _PREVIEW_LOCAL.config = previous
+
+
+def _preview_override():
+    return getattr(_PREVIEW_LOCAL, "config", None)
+
+
+def clean_birthday(value) -> str:
+    """把生日文本清洗成 ``MM-DD``；非法或不存在（02-30）返回空串。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    match = re.fullmatch(r"(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*[日号]?", text)
+    if not match:
+        return ""
+    month, day = int(match.group(1)), int(match.group(2))
+    try:
+        date(2024, month, day)
+    except ValueError:
+        return ""
+    return f"{month:02d}-{day:02d}"
 
 
 class FestivalReminderService:
@@ -32,6 +82,7 @@ class FestivalReminderService:
 
     TICK_INTERVAL_MS = 30_000
     BUBBLE_DURATION_MS = 12_000
+    REMINDER_GRACE_MINUTES = REMINDER_GRACE_MINUTES
 
     def __init__(self, app) -> None:
         from PySide6.QtCore import QTimer
@@ -42,6 +93,8 @@ class FestivalReminderService:
         # 当天已触发的槽位；跨天自动清空（槽位本身含日期，这里只是防集合无界增长）
         self._slot_day: date | None = None
         self._fired: set[str] = set()
+        #: 当天实际播报次数（文案索引），与槽位集合分开：启动补报会一次盖两个槽位。
+        self._announced_today = 0
         self._timer = QTimer()
         self._timer.setInterval(self.TICK_INTERVAL_MS)
         self._timer.timeout.connect(self._on_tick)
@@ -59,6 +112,23 @@ class FestivalReminderService:
         """调度 tick 是否在跑（AppShell 的懒启停门控据此决定重启还是只刷配置）。"""
         return bool(self._timer.isActive())
 
+    def _config_source(self):
+        override = _preview_override()
+        if override is not None:
+            return override
+        return getattr(self._app, "config", None)
+
+    @staticmethod
+    def _normalize(source) -> dict:
+        cfg = normalize_festival_config(source if source is not None else {})
+        getter = getattr(source, "get", None)
+        if getter is None:
+            source_dict = source if isinstance(source, dict) else {}
+            getter = source_dict.get
+        cfg["birthday"] = clean_birthday(getter("festival_birthday", ""))
+        cfg["animation"] = clean_flag(getter("festival_reminder_animation", True), True)
+        return cfg
+
     def apply_config(self) -> None:
         """重读配置。
 
@@ -66,8 +136,7 @@ class FestivalReminderService:
         且 config.json 被手改成非法值时回落默认而不是抛异常（本方法在
         start() 路径上执行，抛异常等于功能在启动期直接失败）。
         """
-        config = getattr(self._app, "config", None)
-        self._cfg = normalize_festival_config(config if config is not None else {})
+        self._cfg = self._normalize(self._config_source())
 
     # ------------------------------------------------------------ 对外入口
     def remind_now(self) -> None:
@@ -76,9 +145,21 @@ class FestivalReminderService:
         与语音报时的 say_now 同约定：**无视总开关**，由用户主动发起即执行；
         当天没有任何节日/节气时给出明确文案而不是静默无反应。
         """
+        override = _preview_override()
+        if override is not None:
+            previous = self._cfg
+            self._cfg = self._normalize(override)
+            try:
+                self._remind_once()
+            finally:
+                self._cfg = previous
+            return
         self.apply_config()
+        self._remind_once()
+
+    def _remind_once(self) -> None:
         now = datetime.now()
-        text = build_festival_text(now.date(), self._cfg, 0) or NO_FESTIVAL_TEXT
+        text = self._text_for_day(now.date(), 0) or NO_FESTIVAL_TEXT
         self._bubble(text)
         self._speak(text)
 
@@ -97,17 +178,69 @@ class FestivalReminderService:
         恰好在节假日整点启动），用缓存值会让让位判定在该窗口内失效，从而两个
         功能同时出声。这里每次从 app.config 重新清洗，代价是每分钟至多一次。
         """
-        config = getattr(self._app, "config", None)
-        cfg = normalize_festival_config(config if config is not None else {})
+        cfg = self._normalize(self._config_source())
         if not (cfg.get("enabled") and cfg.get("speak")):
             return False
         try:
             when = datetime.strptime(str(chime_slot)[:16], "%Y-%m-%dT%H:%M")
         except (TypeError, ValueError):
             return False
-        return bool(reminder_slot(when, cfg))
+        return bool(self._due_slots(when, cfg, 0))
 
     # ------------------------------------------------------------ 调度
+    @staticmethod
+    def _birthday_on(day: date, cfg: dict) -> bool:
+        birthday = cfg.get("birthday") or ""
+        return bool(birthday) and birthday == f"{day.month:02d}-{day.day:02d}"
+
+    def _has_event(self, day: date, cfg: dict | None = None) -> bool:
+        cfg = self._cfg if cfg is None else cfg
+        return bool(festivals_on(day, cfg)) or self._birthday_on(day, cfg)
+
+    def _due_slots(self, now: datetime, cfg: dict, grace_minutes: int) -> list[str]:
+        """当前时刻已到期且未超出宽限窗口的槽位（按时间升序）。"""
+        if not self._has_event(now.date(), cfg):
+            return []
+        now_minutes = now.hour * 60 + now.minute
+        due: list[tuple[int, str]] = []
+        seen: set[str] = set()
+        for hhmm in reminder_times(cfg):
+            try:
+                hour, minute = (int(part) for part in str(hhmm).split(":"))
+            except (TypeError, ValueError):
+                continue
+            target = hour * 60 + minute
+            if 0 <= now_minutes - target <= int(grace_minutes) and hhmm not in seen:
+                seen.add(hhmm)
+                due.append((target, f"{now.date().isoformat()}T{hhmm}"))
+        due.sort()
+        return [slot for _target, slot in due]
+
+    def _startup_slot(self, now: datetime) -> str:
+        slot = startup_slot(now, self._cfg)
+        if slot:
+            return slot
+        if not self._birthday_on(now.date(), self._cfg):
+            return ""
+        times = reminder_times(self._cfg)
+        if not times or now.strftime("%H:%M") < times[0]:
+            return ""
+        return f"{now.date().isoformat()}#startup"
+
+    def _text_for_day(self, day: date, index: int) -> str:
+        cfg = self._cfg
+        hits = festivals_on(day, cfg)
+        birthday = self._birthday_on(day, cfg)
+        if not birthday:
+            return build_festival_text(day, cfg, index)
+        names = ["你的生日"] + [festival.name for festival in hits]
+        text = "今天是" + "、".join(names) + "。"
+        if cfg.get("show_quote", True) and hits:
+            quote = pick_quote(hits[0], day, index, cfg)
+            if quote:
+                text += quote
+        return text
+
     def _catch_up(self, now: datetime | None = None) -> None:
         """启动补提醒：当天有节日且已过首个提醒点时，立即补报一次。
 
@@ -117,22 +250,24 @@ class FestivalReminderService:
         ``now`` 可注入（同 ``_on_tick``）：调用方传 ``None`` 即取当前时刻，
         便于用例覆盖"恰好在提醒分钟内启动"这条只有真机重启才会踩到的路径。
         """
+        if not self._cfg.get("enabled"):
+            return
         now = now or datetime.now()
-        slot = startup_slot(now, self._cfg)
+        slot = self._startup_slot(now)
         if not slot or slot in self._fired:
             return
         self._roll_day(now.date())
         self._fired.add(slot)
-        text = build_festival_text(now.date(), self._cfg, 0)
+        index = self._announced_today
+        text = self._text_for_day(now.date(), index)
         if text:
             self._bubble(text)
             self._speak(text)
-            # 启动时刻恰好落在当天的某个提醒分钟内：把本分钟的正式槽位一并
-            # 盖戳。否则紧接着的 _on_tick 会命中同一分钟再播一次（两次气泡 +
-            # 两段 TTS），与 reminder_slot 承诺的"同一提醒时间只播报一次"矛盾。
-            # 只压这一分钟——晚些时候的提醒点仍走各自的正式槽位照常播报。
-            due = reminder_slot(now, self._cfg)
-            if due:
+            self._play_animation(now.date(), first=index == 0)
+            self._announced_today = index + 1
+            # 启动时刻落在提醒分钟（或宽限窗口）内：把已到期的正式槽位一并
+            # 盖戳，避免紧接着的 _on_tick 重复播报同一提醒。
+            for due in self._due_slots(now, self._cfg, self.REMINDER_GRACE_MINUTES):
                 self._fired.add(due)
 
     def _on_tick(self, now: datetime | None = None) -> None:
@@ -140,21 +275,59 @@ class FestivalReminderService:
         if not self._cfg.get("enabled"):
             return
         self._roll_day(now.date())
-        slot = reminder_slot(now, self._cfg)
-        if not slot or slot in self._fired:
-            return
-        self._fired.add(slot)
-        # 当天第几次提醒：作为文案索引，使同一天多次提醒轮到不同句子。
-        index = len(self._fired) - 1
-        text = build_festival_text(now.date(), self._cfg, index)
-        if text:
+        for slot in self._due_slots(now, self._cfg, self.REMINDER_GRACE_MINUTES):
+            if slot in self._fired:
+                continue
+            self._fired.add(slot)
+            index = self._announced_today
+            text = self._text_for_day(now.date(), index)
+            if not text:
+                continue
             self._bubble(text)
             self._speak(text)
+            self._play_animation(now.date(), first=index == 0)
+            self._announced_today = index + 1
 
     def _roll_day(self, today: date) -> None:
         if self._slot_day != today:
             self._slot_day = today
             self._fired = set()
+            self._announced_today = 0
+
+    # ------------------------------------------------------------ 动画
+    def _play_animation(self, day: date, *, first: bool) -> None:
+        if not first or not self._cfg.get("animation", True):
+            return
+        candidates: list[str] = []
+        if self._birthday_on(day, self._cfg):
+            candidates.append(BIRTHDAY_ANIMATION)
+        for festival in festivals_on(day, self._cfg):
+            name = FESTIVAL_ANIMATIONS.get(festival.id)
+            if name:
+                candidates.append(name)
+        if not candidates:
+            return
+        win = getattr(self._app, "win", None)
+        if win is None:
+            return
+        player = getattr(win, "switch_clip", None)
+        if not callable(player):
+            return
+        lib = getattr(win, "lib", None) or getattr(win, "_library", None)
+        names_fn = getattr(lib, "names", None)
+        if callable(names_fn):
+            try:
+                available = set(names_fn())
+            except Exception:
+                available = None
+            if available is not None:
+                candidates = [name for name in candidates if name in available]
+        if not candidates:
+            return
+        try:
+            player(candidates[0])
+        except Exception:
+            logger.exception("节日动画播放失败")
 
     # ------------------------------------------------------------ 语音
     def _speak(self, text: str) -> None:
@@ -218,6 +391,7 @@ class FestivalReminderService:
             if window_alerts.bubble_blocked(win):
                 if self._bubble_in_slot(win, text):
                     return
+                logger.warning("节日提醒气泡未上屏（气泡位被占或抑制期直写失败），改道桌面通知：%s", text)
             else:
                 try:
                     if win.show_bubble(text, duration_ms=self.BUBBLE_DURATION_MS):
@@ -236,10 +410,16 @@ class FestivalReminderService:
         """设置页抑制期直写桌宠气泡位（绕过 show_bubble 的抑制门禁）。
 
         抑制期是"设置页开着、普通气泡一律让路"的长时用户意图，而节日提醒是用户
-        主动关注的事件，故照旧直写；写不进去返回 False，由调用方改道桌面通知。
+        主动关注的事件，故照旧直写；但当前若有提醒/粘滞气泡占用气泡位，绝不覆盖，
+        写不进去返回 False，由调用方改道桌面通知。
         """
         try:
+            if (getattr(win, "_alert_current", None) is not None
+                    or getattr(win, "_sticky_bubble_active", False)):
+                return False
             bubble = getattr(win, "_speech_bubble", None)
+            if bubble is not None and getattr(bubble, "_interactive_active", False):
+                return False
             rect = win.visible_content_rect()
             scale = getattr(win, "scale", 1.0)
             if bubble is not None and rect is not None:
@@ -250,6 +430,12 @@ class FestivalReminderService:
                     pet_scale=scale,
                     subtitle="",
                 )
+                visible = getattr(bubble, "isVisible", None)
+                if callable(visible):
+                    try:
+                        return bool(visible())
+                    except Exception:
+                        pass
                 return True
         except Exception:
             logger.exception("节日提醒气泡降级展示失败")

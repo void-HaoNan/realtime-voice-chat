@@ -5,10 +5,11 @@
 识别口径与 bridge 端 ``isModelAccessError`` 保持一致（两端同仓同版本发布），
 保证桌宠侧按 session 统计的连续计数兜底与桥端写出的 model_access 事件对齐。"""
 from __future__ import annotations
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 import re
-from .agent_event_protocol import AgentEvent
+from .agent_event_protocol import AgentEvent, ok_flag
 
 _MODEL_ACCESS_CODES = {"429", "RATE_LIMIT", "TOO_MANY_REQUESTS", "RESOURCE_EXHAUSTED"}
 
@@ -29,6 +30,8 @@ _MODEL_ACCESS_CONN_RE = re.compile(
     re.IGNORECASE,
 )
 
+MAX_STREAKS = 256
+
 @dataclass
 class RetryStreak:
     count: int = 0
@@ -36,8 +39,10 @@ class RetryStreak:
     model: str = ""
 
 class ModelAccessTracker:
+    MAX_STREAKS = MAX_STREAKS
+
     def __init__(self) -> None:
-        self._streaks: dict[tuple[str, str], RetryStreak] = {}
+        self._streaks: OrderedDict[tuple[str, str], RetryStreak] = OrderedDict()
 
     @staticmethod
     def _key(event: AgentEvent) -> tuple[str, str] | None:
@@ -48,13 +53,15 @@ class ModelAccessTracker:
 
     @staticmethod
     def is_model_access(event: AgentEvent) -> bool:
-        data = event.data
+        data = getattr(event, "data", None) or {}
         failure = data.get("failure") if isinstance(data.get("failure"), dict) else data
-        code = str(failure.get("code") or data.get("errorCode") or "").strip().upper()
-        message = str(failure.get("message") or data.get("errorMessage") or "")
+        code = str(failure.get("code") or data.get("errorCode")
+                   or getattr(event, "code", "") or "").strip().upper()
+        message = str(failure.get("message") or data.get("errorMessage")
+                      or getattr(event, "message", "") or "")
         if code in _MODEL_ACCESS_CODES:
             return True
-        if re.search(r"\b429\b|rate[ -]?limit|too many requests", message, re.I):
+        if re.search(r"\b429\b|rate[\s_-]?limit|ratelimit|too many requests", message, re.I):
             return True
         if code in _MODEL_ACCESS_CONN_CODES or _MODEL_ACCESS_CONN_RE.search(message):
             return True
@@ -62,9 +69,17 @@ class ModelAccessTracker:
 
     def consume(self, event: AgentEvent) -> dict[str, Any] | None:
         key = self._key(event)
-        if event.event.lower() == "llm/retry" and key and self.is_model_access(event):
-            data = event.data
-            streak = self._streaks.setdefault(key, RetryStreak())
+        event_name = str(getattr(event, "event", "")).lower()
+        is_retry = event_name == "llm/retry" or (not event_name and type(event).__name__ == "RetryEvent")
+        if is_retry and key and self.is_model_access(event):
+            data = getattr(event, "data", None) or {}
+            streak = self._streaks.get(key)
+            if streak is None:
+                streak = self._streaks[key] = RetryStreak()
+                while len(self._streaks) > self.MAX_STREAKS:
+                    self._streaks.popitem(last=False)
+            else:
+                self._streaks.move_to_end(key)
             streak.count += 1
             streak.provider = str(data.get("provider") or streak.provider)
             streak.model = str(data.get("model") or streak.model)
@@ -75,10 +90,14 @@ class ModelAccessTracker:
 
     @staticmethod
     def _resets(event: AgentEvent) -> bool:
-        name = event.event.lower()
-        if name in {"turn/start", "turn/end", "tool/call", "assistant/message", "assistant/chunk", "agent/status"}: return True
+        name = str(getattr(event, "event", "")).lower()
+        if name == "agentstatus":
+            name = "agent/status"
+        if name in {"turn/start", "turn/end", "tool/call", "assistant/message", "assistant/chunk",
+                    "agent/status", "session/created", "session/disposed", "session/end"}:
+            return True
         if name == "tool/result":
-            return event.data.get("ok", True) not in (False, 0, "false", "error")
+            return ok_flag(getattr(event, "data", None) or {})
         if name in {"error", "agent/request-error", "llm_error"}:
             return not ModelAccessTracker.is_model_access(event)
         return False

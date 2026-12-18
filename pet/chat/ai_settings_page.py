@@ -65,8 +65,12 @@ class _AiSettingsPage(QWidget):
         self.settings = config.chat_settings()
         provider = self.settings.active_config
         self._test_thread = None
+        self._test_provider_id: str | None = None
         self._provider_drafts: dict[str, dict] = {}
+        self._provider_dirty_fields: set[str] = set()
         self._deleted_provider_ids: set[str] = set()
+        self._added_provider_ids: set[str] = set()
+        self._web_dirty_fields: set[str] = set()
         self._loading_provider = False
         self.test_done.connect(self._on_test_done)
 
@@ -293,6 +297,11 @@ class _AiSettingsPage(QWidget):
         self.thinking_mode.currentIndexChanged.connect(self._update_thinking_web_visibility)
         self.web_search_enabled.toggled.connect(self._update_thinking_web_visibility)
         self.web_search_engine.currentIndexChanged.connect(self._update_thinking_web_visibility)
+        self.web_search_enabled.toggled.connect(lambda *_: self._mark_web_dirty("enabled"))
+        self.web_search_engine.currentIndexChanged.connect(lambda *_: self._mark_web_dirty("engine"))
+        self.web_search_results.valueChanged.connect(lambda *_: self._mark_web_dirty("max_results"))
+        self.web_search_fetch.toggled.connect(lambda *_: self._mark_web_dirty("fetch_pages"))
+        self.web_search_key.textChanged.connect(lambda *_: self._mark_web_dirty("key"))
         self._update_thinking_web_visibility()
         root.addWidget(SettingsSection("系统通知", [
             SettingRow(
@@ -361,6 +370,20 @@ class _AiSettingsPage(QWidget):
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self.add_provider_btn.clicked.connect(self._add_provider)
         self.delete_provider_btn.clicked.connect(self._delete_provider)
+        self.name.textChanged.connect(lambda *_: self._mark_provider_dirty("name"))
+        self.url.textChanged.connect(lambda *_: self._mark_provider_dirty("base_url"))
+        self.model.textChanged.connect(lambda *_: self._mark_provider_dirty("model"))
+        self.key.textChanged.connect(lambda *_: self._mark_provider_dirty("key"))
+        self.timeout.valueChanged.connect(lambda *_: self._mark_provider_dirty("timeout"))
+        self.temperature.valueChanged.connect(lambda *_: self._mark_provider_dirty("temperature"))
+        self.tokens.valueChanged.connect(lambda *_: self._mark_provider_dirty("max_tokens"))
+        self.vision_same.toggled.connect(lambda *_: self._mark_provider_dirty("vision_same_as_chat"))
+        self.vision_model.textChanged.connect(lambda *_: self._mark_provider_dirty("vision_model"))
+        self.vision_url.textChanged.connect(lambda *_: self._mark_provider_dirty("vision_base_url"))
+        self.vision_key.textChanged.connect(lambda *_: self._mark_provider_dirty("vision_key"))
+        self.skip_ssl.toggled.connect(lambda *_: self._mark_provider_dirty("verify_ssl"))
+        self.thinking_mode.currentIndexChanged.connect(lambda *_: self._mark_provider_dirty("thinking"))
+        self.reasoning_effort.currentIndexChanged.connect(lambda *_: self._mark_provider_dirty("reasoning_effort"))
         self._update_provider_buttons()
         root.addStretch(1)
 
@@ -515,14 +538,16 @@ class _AiSettingsPage(QWidget):
         self.config.reload()  # 打开期间外部可能即存改动：初始框必须读磁盘最新
         value = self._current_background_value()
         pix = resolve_bg_pixmap(value) if value else None
-        if pix is None:
+        if pix is None or pix.isNull() or pix.width() <= 0 or pix.height() <= 0:
             self.background_crop_btn.setText("无可裁背景")
             self.background_crop_btn.setEnabled(False)
             return
         _unset = object()
         initial = self._bg_crop_edits.get(value, _unset)
         if initial is _unset:  # 会话编辑集里没有才读配置（上面已 reload 到磁盘最新）
-            initial = (self.config.get('chat_bg_crops', {}) or {}).get(value)
+            raw_crops = self.config.get('chat_bg_crops', {})
+            crops = raw_crops if isinstance(raw_crops, dict) else {}
+            initial = crops.get(value)
         if initial is None and value.startswith("builtin:"):
             theme = get_theme(value[8:])
             initial = tuple(theme["focus"]) if theme else None
@@ -541,54 +566,93 @@ class _AiSettingsPage(QWidget):
         model = str(p.model or '').strip()
         return f"{name} · {model}" if model else name
 
+    def _mark_provider_dirty(self, field: str) -> None:
+        if not self._loading_provider:
+            self._provider_dirty_fields.add(field)
+
+    def _mark_web_dirty(self, field: str) -> None:
+        self._web_dirty_fields.add(field)
+
     def _capture_current_draft(self) -> None:
+        """把当前表单里真正改过的字段保存到草稿，未编辑字段不落草稿（脏写原则）。"""
         pid = self.settings.active_provider
         if not pid or pid not in self.settings.providers:
             return
-        existing = self._provider_drafts.get(pid, {})
+        dirty = self._provider_dirty_fields
+        if not dirty:
+            return
+        draft = dict(self._provider_drafts.get(pid, {}))
+        if "name" in dirty:
+            draft["name"] = self.name.text().strip()
+        if "base_url" in dirty:
+            draft["base_url"] = self.url.text().strip()
+        if "model" in dirty:
+            draft["model"] = self.model.text().strip()
+        # 输入框为空表示“不修改/不覆盖”，保留草稿里已录入但尚未保存的 Key；
+        # 否则 _load_provider_ui() 清空输入框后会把草稿 Key 覆盖成空。
         key_text = self.key.text()
+        if key_text:
+            draft["key"] = key_text
+        if "timeout" in dirty:
+            draft["timeout"] = float(self.timeout.value())
+        if "temperature" in dirty:
+            draft["temperature"] = float(self.temperature.value())
+        if "max_tokens" in dirty:
+            draft["max_tokens"] = int(self.tokens.value())
+        if "vision_model" in dirty:
+            draft["vision_model"] = self.vision_model.text().strip()
+        if "vision_same_as_chat" in dirty:
+            draft["vision_same_as_chat"] = self.vision_same.isChecked()
+        if "vision_base_url" in dirty:
+            draft["vision_base_url"] = self.vision_url.text().strip()
         vkey_text = self.vision_key.text()
-        self._provider_drafts[pid] = {
-            "name": self.name.text().strip(),
-            "base_url": self.url.text().strip(),
-            "model": self.model.text().strip(),
-            # 输入框为空表示“不修改/不覆盖”，保留草稿里已录入但尚未保存的 Key；
-            # 否则 _load_provider_ui() 清空输入框后会把草稿 Key 覆盖成空。
-            "key": key_text if key_text else existing.get("key", ""),
-            "timeout": float(self.timeout.value()),
-            "temperature": float(self.temperature.value()),
-            "max_tokens": int(self.tokens.value()),
-            "vision_model": self.vision_model.text().strip(),
-            "vision_same_as_chat": self.vision_same.isChecked(),
-            "vision_base_url": self.vision_url.text().strip(),
-            "vision_key": vkey_text if vkey_text else existing.get("vision_key", ""),
-            "verify_ssl": not self.skip_ssl.isChecked(),
-            "thinking": str(self.thinking_mode.currentData() or "auto"),
-            "reasoning_effort": str(self.reasoning_effort.currentData() or "high"),
-        }
+        if vkey_text:
+            draft["vision_key"] = vkey_text
+        if "verify_ssl" in dirty:
+            draft["verify_ssl"] = not self.skip_ssl.isChecked()
+        if "thinking" in dirty:
+            draft["thinking"] = str(self.thinking_mode.currentData() or "auto")
+        if "reasoning_effort" in dirty:
+            draft["reasoning_effort"] = str(self.reasoning_effort.currentData() or "high")
+        self._provider_drafts[pid] = draft
+        dirty.clear()
 
     def _load_provider_ui(self, provider_id: str) -> None:
         p = self.settings.providers.get(provider_id)
         if p is None:
             return
         draft = self._provider_drafts.get(provider_id, {})
-        self.settings.active_provider = provider_id
-        self.name.setText(draft.get("name") if draft.get("name") is not None else p.name)
-        self.url.setText(draft.get("base_url") if draft.get("base_url") is not None else p.base_url)
-        self.model.setText(draft.get("model") if draft.get("model") is not None else p.model)
-        self.key.clear()
-        self.timeout.setValue(int(draft.get("timeout", p.timeout)))
-        self.temperature.setValue(float(draft.get("temperature", p.temperature)))
-        self.tokens.setValue(int(draft.get("max_tokens", p.max_tokens)))
-        self.vision_model.setText(draft.get("vision_model", p.vision_model))
-        self.vision_same.setChecked(bool(draft.get("vision_same_as_chat", p.vision_same_as_chat)))
-        self.vision_url.setText(draft.get("vision_base_url", p.vision_base_url))
-        self.vision_key.clear()
-        self.skip_ssl.setChecked(not bool(draft.get("verify_ssl", p.verify_ssl)))
-        self.thinking_mode.setCurrentData(draft.get("thinking", p.thinking))
-        self.reasoning_effort.setCurrentData(draft.get("reasoning_effort", p.reasoning_effort))
+        prev_loading = self._loading_provider
+        self._loading_provider = True
+        try:
+            self.settings.active_provider = provider_id
+            self.name.setText(draft.get("name") if draft.get("name") is not None else p.name)
+            self.url.setText(draft.get("base_url") if draft.get("base_url") is not None else p.base_url)
+            self.model.setText(draft.get("model") if draft.get("model") is not None else p.model)
+            self.key.clear()
+            self.timeout.setValue(int(draft.get("timeout", p.timeout)))
+            self.temperature.setValue(float(draft.get("temperature", p.temperature)))
+            self.tokens.setValue(int(draft.get("max_tokens", p.max_tokens)))
+            self.vision_model.setText(draft.get("vision_model", p.vision_model))
+            self.vision_same.setChecked(bool(draft.get("vision_same_as_chat", p.vision_same_as_chat)))
+            self.vision_url.setText(draft.get("vision_base_url", p.vision_base_url))
+            self.vision_key.clear()
+            self.skip_ssl.setChecked(not bool(draft.get("verify_ssl", p.verify_ssl)))
+            self.thinking_mode.setCurrentData(draft.get("thinking", p.thinking))
+            self.reasoning_effort.setCurrentData(draft.get("reasoning_effort", p.reasoning_effort))
+        finally:
+            self._loading_provider = prev_loading
+            self._provider_dirty_fields.clear()
         self._update_thinking_web_visibility()
+        self._reset_test_result()
         self._update_provider_buttons()
+
+    def _reset_test_result(self) -> None:
+        if self._test_thread is not None and self._test_thread.is_alive():
+            self.test_result.setText("正在连接模型服务…")
+        else:
+            self.test_result.setText("验证当前 Provider、API 地址和凭据是否可用。")
+        self.test_result.setStyleSheet("")
 
     def _on_prompt_edited(self) -> None:
         self._prompt_dirty = True
@@ -632,6 +696,7 @@ class _AiSettingsPage(QWidget):
             reasoning_effort=base.reasoning_effort,
         )
         self.settings.providers[new_id] = new
+        self._added_provider_ids.add(new_id)
         self._provider_drafts[new_id] = {
             "name": new.name,
             "base_url": new.base_url,
@@ -666,7 +731,9 @@ class _AiSettingsPage(QWidget):
             return
         self.settings.providers.pop(pid, None)
         self._provider_drafts.pop(pid, None)
+        self._provider_dirty_fields.clear()
         self._deleted_provider_ids.add(pid)
+        self._added_provider_ids.discard(pid)
         self._clear_provider_credentials(pid)
         self._loading_provider = True
         try:
@@ -744,10 +811,15 @@ class _AiSettingsPage(QWidget):
 
     def _apply_web_search_settings(self) -> None:
         web = self.settings.web_search
-        web.enabled = self.web_search_enabled.isChecked()
-        web.engine = str(self.web_search_engine.currentData() or "baidu")
-        web.max_results = int(self.web_search_results.value())
-        web.fetch_pages = self.web_search_fetch.isChecked()
+        dirty = self._web_dirty_fields
+        if "enabled" in dirty:
+            web.enabled = self.web_search_enabled.isChecked()
+        if "engine" in dirty:
+            web.engine = str(self.web_search_engine.currentData() or "baidu")
+        if "max_results" in dirty:
+            web.max_results = int(self.web_search_results.value())
+        if "fetch_pages" in dirty:
+            web.fetch_pages = self.web_search_fetch.isChecked()
         key = self.web_search_key.text().strip()
         if key:
             web.api_key_ref = web.api_key_ref or "websearch/api"
@@ -758,9 +830,17 @@ class _AiSettingsPage(QWidget):
                 QMessageBox.warning(self, "安全存储不可用", "无法使用系统安全存储，搜索 API Key 仅本次运行保留，重启需重输。")
             self.web_search_key.clear()
         self.settings.attach_runtime()
+        self._web_dirty_fields.clear()
 
     def provisional_config(self):
         provider = self.settings.active_config
+        draft = self._provider_drafts.get(provider.provider_id, {})
+        api_key = (
+            self.key.text()
+            or str(draft.get("key") or "")
+            or provider.api_key
+            or self._secret_store_type().get(provider.api_key_ref)
+        )
         return self._provider_config_type(
             provider.provider_id,
             self.name.text().strip() or provider.name,
@@ -768,8 +848,8 @@ class _AiSettingsPage(QWidget):
             provider.chat_path,
             self.model.text().strip(),
             provider.api_key_ref,
-            # 表单未填时回退钥匙串：凭据默认存系统钥匙串，直接读 api_key 为空
-            self.key.text() or provider.api_key or self._secret_store_type().get(provider.api_key_ref),
+            # 表单未填时回退草稿/钥匙串：凭据默认存系统钥匙串，直接读 api_key 为空
+            api_key,
             float(self.timeout.value()),
             float(self.temperature.value()),
             int(self.tokens.value()),
@@ -779,31 +859,43 @@ class _AiSettingsPage(QWidget):
         )
 
     def _run_test(self) -> None:
-        if self._test_thread is not None and self._test_thread.is_alive():
+        if self._test_thread is not None:
             return
+        provider = self.provisional_config()
+        self._test_provider_id = provider.provider_id
         self.test_button.setEnabled(False)
         self.test_button.setText("测试中…")
         self.test_result.setText("正在连接模型服务…")
+        self.test_result.setStyleSheet("")
         self._test_thread = threading.Thread(
             target=self._run_test_worker,
-            args=(self.provisional_config(),),
+            args=(provider,),
             daemon=True,
             name="pet-modern-settings-connection-test",
         )
         self._test_thread.start()
 
     def _run_test_worker(self, provider) -> None:
-        result = self._test_connection(provider, timeout=10.0)
+        try:
+            ok, message = self._test_connection(provider, timeout=10.0)
+        except Exception as exc:
+            ok, message = False, f"测试连接失败：{exc}"
         # 对话框可能在测试在飞时被关闭销毁（WA_DeleteOnClose）：直接
         # self.test_done.emit 会对已删 C++ 对象 RuntimeError。
-        _safe_emit(self, "test_done", *result)
+        _safe_emit(self, "test_done", ok, message)
 
     def _on_test_done(self, ok: bool, message: str) -> None:
+        target = self._test_provider_id
+        self._test_provider_id = None
+        self._test_thread = None
         self.test_button.setEnabled(True)
         self.test_button.setText("测试连接")
+        if target is not None and target != self.settings.active_provider:
+            self.test_result.setText("已切换 Provider，本次测试结果已忽略，请重新测试。")
+            self.test_result.setStyleSheet("")
+            return
         self.test_result.setText(message)
         self.test_result.setStyleSheet("color: #16843b;" if ok else "color: #c9362b;")
-        self._test_thread = None
 
     def _edit_roleplay_scene(self) -> None:
         """打开场景卡编辑窗；结果先留在本页，随宿主的 save() 一起按每宠键落盘。"""
@@ -824,7 +916,9 @@ class _AiSettingsPage(QWidget):
             if pid in self._deleted_provider_ids:
                 self.settings.providers.pop(pid, None)
         for pid, provider in old_settings.providers.items():
-            if pid not in self.settings.providers and pid not in self._deleted_provider_ids:
+            if (pid in self._added_provider_ids
+                    and pid not in self.settings.providers
+                    and pid not in self._deleted_provider_ids):
                 self.settings.providers[pid] = provider
         active_pid = self.provider_combo.currentData()
         if active_pid in self.settings.providers:
@@ -858,7 +952,8 @@ class _AiSettingsPage(QWidget):
             # 本窗口编辑/重置过的键，外部对其他背景的即存改动原样保留。
             # 注意：此处绝不能再 reload()——本页 save 之前宿主已写入其它页的键，
             # reload 会把它们全部冲掉。
-            crops = dict(self.config.get("chat_bg_crops", {}) or {})
+            raw_crops = self.config.get("chat_bg_crops", {})
+            crops = dict(raw_crops) if isinstance(raw_crops, dict) else {}
             for key, box in self._bg_crop_edits.items():
                 if box is None:
                     crops.pop(key, None)

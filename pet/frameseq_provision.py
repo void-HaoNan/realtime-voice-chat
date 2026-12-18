@@ -264,6 +264,10 @@ BACKOFF_NAME = ".backoff.json"
 BACKOFF_BASE_S = 300.0
 BACKOFF_MAX_S = 6 * 3600.0
 DEFAULT_FPS = 24.0
+# 转换期间源被换掉：产物丢弃、按失败返回，但不记长退避（下一轮按新身份重试）。
+SOURCE_DRIFT_ERROR = "转换期间源身份已变，丢弃本轮产物（不发布戳与帧不符的世代）"
+# 取消/收尾时 terminate → 有界 wait → kill → 有界 wait 的每段等待上限（秒）。
+_CANCEL_KILL_TIMEOUT = 0.5
 # 统一编码档：**全部 clip** 一档（无损 + 白底反解 v6 = v3 三步 + alpha 底板清理）。
 # encoder 串是采纳条件的一部分（``current_generation``），改它 = 全部旧世代失效
 # ——这是设计好的迁移路径：旧世代不采纳 ⇒ 回退 WebM 播放 + 后台按新档重新供给。
@@ -678,7 +682,8 @@ def is_complete(out_dir: Path | str, *, sha: str | None = None) -> bool:
 
 
 def current_generation(webm: Path | str, videos_dir: Path | str,
-                       frameseq_root: Path | str) -> Path | None:
+                       frameseq_root: Path | str, *,
+                       sha: str | None = None) -> Path | None:
     """当前源对应的**可用世代目录**；无戳/过期/帧数不符/**档位不符**/源不可读 → None。
 
     生产侧（``plan_clips``）与消费侧（``MovieLibrary.rescan_frameseq``）共用
@@ -688,8 +693,10 @@ def current_generation(webm: Path | str, videos_dir: Path | str,
     手工搬运、旧工具），
     不采纳、列进待转。**改档即让全部旧世代走这条路径**：回退 WebM 播放 + 后台按
     新档重新供给，而不是拿旧档产物顶替。
+
+    ``sha`` 可传入调用方已算好的源摘要（同一轮内复用，避免重复读源哈希）。
     """
-    digest = source_sha256(webm)
+    digest = sha if sha is not None else source_sha256(webm)
     if digest is None:
         return None
     out_dir = clip_out_dir(webm, videos_dir, frameseq_root, sha=digest)
@@ -753,13 +760,18 @@ def supply_priority(webm: Path | str, videos_dir: Path | str) -> tuple[int, str]
 
 
 def plan_clips(videos_dir: Path | str, frameseq_root: Path | str,
-               *, folders: Iterable[str] = SUPPLY_FOLDERS) -> list[tuple[Path, Path]]:
+               *, folders: Iterable[str] = SUPPLY_FOLDERS,
+               cancelled: Callable[[], bool] | None = None,
+               digest_cache: dict[Path, str | None] | None = None
+               ) -> list[tuple[Path, Path]]:
     """待供给清单（webm → 世代输出目录）：只含「当前源没有可用世代」的 clip。
 
     默认范围 = 热集 + random + events（``SUPPLY_FOLDERS``）。无世代目录的 clip 直接
     入列，但输出目录名要源身份（``clip_out_dir`` 会算一次源哈希：106 段素材
     53MB ≈百毫秒级，**每次由内容重算，无 stat 记忆**）；该 clip 有世代目录时才做
     强身份比对（同一份源哈希）+ 档位比对（``current_generation``，档位不符 = 待转）。
+    每个 clip 的源哈希只算一次并复用（同时可写入 ``digest_cache`` 供同一轮下游复用）；
+    ``cancelled`` 置位时立即停止后续哈希（关机/退出窗口的取消响应）。
     空 = 供给范围内全部 clip 都有当前源的可用世代。
 
     出列顺序 = **供给序**（``supply_priority``：热集 idle → move → 其余 → events →
@@ -771,10 +783,18 @@ def plan_clips(videos_dir: Path | str, frameseq_root: Path | str,
     generations = scan_generations(out_root)
     plan: list[tuple[Path, Path]] = []
     for webm in hot_webms(root, folders):
+        if cancelled is not None and cancelled():
+            break
         base = clip_base_dir(webm, root, out_root)
-        if base in generations and current_generation(webm, root, out_root) is not None:
+        digest = source_sha256(webm)
+        if digest_cache is not None:
+            digest_cache[webm] = digest
+        if (base in generations and digest is not None
+                and current_generation(webm, root, out_root, sha=digest) is not None):
             continue
-        plan.append((webm, clip_out_dir(webm, root, out_root)))
+        out_dir = (clip_out_dir(webm, root, out_root, sha=digest)
+                   if digest else base)
+        plan.append((webm, out_dir))
     plan.sort(key=lambda pair: supply_priority(pair[0], root))
     return plan
 
@@ -892,17 +912,24 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
-def _current_dirs(videos_dir: Path | str, frameseq_root: Path | str) -> set[Path]:
+def _current_dirs(videos_dir: Path | str, frameseq_root: Path | str, *,
+                  digest_cache: dict[Path, str | None] | None = None) -> set[Path]:
     """当前源对应的世代目录集合（永不删除：哪怕被误标记 + 超宽限）。
 
     范围 = ``hot_webms`` 默认范围（热集 + random + events）：冷集的"当前世代"
     同样不能被清扫删掉（源回退到某一版时，那一版正是当前世代）。成本有闸：调用方
     先只 stat 标记，真有待清扫/待作废候选时才走到这里。
+    ``digest_cache``：同一轮内复用已算出的源摘要（避免 plan/sweep/回朝多次重读源）。
     """
     root = Path(frameseq_root)
     dirs: set[Path] = set()
     for webm in hot_webms(videos_dir, SUPPLY_FOLDERS):
-        digest = source_sha256(webm)
+        if digest_cache is not None and webm in digest_cache:
+            digest = digest_cache[webm]
+        else:
+            digest = source_sha256(webm)
+            if digest_cache is not None:
+                digest_cache[webm] = digest
         if digest is None:
             continue
         dirs.add(clip_out_dir(webm, videos_dir, root, sha=digest))
@@ -910,7 +937,9 @@ def _current_dirs(videos_dir: Path | str, frameseq_root: Path | str) -> set[Path
 
 
 def stale_current_markers(videos_dir: Path | str,
-                          frameseq_root: Path | str) -> list[Path]:
+                          frameseq_root: Path | str, *,
+                          digest_cache: dict[Path, str | None] | None = None
+                          ) -> list[Path]:
     """**又是当前世代**却还带着退役标记的目录（只读；回朝留下的旧账）。
 
     源内容退回某一版时，那一版的世代目录重新成为当前世代，但 sidecar 标记不会
@@ -925,15 +954,18 @@ def stale_current_markers(videos_dir: Path | str,
                 marked.append(gen)
     if not marked:
         return []
-    current = _current_dirs(videos_dir, frameseq_root)
+    current = _current_dirs(videos_dir, frameseq_root, digest_cache=digest_cache)
     return [gen for gen in marked if gen in current]
 
 
 def clear_current_markers(videos_dir: Path | str,
-                          frameseq_root: Path | str) -> list[Path]:
+                          frameseq_root: Path | str, *,
+                          digest_cache: dict[Path, str | None] | None = None
+                          ) -> list[Path]:
     """作废「又是当前世代」的退役标记（worker 线程；返回已作废的目录）。"""
     cleared: list[Path] = []
-    for gen in stale_current_markers(videos_dir, frameseq_root):
+    for gen in stale_current_markers(
+            videos_dir, frameseq_root, digest_cache=digest_cache):
         if clear_retired(gen):
             cleared.append(gen)
     return cleared
@@ -941,7 +973,9 @@ def clear_current_markers(videos_dir: Path | str,
 
 def _retire_candidates(videos_dir: Path | str, frameseq_root: Path | str, *,
                        grace_s: float = RETIRED_GRACE_S,
-                       now: float | None = None) -> list[Path]:
+                       now: float | None = None,
+                       digest_cache: dict[Path, str | None] | None = None
+                       ) -> list[Path]:
     """待清扫世代目录：已标记 + 满宽限；再用「当前世代 + 在用世代」两道闸过滤。
 
     先只 stat 标记（廉价），真有待清扫候选时才算当前世代（源哈希每次重算内容）
@@ -955,16 +989,20 @@ def _retire_candidates(videos_dir: Path | str, frameseq_root: Path | str, *,
                 aged.append(gen)
     if not aged:
         return []
-    keep = _current_dirs(videos_dir, frameseq_root)
+    keep = _current_dirs(videos_dir, frameseq_root, digest_cache=digest_cache)
     live = live_generations()
     return [gen for gen in aged if gen not in keep and gen not in live]
 
 
 def pending_retirements(videos_dir: Path | str, frameseq_root: Path | str, *,
                         grace_s: float = RETIRED_GRACE_S,
-                        now: float | None = None) -> list[Path]:
+                        now: float | None = None,
+                        digest_cache: dict[Path, str | None] | None = None
+                        ) -> list[Path]:
     """待清扫的退役世代目录（只读；库的供给闸门据此决定要不要起 worker）。"""
-    return _retire_candidates(videos_dir, frameseq_root, grace_s=grace_s, now=now)
+    return _retire_candidates(
+        videos_dir, frameseq_root, grace_s=grace_s, now=now,
+        digest_cache=digest_cache)
 
 
 def _sweep_stopped(cancelled: Callable[[], bool] | None) -> bool:
@@ -1014,7 +1052,9 @@ def _remove_generation_bounded(gen_dir: Path, *,
 def sweep_retired(videos_dir: Path | str, frameseq_root: Path | str, *,
                   grace_s: float = RETIRED_GRACE_S,
                   now: float | None = None,
-                  cancelled: Callable[[], bool] | None = None) -> list[Path]:
+                  cancelled: Callable[[], bool] | None = None,
+                  digest_cache: dict[Path, str | None] | None = None
+                  ) -> list[Path]:
     """删除待清扫的退役世代目录（本模块唯一的破坏性动作；返回已删列表）。
 
     删除条件（全部满足）：已打退役标记、标记满 ``grace_s``、不是当前源对应的
@@ -1029,9 +1069,13 @@ def sweep_retired(videos_dir: Path | str, frameseq_root: Path | str, *,
     之间**都复查它（另加 ``session_ending()``）——关机窗口里毫秒级停手，不必等
     一个上千帧目录删完；未删净的目录保留退役标记，仍是下一轮的候选（续删）。
     """
-    clear_current_markers(videos_dir, frameseq_root)
+    if _sweep_stopped(cancelled):
+        return []
+    clear_current_markers(videos_dir, frameseq_root, digest_cache=digest_cache)
     removed: list[Path] = []
-    for gen in _retire_candidates(videos_dir, frameseq_root, grace_s=grace_s, now=now):
+    for gen in _retire_candidates(
+            videos_dir, frameseq_root, grace_s=grace_s, now=now,
+            digest_cache=digest_cache):
         if _sweep_stopped(cancelled):
             break
         if not _remove_generation_bounded(gen, cancelled=cancelled):
@@ -1047,7 +1091,9 @@ def sweep_retired(videos_dir: Path | str, frameseq_root: Path | str, *,
 def _retire_superseded(webm: Path | str, videos_dir: Path | str,
                        frameseq_root: Path | str, *, keep_dir: Path | str,
                        now: float | None = None,
-                       cancelled: Callable[[], bool] | None = None) -> list[Path]:
+                       cancelled: Callable[[], bool] | None = None,
+                       digest_cache: dict[Path, str | None] | None = None
+                       ) -> list[Path]:
     """新世代发布后收口旧世代：先打退役标记，再清扫已满宽限期的（返回已删列表）。
 
     ``cancelled`` 原样透传给清扫：这一轮的中途清扫与轮头那次清扫同为关机窗口里
@@ -1057,7 +1103,8 @@ def _retire_superseded(webm: Path | str, videos_dir: Path | str,
     for gen in scan_generations(frameseq_root).get(base, []):
         if gen != Path(keep_dir):
             mark_retired(gen)
-    return sweep_retired(videos_dir, frameseq_root, now=now, cancelled=cancelled)
+    return sweep_retired(videos_dir, frameseq_root, now=now, cancelled=cancelled,
+                         digest_cache=digest_cache)
 
 
 # ---------------------------------------------------------------- 失败退避（跨启动）
@@ -1903,19 +1950,60 @@ def _popen(argv: Sequence[str], **kwargs) -> subprocess.Popen:
     return subprocess.Popen(list(argv), **kwargs)
 
 
-def _terminate_quietly(proc: object) -> None:
+def _terminate_quietly(proc: object, timeout: float = _CANCEL_KILL_TIMEOUT) -> None:
     """尽力终止子进程：已退出 / 无 terminate / 句柄异常一律静默跳过。
 
     取消路径上"终止得掉就终止、终止不掉也不能抛"：抛出去会掀掉整轮供给，而
     真正该保住的是库收尾的有界等待（见 ``FrameseqProvisionWorker.cancel``）。
+    terminate 后做有界 wait，超时再 kill + 有界 wait（绝不无限等待）。
     """
-    poll = getattr(proc, "poll", None)
+    if proc is None:
+        return
     try:
+        poll = getattr(proc, "poll", None)
         if callable(poll) and poll() is not None:
             return
-        proc.terminate()
     except Exception:
         pass
+    try:
+        terminate = getattr(proc, "terminate", None)
+        if callable(terminate):
+            terminate()
+    except Exception:
+        pass
+    wait = getattr(proc, "wait", None)
+    if callable(wait):
+        try:
+            wait(timeout=timeout)
+            return
+        except Exception:
+            pass
+        try:
+            poll = getattr(proc, "poll", None)
+            if callable(poll) and poll() is not None:
+                return
+        except Exception:
+            pass
+        try:
+            kill = getattr(proc, "kill", None)
+            if callable(kill):
+                kill()
+        except Exception:
+            pass
+        try:
+            wait(timeout=timeout)
+        except Exception:
+            pass
+    else:
+        try:
+            poll = getattr(proc, "poll", None)
+            if callable(poll) and poll() is not None:
+                return
+            kill = getattr(proc, "kill", None)
+            if callable(kill):
+                kill()
+        except Exception:
+            pass
 
 
 def _write_meta(out_dir: Path, webm: Path, *, sha: str, fps: float, frames: int) -> None:
@@ -1974,10 +2062,11 @@ def _publish_generation(tmp_dir: Path, target: Path) -> str | None:
     同路径已有旧目标时**先改名挪开、发布成功后才删**：``os.rename`` 不接受覆盖
     已有目录（Windows 尤甚），而"先删旧目标再 rename"一旦 rename 抛出就是净丢
     一份在用素材。发布失败把旧目标改名回原位（回滚）——调用方负责清半成品。
+    ``.replacing`` 残留（上次回滚失败的旧目标）在本次成功发布后一并清理；本次
+    发布失败且目标缺失时优先把它还原回目标位。
     """
-    aside: Path | None = None
+    aside = target.with_name(target.name + REPLACE_SUFFIX)
     if target.exists():
-        aside = target.with_name(target.name + REPLACE_SUFFIX)
         problem = _remove_path(aside)
         if problem is not None:
             return f"上次被替换的旧目标无法清理: {problem}"
@@ -1989,13 +2078,13 @@ def _publish_generation(tmp_dir: Path, target: Path) -> str | None:
         os.rename(tmp_dir, target)  # 原子发布：library 只认完成态世代目录
     except OSError as exc:
         reason = f"世代目录发布失败: {_err_text(exc)}"
-        if aside is not None:
+        if aside.exists() and not target.exists():
             try:
                 os.rename(aside, target)  # 回滚：旧目标回原位，绝不净删
             except OSError:
                 logger.warning('旧目标回滚失败，内容留在 %s', aside, exc_info=True)
         return reason
-    if aside is not None:
+    if aside.exists():
         _discard(aside)
     return None
 
@@ -2076,97 +2165,114 @@ def convert_clip(webm: Path | str, out_dir: Path | str, *, force: bool = False,
         tmp_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return False, f"半成品目录无法创建: {_err_text(exc)}"
-    probe = fps_probe or probe_fps
-    fps = probe(source)
-
-    # 派生前最后一次复查（issue #111）：上面那道闸门之后还有半成品清理、mkdir 与
-    # fps 探测（探测本身又派生一次 ffmpeg，几百毫秒级），会话结束完全可能落在这段
-    # 窗口里——只在探针之前查一次，闸门置位后照样会 CreateProcess。探针之后、派生
-    # 之前必须再看一次；这也是取消响应最快的落点（不必等转换跑完）。
-    if session_ending() or (cancelled is not None and cancelled()):
-        _discard(tmp_dir)
-        return False, ""
-
     try:
-        proc = _popen(
-            _ffmpeg_argv(exe_path, source, tmp_dir),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=_creation_flags(),
-        )
-    except OSError as exc:  # exe 缺失/不可执行/进程上限：按失败收口，不掀整轮
-        _discard(tmp_dir)
-        return False, f"ffmpeg 无法启动: {_err_text(exc)}"
-    if on_proc is not None:
-        on_proc(proc)
-    err: object = b""
-    try:
-        _out, err = proc.communicate()
-    except Exception as exc:  # 子进程被 terminate/句柄异常：按失败收口
-        err = str(exc)
-    finally:
+        probe = fps_probe or probe_fps
+        fps = probe(source)
+
+        # 派生前最后一次复查（issue #111）：上面那道闸门之后还有半成品清理、mkdir 与
+        # fps 探测（探测本身又派生一次 ffmpeg，几百毫秒级），会话结束完全可能落在这段
+        # 窗口里——只在探针之前查一次，闸门置位后照样会 CreateProcess。探针之后、派生
+        # 之前必须再看一次；这也是取消响应最快的落点（不必等转换跑完）。
+        if session_ending() or (cancelled is not None and cancelled()):
+            _discard(tmp_dir)
+            return False, ""
+
+        try:
+            proc = _popen(
+                _ffmpeg_argv(exe_path, source, tmp_dir),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=_creation_flags(),
+            )
+        except OSError as exc:  # exe 缺失/不可执行/进程上限：按失败收口，不掀整轮
+            _discard(tmp_dir)
+            return False, f"ffmpeg 无法启动: {_err_text(exc)}"
         if on_proc is not None:
-            on_proc(None)
+            try:
+                on_proc(proc)
+            except Exception as exc:
+                _terminate_quietly(proc)
+                _discard(tmp_dir)
+                return False, f"转换进程登记失败: {_err_text(exc)}"
+        err: object = b""
+        try:
+            _out, err = proc.communicate()
+        except Exception as exc:  # 子进程被 terminate/句柄异常：按失败收口
+            err = str(exc)
+            _terminate_quietly(proc)
+        finally:
+            if on_proc is not None:
+                try:
+                    on_proc(None)
+                except Exception:
+                    pass
 
-    if cancelled is not None and cancelled():
-        _discard(tmp_dir)
-        return False, ""
-    if proc.returncode != 0:
-        _discard(tmp_dir)
-        return False, _err_text(err)
+        if cancelled is not None and cancelled():
+            _terminate_quietly(proc)
+            _discard(tmp_dir)
+            return False, ""
+        if proc.returncode != 0:
+            _discard(tmp_dir)
+            return False, _err_text(err)
 
-    # 发布闸门：身份必须在**产物落地这一刻**仍然成立。转换期间源被换掉（升级器
-    # 顶素材、手工覆盖）时，帧来自新内容而戳还是旧的——写进 meta 就是一份假身份
-    # 凭证：源将来回到旧版时它会被采纳，播的却是新版的帧（比"没有缓存"更糟）。
-    # 调用方传进来的 ``sha`` 同样在这里对账（陈旧戳一律拒绝发布）。丢弃这一轮产物，
-    # 下一轮按新身份重转；这条对账每次多读一遍源（0.5MB 级，≈1ms）。
-    if source_sha256(source) != digest:
-        _discard(tmp_dir)
-        return False, "转换期间源身份已变，丢弃本轮产物（不发布戳与帧不符的世代）"
+        # 发布闸门：身份必须在**产物落地这一刻**仍然成立。转换期间源被换掉（升级器
+        # 顶素材、手工覆盖）时，帧来自新内容而戳还是旧的——写进 meta 就是一份假身份
+        # 凭证：源将来回到旧版时它会被采纳，播的却是新版的帧（比"没有缓存"更糟）。
+        # 调用方传进来的 ``sha`` 同样在这里对账（陈旧戳一律拒绝发布）。丢弃这一轮产物，
+        # 下一轮按新身份重转；这条对账每次多读一遍源（0.5MB 级，≈1ms）。
+        if source_sha256(source) != digest:
+            _discard(tmp_dir)
+            return False, SOURCE_DRIFT_ERROR
 
-    # ---- 阶段二：逐帧白底反解 v6 + 无损重编码（原地覆盖 tmp 里的无损帧）------
-    # 放在身份对账**之后**：对账是毫秒级、阶段二是秒级，先花便宜的；源若已漂移，
-    # 这一段的 CPU 一个周期都不该花。整段失败 ⇒ 丢弃半成品（绝不发布一份
-    # "meta 写着无损+反解 v6、帧却是别的档位"的假凭证）；**单帧失败同样整段作废**
-    # （见下：混合处理产物不许发布）。
-    # ``interrupted``（会话结束/取消落在阶段二里）同样丢弃：那一刻目录里是
-    # 「一部分已处理 + 一部分未处理」的混合体，发布出去就是假 meta。
-    # 注意这里**不**在阶段二成功后复查会话闸门：一趟已经完成的转换不因为会话结束
-    # 就被丢掉（与阶段一的既有口径一致——闸门管的是"不再起新的活"，不是"销毁战果"）。
-    encoded, skipped, interrupted, problem = unblend_frames_in_place(
-        tmp_dir, cancelled=cancelled)
-    if problem:
-        _discard(tmp_dir)
-        return False, problem
-    if interrupted:
-        _discard(tmp_dir)
-        return False, ""
-    if skipped:
-        # 像素真值契约：整个 clip 必须同属一条处理链/一个档位。一帧处理失败
-        # （读不出/解不开/写不进）就**整段作废**——发布「一部分重编、一部分仍是
-        # 阶段一无损帧」的混合产物，等于让播放器同时读到两种像素来源；帧数对
-        # 不代表档位对。丢弃后由既有失败退避（``.backoff.json``）重试。
-        logger.warning('阶段二跳过 %d/%d 帧，整段作废（不发布混合处理产物）: %s',
-                       skipped, encoded + skipped, target.name)
-        _discard(tmp_dir)
-        return False, f"阶段二有 {skipped} 帧处理失败，整段作废（不发布混合档位产物）"
+        # ---- 阶段二：逐帧白底反解 v6 + 无损重编码（原地覆盖 tmp 里的无损帧）------
+        # 放在身份对账**之后**：对账是毫秒级、阶段二是秒级，先花便宜的；源若已漂移，
+        # 这一段的 CPU 一个周期都不该花。整段失败 ⇒ 丢弃半成品（绝不发布一份
+        # "meta 写着无损+反解 v6、帧却是别的档位"的假凭证）；**单帧失败同样整段作废**
+        # （见下：混合处理产物不许发布）。
+        # ``interrupted``（会话结束/取消落在阶段二里）同样丢弃：那一刻目录里是
+        # 「一部分已处理 + 一部分未处理」的混合体，发布出去就是假 meta。
+        # 注意这里**不**在阶段二成功后复查会话闸门：一趟已经完成的转换不因为会话结束
+        # 就被丢掉（与阶段一的既有口径一致——闸门管的是"不再起新的活"，不是"销毁战果"）。
+        encoded, skipped, interrupted, problem = unblend_frames_in_place(
+            tmp_dir, cancelled=cancelled)
+        if problem:
+            _discard(tmp_dir)
+            return False, problem
+        if interrupted:
+            _discard(tmp_dir)
+            return False, ""
+        if skipped:
+            # 像素真值契约：整个 clip 必须同属一条处理链/一个档位。一帧处理失败
+            # （读不出/解不开/写不进）就**整段作废**——发布「一部分重编、一部分仍是
+            # 阶段一无损帧」的混合产物，等于让播放器同时读到两种像素来源；帧数对
+            # 不代表档位对。丢弃后由既有失败退避（``.backoff.json``）重试。
+            logger.warning('阶段二跳过 %d/%d 帧，整段作废（不发布混合处理产物）: %s',
+                           skipped, encoded + skipped, target.name)
+            _discard(tmp_dir)
+            return False, f"阶段二有 {skipped} 帧处理失败，整段作废（不发布混合档位产物）"
 
-    frames = frames_on_disk(tmp_dir)
-    if frames <= 0:
+        frames = frames_on_disk(tmp_dir)
+        if frames <= 0:
+            _discard(tmp_dir)
+            return False, "ffmpeg 未产出任何帧"
+        try:
+            _write_meta(tmp_dir, source, sha=digest, fps=fps, frames=frames)
+        except OSError as exc:                   # 盘满/只读：不掀整轮
+            _discard(tmp_dir)
+            return False, f"meta 写入失败: {_err_text(exc)}"
+        # 只可能是 force（构建期/维修）或同名但不可采纳的残留：正常供给路径的世代
+        # 目录名随源身份变，新世代永远落在新路径上（不覆盖在用目录）。tmp 全程就绪，
+        # 不存在"半个目标目录"窗口；library 此刻回退 webm 解码。
+        problem = _publish_generation(tmp_dir, target)
+        if problem is not None:
+            _discard(tmp_dir)
+            return False, problem
+        return True, ""
+    except Exception as exc:
+        # 任何未预期异常都不许把半成品 tmp 留在素材目录里（下次轮次会误以为可续/占盘）。
         _discard(tmp_dir)
-        return False, "ffmpeg 未产出任何帧"
-    try:
-        _write_meta(tmp_dir, source, sha=digest, fps=fps, frames=frames)
-    except OSError as exc:                   # 盘满/只读：不掀整轮
-        _discard(tmp_dir)
-        return False, f"meta 写入失败: {_err_text(exc)}"
-    # 只可能是 force（构建期/维修）或同名但不可采纳的残留：正常供给路径的世代
-    # 目录名随源身份变，新世代永远落在新路径上（不覆盖在用目录）。tmp 全程就绪，
-    # 不存在"半个目标目录"窗口；library 此刻回退 webm 解码。
-    problem = _publish_generation(tmp_dir, target)
-    if problem is not None:
-        _discard(tmp_dir)
-        return False, problem
-    return True, ""
+        logger.warning('帧序列转换异常 %s: %s', target.name, _err_text(exc),
+                       exc_info=True)
+        return False, f"转换异常: {_err_text(exc)}"
 
 
 # ---------------------------------------------------------------- 磁盘准入
@@ -2290,30 +2396,40 @@ def provision_once(videos_dir: Path | str, frameseq_root: Path | str, *,
         report.locked = True
         return report
     try:
+        if _sweep_stopped(cancelled):
+            return report
+        digest_cache: dict[Path, str | None] = {}
         # 「有没有活干」的判定（三项，都在 worker 线程里跑）：
         # 待转 clip（plan_clips：按范围逐个算源哈希）、待清扫世代（只 stat 退役标记）、
         # 回朝旧账（当前世代却还带着退役标记）。三项皆空 = 无事可做：不清扫
         # （清无可清）、不编码，report 留痕让库侧跳过收尾 rescan。
-        plan = plan_clips(videos_dir, root)
+        # 取消检查提前到 plan/hash/sweep 之前：关机/退出窗口里不再烧源哈希。
+        plan = plan_clips(videos_dir, root, cancelled=cancelled,
+                          digest_cache=digest_cache)
+        if _sweep_stopped(cancelled):
+            return report
         if (not plan
-                and not pending_retirements(videos_dir, root)
-                and not stale_current_markers(videos_dir, root)):
+                and not pending_retirements(videos_dir, root,
+                                            digest_cache=digest_cache)
+                and not stale_current_markers(videos_dir, root,
+                                              digest_cache=digest_cache)):
             report.idle = True
+            return report
+        if _sweep_stopped(cancelled):
             return report
         # 世代清扫（只删已标记退役 + 满宽限 + 不在用的世代目录）：与编码同一把
         # 实例锁内，多实例不会互相踩清扫窗口。取消谓词一并传进去——库收尾时
         # 清扫是最大的一个阻塞点（见 _remove_generation_bounded）。
-        report.retired += len(sweep_retired(videos_dir, root, cancelled=cancelled))
+        report.retired += len(sweep_retired(
+            videos_dir, root, cancelled=cancelled, digest_cache=digest_cache))
         exe_path = exe or ffmpeg_exe()
         if not exe_path:
             return report  # 无 ffmpeg exe（含 imageio 不可用）：编码静默 no-op
         backoff = read_backoff(root)          # 一次读表，本轮内只查内存
         started = clock()
         for index, (webm, out_dir) in enumerate(plan):
-            if cancelled is not None and cancelled():
+            if _sweep_stopped(cancelled):
                 break
-            if session_ending():
-                break  # issue #111：置位后不再为后续 clip 派生 ffmpeg
             if clock() - started >= round_seconds:
                 report.budget_stopped = True
                 report.deferred_budget += len(plan) - index
@@ -2338,26 +2454,36 @@ def provision_once(videos_dir: Path | str, frameseq_root: Path | str, *,
             converted, err = convert_clip(
                 webm, out_dir, exe=exe_path, fps_probe=fps_probe,
                 on_proc=on_proc, cancelled=cancelled,
+                sha=digest_cache.get(webm),
             )
             if err:
                 report.failed += 1
-                delay = note_failure(backoff, key, err)
-                if write_backoff(root, backoff):
-                    logger.warning('帧序列供给失败 %s: %s（%.0fs 内不再重试）',
-                                   webm.name, err, delay)
-                else:
-                    # 退避表写不进：行为是"下次启动立刻重试这个 clip"，日志必须说这个，
-                    # 不许照抄"Ns 内不再重试"——那样读日志的人会以为退避生效了。
+                if err == SOURCE_DRIFT_ERROR:
+                    # 源身份漂移是瞬时状态（转换期间源被换掉）：不写长退避，
+                    # 下一轮按新身份重转，否则新素材会被旧退避窗口挡住数分钟。
                     logger.warning(
-                        '帧序列供给失败 %s: %s；退避表写入失败（%s 不可写），'
-                        '本次退避未落盘：下次启动会立刻重试这个 clip',
-                        webm.name, err, root / BACKOFF_NAME)
+                        '帧序列供给遇源身份漂移，丢弃产物且不记退避: %s',
+                        webm.name,
+                    )
+                else:
+                    delay = note_failure(backoff, key, err)
+                    if write_backoff(root, backoff):
+                        logger.warning('帧序列供给失败 %s: %s（%.0fs 内不再重试）',
+                                       webm.name, err, delay)
+                    else:
+                        # 退避表写不进：行为是"下次启动立刻重试这个 clip"，日志必须说这个，
+                        # 不许照抄"Ns 内不再重试"——那样读日志的人会以为退避生效了。
+                        logger.warning(
+                            '帧序列供给失败 %s: %s；退避表写入失败（%s 不可写），'
+                            '本次退避未落盘：下次启动会立刻重试这个 clip',
+                            webm.name, err, root / BACKOFF_NAME)
             elif converted:
                 report.converted += 1
                 if note_success(backoff, key):
                     write_backoff(root, backoff)
                 report.retired += len(_retire_superseded(
-                    webm, videos_dir, root, keep_dir=out_dir, cancelled=cancelled))
+                    webm, videos_dir, root, keep_dir=out_dir,
+                    cancelled=cancelled, digest_cache=digest_cache))
             else:
                 report.skipped += 1
         if report.budget_stopped:

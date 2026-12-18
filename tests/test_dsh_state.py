@@ -1167,3 +1167,47 @@ def test_error_turn_end_produces_sourced_edge_and_clears_latches():
     assert out and out[-1][2:] == ("error", "turn/end"), out
     # 锁存已解除：后续新回合起点照常推进（不被旧锁存吞掉）
     assert conv.handle_record({"event": "tool/call", "sessionId": "s", "tool": "bash"})
+
+
+def test_turn_end_success_during_latch_is_not_swallowed():
+    """锁存期间到达的正常 turn/end 必须终结整轮并解锁，不得被锁存闸吞掉。"""
+    for latch, release in (({"event": "approval/request", "sessionId": "s"},
+                            {"event": "approval/decided", "sessionId": "s"}),
+                           ({"event": "question/requested", "sessionId": "s"},
+                            {"event": "question/resolved", "sessionId": "s"})):
+        conv = DshStateConverger()
+        conv.set_online(True)
+        conv.handle_record({"event": "turn/start", "sessionId": "s"})
+        conv.handle_record(latch)
+        assert conv.current_state in (DshState.WAITING_APPROVAL, DshState.WAITING_QUESTION)
+        out = conv.handle_record({"event": "turn/end", "sessionId": "s"})
+        assert conv.current_state is DshState.SUCCESS, out
+        assert out and out[-1][2:] == ("success", "turn/end"), out
+        # 迟到的 decided/resolved 不得把已收尾的回合推回 working 后永久停住
+        conv.handle_record(release)
+        assert conv.current_state is DshState.SUCCESS
+
+
+def test_injected_user_message_with_source_turn_is_not_a_turn_start():
+    injected = {"event": "user/message", "sessionId": "s", "sourceKind": "plugin",
+                "step": "turn:1", "sourceTurn": "1"}
+    assert map_event_to_state(injected) is None
+    tracker = TurnCompletionTracker()
+    assert tracker.observe(injected, None, "inst:a") is None
+    assert tracker._turn_tokens == {} and tracker._tokens == {}, \
+        "注入消息带 sourceTurn 也不得绑定回合或落会话表"
+    assert tracker.is_duplicate_start(dict(injected), "inst:b") is False
+
+
+def test_registry_reclaim_edge_carries_source_event():
+    """注册表满回收安静写者后产生的状态边沿必须带触发事件名，不得是空 source。"""
+    limit = dsh_state.SCOPE_REGISTRY_MAX
+    conv = DshStateConverger()
+    conv.set_online(True)
+    conv.handle_record({"event": "AgentStatus", "state": "success"}, owner="inst:q-0")
+    for i in range(1, limit):
+        conv.handle_record({"event": "AgentStatus", "state": "idle"}, owner=f"inst:q-{i}")
+    assert conv.current_state is DshState.SUCCESS
+    out = conv.handle_record({"event": "AgentStatus", "state": "idle"}, owner="inst:new")
+    assert out and out[-1][0] == "state", out
+    assert out[-1][3] == "AgentStatus", f"回收产生的边沿 source 为空：{out}"

@@ -1799,7 +1799,8 @@ class OverlayShell(QObject):
         if self._active_multi():
             return host.screen
         origin = host.overlay.geometry().topLeft()
-        body = sprite.body_rect()
+        body_getter = getattr(sprite, "body_rect", None)
+        body = body_getter() if callable(body_getter) else sprite.rect()
         return self._screen_at_global(
             QPointF(origin.x() + body.x() + body.width() / 2.0,
                     origin.y() + body.y() + body.height() / 2.0))

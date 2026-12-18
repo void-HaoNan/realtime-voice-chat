@@ -673,3 +673,53 @@ def test_alpha_hit_testing_follows_throw_and_composed_rotation():
     sprite.set_throw_rotation(135.0)
     assert sprite.alpha_at(_forward_rotate(QPointF(20, 20), sprite.rect(), 180.0)) == 255
     assert sprite.alpha_at(QPointF(20, 20)) == 0
+
+
+# ---------------------------------------------------------------- 多屏有效边界 / 缺席成员清理
+def test_touching_boundary_uses_per_sprite_clamp_rects_not_host_bounds():
+    """多屏/多活动区：触界按 sprite 的有效边界（并集外接 + 身体 x 带地板）。"""
+    screen_a = QRect(0, 0, 1280, 1080)
+    screen_b = QRect(1280, 0, 1920, 720)
+    union = QRect(0, 0, 3200, 1080)
+    world = SpriteThrowEggWorld(union)
+
+    # 关闭跨屏时活动区只剩主屏：主屏右缘远在宿主并集右缘之内，旧单矩形不触界
+    at_a_right = _sprite((float(screen_a.width() - LOGICAL_W), 200.0))
+    at_a_right.set_bounds(QRect(union))
+    at_a_right.set_clamp_rects([QRectF(screen_a)])
+    assert touching_boundary(at_a_right, union) is False
+    world.arm(at_a_right)
+    _thrown(at_a_right, THROW_EGG_RECOVER_SPEED - 1.0, 0.0)
+    world.tick([at_a_right], 1 / 60)
+    assert world.is_active(at_a_right) is False
+    assert at_a_right.throw_rotation == 0.0
+
+    # 副屏地板（720）高于并集地板（1080）：贴副屏底同样算触界并回正
+    at_b_bottom = _sprite((2000.0, float(screen_b.height() - LOGICAL_H)))
+    at_b_bottom.set_bounds(QRect(union))
+    at_b_bottom.set_clamp_rects([QRectF(screen_a), QRectF(screen_b)])
+    # _sprite 构造期先按 BOUNDS(1280) 钳过 x=2000 → 放回副屏位置
+    at_b_bottom.set_pos(QPointF(2000.0, float(screen_b.height() - LOGICAL_H)))
+    assert touching_boundary(at_b_bottom, union) is False
+    world.arm(at_b_bottom)
+    _thrown(at_b_bottom, THROW_EGG_RECOVER_SPEED - 1.0, 0.0)
+    world.tick([at_b_bottom], 1 / 60)
+    assert world.is_active(at_b_bottom) is False
+
+
+def test_tick_drops_sessions_for_sprites_absent_from_list():
+    world = _world()
+    present = _sprite((400.0, 200.0))
+    absent = _sprite((600.0, 200.0))
+    world.arm(present)
+    world.arm(absent)
+    absent.set_throw_rotation(33.0)
+    _thrown(present, 400.0, 0.0)
+    _thrown(absent, 400.0, 0.0)
+
+    world.tick([present], 1 / 60)
+
+    assert world.is_active(present) is True
+    assert world.is_active(absent) is False
+    assert absent.throw_rotation == 0.0
+    assert world.active is True

@@ -80,6 +80,29 @@ def test_parse_agent_event_unknown_schema_rejected(caplog):
     assert "agent-event/v99" in caplog.text
 
 
+def test_from_record_merges_nested_data_with_top_level_payload_fields():
+    ev = parse_agent_event({
+        "ts": 1.0, "source": "dsh", "sessionId": "s1", "event": "llm/retry",
+        "failure": {"code": "429", "message": "rate limit exceeded"},
+        "ok": False, "rpcId": "rpc-1",
+        "data": {"content": "nested", "ok": "error"},
+    })
+    assert ev.data["failure"] == {"code": "429", "message": "rate limit exceeded"}
+    assert ev.data["rpcId"] == "rpc-1"
+    assert ev.data["content"] == "nested"
+    assert ev.data["ok"] == "error", "嵌套 data 同名字段优先"
+
+
+def test_from_record_keeps_top_level_payload_when_nested_data_present():
+    ev = parse_agent_event({
+        "ts": 1.0, "agent": "dsh", "sessionId": "s1", "event": "tool/result",
+        "ok": "failed", "tool": "write", "rpcId": "rpc-2",
+        "data": {"content": {"k": "v"}},
+    })
+    assert ev.data["ok"] == "failed" and ev.data["tool"] == "write"
+    assert ev.data["rpcId"] == "rpc-2" and ev.data["content"] == {"k": "v"}
+
+
 # --------------------------------------------------------------------------
 # 超限修剪必须保护"消费依赖的短值"（枚举 / ID / 错误状态）
 #
@@ -548,7 +571,7 @@ def test_legacy_resolution_event_names_normalize_to_interaction_resolved():
         {"ts": 1.0, "source": "dsh", "sessionId": "s-1", "event": "approval/decided"}))
     assert isinstance(decided, InteractionResolvedEvent), \
         f"approval/decided 被前缀分支吃掉：{type(decided).__name__}"
-    assert (decided.kind, decided.outcome, decided.session_id) == ("approval", "approved", "s-1")
+    assert (decided.kind, decided.outcome, decided.session_id) == ("approval", "", "s-1")
 
     # approval/resolved：旧桥/自定义通道的收尾帧（带 rpcId/approvalId）
     resolved = normalize_event(parse_agent_event(
@@ -623,3 +646,82 @@ def test_control_result_event_class_stays_removed():
     from pet import agent_event_normalizer
 
     assert not hasattr(agent_event_normalizer, "ControlResultEvent")
+
+
+# --------------------------------------------------------------------------
+# ok 判决 / ErrorEvent 根级字段 / 事件名大小写与别名对齐
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ok_value", [False, 0, None, "false", "FALSE", "False",
+                                      "0", "failed", "FAILED", "error", "ERROR", ""])
+def test_tool_result_explicit_failure_ok_values_are_not_success(ok_value):
+    from pet.agent_event_normalizer import ToolResultEvent, normalize_event
+
+    semantic = normalize_event(parse_agent_event({
+        "ts": 1.0, "source": "dsh", "sessionId": "s1", "event": "tool/result",
+        "ok": ok_value, "tool": "write",
+    }))
+    assert isinstance(semantic, ToolResultEvent) and semantic.ok is False, \
+        f"ok={ok_value!r} 被误判成功：{semantic}"
+
+
+@pytest.mark.parametrize("ok_value", [True, 1, "true", "TRUE", "ok", "success"])
+def test_tool_result_explicit_success_ok_values_stay_success(ok_value):
+    from pet.agent_event_normalizer import EvidenceEvent, normalize_event
+
+    semantic = normalize_event(parse_agent_event({
+        "ts": 1.0, "source": "dsh", "sessionId": "s1", "event": "tool/result",
+        "ok": ok_value, "tool": "read",
+    }))
+    assert isinstance(semantic, EvidenceEvent), f"ok={ok_value!r} 被误判失败：{semantic}"
+
+
+def test_error_event_reads_root_message_and_failure_fields():
+    from pet.agent_event_normalizer import ErrorEvent, normalize_event
+
+    root = normalize_event(parse_agent_event({
+        "ts": 1.0, "source": "dsh", "sessionId": "s1", "event": "execution/failed",
+        "message": "rate limit exceeded",
+    }))
+    assert isinstance(root, ErrorEvent) and root.message == "rate limit exceeded"
+
+    nested = normalize_event(parse_agent_event({
+        "ts": 1.0, "source": "dsh", "sessionId": "s1", "event": "execution/failed",
+        "failure": {"code": "429", "message": "too many requests"},
+    }))
+    assert isinstance(nested, ErrorEvent)
+    assert (nested.code, nested.message) == ("429", "too many requests")
+
+
+def test_lifecycle_branches_are_case_and_alias_aligned():
+    from pet.agent_event_normalizer import LifecycleEvent, normalize_event
+
+    lower_alias = normalize_event(parse_agent_event({
+        "ts": 1.0, "source": "dsh", "sessionId": "s1", "event": "agentstatus",
+        "state": "idle",
+    }))
+    assert isinstance(lower_alias, LifecycleEvent)
+    assert lower_alias.event == "agent/status"
+
+    upper = normalize_event(parse_agent_event({
+        "ts": 1.0, "source": "dsh", "sessionId": "s1", "event": "TURN/START",
+    }))
+    assert isinstance(upper, LifecycleEvent) and upper.event == "turn/start"
+
+
+def test_missing_approval_outcome_is_unknown_not_approved():
+    from pet.agent_event_normalizer import InteractionResolvedEvent, normalize_event
+
+    for event_name in ("approval/decided", "approval/resolved"):
+        resolved = normalize_event(parse_agent_event({
+            "ts": 1.0, "source": "dsh", "sessionId": "s1", "event": event_name,
+        }))
+        assert isinstance(resolved, InteractionResolvedEvent)
+        assert resolved.outcome == "", f"{event_name} 缺失 outcome 不得默认 approved"
+
+    explicit = normalize_event(parse_agent_event({
+        "ts": 1.0, "source": "dsh", "sessionId": "s1", "event": "approval/decided",
+        "outcome": "rejected",
+    }))
+    assert explicit.outcome == "rejected"

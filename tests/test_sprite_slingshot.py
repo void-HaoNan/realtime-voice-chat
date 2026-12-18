@@ -823,3 +823,108 @@ def test_context_menu_suppressed_for_slingshot_right_press():
     event.setAccepted(False)
     assert overlay.event(event) is True
     assert overlay._context_menu_suppressed is False
+
+
+# ================================================================ 多窗 owner 路由 / 松手当次坐标
+def _mouse_global(etype, local, global_pos, button=Qt.MouseButton.LeftButton,
+                  buttons=None):
+    btns = button if buttons is None else buttons
+    return QMouseEvent(etype, _to_qpointf(local), _to_qpointf(global_pos),
+                       button, btns, Qt.KeyboardModifier.NoModifier)
+
+
+def _two_window_aim():
+    owner = CountingOverlay()
+    other = CountingOverlay()
+    owner.setGeometry(0, 0, 800, 600)
+    other.setGeometry(800, 0, 800, 600)
+    other.slingshot = owner.slingshot
+    sprite = _make_sprite(pos=(200, 200))
+    owner.add_sprite(sprite)
+    moved, anchored = _enter_aim(owner, sprite)
+    owner.update_calls = 0
+    owner.update_regions.clear()
+    other.update_calls = 0
+    other.update_regions.clear()
+    return owner, other, sprite, moved, anchored
+
+
+def test_non_owner_move_converts_global_coord_to_owner_local():
+    owner, other, _sprite, moved, _anchored = _two_window_aim()
+    # 目标 owner 局部坐标 (340, 260) → 在 other 窗局部系是 (-460, 260)
+    other.mouseMoveEvent(_mouse_global(
+        QEvent.Type.MouseMove, (-460, 260), (340, 260),
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+
+    controller = owner.slingshot
+    assert controller.cursor == QPointF(340, 260)
+    assert controller.pull == controller.anchor_cursor - QPointF(340, 260)
+    assert owner.update_regions, "owner 窗必须收到瞄准 UI 脏区刷新"
+    assert other._slingshot_dirty.isEmpty(), "非 owner 窗不得登记瞄准脏区"
+
+
+def test_non_owner_release_fires_with_current_coord_and_cleans_owner():
+    owner, other, sprite, controller_anchor, anchored = _two_window_aim()
+    # 先移动一次建立旧 pull，再在另一坐标松手：发射必须用松手当次坐标
+    other.mouseMoveEvent(_mouse_global(
+        QEvent.Type.MouseMove, (-460, 260), (340, 260),
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+    other.mouseReleaseEvent(_mouse_global(
+        QEvent.Type.MouseButtonRelease, (-470, 250), (330, 250)))
+
+    controller = owner.slingshot
+    assert controller.aiming is False
+    assert sprite.interaction_state == INTERACTION_THROWN
+    assert sprite.pos == anchored
+    pull = QPointF(controller_anchor) - QPointF(330, 250)  # 锚点光标 - 当次松手坐标
+    length = (pull.x() ** 2 + pull.y() ** 2) ** 0.5
+    expected_speed = physics_mod.slingshot_speed(
+        length, physics_mod.SLINGSHOT_MIN_DISTANCE * SCALE,
+        physics_mod.SLINGSHOT_MAX_DISTANCE * SCALE, sprite.throw_speed_cap)
+    assert abs(sprite.velocity.x() - pull.x() / length * expected_speed) < 1e-6
+    assert abs(sprite.velocity.y() - pull.y() / length * expected_speed) < 1e-6
+    assert owner._mouse_grab is None, "owner 的 grab 必须一起收"
+    assert owner._press_global is None
+    assert owner._slingshot_dirty.isEmpty(), "owner 的瞄准脏区必须清空"
+    assert owner.update_regions, "owner 必须收到清除旧 UI 的局部刷新"
+
+
+def test_non_owner_right_press_routes_cancel_to_owner():
+    owner, other, sprite, _moved, anchored = _two_window_aim()
+    other.mouseMoveEvent(_mouse_global(
+        QEvent.Type.MouseMove, (-460, 260), (340, 260),
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+    other.mousePressEvent(_mouse_global(
+        QEvent.Type.MouseButtonPress, (-460, 260), (340, 260),
+        Qt.MouseButton.RightButton,
+        Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton))
+
+    assert owner.slingshot.aiming is False
+    assert sprite.interaction_state == INTERACTION_DRAG
+    assert sprite.pos == anchored
+    assert owner._mouse_grab is sprite
+    assert owner._slingshot_dirty.isEmpty()
+
+
+def test_controller_rejects_non_owner_source_and_fire_uses_current_coord():
+    controller = SlingshotController()
+    sprite = _make_sprite(pos=(200, 200))
+    owner, other = object(), object()
+    assert controller.maybe_enter_on_right_press(
+        sprite, QPointF(100, 100), owner=owner) is True
+    controller.update_pull(QPointF(120, 100), source=owner)
+    assert controller.pull == QPointF(-20, 0)
+
+    controller.update_pull(QPointF(0, 0), source=other)      # 非 owner 忽略
+    assert controller.pull == QPointF(-20, 0)
+    assert controller.cancel(source=other) is False
+    assert controller.fire(QPointF(40, 100), source=other) is False
+    assert controller.aiming is True
+
+    assert controller.fire(QPointF(40, 100), source=owner) is True
+    assert sprite.interaction_state == INTERACTION_THROWN
+    expected_speed = physics_mod.slingshot_speed(
+        60.0, physics_mod.SLINGSHOT_MIN_DISTANCE * SCALE,
+        physics_mod.SLINGSHOT_MAX_DISTANCE * SCALE, sprite.throw_speed_cap)
+    assert abs(sprite.velocity.x() - expected_speed) < 1e-6
+    assert abs(sprite.velocity.y()) < 1e-6

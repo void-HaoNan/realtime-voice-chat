@@ -37,6 +37,7 @@ Phase 4 M-2：仿真推进（行为/碰撞/抛掷物理）与 tick 时钟、M-1 
 
 from __future__ import annotations
 
+import logging
 import sys
 
 import shiboken6
@@ -66,6 +67,8 @@ if sys.platform == "win32":
 
 # 命中阈值：alpha >= 16 视为不透明（与现架构 _is_transparent_at 同口径）
 ALPHA_HIT_THRESHOLD = 16
+
+log = logging.getLogger(__name__)
 
 
 class OverlayWindow(QWidget):
@@ -155,6 +158,7 @@ class OverlayWindow(QWidget):
         # 与 geometryChanged 一起重喂 sprite。showEvent 接线，closeEvent 摘线。
         self._dpr_watch_window = None
         self._dpr_watch_screen = None
+        self._dpr_watch_screens: list = []
 
         # M-2 统一 tick 驱动器（T2）：仿真段 + tick 时钟 + M-1 档位全归驱动器
         # （tick_driver.TickDriver），overlay 只提供推进+重绘段（tick_advance）。
@@ -390,8 +394,9 @@ class OverlayWindow(QWidget):
         # 从没喂过）；取 QScreen 而非 widget 的 devicePixelRatioF——窗口未
         # realize 前后者不可信（offscreen/壳层构建期恒 1.0）
         self._feed_sprite_dpr(sprite)
+        self._sync_sprite_screen_watch()
         if self.isVisible():
-            self.update(QRegion(sprite.rect()))
+            self.update(QRegion(self._sprite_paint_bounds(sprite)))
         # M12c：sprite 数从 0 恢复 → 驱动器重新起表
         self._driver.note_sprite_count_changed()
 
@@ -414,6 +419,12 @@ class OverlayWindow(QWidget):
         set_dpr(float(self._sprite_screen(sprite).devicePixelRatio()))
         return getattr(sprite, "dpr", None) != before
 
+    @staticmethod
+    def _sprite_paint_bounds(sprite) -> QRect:
+        """sprite 的绘制外接矩形（含旋转/挤压溢出；无 paint_bounds 回退 rect）。"""
+        getter = getattr(sprite, "paint_bounds", None)
+        return QRect(getter()) if callable(getter) else QRect(sprite.rect())
+
     def _feed_dpr(self) -> None:
         """把各只所在屏的 DPR 喂给全部 sprite（add_sprite/showEvent/屏事件）。
 
@@ -429,6 +440,7 @@ class OverlayWindow(QWidget):
                 changed = True
         if changed:
             self.update()
+        self._sync_sprite_screen_watch()
 
     @staticmethod
     def _connect_screen_signal(screen, name: str, slot) -> None:
@@ -452,6 +464,13 @@ class OverlayWindow(QWidget):
         except (TypeError, RuntimeError):
             pass
 
+    def _connect_screen_signals(self, screen) -> None:
+        for name in ("logicalDotsPerInchChanged", "physicalDotsPerInchChanged"):
+            self._connect_screen_signal(screen, name, self._on_screen_dpi_changed)
+        for name in ("geometryChanged", "availableGeometryChanged",
+                     "refreshRateChanged"):
+            self._connect_screen_signal(screen, name, self._on_screen_geometry_changed)
+
     def _wire_screen_dpi_signals(self, screen) -> None:
         """把所在屏的 DPR/几何变化信号挂到重喂；跨屏时换挂新屏。
 
@@ -465,16 +484,36 @@ class OverlayWindow(QWidget):
         if screen is None:
             return
         old = self._dpr_watch_screen
-        if old is screen:
+        if old is screen and screen in self._dpr_watch_screens:
             return
-        if old is not None:
+        was_connected = screen in self._dpr_watch_screens
+        for watched in list(self._dpr_watch_screens):
+            if watched is not screen:
+                self._disconnect_screen_signals(watched)
+        if (old is not None and old is not screen
+                and old not in self._dpr_watch_screens):
             self._disconnect_screen_signals(old)
         self._dpr_watch_screen = screen
-        for name in ("logicalDotsPerInchChanged", "physicalDotsPerInchChanged"):
-            self._connect_screen_signal(screen, name, self._on_screen_dpi_changed)
-        for name in ("geometryChanged", "availableGeometryChanged",
-                     "refreshRateChanged"):
-            self._connect_screen_signal(screen, name, self._on_screen_geometry_changed)
+        self._dpr_watch_screens = [screen]
+        if not was_connected:
+            self._connect_screen_signals(screen)
+
+    def _sync_sprite_screen_watch(self) -> None:
+        """按各 sprite 实际取数屏增删 DPI/几何信号接线（逐只 DPR 语义）。"""
+        if self._dpr_watch_screen is None:
+            return
+        wanted = [self._dpr_watch_screen]
+        for sprite in self.sprites:
+            screen = self._sprite_screen(sprite)
+            if screen is not None and screen not in wanted:
+                wanted.append(screen)
+        for screen in list(self._dpr_watch_screens):
+            if screen not in wanted:
+                self._disconnect_screen_signals(screen)
+        for screen in wanted:
+            if screen not in self._dpr_watch_screens:
+                self._connect_screen_signals(screen)
+        self._dpr_watch_screens = wanted
 
     def _disconnect_screen_signals(self, screen) -> None:
         for name in ("logicalDotsPerInchChanged", "physicalDotsPerInchChanged"):
@@ -499,6 +538,7 @@ class OverlayWindow(QWidget):
                                         self._on_window_screen_changed)
             self._dpr_watch_window = win
         self._wire_screen_dpi_signals(self._screen)
+        self._sync_sprite_screen_watch()
 
     def _disarm_dpr_change_watch(self) -> None:
         """关闭窗口时摘除信号接线（与 showEvent 的 arm 对称）。"""
@@ -507,10 +547,13 @@ class OverlayWindow(QWidget):
             self._disconnect_screen_signal(old, "screenChanged",
                                            self._on_window_screen_changed)
             self._dpr_watch_window = None
+        for screen in list(self._dpr_watch_screens):
+            self._disconnect_screen_signals(screen)
         old = self._dpr_watch_screen
-        if old is not None:
+        if old is not None and old not in self._dpr_watch_screens:
             self._disconnect_screen_signals(old)
-            self._dpr_watch_screen = None
+        self._dpr_watch_screens = []
+        self._dpr_watch_screen = None
 
     def _on_window_screen_changed(self, screen) -> None:
         """QWindow.screenChanged：跨屏 → 换挂新屏信号并按新 DPR 重喂。
@@ -525,6 +568,7 @@ class OverlayWindow(QWidget):
             self._wire_screen_dpi_signals(screen)
             self._refresh_tick_interval()
         self._feed_dpr()
+        self._sync_sprite_screen_watch()
         self.update()
 
     def _on_screen_dpi_changed(self, *_args) -> None:
@@ -564,9 +608,11 @@ class OverlayWindow(QWidget):
         if self.slingshot.sprite is sprite:
             # 被瞄准的 sprite 被移除 = 锚点消失：就地收掉瞄准会话
             # （否则 UI 会拿一个已移除对象的几何继续绘制）
-            self.slingshot.cancel()
-            self._refresh_slingshot_visual()
+            if not self._cancel_slingshot(resume_drag=False):
+                self.slingshot.cancel()
+                self._refresh_slingshot_visual()
         self.sprites.remove(sprite)
+        self._sync_sprite_screen_watch()
         self._position_listeners.pop(sprite, None)
         sprite._dirty_cb = None
         sprite._kinetic_cb = None
@@ -576,7 +622,7 @@ class OverlayWindow(QWidget):
                 close()
         for cb in list(self._sprite_removed_listeners):
             cb(sprite)
-        self.update(QRegion(sprite.rect()))
+        self.update(QRegion(self._sprite_paint_bounds(sprite)))
         # M12c：聚合 sprite 数归零 → 驱动器停表（空窗期不再空转）
         self._driver.note_sprite_count_changed()
 
@@ -725,7 +771,11 @@ class OverlayWindow(QWidget):
         # 位置，跟随方读到的是本 tick 的最终 rect
         for sprite in moved:
             for cb in list(self._position_listeners.get(sprite, [])):
-                cb(sprite)
+                try:
+                    cb(sprite)
+                except Exception:
+                    log.debug("position listener failed sprite=%r", sprite,
+                              exc_info=True)
         if not dirty.isEmpty():
             self.update(dirty)
 
@@ -980,8 +1030,10 @@ class OverlayWindow(QWidget):
         if self.slingshot.aiming:
             # 瞄准中：move 只更新拉拽矢量，sprite 定锚不动（不走 on_move）
             self._note_kinetic()  # M-1：瞄准移动保持 T0
-            self.slingshot.update_pull(self._grab_cursor_pos(event))
-            self._refresh_slingshot_visual()
+            owner = self.slingshot.owner or self
+            pos = self._slingshot_event_pos(event, owner)
+            if pos is not None:
+                owner._apply_slingshot_pull(pos)
             event.accept()
             return
         if self._mouse_grab is None:
@@ -1009,7 +1061,14 @@ class OverlayWindow(QWidget):
         self._note_kinetic()  # M-1：松手（甩出判定）同步升档
         if self.slingshot.aiming:
             if event.button() == Qt.MouseButton.LeftButton:
-                self._fire_slingshot(self._grab_cursor_pos(event))
+                owner = self.slingshot.owner or self
+                pos = self._slingshot_event_pos(event, owner)
+                if pos is not None:
+                    if owner is self:
+                        self._fire_slingshot(pos)
+                    else:
+                        owner._fire_slingshot(pos)
+                        self._invalidate_press_discriminator()
                 event.accept()
                 return
             # 右键/其它键松手：瞄准继续（左键仍按住）。右键的取消手势在
@@ -1137,6 +1196,29 @@ class OverlayWindow(QWidget):
         return event.position()
 
     # ---------------------------------------------------------------- 弹弓会话（事件侧调和）
+    def _slingshot_event_pos(self, event, owner):
+        """事件坐标 → 弹弓 owner 窗的局部坐标（多窗按全局坐标换算）。
+
+        非 owner 窗收到事件时 event.position() 是它自己的局部系，直接喂给
+        控制器会写坏拉拽矢量；owner 窗是顶层无边框窗，全局坐标减其左上角
+        即 owner 局部坐标。
+        """
+        if owner is self:
+            return self._grab_cursor_pos(event)
+        try:
+            if not owner._alive():
+                return None
+            origin = owner.geometry().topLeft()
+        except RuntimeError:
+            return None
+        global_pos = event.globalPosition()
+        return QPointF(global_pos.x() - origin.x(), global_pos.y() - origin.y())
+
+    def _apply_slingshot_pull(self, position) -> None:
+        """owner 窗侧更新拉拽矢量并刷新瞄准 UI 脏区。"""
+        self.slingshot.update_pull(position, source=self)
+        self._refresh_slingshot_visual()
+
     def _consume_right_press_for_slingshot(self, event) -> bool:
         """右键 press 交给弹弓：进瞄准或取消瞄准；返回是否被消费。
 
@@ -1146,9 +1228,24 @@ class OverlayWindow(QWidget):
 
         会话记下 ``owner=self``：多窗共用一个控制器时，只有本窗有这套局部坐标，
         绘制与 Esc 取消都按它路由（见 ``_paint_slingshot`` 与壳的 eventFilter）。
+        非 owner 窗收到右键时换算成 owner 局部坐标并路由到 owner 处理。
         """
+        owner = self.slingshot.owner
+        if self.slingshot.aiming and owner is not None and owner is not self:
+            pos = self._slingshot_event_pos(event, owner)
+            if pos is None:
+                return True
+            consumed = owner._consume_slingshot_right_press_at(pos)
+            if consumed:
+                self._context_menu_suppressed = True
+                self._invalidate_press_discriminator()
+            return consumed
+        return self._consume_slingshot_right_press_at(
+            self._grab_cursor_pos(event))
+
+    def _consume_slingshot_right_press_at(self, position) -> bool:
         if not self.slingshot.maybe_enter_on_right_press(
-                self._mouse_grab, self._grab_cursor_pos(event), owner=self):
+                self._mouse_grab, position, owner=self, source=self):
             return False
         self._context_menu_suppressed = True
         self._invalidate_press_discriminator()
@@ -1157,7 +1254,7 @@ class OverlayWindow(QWidget):
 
     def _fire_slingshot(self, position) -> bool:
         """松左键：发射（或拉拽不足回锚点），并结束本次 grab。"""
-        fired = self.slingshot.fire(position)
+        fired = self.slingshot.fire(position, source=self)
         self._finish_grab(position, forward=False)
         self._invalidate_press_discriminator()
         self._refresh_slingshot_visual()
@@ -1166,7 +1263,13 @@ class OverlayWindow(QWidget):
     def _cancel_slingshot(self, *, resume_drag: bool) -> bool:
         """取消瞄准：``resume_drag=False`` 回锚点并结束 grab（Esc / 看门狗）；
         ``True`` 就地恢复拖拽、grab 继续（再点右键）。"""
-        if not self.slingshot.cancel(resume_drag=resume_drag):
+        owner = self.slingshot.owner
+        if owner is not None and owner is not self:
+            canceled = owner._cancel_slingshot(resume_drag=resume_drag)
+            if canceled:
+                self._invalidate_press_discriminator()
+            return canceled
+        if not self.slingshot.cancel(resume_drag=resume_drag, source=self):
             return False
         self._invalidate_press_discriminator()
         if not resume_drag:
@@ -1206,9 +1309,14 @@ class OverlayWindow(QWidget):
         不整屏 repaint；区域取 ``visual_region``（带宽 + 每个轨迹点的小方框，
         不是外接大矩形——预测弧能横跨大半屏，按外包框重绘会白刷几十个百分点
         的像素）。取消/发射后当前区域为空，旧区域这一笔负责把残留的带/点
-        擦干净。
-
+        擦干净。非 owner 窗不画瞄准 UI，只清掉本地残留脏区。
         """
+        owner = self.slingshot.owner
+        if owner is not None and owner is not self:
+            if not self._slingshot_dirty.isEmpty():
+                self.update(self._slingshot_dirty)
+                self._slingshot_dirty = QRegion()
+            return
         current = self.slingshot.visual_region(self.rect())
         dirty = current | self._slingshot_dirty
         self._slingshot_dirty = current

@@ -786,3 +786,113 @@ class TestHarnessGlobalRoots:
             "--port",
             "1234",
         ]
+
+
+# ============================================================================
+# 6. Windows 注册表/版本排序/默认根/缓存回归
+# ============================================================================
+class TestWindowsRegistryAndDefaults:
+    def test_registry_path_merges_hkcu_and_hklm(self, monkeypatch):
+        import sys
+        import types
+
+        hkcu = [("Path", r"C:\Users\me\bin"), ("NVM_HOME", r"C:\Users\me\nvm")]
+        hklm = [
+            ("Path", r"C:\Windows\system32;C:\Program Files\nodejs"),
+            ("ProgramData", r"C:\ProgramData"),
+        ]
+
+        class _Key:
+            def __init__(self, values):
+                self.values = values
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        fake = types.ModuleType("winreg")
+        fake.HKEY_CURRENT_USER = "HKCU"
+        fake.HKEY_LOCAL_MACHINE = "HKLM"
+        fake.OpenKey = lambda hive, subkey: _Key(hkcu if hive == "HKCU" else hklm)
+
+        def enum_value(key, index):
+            if index >= len(key.values):
+                raise OSError
+            name, value = key.values[index]
+            return name, value, 1
+
+        fake.EnumValue = enum_value
+        monkeypatch.setitem(sys.modules, "winreg", fake)
+        monkeypatch.setattr(node_runtime, "_is_windows", lambda: True)
+
+        env = node_runtime._windows_registry_env()
+        entries = node_runtime._split_path_entries(env["Path"], env, sep=";")
+        assert r"C:\Windows\system32" in entries
+        assert r"C:\Program Files\nodejs" in entries
+        assert r"C:\Users\me\bin" in entries
+        assert entries.index(r"C:\Windows\system32") < entries.index(r"C:\Users\me\bin")
+
+    def test_windows_volta_and_fnm_default_roots_with_appdata_fallback(self, tmp_path):
+        home = _dir(tmp_path / "home")
+        volta_bin = _dir(home / "AppData" / "Local" / "Volta" / "bin")
+        fnm_bin = _dir(
+            home / "AppData" / "Roaming" / "fnm" / "node-versions" / "v20.11.1"
+            / "installation" / "bin"
+        )
+        got = [
+            str(p) for p in node_runtime._version_manager_bin_dirs(
+                {}, home, windows=True)
+        ]
+        assert str(volta_bin) in got
+        assert str(fnm_bin) in got
+
+        appdata = _dir(tmp_path / "roaming")
+        redirected_bin = _dir(
+            appdata / "fnm" / "node-versions" / "v22.1.0" / "installation" / "bin"
+        )
+        got = [
+            str(p) for p in node_runtime._version_manager_bin_dirs(
+                {"APPDATA": str(appdata)}, home, windows=True)
+        ]
+        assert str(redirected_bin) in got
+
+    def test_multiple_node_versions_prefer_newest(self, tmp_path):
+        home = _dir(tmp_path / "home")
+        nvm = _dir(tmp_path / "nvm")
+        old = _dir(nvm / "v8.0.0")
+        mid = _dir(nvm / "v10.1.0")
+        new = _dir(nvm / "v20.11.1")
+        fnm_root = _dir(tmp_path / "fnm")
+        fnm_old = _dir(fnm_root / "node-versions" / "v18.20.5" / "installation" / "bin")
+        fnm_new = _dir(fnm_root / "node-versions" / "v22.12.0" / "installation" / "bin")
+
+        got = [
+            str(p) for p in node_runtime._version_manager_bin_dirs(
+                {"NVM_HOME": str(nvm), "FNM_DIR": str(fnm_root)},
+                home, windows=True,
+            )
+        ]
+        assert got.index(str(new)) < got.index(str(mid)) < got.index(str(old))
+        assert got.index(str(fnm_new)) < got.index(str(fnm_old))
+
+    def test_which_reuses_cached_augmented_path(self, tmp_path, monkeypatch):
+        layout = _FakeWindowsLayout(tmp_path)
+        calls = []
+
+        def fake_registry_env(*args, **kwargs):
+            calls.append(1)
+            return {}
+
+        monkeypatch.setattr(node_runtime, "_is_windows", lambda: True)
+        monkeypatch.setattr(node_runtime, "_home", lambda: layout.home)
+        monkeypatch.setattr(node_runtime, "_windows_registry_env", fake_registry_env)
+        monkeypatch.setattr(node_runtime, "_windows_registry_path_entries", lambda: [])
+        for key, value in layout.env.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("PATH", str(_dir(tmp_path / "windows" / "system32")))
+
+        assert node_runtime.which("definitely-not-a-real-tool") is None
+        assert node_runtime.which("definitely-not-a-real-tool") is None
+        assert len(calls) == 1, "连续 which 应复用缓存，避免重复读注册表"

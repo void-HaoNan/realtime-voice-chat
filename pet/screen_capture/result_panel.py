@@ -273,7 +273,6 @@ class _LoadingFish(QWidget):
                 painter.setPen(QPen(QColor(22, 119, 232, alpha), 1.4))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QPointF(bubble_x, bubble_y), r, r)
-            painter.drawEllipse(QPointF(bubble_x, bubble_y), r, r)
 
         # 本轮加载的主角：随相位轻轻上下浮动 + 极轻微摇摆（像浮在水里）——
         # 相位只推动画，图标是 start() 抽定的那一只（不轮播、不重抽）；
@@ -739,8 +738,12 @@ class ScreenResultPanel(QFrame):
         复用件，"每张结果都重置回默认大小"会把用户刚调好的布局没收掉。
         """
         available = self._available_geometry(anchor)
-        width = min(self.sizeHint().width(), available.width())
-        width = max(width, min(_MIN_WIDTH, available.width()))
+        if self._user_size is not None:
+            width = max(_MIN_WIDTH, min(self._user_size.width(), available.width()))
+        else:
+            width = min(self.sizeHint().width(), available.width())
+            width = max(width, min(_MIN_WIDTH, available.width()))
+        width = max(self.minimumWidth(), width)
         self._applying_size = True
         try:
             self.resize(width, self.height())
@@ -752,12 +755,10 @@ class ScreenResultPanel(QFrame):
             self.adjustSize()
             height = min(self.sizeHint().height(), available.height())
             if self._user_size is not None:
-                width = max(_MIN_WIDTH, min(self._user_size.width(), available.width()))
                 height = max(140, min(self._user_size.height(), available.height()))
             # 记录的必须是**实际会交付的尺寸**——最小高度地板会把 resize(300,115)
             # 钳成 (300,140)，记 115 的话延迟投递的事件就被误当成"用户拉的"
             # （短结果首发永久锁高度的缺陷就是这么来的）。
-            width = max(self.minimumWidth(), width)
             height = max(self.minimumHeight(), height)
             self._last_programmatic_size = QSize(width, height)
             self.resize(width, height)

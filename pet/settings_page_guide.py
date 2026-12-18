@@ -162,18 +162,21 @@ def tab_chrome_height(scroll: QScrollArea) -> int:
     return _tab_chrome(tab_container(scroll.widget()))
 
 
-def current_page_height(scroll: QScrollArea, tabs: SettingsTabContainer | None = None) -> int:
+_UNSET = object()
+
+
+def current_page_height(scroll: QScrollArea, tabs: object = _UNSET) -> int:
     """当前这一屏真实要占的高度：当前标签页的高（扣掉页尾留白）**加上**标签那一层。
 
     页尾留白（``_PastEndPadding``）挂在标签页自己布局的下外边距上、不算内容，故扣掉；
     留白是按「最小高」1:1 长出来的，所以扣得掉。
 
-    ``tabs`` 传调用者手里的标签容器（不是标签域就传 ``None``）：不传则自己找一次。
-    两个调用者（跳转条 / 页尾留白）构造时都已经找过，传进来就省掉每拍的子树查找——
-    非标签域那一次 ``findChild`` 实测 **11.6 µs**（页面上百个控件，判据每拍都调）。
+    ``tabs`` 传调用者手里的标签容器（不是标签域就传 ``None``）：不传（哨兵）才自己找
+    一次。两个调用者（跳转条 / 页尾留白）构造时都已经找过，传进来就省掉每拍的子树
+    查找——非标签域那一次 ``findChild`` 实测 **11.6 µs**（页面上百个控件，判据每拍都调）。
     """
     content = scroll.widget()
-    if tabs is None:
+    if tabs is _UNSET:
         tabs = tab_container(content)
     root = tabs.stack.currentWidget() if tabs is not None else content
     layout = root.layout() if root is not None else None
@@ -278,12 +281,16 @@ def apply_descriptions(root) -> None:
 
     ``root`` 是域页 ``settingsScroll`` 的 widget，不是整个对话框：域装配末尾旧的散页
     已被 ``deleteLater``，整框遍历会顺手碰这些待销毁的壳（无害，但没有一处需要它们）。
-    标题做键，缺项留空。
+    标题做键；缺项或控件构造期已有显式说明时保持原样（不清空、不覆盖）。
     """
     for section in root.findChildren(SettingsSection):
-        section.set_description(SECTION_GUIDE.get(section_title(section), ""))
+        guide = SECTION_GUIDE.get(section_title(section))
+        if guide and not section.description_label.text().strip():
+            section.set_description(guide)
     for box in root.findChildren(CollapsibleGroup):
-        box.set_description(SECTION_GUIDE.get(box.toggle.text(), ""))
+        guide = SECTION_GUIDE.get(box.toggle.text())
+        if guide and not box.description_label.text().strip():
+            box.set_description(guide)
 
 
 # ------------------------------------------------------------------------- 跳转条
@@ -664,11 +671,10 @@ class _PastEndPadding(QObject):
         laid_out = _tab_chrome(self._tabs) + max(minimum_height, rendered_height)
         if viewport.height() <= 0 or laid_out <= viewport.height():
             return 0
-        blocks = [child for child in _layout_children(root)
-                  if isinstance(child, (SettingsSection, CollapsibleGroup))]
+        blocks = blocks_in_layout_order(root)
         if not blocks:
             return 0
-        last_top = blocks[-1].mapTo(root, QPoint(0, 0)).y() - 8
+        last_top = blocks[-1][1].mapTo(root, QPoint(0, 0)).y() - 8
         # 留白加在末尾、不改任何块的位置，所以「尾组顶 y」不受留白影响：一次算准，
         # 不需要迭代收敛。基准取最小高（随留白 1:1 增长的那个），见类说明。
         return max(0, min(last_top - minimum_height + viewport.height(),

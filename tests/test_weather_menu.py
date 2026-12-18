@@ -548,3 +548,54 @@ def test_real_petwindow_menu_greys_weather_when_switched_off(tmp_path):
         assert show.toolTip() == M.WEATHER_DISABLED_REASON
     finally:
         win.close()
+
+
+def test_city_menu_matches_suffix_variants_and_clears_on_last_removal():
+    pet = _Pet({"weather_city": "鹿城", "weather_city_list": ["鹿城区"]})
+    menu = QMenu()
+    submenu = M.add_weather_cities(menu, pet)
+    assert _find(submenu, "鹿城区").isChecked() is True
+    M.switch_city(pet, "鹿城")
+    assert pet.cfg.get("weather_city_list") == ["鹿城区"], "后缀变体不得重复进列表"
+
+    dangling = _Pet({"weather_city": "北京", "weather_city_list": ["上海"]})
+    M.remove_city_from_config(dangling, "上海")
+    assert dangling.cfg.get("weather_city_list") == []
+    assert dangling.cfg.get("weather_city") == "", "列表清空后当前城市必须清空"
+
+
+def test_add_city_dialog_is_released_and_late_bridge_result_is_guarded(monkeypatch):
+    class _TrackedDialog(_FakeDialog):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.deleted = False
+
+        def deleteLater(self):
+            self.deleted = True
+
+    dialog = _TrackedDialog("鹿城", query="鹿城")
+    pending = []
+    chosen = M.open_add_city_dialog(
+        _Pet({}),
+        dialog_factory=lambda _parent=None: dialog,
+        search=lambda query: ([W.CityCandidate(code="101210710", name="鹿城", region="浙江")], ""),
+        run_async=pending.append,
+    )
+    assert chosen == {"name": "鹿城", "code": "", "region": ""}
+    assert dialog.deleted is True, "对话框 exec 后必须释放"
+    bridge = dialog._search_bridge
+    assert bridge is None
+
+    # 迟到结果：对话框已失效时桥接不得再触碰它
+    dialog2 = _TrackedDialog("鹿城", query="鹿城")
+    pending2 = []
+    M.open_add_city_dialog(
+        _Pet({}),
+        dialog_factory=lambda _parent=None: dialog2,
+        search=lambda query: ([], ""),
+        run_async=pending2.append,
+    )
+    monkeypatch.setattr(M.shiboken6, "isValid", lambda obj: False)
+    before = list(dialog2.results_seen)
+    pending2[0]()
+    assert dialog2.results_seen == before

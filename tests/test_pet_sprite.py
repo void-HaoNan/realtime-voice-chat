@@ -463,3 +463,140 @@ def test_mirror_frame_falls_back_to_mirrored_without_flipped(monkeypatch):
     assert sprite._rebuild_pixmap() is True
 
     assert sprite._hit_image == with_flipped, "回退分支必须与 flipped 逐像素一致"
+
+
+# ---------------------------------------------------------------- P2/P3：GIF 暂停 / 帧脏标记 / 旋转 finally / 挤压脏区
+class _Movie:
+    def __init__(self):
+        self.paused_calls = []
+
+    def setPaused(self, paused):
+        self.paused_calls.append(bool(paused))
+
+
+class _GifLikeClip(FakeClip):
+    """GifClip 形状：只有 start/stop，没有 pause/resume，内部 QMovie 可 setPaused。"""
+
+    def __init__(self):
+        super().__init__()
+        self._movie = _Movie()
+
+
+def test_pause_clip_controls_gif_qmovie_without_pause_method():
+    clip = _GifLikeClip()
+    sprite = _make_sprite(clip)
+    assert sprite.bind_clip("walk") is True
+    sprite.pause_clip()
+    assert clip._movie.paused_calls[-1] is True
+    sprite.resume_clip()
+    assert clip._movie.paused_calls[-1] is False
+
+    sprite.pause_clip()
+    sprite.bind_clip("walk")            # 暂停期换绑仍压回暂停
+    assert clip._movie.paused_calls[-1] is True
+    sprite.resume_clip()
+    assert clip._movie.paused_calls[-1] is False
+
+
+def test_rebuild_clears_frame_dirty_so_advance_does_not_repeat_update():
+    clip = FakeClip()
+    sprite = _make_sprite(clip)
+    sprite.bind_clip("walk")
+    sprite.advance(0.016)               # 消费 bind 的首帧脏标记
+    clip.frame = 1
+    clip.frameChanged.emit(1)
+    assert sprite._frame_dirty is True
+
+    assert sprite._rebuild_pixmap() is True
+    assert sprite._frame_dirty is False
+    assert sprite.advance(0.016) is None
+
+
+class _RaisingPainter:
+    def __init__(self):
+        self.saves = 0
+        self.restores = 0
+
+    def save(self):
+        self.saves += 1
+
+    def restore(self):
+        self.restores += 1
+
+    def translate(self, *_args):
+        pass
+
+    def rotate(self, *_args):
+        pass
+
+    def drawPixmap(self, *_args):
+        raise RuntimeError("draw failed")
+
+
+def test_throw_rotation_transform_restored_when_draw_raises():
+    sprite = _make_sprite(FakeClip())
+    sprite.bind_clip("walk")
+    sprite._rebuild_pixmap()
+    sprite.set_probe_pose(45.0, 0.55)
+    sprite.set_throw_rotation(30.0)
+    painter = _RaisingPainter()
+    try:
+        sprite.paint(painter)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("drawPixmap 异常必须外抛")
+    assert painter.saves == painter.restores == 2
+
+
+def test_squash_paint_bounds_covers_expanded_rect():
+    sprite = _make_sprite(FakeClip())
+    sprite.bind_clip("walk")
+    sprite._rebuild_pixmap()
+    rect = sprite.rect()
+    assert sprite.paint_bounds() == rect
+
+    sprite.squash()
+    changed = sprite.advance(0.11)      # 220ms 周期中点
+    squashed = sprite._squashed_rect()
+    assert squashed.width() > rect.width()
+    expected = rect.united(squashed)
+    assert sprite.paint_bounds() == expected
+    assert changed is not None and changed[1] == expected
+
+
+class _SpeedOnlyClip(FakeClip):
+    """有 set_playback_speed 但无 playback_speed 属性的 clip。"""
+
+    def __init__(self):
+        super().__init__()
+        del self.playback_speed
+        self.speed_calls = []
+
+    def set_playback_speed(self, speed):
+        self.speed_calls.append(float(speed))
+
+
+def test_flight_speed_writes_when_clip_lacks_playback_speed_attr():
+    clip = _SpeedOnlyClip()
+    sprite = _make_sprite(clip)
+    sprite.bind_clip("hang")
+    clip.speed_calls.clear()
+
+    sprite.set_flight_anim_speed(1.5)
+
+    assert clip.speed_calls == [1.5]
+
+
+def test_paused_clip_ignores_late_frame_changed():
+    clip = FakeClip()
+    sprite = _make_sprite(clip)
+    sprite.bind_clip("walk")
+    sprite.advance(0.016)
+    calls = []
+    sprite._dirty_cb = lambda old, new: calls.append((old, new))
+    sprite.pause_clip()
+    clip.frame = 1
+    clip.frameChanged.emit(1)
+    assert calls == []
+    assert sprite._frame_dirty is False

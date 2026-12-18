@@ -189,9 +189,9 @@ def test_virtual_pos_roundtrip(body_box):
     pet = FakePet()
     sbr = _sbr(pet)
     PetWindow._move_window_towards(pet, AVAIL.left() - sbr.x() - 500, 500)
-    assert PetWindow._virtual_pos(pet) == QPoint(
-        AVAIL.left() - sbr.x(), 500
-    ) or PetWindow._virtual_pos(pet) == pet.pos() + pet._draw_delta
+    assert PetWindow._virtual_pos(pet) == QPoint(AVAIL.left() - sbr.x(), 500)
+    # 虚拟位置换算回屏幕坐标后身体框必须仍贴工作区左缘
+    assert _body_screen_rect(pet).left() == AVAIL.left()
 
 
 def test_delta_change_invalidates_mask_and_collision_bounds(body_box):

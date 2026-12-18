@@ -20,7 +20,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 _MEI_NAME = re.compile(r"^_MEI\d+$")
+_MEI_PROBE_NAME = re.compile(r"^_MEI\d+\.probe(?:\.[^/\\]+)?$")
 DEFAULT_STALE_AGE_SECONDS = 24 * 60 * 60
+
+
+def _is_candidate_name(name: str) -> bool:
+    return bool(_MEI_NAME.fullmatch(name) or _MEI_PROBE_NAME.fullmatch(name))
 
 # 归属标记：冻结进程启动时写进自己的 onefile 运行目录。值用**产品级** id
 # （不含变体后缀），因为 webm/gif/chat 变体共用同一套临时目录命名空间。
@@ -65,13 +70,13 @@ def _is_link_like(path: Path) -> bool:
 
 
 def _is_mei_directory(path: Path) -> bool:
-    """名字是本产品 onefile 运行目录的形态，且本身不是链接/重解析点。"""
+    """名字是本产品 onefile 运行目录的形态（含探活残留 .probe），且本身不是链接/重解析点。"""
     info = _lstat(path)
     if info is None or not stat.S_ISDIR(info.st_mode):
         return False
     if _is_link_like(path):
         return False
-    return _MEI_NAME.fullmatch(path.name) is not None
+    return _is_candidate_name(path.name)
 
 
 def _read_owner_marker(directory: Path) -> dict | None:
@@ -163,6 +168,8 @@ def mark_frozen_runtime_dir() -> Path | None:
     if not meipass:
         return None
     directory = _resolved(meipass)
+    if _MEI_NAME.fullmatch(directory.name) is None:
+        return None
     if not _is_mei_directory(directory):
         return None
     if directory.parent != _resolved(tempfile.gettempdir()):
@@ -189,15 +196,20 @@ def _process_alive(pid: int) -> bool:
     return True
 
 
-def _marker_pid_alive(directory: Path) -> bool:
-    """标记里记的写入进程是否还活着（PID 复用只会导致保守跳过，不会误删）。"""
+def _marker_pid_alive(directory: Path) -> bool | None:
+    """标记里记的写入进程是否还活着；无法判定（缺 pid / 非法 pid）返回 None。"""
     marker = _read_owner_marker(directory)
     if marker is None:
-        return False
+        return None
+    raw_pid = marker.get("pid")
+    if isinstance(raw_pid, bool):
+        return None
     try:
-        pid = int(marker.get("pid"))
+        pid = int(raw_pid)
     except (TypeError, ValueError):
-        return False
+        return None
+    if pid <= 0:
+        return None
     return _process_alive(pid)
 
 
@@ -248,7 +260,7 @@ def find_stale_runtime_dirs(
         return result
 
     for child in children:
-        if _MEI_NAME.fullmatch(child.name) is None:
+        if not _is_candidate_name(child.name):
             continue
         if _owned_identity(child) is None:
             continue
@@ -286,16 +298,22 @@ def _dir_in_use(directory: Path) -> bool:
     是否仍在运行（PID 复用只会让我们保守跳过，方向是安全的）。
     """
     if os.name != "nt":
-        return _marker_pid_alive(directory)
-    probe = directory.with_name(directory.name + ".probe")
+        alive = _marker_pid_alive(directory)
+        return True if alive is None else bool(alive)
+    probe = directory.with_name(
+        f"{directory.name}.probe.{os.getpid()}.{time.time_ns()}"
+    )
     try:
         os.rename(directory, probe)
+    except OSError:
+        return True
+    try:
         os.rename(probe, directory)
     except OSError:
-        # 改名失败：可能是占用（跳过），也可能是权限问题（rmtree 同样会失败）
+        # 改名失败：尽力恢复原名；恢复不了时把 .probe 留给下次清理候选
         try:
             if probe.exists() and not directory.exists():
-                os.rename(probe, directory)  # 尽力恢复原名
+                os.rename(probe, directory)
         except OSError:
             pass
         return True

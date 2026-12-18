@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import lru_cache
 
 from .features import FEATURES, MIGRATION_BASELINE, normalize_enabled
 
@@ -40,6 +41,30 @@ ENV_FEATURE_SNAPSHOT = "DSH_PET_FEATURE_SNAPSHOT"
 
 #: 本次运行冻结的启用集合；None = 未冻结（is_active 一律 True）。
 _snapshot: frozenset[str] | None = None
+
+
+def _parse_activation(raw) -> tuple[list[str], list[str]] | None:
+    """统一校验 ``feature_activation`` 配置值。
+
+    返回 ``(合法启用集, 未知 ID)``；形状损坏、元素损坏或版本不认识一律返回
+    ``None``（调用方保留原数据并按保守口径处理）。主进程判定、设置进程冻结与
+    功能页预览必须共用这一判定，不能各自猜。
+    """
+    if not isinstance(raw, dict) or raw.get("version") != CURRENT_VERSION:
+        return None
+    if not isinstance(raw.get("enabled"), list):
+        return None
+    try:
+        return normalize_enabled(raw["enabled"])
+    except ValueError:
+        return None
+
+
+@lru_cache(maxsize=32)
+def _active_for_snapshot(enabled: frozenset[str]) -> frozenset[str]:
+    from .features import resolve_dependencies
+
+    return resolve_dependencies(enabled).active
 
 
 def _is_upgrade_install(config) -> bool:
@@ -86,24 +111,20 @@ def decide_and_freeze(config) -> frozenset[str]:
         log.info("功能模块激活：%s安装，初始启用集合 %d 项（随下次配置保存落盘）",
                  "升级" if upgrade else "新装", len(enabled))
         _snapshot = frozenset(enabled)
+        _active_for_snapshot.cache_clear()
         return _snapshot
-    if not isinstance(raw, dict) or raw.get("version") != CURRENT_VERSION \
-            or not isinstance(raw.get("enabled"), list):
+    parsed = _parse_activation(raw)
+    if parsed is None:
         log.warning("功能模块激活：配置值损坏或版本不认识（保留原数据，本次按全模块运行）: %r",
                     type(raw).__name__)
         _snapshot = frozenset(MIGRATION_BASELINE)
+        _active_for_snapshot.cache_clear()
         return _snapshot
-    try:
-        enabled, unknown = normalize_enabled(raw["enabled"])
-    except ValueError:
-        # 元素级损坏（如 ["weather", 3]）：同整体损坏口径——保留原数据 + 诊断，
-        # 保守冻结全模块，不拿默认值覆盖
-        log.warning("功能模块激活：启用列表元素损坏（保留原数据，本次按全模块运行）")
-        _snapshot = frozenset(MIGRATION_BASELINE)
-        return _snapshot
+    enabled, unknown = parsed
     if unknown:
         log.info("功能模块激活：%d 个未知模块 ID 保留在盘上但不激活: %s", len(unknown), unknown)
     _snapshot = frozenset(enabled)
+    _active_for_snapshot.cache_clear()
     return _snapshot
 
 
@@ -117,11 +138,10 @@ def is_active(feature_id: str) -> bool:
     """
     if feature_id not in FEATURES:
         return True
-    if _snapshot is None:
+    snap = _snapshot
+    if snap is None:
         return True
-    from .features import resolve_dependencies
-
-    return feature_id in resolve_dependencies(_snapshot).active
+    return feature_id in _active_for_snapshot(snap)
 
 
 def snapshot() -> frozenset[str] | None:
@@ -144,12 +164,11 @@ def pending_enabled(config) -> list[str]:
     否则新装用户的功能页会显示全模块勾选，任何一次保存都把全激活写进盘，
     纯核心名存实亡（2026-10-21 复审补漏：is_active 投影与 pending 预览必须同源）。"""
     raw = config.data.get("feature_activation")
-    if isinstance(raw, dict) and isinstance(raw.get("enabled"), list):
-        try:
-            enabled, _ = normalize_enabled(raw["enabled"])
-        except ValueError:
+    if raw is not None:
+        parsed = _parse_activation(raw)
+        if parsed is None:
             return list(MIGRATION_BASELINE)
-        return enabled
+        return parsed[0]
     snap = snapshot()
     if snap is not None:
         return sorted(snap)
@@ -166,8 +185,16 @@ def write_enabled(config, enabled: list[str]) -> bool:
     if unknown:
         log.warning("功能模块激活：拒绝写入未知模块 ID: %s", unknown)
         return False
+    raw = config.data.get("feature_activation")
+    if isinstance(raw, dict) and raw.get("version") != CURRENT_VERSION:
+        log.warning("功能模块激活：配置版本 %r 不受支持，保留原数据不覆盖",
+                    raw.get("version"))
+        return False
     deduped = list(dict.fromkeys(enabled))
-    config.set("feature_activation", {"version": CURRENT_VERSION, "enabled": deduped})
+    payload = dict(raw) if isinstance(raw, dict) else {}
+    payload["version"] = CURRENT_VERSION
+    payload["enabled"] = deduped
+    config.set("feature_activation", payload)
     return bool(config.save())
 
 
@@ -175,6 +202,7 @@ def reset_snapshot_for_tests() -> None:
     """测试专用：解除冻结，恢复 is_active 恒 True 的默认态。"""
     global _snapshot
     _snapshot = None
+    _active_for_snapshot.cache_clear()
 
 
 def freeze_for_settings_process(config) -> None:
@@ -215,17 +243,15 @@ def freeze_for_settings_process(config) -> None:
             # 无主进程透传（直接跑 --settings）：与主进程同一套新装/升级判定
             upgrade = _is_upgrade_install(config)
             enabled = [] if (not upgrade and PURE_CORE_FOR_NEW_INSTALL) else list(MIGRATION_BASELINE)
-    elif isinstance(raw, dict) and isinstance(raw.get("enabled"), list):
-        try:
-            enabled, _ = normalize_enabled(raw["enabled"])
-        except ValueError:
-            enabled = list(MIGRATION_BASELINE)
     else:
-        enabled = list(MIGRATION_BASELINE)
+        parsed = _parse_activation(raw)
+        enabled = parsed[0] if parsed is not None else list(MIGRATION_BASELINE)
     _snapshot = frozenset(enabled)
+    _active_for_snapshot.cache_clear()
 
 
 def freeze_snapshot_for_tests(enabled) -> None:
     """测试专用：直接冻结成指定启用集（门控用例的开关）。"""
     global _snapshot
     _snapshot = frozenset(enabled)
+    _active_for_snapshot.cache_clear()

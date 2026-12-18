@@ -538,3 +538,77 @@ def test_extract_text_never_reads_whole_file(tmp_path, monkeypatch):
     assert "x" * 2000 in content
     assert "x" * 2001 not in content
     assert "已截断" in content
+
+
+def test_offer_while_awaiting_keeps_first_batch_and_hints(tmp_path):
+    _qapp()
+    win = _FakeWin(tmp_path)
+    controller = FileInterpretController(win)
+    first = tmp_path / "first.md"
+    second = tmp_path / "second.md"
+    first.write_text("a", encoding="utf-8")
+    second.write_text("b", encoding="utf-8")
+
+    controller.offer([str(first)])
+    controller.offer([str(second)])
+
+    assert len(win.alerts) == 1
+    assert [p.name for p in controller._pending] == ["first.md"]
+    assert any("确认" in b for b in win.bubbles)
+
+
+def test_finished_callback_exception_resets_state_to_idle(tmp_path, monkeypatch):
+    _qapp()
+    win = _FakeWin(tmp_path)
+    service = FakeChatService()
+    controller = FileInterpretController(win, service_factory=lambda: service)
+    note = tmp_path / "note.md"
+    note.write_text("内容", encoding="utf-8")
+
+    controller.offer([str(note)])
+    _confirm_button(win)()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("disk failed")
+
+    monkeypatch.setattr(controller._store, "append_message", boom)
+    service.finished.emit("rid-1", "摘要")
+
+    assert controller._state == "idle"
+    assert controller._request_id is None
+    assert not controller._heartbeat.isActive()
+    controller.offer([str(note)])
+    assert len(win.alerts) == 2
+
+
+def test_created_chat_service_disables_global_finished_broadcast(tmp_path):
+    _qapp()
+    win = _FakeWin(tmp_path)
+    service = FakeChatService()
+    controller = FileInterpretController(win, service_factory=lambda: service)
+    note = tmp_path / "note.md"
+    note.write_text("内容", encoding="utf-8")
+
+    controller.offer([str(note)])
+    _confirm_button(win)()
+
+    assert service.broadcast_finished is False
+
+
+def test_extract_text_stops_at_wall_clock_budget(tmp_path, monkeypatch):
+    import pet.file_interpret as file_interpret
+
+    first = tmp_path / "slow.txt"
+    second = tmp_path / "later.txt"
+    first.write_text("0123456789", encoding="utf-8")
+    second.write_text("later", encoding="utf-8")
+    ticks = iter([0.0, 0.0, 0.0, 5.0])
+    monkeypatch.setattr(file_interpret, "_text_now", lambda: next(ticks, 5.0))
+    monkeypatch.setattr(file_interpret, "_TEXT_READ_CHUNK", 4)
+
+    content, skipped = file_interpret.extract_text(
+        [first, second], max_chars=100, time_budget=1.0)
+
+    assert "读取超时" in content
+    assert "0123" in content
+    assert skipped == ["later.txt"]

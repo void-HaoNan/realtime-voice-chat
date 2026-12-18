@@ -85,6 +85,7 @@ class ClickSoundPool:
         self._click_pair_state: dict[tuple[str, str], dict[str, Any]] = {}
         self._winmm_pool: sound_winmm.WinmmSoundPool | None = None
         self._winmm_unavailable = False
+        self._warm_generation = 0
 
     # ---------------- winmm 直放（GUI 线程，惰性） ----------------
 
@@ -319,6 +320,10 @@ class ClickSoundPool:
         classes = self.qt_multimedia_classes()
         if classes is None:
             return False
+        key = str(source.resolve())
+        if key in self._qt_decoders:
+            return True
+        decoder = None
         try:
             decoder = classes[0]()
             # 统一输出 16-bit PCM：源是浮点（如 mp3float）时直接写 WAV 会被
@@ -338,7 +343,8 @@ class ClickSoundPool:
                     state["format"] = buffer.format()
                     state["chunks"].append(_audio_buffer_bytes(buffer))
             def on_finished():
-                self._qt_decoders.pop(str(source.resolve()), None)
+                if self._qt_decoders.get(key) is decoder:
+                    self._qt_decoders.pop(key, None)
                 fmt = state["format"]
                 if not fmt or not state["chunks"]:
                     log.warning("音频解码没有产生 PCM: %s", source)
@@ -356,17 +362,25 @@ class ClickSoundPool:
                         out.writeframes(b"".join(state["chunks"]))
                 except Exception:
                     log.exception("写入音效缓存失败: %s", cache)
+
+            def on_error(*_args):
+                if self._qt_decoders.get(key) is decoder:
+                    self._qt_decoders.pop(key, None)
+                log.warning("音频解码失败: %s", source)
+
             decoder.bufferReady.connect(on_buffer_ready)
             decoder.finished.connect(on_finished)
             error_signal = getattr(decoder, "error", None)
             if error_signal is not None and hasattr(error_signal, "connect"):
-                error_signal.connect(lambda *_: log.warning("音频解码失败: %s", source))
+                error_signal.connect(on_error)
             from PySide6.QtCore import QUrl
             decoder.setSource(QUrl.fromLocalFile(str(source)))
-            self._qt_decoders[str(source.resolve())] = decoder
+            self._qt_decoders[key] = decoder
             decoder.start()
             return True
         except Exception:
+            if decoder is not None and self._qt_decoders.get(key) is decoder:
+                self._qt_decoders.pop(key, None)
             log.exception("启动音频解码失败: %s", source)
             return False
 
@@ -424,9 +438,9 @@ class ClickSoundPool:
         等第一次真的点击时才走 Qt 转码缓存路线（一次性代价，之后命中缓存全部走
         winmm）。
 
-        winmm 不可用时维持原有 Qt 预热：WAV/已缓存音频预创建 QSoundEffect 并等待
-        加载完成；未缓存的压缩音频启动异步解码并等待缓存生成；同时预创建
-        QMediaPlayer 池。limit 限制自定义文件夹随机音效的预热数量。
+        winmm 不可用时维持原有 Qt 预热：WAV/已缓存音频预创建 QSoundEffect；未缓存
+        的压缩音频启动异步解码，加载/解码收尾用定时器轮询，不阻塞 GUI 线程；
+        同时预创建 QMediaPlayer 池。limit 限制自定义文件夹随机音效的预热数量。
         """
         pool = self.winmm_pool()
         if pool is not None:
@@ -447,11 +461,9 @@ class ClickSoundPool:
         if not self.qt_available():
             return
         try:
-            from PySide6.QtCore import QCoreApplication
-
             self.warm_player_pool()
             effects: list[Any] = []
-            decoding: list[tuple[Path, Path, str]] = []
+            pending: list[tuple[Path, Path, str]] = []
             candidates = resolve_click_sound_candidates(pack, data_dir)[:limit]
             for path in candidates:
                 try:
@@ -469,37 +481,51 @@ class ClickSoundPool:
                             key = str(path.resolve())
                             if key not in self._qt_decoders:
                                 self.decode_to_wav(path, cache, 0.0)
-                            decoding.append((path, cache, key))
+                            if cache.is_file():
+                                effect = self.effect_for(cache)
+                                if effect is not None:
+                                    effects.append(effect)
+                            elif key in self._qt_decoders:
+                                pending.append((path, cache, key))
                 except Exception:
                     log.exception("预热点击音效失败: %s", path)
 
-            # 等待压缩音频解码出 WAV 缓存（异步，QCoreApplication 泵事件完成回调）
+            self._warm_generation += 1
+            generation = self._warm_generation
             deadline = time.monotonic() + 2.0
-            while decoding and time.monotonic() < deadline:
-                remaining: list[tuple[Path, Path, str]] = []
-                for path, cache, key in decoding:
-                    if cache.is_file():
-                        effect = self.effect_for(cache)
-                        if effect is not None:
-                            effects.append(effect)
-                    elif key in self._qt_decoders:
-                        remaining.append((path, cache, key))
-                    # key 不在 _qt_decoders 且没有缓存 = 解码失败/超时，跳过
-                decoding = remaining
-                if decoding:
-                    QCoreApplication.processEvents()
-                    time.sleep(0.005)
-
-            # 等待 QSoundEffect 完成异步加载；未等待就播放会在事件循环里触发
-            # 一次性加载/初始化，造成首次点击 Q 弹卡顿（实测可达数百 ms）。
-            deadline = time.monotonic() + 2.0
-            while effects and time.monotonic() < deadline:
-                effects = [e for e in effects if not _effect_is_ready(e)]
-                if effects:
-                    QCoreApplication.processEvents()
-                    time.sleep(0.005)
+            if pending or any(not _effect_is_ready(e) for e in effects):
+                self._schedule_warm_poll(generation, pending, effects, deadline)
         except Exception:
             log.exception("点击音效预热失败")
+
+    def _schedule_warm_poll(self, generation: int, pending: list, effects: list,
+                            deadline: float) -> None:
+        """非阻塞预热收尾：只挂定时器轮询，绝不在 GUI 线程 processEvents 空等。"""
+        def poll() -> None:
+            if generation != self._warm_generation:
+                return
+            remaining: list[tuple[Path, Path, str]] = []
+            for path, cache, key in pending:
+                if cache.is_file():
+                    try:
+                        effect = self.effect_for(cache)
+                    except Exception:
+                        log.exception("预热点击音效失败: %s", path)
+                        effect = None
+                    if effect is not None:
+                        effects.append(effect)
+                elif key in self._qt_decoders:
+                    remaining.append((path, cache, key))
+            pending[:] = remaining
+            not_ready = any(not _effect_is_ready(e) for e in effects)
+            if (pending or not_ready) and time.monotonic() < deadline:
+                self._schedule_warm_poll(generation, pending, effects, deadline)
+
+        try:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(50, poll)
+        except Exception:
+            log.debug("预热轮询定时器不可用", exc_info=True)
 
     def play_press_sound(self, pair: tuple[Path, Path], volume: float = 1.0) -> bool:
         """Restart press and cancel any release currently playing."""
@@ -541,7 +567,6 @@ class ClickSoundPool:
         state = self._click_pair_state.setdefault((str(press), str(release)), {})
         if state.get("release_scheduled") or state.get("release_played"):
             return False
-        state["release_scheduled"] = bool(delay_ms)
         generation = int(state.get("generation", 0))
         def play() -> None:
             if int(state.get("generation", 0)) == generation:
@@ -552,8 +577,14 @@ class ClickSoundPool:
             try:
                 from PySide6.QtCore import QTimer
             except Exception:
-                return self.play_sound(release, volume=volume)
-            QTimer.singleShot(delay_ms, play)
+                play()
+                return True
+            state["release_scheduled"] = True
+            try:
+                QTimer.singleShot(delay_ms, play)
+            except Exception:
+                state["release_scheduled"] = False
+                play()
             return True
         play()
         return True
@@ -567,16 +598,17 @@ class ClickSoundPool:
         if not target.is_file():
             return False
         # 取证日志：任何宠物侧发声都必须留痕（排查"莫名音效"用）
-        try:
-            import traceback
-            caller = ""
-            for frame in reversed(traceback.extract_stack()[-6:-1]):
-                if "click_sound.py" not in frame.filename:
-                    caller = f"{Path(frame.filename).name}:{frame.lineno}"
-                    break
-            log.info("播放音效 path=%s vol=%.2f caller=%s", target, volume, caller)
-        except Exception:
-            pass
+        if log.isEnabledFor(logging.INFO):
+            try:
+                import traceback
+                caller = ""
+                for frame in reversed(traceback.extract_stack()[-6:-1]):
+                    if "click_sound.py" not in frame.filename:
+                        caller = f"{Path(frame.filename).name}:{frame.lineno}"
+                        break
+                log.info("播放音效 path=%s vol=%.2f caller=%s", target, volume, caller)
+            except Exception:
+                pass
 
         # 优先 winmm 直放（wav + 转码产物）：QtMultimedia 只要被触碰一次就会
         # 常驻 ffmpeg 后端（实测约 40MB）。不可用/失败时逐级回退 Qt 路径。
@@ -611,6 +643,7 @@ class ClickSoundPool:
         _qt_import_failed 的惰性探测结果（不清除导入失败记忆，维持"失败只记
         一次日志"语义）。
         """
+        self._warm_generation += 1
         winmm = self._winmm_pool
         self._winmm_pool = None
         self._winmm_unavailable = False
@@ -703,8 +736,8 @@ def warm_click_sound_effects(
 ) -> None:
     """预创建点击音效对象，避免首次点击时初始化 QtMultimedia 造成卡顿。
 
-    启动或切换音效包后调用：WAV/已缓存音频预创建 QSoundEffect 并等待加载完成；
-    未缓存的压缩音频启动异步解码并等待缓存生成；同时预创建 QMediaPlayer 池。
+    启动或切换音效包后调用：WAV/已缓存音频预创建 QSoundEffect；未缓存的压缩
+    音频启动异步解码并由定时器异步收尾；同时预创建 QMediaPlayer 池。
     limit 用于限制自定义文件夹随机音效的预热数量，避免一次创建过多对象。
     """
     _pool.warm_click_sound_effects(pack, data_dir, limit)
@@ -756,11 +789,20 @@ def _sound_cache_dir() -> Path:
         base = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
     except Exception:
         base = ""
-    root = Path(base) if base else Path(tempfile.gettempdir()) / "dsh-pet"
-    result = root / "sounds_cache"
-    result.mkdir(parents=True, exist_ok=True)
-    _SOUND_CACHE_DIR = result
-    return result
+    candidates: list[Path] = []
+    if base:
+        candidates.append(Path(base) / "sounds_cache")
+    candidates.append(Path(tempfile.gettempdir()) / "dsh-pet" / "sounds_cache")
+    for result in candidates:
+        try:
+            result.mkdir(parents=True, exist_ok=True)
+            _SOUND_CACHE_DIR = result
+            return result
+        except OSError:
+            continue
+    fallback = Path(tempfile.gettempdir()) / "dsh-pet" / "sounds_cache"
+    _SOUND_CACHE_DIR = fallback
+    return fallback
 
 
 _DIGEST_MEMO: dict[tuple[str, int, int], str] = {}
@@ -781,8 +823,15 @@ def _cache_path(source: Path) -> Path:
     # 事件要付 2 次 _cache_path（press+release），实机密集碰撞每秒最多 12.5 次。
     # 用 pathlib 的 absolute()：纯路径拼装、不碰文件系统，也不需要本模块的 os
     # 名字（既有用例把 ``click_sound.os`` 替成只带 name 的替身来伪造平台）。
-    stat = source.stat()
-    memo_key = (str(source.absolute()), stat.st_mtime_ns, stat.st_size)
+    try:
+        absolute = str(source.absolute())
+    except OSError:
+        absolute = str(source)
+    try:
+        stat = source.stat()
+        memo_key = (absolute, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        memo_key = (absolute, -1, -1)
     digest = _DIGEST_MEMO.get(memo_key)
     if digest is None:
         try:
@@ -794,7 +843,11 @@ def _cache_path(source: Path) -> Path:
         if len(_DIGEST_MEMO) > 512:  # 卫生上限：memo 无界增长没意义
             _DIGEST_MEMO.clear()
         _DIGEST_MEMO[memo_key] = digest
-    return _sound_cache_dir() / f"{source.stem}-{digest}.wav"
+    try:
+        cache_dir = _sound_cache_dir()
+    except OSError:
+        cache_dir = Path(tempfile.gettempdir()) / "dsh-pet" / "sounds_cache"
+    return cache_dir / f"{source.stem}-{digest}.wav"
 
 
 def _audio_buffer_bytes(buffer) -> bytes:

@@ -1388,14 +1388,27 @@ class BehaviorController:
 
     def _play_predicted(self, sprite, st: _SpriteState, cats: dict, name: str) -> None:
         """执行预测产物（window.py _play_roll 语义）：move 名走移动计划
-        （失败回退动作池）；其余按归属池进入对应状态。"""
+        （失败回退动作池）；待机/转向与现场掷骰共用同一朝向闸门，朝向绝不
+        由随机数翻转。"""
         if name in cats["moves"]:
             if self.no_move or not self._plan_move(sprite, st, cats, anim_override=name):
                 self._enter_acts(sprite, st, cats)
             return
+        if name in cats["idles"]:
+            want = self._facing_want(sprite)
+            if want is not None and want != sprite.facing and cats["turns"]:
+                self._enter_turn(sprite, st, cats)
+                return
+            self._enter_idle(sprite, st, cats, forced_name=name)
+            return
         if name in cats["turns"] and cats["turns"]:
+            want = self._facing_want(sprite)
+            if cats["idles"] and (want is None or want == sprite.facing):
+                self._enter_idle(sprite, st, cats)
+                return
             self._enter_turn(sprite, st, cats, forced_name=name)
-        elif name in cats["acts"]:
+            return
+        if name in cats["acts"]:
             self._enter_acts(sprite, st, cats, forced_name=name)
         else:
             self._enter_idle(sprite, st, cats, forced_name=name)

@@ -299,3 +299,60 @@ def test_retry_success_ensures_visibility_after_restore():
     assert pet._awaiting_saved_screen is None
     assert pet.position == (2770, 410)
     assert pet.shown == 1
+
+
+class _NotifyScreen:
+    def __init__(self, geometry):
+        self._geometry = geometry
+
+    def availableGeometry(self):
+        return self._geometry
+
+
+def _qapp():
+    from PySide6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+def test_desktop_notification_repositions_within_screen_after_progress():
+    app = _qapp()
+    from pet.desktop_notify import DesktopNotification
+
+    screen = _NotifyScreen(QRect(0, 0, 1280, 800))
+    notification = DesktopNotification("语音对话", "正在启动服务…", persistent=True)
+    try:
+        notification.position_bottom_right(screen)
+        notification.set_progress(
+            "正在启动本地合成服务，准备模型加载和语音合成通道，请稍候……" * 3)
+        geometry = notification.geometry()
+        available = screen.availableGeometry()
+        assert geometry.left() >= available.left()
+        assert geometry.top() >= available.top()
+        assert geometry.right() <= available.right()
+        assert geometry.bottom() <= available.bottom()
+    finally:
+        notification.dismiss()
+        notification.deleteLater()
+        app.processEvents()
+
+
+def test_desktop_notification_wraps_and_elides_long_message():
+    app = _qapp()
+    from pet.desktop_notify import DesktopNotification
+
+    short = DesktopNotification("标题", "短消息", persistent=True)
+    long_text = "这是一段很长的通知内容，用来验证换行和省略号处理。" * 20
+    long = DesktopNotification("标题", long_text, persistent=True)
+    try:
+        assert long.height() > short.height()
+        assert long.width() <= 420
+        assert long._display_message != long_text
+        assert long._display_message.endswith("…")
+        assert long.toolTip() == "标题\n" + long_text
+    finally:
+        short.dismiss()
+        long.dismiss()
+        short.deleteLater()
+        long.deleteLater()
+        app.processEvents()

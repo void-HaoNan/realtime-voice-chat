@@ -11,7 +11,7 @@
   只闸预热不闸预测（idle/turn 时不预测会重塑稳态分布，预热才可能被跳过）。
   预测只存动画名，不预提交移动计划/位置/朝向；gap 由窗口层 ``_animation_gap_active`` 守卫。
 - 预测记录单槽 ``{name, context_anim, gen}``。消费规则只有一条：context_anim
-  与当前动画一致且代次未变（gap 期间另要求 gap 仍激活），不符即弃、现场掷骰
+  与当前动画一致且代次未变、且不在 gap 激活期间，不符即弃、现场掷骰
   —— 退化为现状行为。点击/拖拽/联动/唱歌打断全部经「换掉 self.anim」自然
   作废，不在各交互入口手动清状态。
 - 预热深度 = Phase 1 only：只调 MovieLibrary.warm_predicted（复用交互让路/
@@ -173,11 +173,10 @@ class PredictivePrewarm:
                 moves: frozenset | set | None = None) -> str | None:
         """_pick_next 消费预测。
 
-        消费规则只有一条：context_anim 与当前动画一致且代次未变，不符即弃、
-        返回 None（调用方现场掷骰，退化为现状行为）。exclude 撞名（预测名 ==
-        当前动画）时重掷——但 move 产物豁免：move 分支的掷骰本就不排 exclude
-        （与 _try_move 一致），同名是合法结局（盲审 P2-3）。gap 语义由
-        「gap 激活期间不预测」+ gap 步换代实现，本方法不另加校验。
+        消费规则只有一条：context_anim 与当前动画一致、代次未变且当前不在 gap
+        激活期间，不符即弃、返回 None（调用方现场掷骰，退化为现状行为）。
+        exclude 撞名（预测名 == 当前动画）时重掷——但 move 产物豁免：move 分支
+        的掷骰本就不排 exclude（与 _try_move 一致），同名是合法结局（盲审 P2-3）。
 
         返回预测名并计 hit；作废计 miss_invalid；无预测不计数。
         """
@@ -189,6 +188,7 @@ class PredictivePrewarm:
         valid = (
             pred["context_anim"] == context_anim
             and pred["gen"] == self._gen
+            and not gap_active
             and (pred["name"] != exclude or pred["name"] in move_names)
         )
         if not valid:

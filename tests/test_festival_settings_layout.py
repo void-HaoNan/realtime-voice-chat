@@ -434,3 +434,14 @@ def test_mode_switch_keeps_enabling_the_right_time_control(tmp_path):
     assert page.count_spin.isEnabled() and not page.times_edit.isEnabled()
     page.mode_select.setCurrentData("custom")
     assert not page.count_spin.isEnabled() and page.times_edit.isEnabled()
+
+
+def test_western_placeholder_matches_the_actual_builtin_library(tmp_path):
+    """内置西文库已含受版权短句库（可剥离）；占位说明不得再声称只收公有领域。"""
+    from pet.config import Config
+
+    _qapp()
+    page = FestivalSettingsPage(Config(base=tmp_path))
+    text = page.custom_west_edit.placeholderText()
+    assert "只收录公有领域" not in text
+    assert "追加" in text

@@ -71,7 +71,7 @@ def test_collision_gate_and_volume_from_config(monkeypatch):
     这里是旧契约基准，不代表"除代码回归外行为不变"。
     """
     player, plays = _player(monkeypatch, hit_min_dv=100.0)
-    player.on_collision(SimpleNamespace(j=50.0))    # 不到闸门不发声
+    player.on_collision(SimpleNamespace(j=25.0))    # 不到闸门不发声
     _pump()
     assert plays == []
     player.on_collision(SimpleNamespace(j=150.0))   # 过闸门
@@ -320,7 +320,7 @@ def test_collision_volume_is_config_value_for_any_intensity(
 def test_collision_j_gate_keeps_and_volume_uses_old_contract(monkeypatch):
     """j 闸门保留；过闸门后音量 = collision_sound_volume，撞击更强不改变音量。"""
     player, plays, _ = _mutable_player(monkeypatch, {"collision_sound_volume": 0.3})
-    player.on_collision(SimpleNamespace(j=50.0))    # 不到闸门不发声
+    player.on_collision(SimpleNamespace(j=25.0))    # 不到闸门不发声
     _pump()
     assert plays == []
     _fire_collision(player, plays, 150.0)
@@ -537,7 +537,7 @@ def test_light_pet_island_hit_below_raw_dv_floor_still_sounds():
     player._world = world
     event = SimpleNamespace(a="pet-1", b="island", j=32.5)
     assert player._hit_floor(event) <= 32.5
-    assert player._hit_floor(SimpleNamespace(a="pet-1", b="pet-2", j=32.5)) == 300.0
+    assert player._hit_floor(SimpleNamespace(a="pet-1", b="pet-2", j=32.5)) == 150.0
 
 
 def test_click_gate_picks_from_the_whole_candidate_list(monkeypatch, tmp_path):
@@ -566,3 +566,49 @@ def test_click_gate_picks_from_the_whole_candidate_list(monkeypatch, tmp_path):
     assert picks == [3, 3, 3], "点击门必须把**整个**候选列表交给 choose_sound"
     paths = [str(path) for path, _ in played]
     assert len(set(paths)) > 1, f"多文件包点击必须换文件，实际：{paths}"
+
+
+def test_normal_pet_pair_floor_converts_dv_to_impulse_by_mass(monkeypatch, tmp_path):
+    """普通宠-宠碰撞同样把 dv 阈值按成员质量下界换算成冲量门。"""
+    world = SimpleNamespace(hit_min_dv=300.0, static_hit_min_dv=60.0,
+                            _static_members={"island": object()})
+    monkeypatch.setattr(click_sound, "resolve_click_sound_pair",
+                        lambda pack, data_dir=None: None)
+    monkeypatch.setattr(click_sound, "resolve_click_sound_candidates",
+                        lambda pack, data_dir=None: [tmp_path / "click.wav"])
+    player, played = _recording_player(monkeypatch, world=world)
+    assert player._hit_floor(
+        SimpleNamespace(a="pet-1", b="pet-2", j=200.0)) == 150.0
+    _fire(player, SimpleNamespace(j=100.0, a="pet-1", b="pet-2"))
+    assert played == []
+    _fire(player, SimpleNamespace(j=200.0, a="pet-1", b="pet-2"))
+    assert len(played) == 1
+
+
+def test_resolution_failure_advances_throttle_and_caches(monkeypatch):
+    """坏/空音效包解析失败也要推进节流并缓存空候选，避免每个碰撞事件重扫。"""
+    now = [1000.0]
+    calls = []
+    pair_calls = []
+
+    def boom(pack, data_dir=None):
+        calls.append(pack)
+        raise RuntimeError("bad pack")
+
+    def pair(pack, data_dir=None):
+        pair_calls.append(pack)
+        return None
+
+    monkeypatch.setattr(click_sound, "resolve_click_sound_candidates", boom)
+    monkeypatch.setattr(click_sound, "resolve_click_sound_pair", pair)
+    player = SpriteSoundPlayer(_Cfg(), SimpleNamespace(hit_min_dv=0.0),
+                               clock=lambda: now[0])
+    event = SimpleNamespace(j=1.0, a="pet-1", b="pet-2")
+    player.on_collision(event)
+    player.on_collision(event)
+    assert len(pair_calls) == 1, "节流窗口内失败不得重复解析"
+    assert len(calls) == 1
+    now[0] += 0.1
+    player.on_collision(event)
+    assert len(pair_calls) == 2, "节流过后允许重试 pair（转码异步落地）"
+    assert len(calls) == 1, "失败候选已缓存，重试也不重扫候选目录"

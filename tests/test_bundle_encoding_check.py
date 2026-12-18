@@ -151,8 +151,44 @@ def test_linux_fcitx_session_preserves_fcitx_input_context(monkeypatch):
 
     monkeypatch.setattr(app_mod.sys, "platform", "linux")
     monkeypatch.setenv("XMODIFIERS", "@im=fcitx")
-    monkeypatch.setenv("QT_IM_MODULE", "fcitx")
+    monkeypatch.delenv("QT_IM_MODULE", raising=False)
 
     app_mod._configure_linux_fcitx_input_method()
 
     assert app_mod.os.environ["QT_IM_MODULE"] == "fcitx"
+
+
+def test_linux_fcitx_session_does_not_override_explicit_qt_im_module(monkeypatch):
+    from pet import app as app_mod
+
+    monkeypatch.setattr(app_mod.sys, "platform", "linux")
+    monkeypatch.setenv("XMODIFIERS", "@im=fcitx")
+    monkeypatch.setenv("QT_IM_MODULE", "fcitx5")
+
+    app_mod._configure_linux_fcitx_input_method()
+
+    assert app_mod.os.environ["QT_IM_MODULE"] == "fcitx5"
+
+
+def test_fcitx_input_method_configuration_skips_non_linux(monkeypatch):
+    from pet import app as app_mod
+
+    monkeypatch.setattr(app_mod.sys, "platform", "win32")
+    monkeypatch.setenv("XMODIFIERS", "@im=fcitx")
+    monkeypatch.delenv("QT_IM_MODULE", raising=False)
+
+    app_mod._configure_linux_fcitx_input_method()
+
+    assert "QT_IM_MODULE" not in app_mod.os.environ
+
+
+def test_fcitx_input_method_configuration_skips_other_im(monkeypatch):
+    from pet import app as app_mod
+
+    monkeypatch.setattr(app_mod.sys, "platform", "linux")
+    monkeypatch.setenv("XMODIFIERS", "@im=ibus")
+    monkeypatch.delenv("QT_IM_MODULE", raising=False)
+
+    app_mod._configure_linux_fcitx_input_method()
+
+    assert "QT_IM_MODULE" not in app_mod.os.environ

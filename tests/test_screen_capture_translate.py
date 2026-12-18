@@ -417,3 +417,13 @@ def test_the_prompt_treats_ocr_line_breaks_as_layout_not_sentence_ends(monkeypat
     assert "只输出译文" in system, "「只输出译文」这条不许被新指令挤掉"
     # 原文仍然逐字照发（不改写用户看到的 OCR 结果）
     assert _user_message(calls[0]["body"]) == "Working\non\ntwo of\nthese"
+
+
+@pytest.mark.parametrize("text,target", [
+    ("版本 2026-12-18 发布，请更新到最新版本。", "英文"),
+    ("订单号 12345678，请查收！", "英文"),
+    ("Hello, world! 2026", "中文"),
+    ("12345", "中文"),
+])
+def test_target_language_ignores_punctuation_and_digits(text, target):
+    assert translate_mod._target_language(text) == target

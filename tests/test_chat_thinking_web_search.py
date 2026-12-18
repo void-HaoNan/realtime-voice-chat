@@ -452,6 +452,89 @@ def test_keyed_engine_without_key_raises_clear_error():
     assert "API Key" in str(excinfo.value)
 
 
+def test_web_search_wraps_transport_exceptions_as_web_search_error(monkeypatch):
+    import http.client
+
+    from pet.chat import web_search as ws
+
+    for error in (
+        ValueError("unknown url type"),
+        UnicodeError("bad url"),
+        http.client.IncompleteRead(b"partial"),
+        http.client.BadStatusLine("bad"),
+    ):
+        monkeypatch.setattr(
+            ws.urllib.request, "urlopen",
+            lambda *a, _error=error, **k: (_ for _ in ()).throw(_error),
+        )
+        with pytest.raises(ws.WebSearchError):
+            ws._http_get("https://example.com", timeout=1.0, verify_ssl=True)
+        with pytest.raises(ws.WebSearchError):
+            ws._http_post_json(
+                "https://example.com/api", {"q": "x"}, {}, timeout=1.0, verify_ssl=True)
+
+
+def test_fetch_page_text_wraps_malformed_url_and_transport_errors(monkeypatch):
+    import http.client
+
+    from pet.chat import web_search as ws
+
+    with pytest.raises(ws.WebSearchError):
+        ws.fetch_page_text("http://[")
+    monkeypatch.setattr(
+        ws, "_http_get",
+        lambda *a, **k: (_ for _ in ()).throw(http.client.IncompleteRead(b"x")),
+    )
+    with pytest.raises(ws.WebSearchError):
+        ws.fetch_page_text("https://example.com")
+    monkeypatch.setattr(
+        ws, "_http_get",
+        lambda *a, **k: (_ for _ in ()).throw(ValueError("bad value")),
+    )
+    with pytest.raises(ws.WebSearchError):
+        ws.fetch_page_text("https://example.com")
+
+
+def test_http_helpers_keep_bounded_read_contract(monkeypatch):
+    from pet.chat import web_search as ws
+
+    class _Headers:
+        def get_content_charset(self):
+            return "utf-8"
+
+        def get(self, name, default=""):
+            return "text/html" if name == "Content-Type" else default
+
+    class _Response:
+        def __init__(self, body: bytes):
+            self.body = body
+            self.headers = _Headers()
+            self.read_sizes: list[int] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            self.read_sizes.append(size)
+            return self.body
+
+    responses = []
+
+    def fake_urlopen(*args, **kwargs):
+        response = _Response(b"{}" if responses else b"<html></html>")
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(ws.urllib.request, "urlopen", fake_urlopen)
+    ws._http_get("https://example.com", timeout=1.0, verify_ssl=True, max_bytes=1234)
+    assert responses[-1].read_sizes == [1234]
+    ws._http_post_json("https://example.com/api", {"q": "x"}, {}, timeout=1.0, verify_ssl=True)
+    assert responses[-1].read_sizes == [ws._MAX_PAGE_BYTES]
+
+
 # ---------------------------------------------------------------- Qt：服务信号与气泡
 
 def _qapp():

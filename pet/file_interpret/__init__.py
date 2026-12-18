@@ -35,6 +35,14 @@ _TEXT_EXTENSIONS = frozenset({
 
 # 单次解读的文本字符预算（与聊天附件 MAX_TEXT_TOTAL_CHARS 同源口径）。
 _MAX_TEXT_CHARS = 200_000
+_TEXT_READ_BUDGET_S = 2.0
+_TEXT_READ_CHUNK = 65536
+_TEXT_CLOCK = None
+
+
+def _text_now() -> float:
+    clock = _TEXT_CLOCK
+    return time.monotonic() if clock is None else clock()
 
 _INTERVAL_DEFAULT_SECONDS = 15.0
 # 控制器侧防呆区间；产品区间 [5,120] 由 Config 归一化保证（测试可用更小值驱动定时器）。
@@ -111,24 +119,55 @@ def collect_interpretable(paths: Any, budget: _ScanBudget | None = None) -> list
     return result
 
 
-def extract_text(paths: list[Path], max_chars: int = _MAX_TEXT_CHARS) -> tuple[str, list[str]]:
-    """顺序读取文本内容，共享字符预算；超预算截断、零预算整文件跳过。
+def extract_text(
+    paths: list[Path], max_chars: int = _MAX_TEXT_CHARS, *,
+    time_budget: float | None = _TEXT_READ_BUDGET_S,
+) -> tuple[str, list[str]]:
+    """顺序读取文本内容，共享字符预算与墙钟预算；超预算截断、零预算整文件跳过。
 
     返回 (拼装内容, 因预算耗尽或读不出被跳过的文件名列表)。读文件失败不中断
     整批（其余文件照常解读）。**有界读取**：每个文件只读剩余预算的字符数
-    （``fh.read(remaining)``），绝不整文件读入——拖几百 MB 的日志时
+    （分块 ``fh.read`` 并逐块查钟），绝不整文件读入——拖几百 MB 的日志时
     ``read_text`` 会把 GUI 线程卡死在解码上（#150 性能评估反馈）。
     """
     remaining = max(0, int(max_chars))
+    deadline = (
+        None if time_budget is None
+        else _text_now() + max(0.0, float(time_budget))
+    )
     parts: list[str] = []
     skipped: list[str] = []
     for path in paths:
         if remaining <= 0:
             skipped.append(path.name)
             continue
+        if deadline is not None and _text_now() >= deadline:
+            skipped.append(path.name)
+            continue
         try:
             with path.open("r", encoding="utf-8", errors="replace") as fh:
-                text = fh.read(remaining)
+                chunks: list[str] = []
+                read_chars = 0
+                timed_out = False
+                while read_chars < remaining:
+                    if deadline is not None and _text_now() >= deadline:
+                        timed_out = True
+                        break
+                    piece = fh.read(min(_TEXT_READ_CHUNK, remaining - read_chars))
+                    if not piece:
+                        break
+                    chunks.append(piece)
+                    read_chars += len(piece)
+                if timed_out:
+                    text = "".join(chunks)
+                    if text:
+                        text += "\n…（已截断，读取超时）"
+                        parts.append(f"【文件：{path.name}】\n```\n{text}\n```")
+                    else:
+                        skipped.append(path.name)
+                    remaining = 0
+                    continue
+                text = "".join(chunks)
                 truncated = bool(fh.read(1))
         except OSError:
             skipped.append(path.name)
@@ -197,6 +236,9 @@ class FileInterpretController(QObject):
         if self._state == "running":
             self._bubble("正在解读上一个文件，先等等它～")
             return
+        if self._state == "awaiting":
+            self._bubble("上一个文件的解读确认还在等你选择，先处理它吧～")
+            return
         budget = _ScanBudget()
         eligible = collect_interpretable(paths, budget)
         if not eligible:
@@ -257,6 +299,10 @@ class FileInterpretController(QObject):
             # 工厂无参调用 + setParent：与测试替身（无 kwargs 构造）和真
             # ChatService(parent=None) 都兼容，生命周期仍随窗口销毁。
             self._service = (self._service_factory or ChatService)()
+            try:
+                self._service.broadcast_finished = False
+            except Exception:
+                pass
             self._service.setParent(self)
             self._service.started.connect(self._on_started)
             self._service.delta.connect(self._on_delta)
@@ -317,34 +363,46 @@ class FileInterpretController(QObject):
             return
         self._request_id = None
         self._heartbeat.stop()
-        reply = str(text)
-        from ..chat.models import ChatMessage
+        try:
+            reply = str(text)
+            from ..chat.models import ChatMessage
 
-        synced, _absorbed = self._store.append_message(self._session, ChatMessage("assistant", reply))
-        if synced is None:
-            self._session.messages.append(ChatMessage("assistant", reply))
-            self._store.save(self._session)
-        else:
-            self._session = synced
-        self._state = "idle"
-        duration = int(max(6000, min(20000, 4000 + len(reply) * 150)))
-        self._win.show_bubble(f"解读完成：{reply}", duration_ms=duration)
+            synced, _absorbed = self._store.append_message(self._session, ChatMessage("assistant", reply))
+            if synced is None:
+                self._session.messages.append(ChatMessage("assistant", reply))
+                self._store.save(self._session)
+            else:
+                self._session = synced
+            duration = int(max(6000, min(20000, 4000 + len(reply) * 150)))
+            self._win.show_bubble(f"解读完成：{reply}", duration_ms=duration)
+        except Exception:
+            logger.exception("文件解读完成回调失败")
+        finally:
+            self._state = "idle"
 
     def _on_error(self, request_id: str, message: str) -> None:
         if request_id != self._request_id:
             return
         self._request_id = None
         self._heartbeat.stop()
-        self._state = "idle"
-        self._win.show_bubble(f"解读失败了：{message}", duration_ms=6000)
+        try:
+            self._win.show_bubble(f"解读失败了：{message}", duration_ms=6000)
+        except Exception:
+            logger.exception("文件解读失败回调异常")
+        finally:
+            self._state = "idle"
 
     def _on_stopped(self, request_id: str) -> None:
         if request_id != self._request_id:
             return
         self._request_id = None
         self._heartbeat.stop()
-        self._state = "idle"
-        self._bubble("解读已停止")
+        try:
+            self._bubble("解读已停止")
+        except Exception:
+            logger.exception("文件解读停止回调异常")
+        finally:
+            self._state = "idle"
 
     # ---------------------------------------------------------- 心跳
     def _on_heartbeat(self) -> None:

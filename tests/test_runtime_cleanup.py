@@ -140,3 +140,60 @@ def test_garbage_owner_marker_is_not_trusted(tmp_path: Path) -> None:
     assert find_stale_runtime_dirs(temp_dir=tmp_path, now=time.time()) == []
     for name in ("_MEI40001", "_MEI40002", "_MEI40003"):
         assert (tmp_path / name).exists()
+
+
+def test_probe_residue_is_cleaned_like_a_stale_runtime_dir(tmp_path: Path, monkeypatch) -> None:
+    from pet import runtime_cleanup
+
+    monkeypatch.setattr(runtime_cleanup, "_process_alive", lambda _pid: False)
+    probe = _owned_dir(tmp_path / "_MEI55555.probe", 48 * 3600)
+    result = cleanup_stale_runtime_dirs(
+        temp_dir=tmp_path, min_age_seconds=24 * 3600, now=time.time()
+    )
+    assert result.candidates == [probe]
+    assert result.removed == [probe]
+    assert not probe.exists()
+
+
+def test_probe_rename_failure_leaves_restorable_residue(tmp_path: Path, monkeypatch) -> None:
+    from pet import runtime_cleanup
+
+    directory = _owned_dir(tmp_path / "_MEI55556", 48 * 3600)
+    real_rename = os.rename
+    calls = {"n": 0}
+
+    def flaky_rename(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("rename back denied")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(runtime_cleanup.os, "rename", flaky_rename)
+    assert runtime_cleanup._dir_in_use(directory) is True
+    # 第二次失败后还有一次尽力恢复，不应留下无法识别的残留名
+    assert not directory.exists() or any(
+        p.name.startswith("_MEI55556") for p in tmp_path.iterdir()
+    )
+
+
+def test_posix_marker_without_pid_is_conservative(tmp_path: Path, monkeypatch) -> None:
+    from pet import runtime_cleanup
+
+    directory = tmp_path / "_MEI55557"
+    directory.mkdir()
+    (directory / OWNER_MARKER_NAME).write_text(
+        json.dumps({"owner": "dsh-pet-standalone"}), encoding="utf-8"
+    )
+    # 只代理模块内的 os 视图，绝不改全局 os.name（会污染 pathlib 的 WindowsPath 工厂）
+    real_os = os
+    class _PosixOs:
+        name = "posix"
+        def __getattr__(self, attr):
+            return getattr(real_os, attr)
+    monkeypatch.setattr(runtime_cleanup, "os", _PosixOs())
+    assert runtime_cleanup._marker_pid_alive(directory) is None
+    assert runtime_cleanup._dir_in_use(directory) is True
+    result = cleanup_stale_runtime_dirs(
+        temp_dir=tmp_path, min_age_seconds=0, now=time.time()
+    )
+    assert directory.exists(), "缺 pid 的标记不得被误判为已死而删除"

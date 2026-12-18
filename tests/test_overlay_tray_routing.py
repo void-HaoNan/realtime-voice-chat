@@ -189,52 +189,41 @@ def test_tray_lists_per_pet_submenus_and_routes_exit_this(tmp_path):
         _teardown(shell)
 
 
-def test_tray_exit_this_on_main_pet_promotes_first_child(tmp_path, monkeypatch):
-    """确认后照旧提升列表首只子宠为主（闸门只加在取消那一支上）。"""
+def test_tray_exit_this_on_main_pet_closes_without_promotion(tmp_path):
+    """托盘主宠「退出这只」：可逆关闭主宠、保留子宠（不提升、不弹确认框）。"""
     shell, _ = _make_persistent_shell(tmp_path)
     try:
+        main = shell.sprite
         first, second = _spawn_two(shell)
-        dialog = fac._DialogRecorder("确认退出主宠").install(monkeypatch)
         _action(_submenus(_tray_menu(shell))[MAIN_LABEL], "退出这只").trigger()
-        assert shell.sprite is not first, "菜单还开着，退出主宠不许内联执行"
+        assert shell.sprite is main, "菜单还开着，退出主宠不许内联执行"
         assert _wait_until(lambda: shell.sprite is None)
-        assert dialog.opened == 0
-        assert shell._spawned == [first, second]
+        assert shell._spawned == [first, second], "关闭主宠不提升子宠"
         subs = _submenus(_tray_menu(shell))
         assert set(subs) == {_child_label(shell, first), _child_label(shell, second)}
     finally:
         _teardown(shell)
 
 
-def test_tray_exit_this_on_main_pet_cancel_keeps_everything(tmp_path, monkeypatch):
-    """托盘主宠「退出这只」点取消：不提升、不退出、活跃清单原样。
-
-    与右键菜单同一条闸（WP12 只补了右键路径，托盘逐只子菜单当时直连
-    ``exit_pet``——主宠退出不可逆，这里钉住托盘这一侧也必须先问）。
-    """
+def test_tray_exit_this_on_main_pet_keeps_children_and_active_list(tmp_path):
+    """托盘主宠「退出这只」：只移除 slot0 活跃身份，子宠与活跃清单原样。"""
     shell, _ = _make_persistent_shell(tmp_path)
+    config_dir = tmp_path / APP_DIR_NAME
     try:
         first, second = _spawn_two(shell)
-        dialog = fac._DialogRecorder("取消").install(monkeypatch)
-
         _action(_submenus(_tray_menu(shell))[MAIN_LABEL], "退出这只").trigger()
 
-        assert dialog.opened == 0, "菜单还开着：确认框也不许提前弹"
+        assert shell.sprite is not None, "菜单还开着：退出动作不许提前落地"
         assert _wait_until(lambda: shell.sprite is None)
-        assert dialog.opened == 0
-        assert shell._spawned == [first, second], "取消不得动活跃清单"
+        assert shell._spawned == [first, second]
+        assert first in shell.overlay.sprites and second in shell.overlay.sprites
+        assert ovs.load_active_slots(config_dir) == [1, 2]
     finally:
         _teardown(shell)
 
 
-def test_tray_exit_this_on_main_pet_without_children_says_app_quit(
-        tmp_path, monkeypatch):
-    """过期条目（菜单开着时最后一只子宠已退出）：文案说清"退整个应用"，默认钮 = 取消。
-
-    单宠时托盘本就**没有**逐只子菜单（legacy 单窗 parity），所以这一支只可能在
-    "菜单已经弹出、子宠随后退完"的窗口里被点到——这正是闸门按点击那一刻的身份判
-    的意义所在。
-    """
+def test_tray_exit_this_on_main_pet_without_children_does_not_quit(tmp_path):
+    """过期条目（菜单开着时最后一只子宠已退出）：关闭主宠不退出整个应用。"""
     shell, _ = _make_persistent_shell(tmp_path)
     try:
         first, second = _spawn_two(shell)
@@ -244,59 +233,65 @@ def test_tray_exit_this_on_main_pet_without_children_says_app_quit(
         assert shell._spawned == [], "前提：托盘菜单开着时最后一只子宠已退出"
 
         quits: list = []
-        monkeypatch.setattr(shell.app, "quit", lambda *a, **k: quits.append(1))
-        dialog = fac._DialogRecorder(None).install(monkeypatch)   # None = 没点任何按钮
+        shell.app = SimpleNamespace(quit=lambda *a, **k: quits.append(1))
 
         action.trigger()
         assert _wait_until(lambda: shell.sprite is None)
-        assert dialog.opened == 0
-        assert quits == []
+        assert quits == [], "关闭最后一只宠物不退出应用"
+        assert ovs.load_active_slots(tmp_path / APP_DIR_NAME) == []
     finally:
         _teardown(shell)
 
 
-def test_tray_exit_this_on_child_pet_stays_direct(tmp_path, monkeypatch):
-    """子宠托盘退出保持直退：有 slot 存档、是用户逐只点选的明确操作，不该被框挡住。"""
+def test_tray_exit_this_on_child_pet_removes_only_child(tmp_path):
+    """子宠托盘退出保持直退：只退它自己，主宠不退。"""
     shell, _ = _make_persistent_shell(tmp_path)
     try:
         first, second = _spawn_two(shell)
-        dialog = fac._DialogRecorder("取消").install(monkeypatch)
-
         _action(_submenus(_tray_menu(shell))[_child_label(shell, first)],
                 "退出这只").trigger()
         assert shell._spawned == [first, second], "菜单还开着，退出动作不许内联执行"
         assert _wait_until(lambda: shell._spawned == [second])
 
-        assert dialog.opened == 0, "子宠退出不该被确认框挡住"
+        assert first not in shell.overlay.sprites
         assert shell.sprite in shell.overlay.sprites, "主宠不退"
+        assert first.library.shutdown_calls == 1
     finally:
         _teardown(shell)
 
 
-def test_tray_and_context_menu_exit_confirm_copy_is_identical(tmp_path, monkeypatch):
-    """两侧同一套文案：托盘与右键菜单对同一只主宠弹出的确认框逐字相同。
-
-    文案只有一个落点（facade 的确认闸 + 壳的 ``promote_target_name``）；这条钉住
-    "托盘不另抄一份措辞"，日后改文案两边不会各说各话。
-    """
-    shell, _ = _make_persistent_shell(tmp_path)
+def test_tray_and_context_menu_exit_this_close_main_identically(tmp_path):
+    """托盘与右键菜单对主宠的「退出这只」结果一致：都关闭主宠并保留子宠。"""
+    tray_root = tmp_path / "tray"
+    menu_root = tmp_path / "menu"
+    tray_root.mkdir()
+    menu_root.mkdir()
+    tray_shell, _ = _make_persistent_shell(tray_root)
+    menu_shell, _ = _make_persistent_shell(menu_root)
     try:
-        _spawn_two(shell)
-        monkeypatch.setattr(shell._config, "character_display_name",
-                            lambda cid: "小美", raising=False)
+        tray_first, tray_second = _spawn_two(tray_shell)
+        _action(_submenus(_tray_menu(tray_shell))[MAIN_LABEL], "退出这只").trigger()
+        assert _wait_until(lambda: tray_shell.sprite is None)
+        tray_state = (
+            tray_shell._spawned,
+            ovs.load_active_slots(tray_root / APP_DIR_NAME),
+        )
 
-        tray = fac._DialogRecorder("取消").install(monkeypatch)
-        _action(_submenus(_tray_menu(shell))[MAIN_LABEL], "退出这只").trigger()
-        assert _wait_until(lambda: shell.sprite is None)
-        assert tray.opened == 0
-        shell.spawn_pet()
-        menu = build_sprite_full_menu(shell, shell.sprite)
-        right_click = fac._DialogRecorder("取消").install(monkeypatch)
+        menu_first, menu_second = _spawn_two(menu_shell)
+        menu = build_sprite_full_menu(menu_shell, menu_shell.sprite)
         _action(menu, "退出这只").trigger()
-        assert shell.sprite is None
-        assert right_click.opened == 0
+        menu_state = (
+            menu_shell._spawned,
+            ovs.load_active_slots(menu_root / APP_DIR_NAME),
+        )
+
+        assert tray_shell.sprite is None and menu_shell.sprite is None
+        assert tray_state[0] == [tray_first, tray_second]
+        assert menu_state[0] == [menu_first, menu_second]
+        assert tray_state[1] == menu_state[1] == [1, 2]
     finally:
-        _teardown(shell)
+        _teardown(tray_shell)
+        _teardown(menu_shell)
 
 
 def test_tray_default_corner_targets_clicked_pet(tmp_path):

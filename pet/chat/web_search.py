@@ -14,6 +14,7 @@ DeepSeek 等 OpenAI 兼容 API 本身不带联网能力，providers.py 在正式
 from __future__ import annotations
 
 import html as _html
+import http.client
 import json
 import re
 import urllib.error
@@ -52,42 +53,58 @@ def _clean_text(fragment: str) -> str:
 
 
 def _http_get(url: str, *, timeout: float, verify_ssl: bool, accept: str = _HTML_ACCEPT, max_bytes: int = _MAX_PAGE_BYTES):
-    req = urllib.request.Request(url, headers=build_browser_headers({'Accept': accept}), method='GET')
     try:
+        req = urllib.request.Request(url, headers=build_browser_headers({'Accept': accept}), method='GET')
         with urllib.request.urlopen(req, timeout=timeout, context=make_ssl_context(verify_ssl)) as resp:
             raw = resp.read(max_bytes)
             charset = resp.headers.get_content_charset() or ''
             ctype = resp.headers.get('Content-Type', '')
     except urllib.error.HTTPError as exc:
         raise WebSearchError(f'HTTP {exc.code}') from exc
-    except (urllib.error.URLError, OSError) as exc:
+    except urllib.error.URLError as exc:
         raise WebSearchError(f'网络连接失败：{getattr(exc, "reason", exc)}') from exc
+    except (OSError, http.client.HTTPException, ValueError, UnicodeError) as exc:
+        raise WebSearchError(f'网络请求失败：{exc}') from exc
     if not charset:
         m = re.search(rb'<meta[^>]+charset=["\']?([\w-]+)', raw[:4096], re.I)
         charset = m.group(1).decode('ascii', 'ignore') if m else 'utf-8'
     try:
         text = raw.decode(charset, 'replace')
-    except LookupError:
-        text = raw.decode('utf-8', 'replace')
+    except (LookupError, UnicodeError):
+        try:
+            text = raw.decode('utf-8', 'replace')
+        except UnicodeError as exc:
+            raise WebSearchError(f'网页内容解码失败：{exc}') from exc
     return text, ctype
 
 
 def _http_post_json(url: str, payload: dict, headers: dict, *, timeout: float, verify_ssl: bool) -> dict:
     hdrs = build_browser_headers({'Content-Type': 'application/json', 'Accept': 'application/json'})
     hdrs.update(headers)
-    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode('utf-8'), headers=hdrs, method='POST')
     try:
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        req = urllib.request.Request(url, data=body, headers=hdrs, method='POST')
         with urllib.request.urlopen(req, timeout=timeout, context=make_ssl_context(verify_ssl)) as resp:
-            return json.loads(resp.read(_MAX_PAGE_BYTES).decode('utf-8', 'replace'))
+            raw = resp.read(_MAX_PAGE_BYTES)
     except urllib.error.HTTPError as exc:
-        detail = exc.read(1024).decode('utf-8', 'replace')
+        try:
+            detail = exc.read(1024).decode('utf-8', 'replace')
+        except Exception:
+            detail = ''
         if exc.code in (401, 403):
             raise WebSearchError(f'搜索 API Key 无效或无权限（HTTP {exc.code}）') from exc
         raise WebSearchError(f'HTTP {exc.code}：{" ".join(detail.split())[:200]}') from exc
-    except (urllib.error.URLError, OSError) as exc:
+    except urllib.error.URLError as exc:
         raise WebSearchError(f'网络连接失败：{getattr(exc, "reason", exc)}') from exc
-    except ValueError as exc:
+    except (OSError, http.client.HTTPException, ValueError, UnicodeError) as exc:
+        raise WebSearchError(f'网络请求失败：{exc}') from exc
+    try:
+        parsed = json.loads(raw.decode('utf-8', 'replace'))
+    except (ValueError, UnicodeError) as exc:
         raise WebSearchError('搜索服务返回了无效 JSON') from exc
+    if not isinstance(parsed, dict):
+        raise WebSearchError('搜索服务返回了无效 JSON')
+    return parsed
 
 
 # ------------------------------------------------------------------ 解析器（纯函数，便于测试）
@@ -206,12 +223,21 @@ def _search_engine(engine, query, limit, settings, timeout, verify_ssl) -> list[
 
 def fetch_page_text(url: str, *, timeout: float = 15.0, verify_ssl: bool = True, max_chars: int = 5000) -> str:
     url = str(url or '').strip()
-    if urllib.parse.urlparse(url).scheme not in ('http', 'https'):
+    try:
+        scheme = urllib.parse.urlparse(url).scheme
+    except (ValueError, UnicodeError) as exc:
+        raise WebSearchError(f'网页地址无效：{exc}') from exc
+    if scheme not in ('http', 'https'):
         raise WebSearchError('只支持 http/https 网址')
-    page, ctype = _http_get(url, timeout=timeout, verify_ssl=verify_ssl)
-    if ctype and 'html' not in ctype and 'text' not in ctype:
-        raise WebSearchError(f'不支持的网页类型：{ctype.split(";")[0]}')
-    text = html_to_text(page) if '<' in page[:2000] else page
+    try:
+        page, ctype = _http_get(url, timeout=timeout, verify_ssl=verify_ssl)
+        if ctype and 'html' not in ctype and 'text' not in ctype:
+            raise WebSearchError(f'不支持的网页类型：{ctype.split(";")[0]}')
+        text = html_to_text(page) if '<' in page[:2000] else page
+    except WebSearchError:
+        raise
+    except (ValueError, UnicodeError, http.client.HTTPException, OSError, urllib.error.URLError) as exc:
+        raise WebSearchError(f'读取网页失败：{exc}') from exc
     return text[:max_chars] + ('…（已截断）' if len(text) > max_chars else '')
 
 

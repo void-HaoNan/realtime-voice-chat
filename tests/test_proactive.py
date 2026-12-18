@@ -492,6 +492,29 @@ def _foreground_window_has_visible_payload() -> bool:
         return False
 
 
+def _dispose_watcher(watcher, app=None):
+    """停止 watcher 的 8s 心跳并断开 watcher↔bridge 引用环，避免跨用例残留。"""
+    watcher.pause()
+    timer = getattr(watcher, "_timer", None)
+    if timer is not None:
+        timer.stop()
+        try:
+            timer.deleteLater()
+        except RuntimeError:
+            pass
+    bridge = getattr(watcher, "_bridge", None)
+    if bridge is not None:
+        try:
+            bridge._watcher = None
+            bridge.deleteLater()
+        except RuntimeError:
+            pass
+    watcher._bridge = None
+    watcher._timer = None
+    if app is not None:
+        app.processEvents()
+
+
 class TestVisionAndWatcherPhase2:
     def test_foreground_app_info_backward_compatibility(self, monkeypatch):
         from pet import vision
@@ -544,27 +567,30 @@ class TestVisionAndWatcherPhase2:
         cfg = Config(base=tmp_path)
         win = DummyWindow()
 
-        # 默认：enabled=False, whitelist=[] -> 不启动定时器
         watcher = ProactiveScreenWatcher(win, cfg)
-        assert watcher.is_running() is False
+        try:
+            # 默认：enabled=False, whitelist=[] -> 不启动定时器
+            assert watcher.is_running() is False
 
-        # enabled=True 但 whitelist=[] -> 依然不启动定时器 (验收 #3)
-        cfg.set("proactive_screen", {"enabled": True, "whitelist": []})
-        watcher.apply_config()
-        assert watcher.is_running() is False
+            # enabled=True 但 whitelist=[] -> 依然不启动定时器 (验收 #3)
+            cfg.set("proactive_screen", {"enabled": True, "whitelist": []})
+            watcher.apply_config()
+            assert watcher.is_running() is False
 
-        # enabled=True 且 whitelist 非空 -> 启动定时器
-        cfg.set("proactive_screen", {"enabled": True, "whitelist": ["code.exe"]})
-        watcher.apply_config()
-        assert watcher.is_running() is True
+            # enabled=True 且 whitelist 非空 -> 启动定时器
+            cfg.set("proactive_screen", {"enabled": True, "whitelist": ["code.exe"]})
+            watcher.apply_config()
+            assert watcher.is_running() is True
 
-        # 窗口隐藏/pause -> 停止
-        watcher.pause()
-        assert watcher.is_running() is False
+            # 窗口隐藏/pause -> 停止
+            watcher.pause()
+            assert watcher.is_running() is False
 
-        # 恢复 -> 重新评估启动
-        watcher.resume()
-        assert watcher.is_running() is True
+            # 恢复 -> 重新评估启动
+            watcher.resume()
+            assert watcher.is_running() is True
+        finally:
+            _dispose_watcher(watcher, app)
 
     def test_foreground_window_info_real_call_no_shadow_bug(self):
         """回归：函数体内局部 import ctypes.wintypes 曾让 ctypes 变成局部变量，
@@ -612,8 +638,10 @@ class TestVisionAndWatcherPhase2:
         cfg = Config(base=tmp_path)
         cfg.set("proactive_screen", {"enabled": True, "whitelist": ["code.exe"]})
         watcher = ProactiveScreenWatcher(DummyWindow(), cfg)
-        assert watcher.is_running() is True
-        watcher.pause()
+        try:
+            assert watcher.is_running() is True
+        finally:
+            _dispose_watcher(watcher, app)
 
     def test_frame_ready_signal_carries_64bit_hash(self, tmp_path):
         """回归：dHash 是 64 位整数、hwnd 也可能超出 32 位有符号范围，
@@ -638,15 +666,17 @@ class TestVisionAndWatcherPhase2:
         # dry_run 让 _forward_frame → _on_frame_ready 链路不触碰 img（None）
         cfg.set("proactive_screen", {"dry_run": True})
         watcher = ProactiveScreenWatcher(DummyWindow(), cfg)
-
-        received = []
-        watcher._bridge.frame_ready.connect(lambda *args: received.append(args))
-        big_hash = (1 << 63) + 12345
-        big_hwnd = 2026619832
-        watcher._bridge.frame_ready.emit(None, "p | t", big_hwnd, big_hash, {})
-        assert received, "frame_ready 信号未投递"
-        assert received[0][2] == big_hwnd
-        assert received[0][3] == big_hash
+        try:
+            received = []
+            watcher._bridge.frame_ready.connect(lambda *args: received.append(args))
+            big_hash = (1 << 63) + 12345
+            big_hwnd = 2026619832
+            watcher._bridge.frame_ready.emit(None, "p | t", big_hwnd, big_hash, {})
+            assert received, "frame_ready 信号未投递"
+            assert received[0][2] == big_hwnd
+            assert received[0][3] == big_hash
+        finally:
+            _dispose_watcher(watcher, app)
 
     def test_capture_window_rect_coordinates_and_clamping(self, monkeypatch):
         import ctypes
@@ -716,33 +746,41 @@ class TestVisionAndWatcherPhase2:
         })
         win = DummyWindow()
         watcher = ProactiveScreenWatcher(win, cfg)
-        assert watcher.limiter.dry_run is True
+        try:
+            assert watcher.limiter.dry_run is True
 
-        # 触发 _on_frame_ready
-        fake_img = Image.new("RGB", (100, 100), (10, 20, 30))
-        watcher._on_frame_ready(fake_img, "code.exe | test", 12345, 0x12345678)
+            # 触发 _on_frame_ready
+            fake_img = Image.new("RGB", (100, 100), (10, 20, 30))
+            watcher._on_frame_ready(fake_img, "code.exe | test", 12345, 0x12345678)
 
-        # 真实状态文件应当不存在
-        real_state_file = tmp_path / "dsh-pet-standalone" / "proactive_screen_state.json"
-        assert not real_state_file.exists()
+            # 真实状态文件应当不存在
+            real_state_file = tmp_path / "dsh-pet-standalone" / "proactive_screen_state.json"
+            assert not real_state_file.exists()
 
-        # dry_run 状态文件已创建
-        dry_state_file = tmp_path / "dsh-pet-standalone" / "proactive_screen_dryrun_state.json"
-        assert dry_state_file.exists()
+            # dry_run 状态文件已创建
+            dry_state_file = tmp_path / "dsh-pet-standalone" / "proactive_screen_dryrun_state.json"
+            assert dry_state_file.exists()
 
-        # 检查 dry_run limiter 状态，count 保持为 0（dry_run 下只记 attempt，不记真实 success）
-        state = watcher.limiter._load_state()
-        assert state["count"] == 0
-        assert state["last_trigger"] == 0.0
+            # 检查 dry_run limiter 状态，count 保持为 0（dry_run 下只记 attempt，不记真实 success）
+            state = watcher.limiter._load_state()
+            assert state["count"] == 0
+            assert state["last_trigger"] == 0.0
+        finally:
+            _dispose_watcher(watcher, app)
 
     def test_physics_mode_blocks_watcher_tick(self, tmp_path, monkeypatch):
+        import threading
+
         from PySide6.QtWidgets import QApplication
         from pet.proactive import ProactiveScreenWatcher
+        from pet import vision
 
         app = QApplication.instance() or QApplication([])
+        monkeypatch.setattr(sys, "platform", "win32")
 
         class DummyWindow:
             on_open_chat = True  # 模拟有聊天/视觉能力（否则主动识屏 watcher 不启动）
+
             def __init__(self):
                 self.mouse_through = False
                 self._dragging = False
@@ -756,16 +794,39 @@ class TestVisionAndWatcherPhase2:
         cfg.set("proactive_screen", {
             "enabled": True,
             "whitelist": ["code.exe"],
+            "dwell_seconds": 0,
         })
         win = DummyWindow()
         watcher = ProactiveScreenWatcher(win, cfg)
+        try:
+            watcher._current_hwnd = 1
+            watcher._entered_ts = time.time() - 1000.0
+            monkeypatch.setattr(
+                vision,
+                "foreground_window_info",
+                lambda: {"hwnd": 1, "pid": 1, "process": "code.exe",
+                         "title": "main.py", "rect": (0, 0, 10, 10)},
+            )
+            dispatched = threading.Event()
+            worker_called = []
 
-        # 监测是否有 worker 被触发
-        worker_called = []
-        monkeypatch.setattr(watcher, "_worker_capture", lambda *a, **kw: worker_called.append(True))
+            def fake_capture(*_a, **_kw):
+                worker_called.append(True)
+                dispatched.set()
 
-        watcher._on_tick()
-        assert len(worker_called) == 0  # 物理模式下应被 G1 守卫拦截
+            monkeypatch.setattr(watcher, "_worker_capture", fake_capture)
+
+            watcher._on_tick()
+            assert watcher._worker_busy is False, "物理模式下应被 G1 守卫拦截"
+            assert not dispatched.is_set()
+
+            # 正对照：同一前置条件下清掉 physics，必须真的派发到 worker
+            win._physics_mode = None
+            watcher._on_tick()
+            assert dispatched.wait(5), "清掉 physics 后必须派发 worker（证明上面不是别的前置条件拦下的）"
+            assert len(worker_called) == 1
+        finally:
+            _dispose_watcher(watcher, app)
 
 
 # ============================================================================
@@ -848,22 +909,24 @@ class TestPhase3VisionLinkAndDryRun:
         cfg = Config(base=tmp_path)
         win = None
         watcher = ProactiveScreenWatcher(win, cfg)
+        try:
+            # 1. 默认情况：vision_same_as_chat=True -> 使用聊天 provider
+            eff = effective_proactive_config({"prefer_free_provider": True})
+            p, _ = watcher._resolve_vision_provider(eff)
+            assert p.model == "deepseek-v4-flash"
 
-        # 1. 默认情况：vision_same_as_chat=True -> 使用聊天 provider
-        eff = effective_proactive_config({"prefer_free_provider": True})
-        p, _ = watcher._resolve_vision_provider(eff)
-        assert p.model == "deepseek-v4-flash"
+            # 2. 勾选 prefer_free_provider 且配置独立 GLM 视觉
+            chat_data = cfg.data["chat"]
+            chat_data["providers"]["openai-main"]["vision_same_as_chat"] = False
+            chat_data["providers"]["openai-main"]["vision_model"] = "glm-4.6v-flash"
+            chat_data["providers"]["openai-main"]["vision_base_url"] = "https://open.bigmodel.cn/api/paas/v4"
+            cfg.data["chat"] = chat_data
 
-        # 2. 勾选 prefer_free_provider 且配置独立 GLM 视觉
-        chat_data = cfg.data["chat"]
-        chat_data["providers"]["openai-main"]["vision_same_as_chat"] = False
-        chat_data["providers"]["openai-main"]["vision_model"] = "glm-4.6v-flash"
-        chat_data["providers"]["openai-main"]["vision_base_url"] = "https://open.bigmodel.cn/api/paas/v4"
-        cfg.data["chat"] = chat_data
-
-        p2, _ = watcher._resolve_vision_provider(eff)
-        assert p2.vision_model == "glm-4.6v-flash"
-        assert p2.vision_same_as_chat is False
+            p2, _ = watcher._resolve_vision_provider(eff)
+            assert p2.vision_model == "glm-4.6v-flash"
+            assert p2.vision_same_as_chat is False
+        finally:
+            _dispose_watcher(watcher)
 
     def test_watcher_real_mode_vision_pipeline(self, tmp_path, monkeypatch):
         from PySide6.QtWidgets import QApplication
@@ -905,38 +968,41 @@ class TestPhase3VisionLinkAndDryRun:
         })
         win = DummyWindow()
         watcher = ProactiveScreenWatcher(win, cfg)
-        watcher.limiter.dry_run = False  # 真实模式
+        try:
+            watcher.limiter.dry_run = False  # 真实模式
 
-        fake_img = Image.new("RGB", (100, 100), (10, 20, 30))
+            fake_img = Image.new("RGB", (100, 100), (10, 20, 30))
 
-        # _on_frame_ready 会派发真实后台线程调模型；测试中改为同步执行，
-        # 否则线程与主线程对 limiter 状态的读-改-写 + 原子替换互相覆盖，
-        # 偶发 count!=1（flaky）。同步化后 _on_frame_ready → 记忆上下文 →
-        # 视觉请求 → record_success 的完整链路被确定性地覆盖。
-        import threading as _threading
+            # _on_frame_ready 会派发真实后台线程调模型；测试中改为同步执行，
+            # 否则线程与主线程对 limiter 状态的读-改-写 + 原子替换互相覆盖，
+            # 偶发 count!=1（flaky）。同步化后 _on_frame_ready → 记忆上下文 →
+            # 视觉请求 → record_success 的完整链路被确定性地覆盖。
+            import threading as _threading
 
-        class _SyncThread:
-            def __init__(self, target=None, args=(), **kwargs):
-                self._target = target
-                self._args = args
+            class _SyncThread:
+                def __init__(self, target=None, args=(), **kwargs):
+                    self._target = target
+                    self._args = args
 
-            def start(self):
-                if self._target is not None:
-                    self._target(*self._args)
+                def start(self):
+                    if self._target is not None:
+                        self._target(*self._args)
 
-        monkeypatch.setattr(_threading, "Thread", _SyncThread)
+            monkeypatch.setattr(_threading, "Thread", _SyncThread)
 
-        watcher._on_frame_ready(fake_img, "code.exe | test", 12345, 0x12345678)
-        app.processEvents()
+            watcher._on_frame_ready(fake_img, "code.exe | test", 12345, 0x12345678)
+            app.processEvents()
 
-        # 验证先兆提示与大模型气泡
-        assert "让我看看……" in bubbles
-        assert "看到你在写 Python 呢！" in bubbles
+            # 验证先兆提示与大模型气泡
+            assert "让我看看……" in bubbles
+            assert "看到你在写 Python 呢！" in bubbles
 
-        # 验证 limiter 成功记录了一次真实额度
-        state = watcher.limiter._load_state()
-        assert state["count"] == 1
-        assert state["last_trigger"] > 0.0
+            # 验证 limiter 成功记录了一次真实额度
+            state = watcher.limiter._load_state()
+            assert state["count"] == 1
+            assert state["last_trigger"] > 0.0
+        finally:
+            _dispose_watcher(watcher, app)
 
 
 # ============================================================================
@@ -1089,8 +1155,16 @@ class TestPhase4UIAndMenuIntegration:
         cfg.set("proactive_screen", {"enabled": True, "whitelist": ["code.exe"]})
 
         watcher = ProactiveScreenWatcher(DummyWindow(), cfg)
-        watcher.apply_config()
-        assert watcher.is_running() is False
+        try:
+            watcher.apply_config()
+            assert watcher.is_running() is False
+
+            # 正对照：同一配置在 win32 平台必须真的起表
+            monkeypatch.setattr("pet.proactive.sys", SimpleNamespace(platform="win32"))
+            watcher.apply_config()
+            assert watcher.is_running() is True
+        finally:
+            _dispose_watcher(watcher, app)
 
 # ============================================================================
 # 9. Phase 5 短期记忆分类与注入测试
@@ -1309,7 +1383,6 @@ class TestPhase5ShortTermMemory:
     def test_watcher_real_mode_memory_injection(self, tmp_path, monkeypatch):
         from PySide6.QtWidgets import QApplication
         from pet.proactive import ProactiveScreenWatcher
-        from PIL import Image
 
         app = QApplication.instance() or QApplication([])
 
@@ -1331,32 +1404,32 @@ class TestPhase5ShortTermMemory:
         win = None
         watcher = ProactiveScreenWatcher(win, cfg)
         watcher.limiter.dry_run = False
+        try:
+            # 先向记忆库塞一条历史记录（上次在写代码）
+            watcher.memory.record("Code.exe", "main.py", "写代码")
 
-        # 先向记忆库塞一条历史记录（上次在写代码）
-        watcher.memory.record("Code.exe", "main.py", "写代码")
+            # 触发当前是看视频
+            watcher._worker_request_vision(
+                b"fake_jpeg",
+                "chrome.exe | bilibili",
+                "prompt",
+                watcher.cfg.chat_settings().active_config,
+                memory_ctx="上次看到你在写代码，这次看到你在看视频。",
+                proc_name="chrome.exe",
+                win_title="bilibili 视频",
+                current_act="看视频",
+            )
 
-        # 触发当前是看视频
-        fake_img = Image.new("RGB", (100, 100), (10, 20, 30))
-        fake_info = {"process": "chrome.exe", "title": "bilibili 视频", "hwnd": 999}
-        watcher._worker_request_vision(
-            b"fake_jpeg",
-            "chrome.exe | bilibili",
-            "prompt",
-            watcher.cfg.chat_settings().active_config,
-            memory_ctx="上次看到你在写代码，这次看到你在看视频。",
-            proc_name="chrome.exe",
-            win_title="bilibili 视频",
-            current_act="看视频",
-        )
+            # 验证 memory_context 成功传递
+            assert len(recorded_contexts) == 1
+            assert "上次看到你在写代码，这次看到你在看视频。" in recorded_contexts[0]
 
-        # 验证 memory_context 成功传递
-        assert len(recorded_contexts) == 1
-        assert "上次看到你在写代码，这次看到你在看视频。" in recorded_contexts[0]
-
-        # 验证成功调用后记忆库新增了当前记录
-        latest = watcher.memory.latest()
-        assert latest["activity"] == "看视频"
-        assert latest["process"] == "chrome.exe"
+            # 验证成功调用后记忆库新增了当前记录
+            latest = watcher.memory.latest()
+            assert latest["activity"] == "看视频"
+            assert latest["process"] == "chrome.exe"
+        finally:
+            _dispose_watcher(watcher, app)
 
     def test_worker_vision_uses_character_alias_as_pet_name(self, tmp_path, monkeypatch):
         """主动识屏请求的身份提示用用户重命名后的别名，而不是默认角色名。"""
@@ -1377,16 +1450,19 @@ class TestPhase5ShortTermMemory:
         cfg = Config(base=tmp_path)
         cfg.set_character_alias("shenshen", "小鲸鱼")
         watcher = ProactiveScreenWatcher(None, cfg)
-        watcher.limiter.dry_run = False
+        try:
+            watcher.limiter.dry_run = False
 
-        watcher._worker_request_vision(
-            b"fake_jpeg",
-            "chrome.exe | 页面",
-            "prompt",
-            cfg.chat_settings().active_config,
-        )
+            watcher._worker_request_vision(
+                b"fake_jpeg",
+                "chrome.exe | 页面",
+                "prompt",
+                cfg.chat_settings().active_config,
+            )
 
-        assert recorded_names == ["小鲸鱼"]
+            assert recorded_names == ["小鲸鱼"]
+        finally:
+            _dispose_watcher(watcher)
 
     def test_pet_name_failure_releases_in_flight_guard(self, tmp_path, monkeypatch):
         """pet_name 抛异常也必须释放 _request_in_flight，否则主动识屏永久卡死。"""
@@ -1397,20 +1473,23 @@ class TestPhase5ShortTermMemory:
 
         cfg = Config(base=tmp_path)
         watcher = ProactiveScreenWatcher(None, cfg)
-        watcher._request_in_flight = True
-        monkeypatch.setattr(
-            watcher, "pet_name",
-            lambda: (_ for _ in ()).throw(RuntimeError("identity unavailable")),
-        )
+        try:
+            watcher._request_in_flight = True
+            monkeypatch.setattr(
+                watcher, "pet_name",
+                lambda: (_ for _ in ()).throw(RuntimeError("identity unavailable")),
+            )
 
-        watcher._worker_request_vision(
-            b"fake_jpeg",
-            "chrome.exe | 页面",
-            "prompt",
-            cfg.chat_settings().active_config,
-        )
+            watcher._worker_request_vision(
+                b"fake_jpeg",
+                "chrome.exe | 页面",
+                "prompt",
+                cfg.chat_settings().active_config,
+            )
 
-        assert watcher._request_in_flight is False
+            assert watcher._request_in_flight is False
+        finally:
+            _dispose_watcher(watcher)
 
 
 
@@ -1498,22 +1577,24 @@ class TestUXFixesRound3:
         cfg = Config(base=tmp_path)
         cfg.set("proactive_screen", {"enabled": True, "whitelist": ["code.exe"], "dry_run": True})
         watcher = ProactiveScreenWatcher(DummyWindow(), cfg)
+        try:
+            called = []
+            monkeypatch.setattr(
+                watcher.limiter,
+                "try_acquire",
+                lambda: (called.append(1) or (True, "ok")),
+            )
 
-        called = []
-        monkeypatch.setattr(
-            watcher.limiter,
-            "try_acquire",
-            lambda: (called.append(1) or (True, "ok")),
-        )
-
-        img = Image.new("RGB", (50, 50))
-        # pause 翻转代次后，携带旧代次的帧到达 → 丢弃
-        watcher.pause()
-        watcher._on_frame_ready(img, "code.exe | t", 1, 123, {"_gen": 0})
-        assert called == []
-        # 不带代次标记的旧帧（None）不受影响（向后兼容直接调用）
-        watcher._on_frame_ready(img, "code.exe | t", 1, 123, {})
-        assert called == [1]
+            img = Image.new("RGB", (50, 50))
+            # pause 翻转代次后，携带旧代次的帧到达 → 丢弃
+            watcher.pause()
+            watcher._on_frame_ready(img, "code.exe | t", 1, 123, {"_gen": 0})
+            assert called == []
+            # 不带代次标记的旧帧（None）不受影响（向后兼容直接调用）
+            watcher._on_frame_ready(img, "code.exe | t", 1, 123, {})
+            assert called == [1]
+        finally:
+            _dispose_watcher(watcher, app)
 
     def test_in_flight_request_blocks_new_dispatch(self, tmp_path, monkeypatch):
         """视觉请求在飞期间，心跳不得再派发新 pipeline。"""
@@ -1537,31 +1618,34 @@ class TestUXFixesRound3:
         cfg = Config(base=tmp_path)
         cfg.set("proactive_screen", {"enabled": True, "whitelist": ["code.exe"]})
         watcher = ProactiveScreenWatcher(DummyWindow(), cfg)
+        try:
+            dispatched = []
+            done = threading.Event()
 
-        dispatched = []
-        done = threading.Event()
+            def _fake_capture(*a, **kw):
+                dispatched.append(1)
+                done.set()
 
-        def _fake_capture(*a, **kw):
-            dispatched.append(1)
-            done.set()
+            monkeypatch.setattr(watcher, "_worker_capture", _fake_capture)
+            monkeypatch.setattr(
+                vision,
+                "foreground_window_info",
+                lambda: {"hwnd": 1, "process": "code.exe", "title": "t", "rect": (0, 0, 10, 10)},
+            )
+            watcher._current_hwnd = 1
+            watcher._entered_ts = time.time() - 1000
 
-        monkeypatch.setattr(watcher, "_worker_capture", _fake_capture)
-        monkeypatch.setattr(
-            vision,
-            "foreground_window_info",
-            lambda: {"hwnd": 1, "process": "code.exe", "title": "t", "rect": (0, 0, 10, 10)},
-        )
-        watcher._current_hwnd = 1
-        watcher._entered_ts = time.time() - 1000
+            watcher._request_in_flight = True
+            watcher._on_tick()
+            assert dispatched == []
+            assert watcher._worker_busy is False
 
-        watcher._request_in_flight = True
-        watcher._on_tick()
-        assert dispatched == []
-
-        watcher._request_in_flight = False
-        watcher._on_tick()
-        assert done.wait(5), "守卫解除后应能派发，证明上面的空表不是别的前置条件拦下的"
-        assert dispatched == [1]
+            watcher._request_in_flight = False
+            watcher._on_tick()
+            assert done.wait(5), "守卫解除后应能派发，证明上面的空表不是别的前置条件拦下的"
+            assert dispatched == [1]
+        finally:
+            _dispose_watcher(watcher, app)
 
     def test_worker_busy_released_on_emit_failure(self, tmp_path, monkeypatch):
         """截图成功但后续 emit/dHash 抛异常时，worker_busy 必须释放，
@@ -1585,14 +1669,23 @@ class TestUXFixesRound3:
 
         cfg = Config(base=tmp_path)
         watcher = ProactiveScreenWatcher(DummyWindow(), cfg)
-        watcher._worker_busy = True
+        try:
+            watcher._worker_busy = True
+            reached = []
+            monkeypatch.setattr(vision, "foreground_window_info", lambda: {"hwnd": 1, "process": "a.exe", "title": "t", "rect": (0, 0, 100, 100)})
+            monkeypatch.setattr(
+                vision, "capture_window_rect",
+                lambda r: (reached.append("capture"), Image.new("RGB", (10, 10)))[1])
+            monkeypatch.setattr(
+                "pet.proactive.image_dhash",
+                lambda img: (reached.append("dhash"),
+                             (_ for _ in ()).throw(RuntimeError("boom")))[1])
 
-        monkeypatch.setattr(vision, "foreground_window_info", lambda: {"hwnd": 1, "process": "a.exe", "title": "t", "rect": (0, 0, 100, 100)})
-        monkeypatch.setattr(vision, "capture_window_rect", lambda r: Image.new("RGB", (10, 10)))
-        monkeypatch.setattr("pet.proactive.image_dhash", lambda img: (_ for _ in ()).throw(RuntimeError("boom")))
-
-        watcher._worker_capture((0, 0, 100, 100), {"hwnd": 1, "process": "a.exe", "title": "t"}, {}, 0)
-        assert watcher._worker_busy is False
+            watcher._worker_capture((0, 0, 100, 100), {"hwnd": 1, "process": "a.exe", "title": "t"}, {}, 0)
+            assert reached == ["capture", "dhash"], "失败路径必须真的走到 dHash 异常点"
+            assert watcher._worker_busy is False
+        finally:
+            _dispose_watcher(watcher, app)
 
 
 # ============================================================================
@@ -1662,3 +1755,265 @@ class TestProactiveBudgetPerRequest:
             vision._post_vision_request(b"fake-jpeg", "code.exe | t", "sys", p, consume_budget=lambda: False)
         assert "上限" in str(exc_info.value)
         assert calls == []
+
+
+# ============================================================================
+# 11. 主动识屏并发/代次/失败收口回归（2026-12-18）
+# ============================================================================
+class TestProactiveHardening:
+    def _watcher(self, tmp_path, monkeypatch, **proactive):
+        from PySide6.QtWidgets import QApplication
+        from pet.proactive import ProactiveScreenWatcher
+
+        QApplication.instance() or QApplication([])
+        cfg = Config(base=tmp_path)
+        if proactive:
+            cfg.set("proactive_screen", proactive)
+        watcher = ProactiveScreenWatcher(None, cfg)
+        watcher.pause()
+        return cfg, watcher
+
+    @pytest.mark.parametrize("failure", ["probe", "read"])
+    def test_limiter_fails_closed_on_state_read_errors(self, tmp_path, monkeypatch, failure):
+        state_file = tmp_path / "state.json"
+        state_file.write_text(json.dumps({
+            "date": "2026-08-27", "count": 0, "last_request": 0.0,
+            "last_trigger": 0.0, "consecutive_failures": 0, "paused_until_date": "",
+        }), encoding="utf-8")
+        if failure == "probe":
+            real_is_file = Path.is_file
+
+            def denied_is_file(self):
+                if Path(self) == state_file:
+                    raise PermissionError(13, "Access is denied")
+                return real_is_file(self)
+
+            monkeypatch.setattr(Path, "is_file", denied_is_file)
+        else:
+            real_read_text = Path.read_text
+
+            def denied_read_text(self, *args, **kwargs):
+                if Path(self) == state_file:
+                    raise OSError(5, "I/O error")
+                return real_read_text(self, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "read_text", denied_read_text)
+        before = state_file.read_bytes()
+        limiter = ProactiveLimiter(
+            state_file,
+            {"daily_cap": 10, "min_request_interval_seconds": 60, "cooldown_minutes": 5},
+            clock=lambda: 10000.0,
+            today=lambda: "2026-08-27",
+        )
+        assert limiter.allow()[0] is False
+        assert limiter.try_acquire()[0] is False
+        assert limiter.consume_budget() is False
+        assert limiter.record_failure() is False
+        limiter.record_success()
+        limiter.record_attempt()
+        assert state_file.read_bytes() == before, "读失败路径改写了状态文件"
+
+    def test_limiter_corrupt_json_still_falls_back_to_default(self, tmp_path):
+        state_file = tmp_path / "state.json"
+        state_file.write_text("{bad json", encoding="utf-8")
+        limiter = ProactiveLimiter(
+            state_file, {"daily_cap": 10}, clock=lambda: 10000.0,
+            today=lambda: "2026-08-27",
+        )
+        assert limiter.allow() == (True, "ok")
+
+    def test_worker_vision_uses_passed_pet_name_snapshot(self, tmp_path, monkeypatch):
+        from pet import vision
+
+        cfg, watcher = self._watcher(tmp_path, monkeypatch)
+        names: list[str] = []
+        monkeypatch.setattr(
+            vision, "_post_vision_request",
+            lambda *a, pet_name="", **k: names.append(pet_name) or "好呀",
+        )
+        monkeypatch.setattr(
+            watcher, "pet_name",
+            lambda: (_ for _ in ()).throw(AssertionError("worker touched pet_name")),
+        )
+        watcher._worker_request_vision(
+            b"jpeg", "a | b", "prompt", cfg.chat_settings().active_config,
+            gen=-1, pet_name="快照名",
+        )
+        assert names == ["快照名"]
+
+    def test_worker_aborts_disk_io_and_reply_sync_when_generation_flips(
+            self, tmp_path, monkeypatch):
+        from pet import vision
+
+        cfg, watcher = self._watcher(tmp_path, monkeypatch)
+        watcher._generation = 5
+        synced: list = []
+        watcher._bridge.reply_synced.connect(lambda *a: synced.append(a))
+        monkeypatch.setattr(vision, "_post_vision_request", lambda *a, **k: "答复")
+        events: list[str] = []
+        memories: list = []
+
+        def flip_success():
+            events.append("record_success")
+            watcher._generation += 1
+
+        monkeypatch.setattr(watcher.limiter, "record_success", flip_success)
+        monkeypatch.setattr(watcher.memory, "record",
+                            lambda *a, **k: memories.append(a))
+        watcher._request_in_flight = True
+        watcher._worker_request_vision(
+            b"jpeg", "a | b", "prompt", cfg.chat_settings().active_config,
+            proc_name="a.exe", current_act="上网", gen=5,
+        )
+        assert events == ["record_success"]
+        assert memories == [], "代次翻转后仍写了陪伴记忆"
+        assert synced == [], "代次翻转后仍发出 reply_synced"
+        assert watcher._request_in_flight is False
+
+    def test_worker_aborts_reply_sync_when_generation_flips_in_memory_write(
+            self, tmp_path, monkeypatch):
+        from pet import vision
+
+        cfg, watcher = self._watcher(tmp_path, monkeypatch)
+        watcher._generation = 7
+        synced: list = []
+        watcher._bridge.reply_synced.connect(lambda *a: synced.append(a))
+        monkeypatch.setattr(vision, "_post_vision_request", lambda *a, **k: "答复")
+        monkeypatch.setattr(watcher.limiter, "record_success", lambda: None)
+
+        def flip_memory(*args, **kwargs):
+            watcher._generation += 1
+
+        monkeypatch.setattr(watcher.memory, "record", flip_memory)
+        watcher._request_in_flight = True
+        watcher._worker_request_vision(
+            b"jpeg", "a | b", "prompt", cfg.chat_settings().active_config,
+            proc_name="a.exe", current_act="上网", gen=7,
+        )
+        assert synced == []
+        assert watcher._request_in_flight is False
+
+    def test_old_worker_finally_does_not_clear_new_worker_busy(self, tmp_path, monkeypatch):
+        from pet import vision
+
+        cfg, watcher = self._watcher(tmp_path, monkeypatch)
+        watcher._worker_busy = True
+        watcher._worker_busy_gen = 2
+        watcher._generation = 2
+        monkeypatch.setattr(vision, "foreground_window_info", lambda: {"hwnd": 999})
+        watcher._worker_capture(
+            (0, 0, 10, 10), {"hwnd": 1, "process": "a.exe", "title": "t"}, {}, 1,
+        )
+        assert watcher._worker_busy is True
+        assert watcher._worker_busy_gen == 2
+
+        watcher._on_frame_ready(b"jpeg", "a", 1, 1, {"_gen": 1})
+        assert watcher._worker_busy is True, "旧代次帧的 finally 清掉了新任务的占用位"
+
+    def test_on_frame_ready_prepares_before_stamping_and_catches_failures(
+            self, tmp_path, monkeypatch):
+        cfg, watcher = self._watcher(
+            tmp_path, monkeypatch, enabled=True, whitelist=["code.exe"], pre_cue=False,
+        )
+        stamped: list = []
+        monkeypatch.setattr(
+            watcher.limiter, "try_acquire",
+            lambda: stamped.append(1) or (True, "ok"),
+        )
+        monkeypatch.setattr(
+            watcher, "_resolve_vision_provider",
+            lambda eff: (_ for _ in ()).throw(RuntimeError("provider boom")),
+        )
+        watcher._on_frame_ready(
+            b"jpeg", "a", 1, 2, {"process": "code.exe", "title": "t"},
+        )
+        assert stamped == [], "准备阶段失败前就盖了 last_request 章"
+        assert watcher._request_in_flight is False
+
+    def test_thread_start_failure_releases_in_flight_and_records_failure(
+            self, tmp_path, monkeypatch):
+        import threading
+
+        cfg, watcher = self._watcher(
+            tmp_path, monkeypatch, enabled=True, whitelist=["code.exe"], pre_cue=False,
+        )
+        monkeypatch.setattr(watcher.limiter, "try_acquire", lambda: (True, "ok"))
+        monkeypatch.setattr(watcher, "_resolve_vision_provider", lambda eff: (object(), "p"))
+        failures: list = []
+        monkeypatch.setattr(watcher.limiter, "record_failure",
+                            lambda: failures.append(1) or False)
+
+        class _BoomThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("threads exhausted")
+
+        monkeypatch.setattr(threading, "Thread", _BoomThread)
+        watcher._on_frame_ready(
+            b"jpeg", "a", 1, 2, {"process": "code.exe", "title": "t"},
+        )
+        assert watcher._request_in_flight is False
+        assert failures == [1]
+
+    def test_on_frame_ready_snapshots_pet_name_on_main_thread(self, tmp_path, monkeypatch):
+        import threading
+
+        cfg, watcher = self._watcher(
+            tmp_path, monkeypatch, enabled=True, whitelist=["code.exe"], pre_cue=False,
+        )
+        threads: list = []
+
+        class _CaptureThread:
+            def __init__(self, target=None, args=(), **kwargs):
+                self.target = target
+                self.args = args
+
+            def start(self):
+                threads.append((self.target, self.args))
+
+        monkeypatch.setattr(threading, "Thread", _CaptureThread)
+        monkeypatch.setattr(watcher.limiter, "try_acquire", lambda: (True, "ok"))
+        monkeypatch.setattr(watcher, "_resolve_vision_provider", lambda eff: (object(), "p"))
+        calls: list[str] = []
+
+        def snapshot():
+            calls.append(threading.current_thread().name)
+            return "小鲸鱼"
+
+        monkeypatch.setattr(watcher, "pet_name", snapshot)
+        watcher._on_frame_ready(
+            b"jpeg", "a", 1, 2, {"process": "code.exe", "title": "t"},
+        )
+        assert len(threads) == 1
+        assert threads[0][1][-1] == "小鲸鱼"
+        assert calls == [threading.current_thread().name]
+
+    def test_pause_resume_apply_config_clear_stale_watcher_state(
+            self, tmp_path, monkeypatch):
+        cfg, watcher = self._watcher(tmp_path, monkeypatch)
+        watcher._last_dhash = 123
+        watcher._current_hwnd = 7
+        watcher._entered_ts = 99.0
+        watcher._worker_busy = True
+        watcher._worker_busy_gen = 3
+        watcher.pause()
+        assert watcher._last_dhash is None
+        assert watcher._current_hwnd == 0
+        assert watcher._entered_ts == 0.0
+        assert watcher._worker_busy is False
+        assert watcher._worker_busy_gen is None
+
+        watcher._last_dhash = 123
+        watcher.resume()
+        assert watcher._last_dhash is None
+
+        watcher._last_dhash = 123
+        watcher._worker_busy = True
+        watcher._worker_busy_gen = 4
+        cfg.set("proactive_screen", {"enabled": False})
+        watcher.apply_config()
+        assert watcher._last_dhash is None
+        assert watcher._worker_busy is False
+        assert watcher._worker_busy_gen is None

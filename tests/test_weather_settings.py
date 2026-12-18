@@ -232,3 +232,11 @@ def test_weather_controls_are_editable_on_the_child_page(tmp_path, monkeypatch):
             dlg.close()
             dlg.deleteLater()
         app.processEvents()
+
+
+def test_save_dedupes_current_city_against_suffix_variant(dialog):
+    dialog.weather_city_edit.setText("鹿城")
+    dialog.weather_city_list_edit.setPlainText("鹿城区\n北京")
+    assert dialog._write_config() is True
+    assert dialog.config.get("weather_city_list") == ["鹿城区", "北京"]
+    assert dialog.config.get("weather_city") == "鹿城"

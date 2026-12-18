@@ -18,7 +18,8 @@ QtMultimedia）。
   ``world.hit_min_dv``，pair 含静态成员 = ``world.static_hit_min_dv``
   ——世界侧对静态成员撞击放宽带（``sprite_collision.py`` 的 ``_apply_results``：
   ``other_id in self._static_members`` 时取 static_hit_min_dv），音效门不跟
-  就会"轻撞静态布景有 bump 无声"。
+  就会"轻撞静态布景有 bump 无声"。事件只带冲量 ``j = dv × 质量``，两路 dv 门
+  都按成员质量下界换算成冲量门，避免轻量宠真撞击被吞。
 - 启用门（旧契约 window.py:770-783）：点击 = ``click_sound_enabled``、碰撞 =
   ``collision_sound_enabled``，两门独立、缺省 True；事件发生时与真正 ``play_sound``
   前各查一次（旧实现门判就在 play 之前），故关掉再打开立即恢复、排队中的音效在
@@ -206,9 +207,10 @@ class SpriteSoundPlayer:
         # 解析）：碰撞 listener 在 tick 里，节流前解析等于每个事件都做一遍解析
         # （pair 每次现读时是每事件两次 stat）。
         path = self._resolve_path(gate, cfg)
+        # 解析失败（坏/空音效包）同样推进节流时钟：否则每个碰撞事件都会重扫
+        self._last_play = now
         if path is None:
             return
-        self._last_play = now
         self._submit(path, volume, gate, cfg)
 
     def _submit(self, path: Path, volume: float, gate: str, cfg=None) -> None:
@@ -285,7 +287,7 @@ class SpriteSoundPlayer:
         静态成员集合没有公开访问器，只从世界登记表读；读不到就退回通用阈值
         （不猜、不新增机制）。世界对象缺失（``world=None``，直调/脚本场景）时
         闸门为 0，与改动前一致。``world`` 入参用于多屏：撞出事件的屏与构造期
-        缺省世界不同时以入参为准。
+        缺省世界不同时以入参为准。返回的是冲量门（dv × 成员质量下界）。
         """
         world = self._world if world is None else world
         if world is None:
@@ -295,16 +297,17 @@ class SpriteSoundPlayer:
         except (TypeError, ValueError):
             hit_min = 0.0
         static_ids = getattr(world, "_static_members", None)
-        if not static_ids:
-            return hit_min
         ids = (getattr(event, "a", None), getattr(event, "b", None))
-        if not any(member_id in static_ids for member_id in ids if member_id is not None):
-            return hit_min
-        # 世界侧静态成员撞击按 dv 放行，事件只带 j = dv × mass：换算成冲量门
-        # 时取成员质量下界，否则轻量小鱼（mass 0.5）的撞击过了世界门却被音效门
-        # 吞掉。
-        try:
-            dv_floor = float(getattr(world, "static_hit_min_dv", STATIC_HIT_MIN_DV))
-        except (TypeError, ValueError):
-            dv_floor = float(STATIC_HIT_MIN_DV)
+        is_static = bool(static_ids) and any(
+            member_id in static_ids for member_id in ids if member_id is not None)
+        if is_static:
+            try:
+                dv_floor = float(getattr(world, "static_hit_min_dv",
+                                         STATIC_HIT_MIN_DV))
+            except (TypeError, ValueError):
+                dv_floor = float(STATIC_HIT_MIN_DV)
+        else:
+            dv_floor = hit_min
+        # 事件只带 j = dv × mass（冲量），世界门槛是 dv：按成员质量下界换算成
+        # 冲量门，否则轻量宠（mass 0.5）过了世界门却被音效门吞掉。
         return dv_floor * _MIN_MEMBER_MASS

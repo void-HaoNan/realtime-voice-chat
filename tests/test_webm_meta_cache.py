@@ -171,3 +171,51 @@ def test_meta_cache_source_path_parses_only_versioned_keys():
     assert parse("D:\\a\\b.webm") == "D:\\a\\b.webm"
     assert parse("D:\\a|b\\c.webm|123|456") == "D:\\a|b\\c.webm"
     assert parse("D:\\a\\b.webm|123") == "D:\\a\\b.webm|123"
+
+
+def test_get_meta_file_cache_initializes_once_across_threads(monkeypatch):
+    """_get_meta_file_cache 懒加载跨线程加锁：并发首读只加载/体检一次。"""
+    import time as _time
+
+    calls = []
+    entered = threading.Event()
+    release = threading.Event()
+    failures = []
+
+    def _loader():
+        calls.append(1)
+        entered.set()
+        release.wait(5.0)
+        return {}
+
+    monkeypatch.setattr(webm_clip, "_META_FILE_CACHE", None)
+    monkeypatch.setattr(webm_clip, "_META_FILE_CACHE_DEAD", set())
+    monkeypatch.setattr(webm_clip, "_load_meta_file_cache", _loader)
+    monkeypatch.setattr(webm_clip, "_prune_dead_meta_file_cache", lambda _c: 0)
+
+    results = []
+    started = [threading.Event() for _ in range(4)]
+
+    def _worker(i):
+        started[i].set()
+        try:
+            results.append(webm_clip._get_meta_file_cache())
+        except Exception as exc:  # pragma: no cover - 失败时给出原因
+            failures.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,), daemon=True)
+               for i in range(4)]
+    threads[0].start()
+    assert entered.wait(5.0)
+    for t in threads[1:]:
+        t.start()
+    for e in started[1:]:
+        assert e.wait(5.0)
+    _time.sleep(0.05)
+    release.set()
+    for t in threads:
+        t.join(5.0)
+
+    assert failures == []
+    assert len(calls) == 1, f"并发首读只应加载一次，实际 {len(calls)} 次"
+    assert len(results) == 4 and all(r is results[0] for r in results)

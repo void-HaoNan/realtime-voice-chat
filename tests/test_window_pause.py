@@ -461,3 +461,169 @@ def test_sticky_show_bubble_does_not_clobber_interactive_alert(app, tmp_path):
     finally:
         win.close()
         app.processEvents()
+
+
+class _RaisingClip(FakeClip):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.raise_start = True
+
+    def start(self):
+        if self.raise_start:
+            raise RuntimeError("reader start failed")
+        return super().start()
+
+
+def test_switch_stops_previous_movie_after_success(app, tmp_path):
+    lib = FakeLibrary()
+    win = PetWindow(lib, Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        old = win.movie
+        assert old is not None and old._running is True
+        assert win._switch(catalog.TURN) is True
+        assert old._running is False, "切走后旧 clip 必须停止解码"
+        assert old.stop_count >= 1
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_set_on_top_does_not_show_hidden_window(app, tmp_path):
+    win = PetWindow(FakeLibrary(), Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        win.hide()
+        app.processEvents()
+        assert win.isVisible() is False
+        win.set_on_top(False)
+        app.processEvents()
+        assert win.isVisible() is False, "置顶设置不得唤醒隐藏窗口"
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_manual_show_clears_auto_hidden(app, tmp_path):
+    win = PetWindow(FakeLibrary(), Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        win._auto_hidden = True
+        win.hide(notify=False)
+        app.processEvents()
+        win.show()
+        app.processEvents()
+        assert win._auto_hidden is False
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_hide_suspends_screen_restore_retry_and_show_rearms(app, tmp_path):
+    win = PetWindow(FakeLibrary(), Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        win._awaiting_saved_screen = "secondary"
+        win._arm_screen_restore_retry()
+        assert win._screen_retry_timer.isActive()
+        assert win._screen_restore_armed is True
+
+        win.hide()
+        app.processEvents()
+        assert not win._screen_retry_timer.isActive()
+        assert win._screen_restore_armed is False
+        assert win._awaiting_saved_screen == "secondary"
+
+        win.show()
+        app.processEvents()
+        assert win._screen_retry_timer.isActive()
+        assert win._screen_restore_armed is True
+    finally:
+        win._disarm_screen_restore_retry()
+        win.close()
+        app.processEvents()
+
+
+def test_movie_start_exception_rolls_back_and_schedules_retry(app, tmp_path):
+    lib = FakeLibrary()
+    bad = _RaisingClip()
+    lib._clips["写代码"] = bad
+    win = PetWindow(lib, Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        assert win._switch("写代码") is False
+        assert win.anim == catalog.IDLE
+        assert win._pending_switch == "写代码"
+        assert win._switch_retry_count == 1
+        assert bad._running is False
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_switch_retry_target_change_resets_counter(app, tmp_path):
+    win = PetWindow(FakeLibrary(), Config(base=tmp_path))
+    try:
+        win._pending_switch = catalog.TURN
+        win._switch_retry_count = 5
+        win._schedule_switch_retry(catalog.CLICKS[0])
+        assert win._pending_switch == catalog.CLICKS[0]
+        assert win._switch_retry_count == 1
+        win._cancel_pending_switch_retry()
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_application_state_change_ignored_after_closing(app, tmp_path, monkeypatch):
+    import pet.window as window_mod
+
+    win = PetWindow(FakeLibrary(), Config(base=tmp_path))
+    win._closing = True
+    scheduled = []
+    monkeypatch.setattr(
+        window_mod.QTimer, "singleShot",
+        lambda *args, **kwargs: scheduled.append(args))
+    win._on_application_state_changed(None)
+    assert scheduled == []
+    win._closing = False
+    win.close()
+    app.processEvents()
+
+
+def test_fs_watch_stop_start_race_does_not_leave_dead_thread(app, tmp_path):
+    import threading
+
+    win = PetWindow(FakeLibrary(), Config(base=tmp_path))
+    win._stop_fs_watch()
+    win.shared_fullscreen_watcher_active = False
+    blocker = threading.Event()
+    started = threading.Event()
+
+    def slow_loop():
+        started.set()
+        blocker.wait(2.0)
+
+    win._fs_watch_loop = slow_loop
+    old = None
+    try:
+        win._start_fs_watch()
+        old = win._fs_thread
+        assert old is not None and started.wait(1.0)
+        win._stop_fs_watch()
+        win._start_fs_watch()
+        assert win._fs_thread is not old
+        assert win._fs_thread.is_alive()
+        assert not win._fs_stop.is_set(), "重启后停止标志不得残留置位"
+    finally:
+        blocker.set()
+        win._stop_fs_watch()
+        if old is not None and old is not threading.current_thread():
+            old.join(1.0)
+        win.close()
+        app.processEvents()

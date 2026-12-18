@@ -228,3 +228,107 @@ def test_warm_allowed_reflects_switch_and_hidden_pause(tmp_path, monkeypatch):
         assert lib.warm_allowed() is True
     finally:
         lib.shutdown()
+
+
+# ---------------------------------------------------------------- WP26 回归
+def test_low_priority_warm_skips_failed_clip_and_reschedules(tmp_path, monkeypatch):
+    """单个 clip 创建失败不得杀掉整批：其余段照常预热，失败段重排补跑。"""
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    lib = _make_lib(tmp_path, monkeypatch)
+    try:
+        orig_movie = lib.movie
+        fail_name = "写代码"
+
+        def _movie(name, *args, **kwargs):
+            if name == fail_name:
+                raise RuntimeError("clip 创建失败")
+            return orig_movie(name, *args, **kwargs)
+
+        monkeypatch.setattr(lib, "movie", _movie)
+
+        class SyncThread:
+            def __init__(self, target, *a, **k):
+                self.target = target
+                self.args = a
+
+            def start(self):
+                self.target(*self.args)
+
+        monkeypatch.setattr(library_mod.threading, "Thread", SyncThread)
+        lib._warm_low_priority_background()
+
+        assert fail_name not in lib.movies(), "失败段不进入缓存"
+        assert "吃白饭" in lib.movies(), "其余低优先级段照常创建/预热"
+        assert lib._low_first_frames_done is False, "有段失败不得标记完整完成"
+        assert lib._low_warm_in_flight is False
+        assert lib._low_warm_timer.isActive() is True, "失败段必须重排补跑"
+        app.processEvents()
+    finally:
+        lib.shutdown()
+
+
+def test_low_priority_warm_exception_reschedules(tmp_path, monkeypatch):
+    """低优先级批次预热抛异常：清除在飞标志、不标完成并重排。"""
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    lib = _make_lib(tmp_path, monkeypatch)
+    try:
+        def _boom(*_a, **_k):
+            raise RuntimeError("warm 炸了")
+
+        monkeypatch.setattr(lib, "_warm_objects", _boom)
+
+        class SyncThread:
+            def __init__(self, target, *a, **k):
+                self.target = target
+                self.args = a
+
+            def start(self):
+                self.target(*self.args)
+
+        monkeypatch.setattr(library_mod.threading, "Thread", SyncThread)
+        lib._warm_low_priority_background()
+
+        assert lib._low_first_frames_done is False
+        assert lib._low_warm_in_flight is False
+        assert lib._low_warm_timer.isActive() is True
+        app.processEvents()
+    finally:
+        lib.shutdown()
+
+
+def test_retire_and_shutdown_fall_back_to_stop_on_exception(tmp_path, monkeypatch):
+    """close/cleanup 抛异常时仍降级尝试下一步，最终至少 stop 成功。"""
+    lib = _make_lib(tmp_path, monkeypatch)
+    calls: list[str] = []
+
+    class _BadClip:
+        def close(self):
+            calls.append("close")
+            raise RuntimeError("close boom")
+
+        def cleanup(self):
+            calls.append("cleanup")
+            raise RuntimeError("cleanup boom")
+
+        def stop(self):
+            calls.append("stop")
+
+        def deleteLater(self):
+            calls.append("deleteLater")
+
+    try:
+        clip = _BadClip()
+        library_mod.MovieLibrary._retire_clip(clip)
+        assert calls == ["close", "cleanup", "stop", "deleteLater"]
+
+        calls.clear()
+        lib._movies["bad"] = clip
+        lib.shutdown()
+        assert calls[:3] == ["close", "cleanup", "stop"], \
+            f"shutdown 异常必须降级到 stop，实际 {calls}"
+    finally:
+        lib.shutdown()

@@ -27,13 +27,33 @@ class TranslateError(RuntimeError):
     """翻译失败（消息是可直接给用户看的人话）。"""
 
 
+def _is_east_asian(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF       # CJK 统一表意文字
+        or 0x3400 <= code <= 0x4DBF    # CJK 扩展 A
+        or 0x3040 <= code <= 0x30FF    # 平假名 / 片假名
+        or 0x31F0 <= code <= 0x31FF    # 片假名音标扩展
+        or 0xAC00 <= code <= 0xD7AF    # 谚文音节
+        or 0x1100 <= code <= 0x11FF    # 谚文字母
+        or 0x3130 <= code <= 0x318F    # 谚文兼容字母
+    )
+
+
 def _target_language(text: str) -> str:
-    """中日韩占多数 → 译英文；其余 → 译中文（本产品的用户语言是中文）。"""
+    """东亚文字占文字字符多数 → 译英文；其余 → 译中文（本产品的用户语言是中文）。
+
+    分母只统计文字字符（CJK/假名/谚文/拉丁等字母），标点、数字与空白不参与
+    判定，避免带日期/编号的中文句被误判成中文。
+    """
     body = "".join(str(text).split())
     if not body:
         return "中文"
-    cjk = sum(1 for ch in body if "\u4e00" <= ch <= "\u9fff")
-    return "英文" if cjk * 2 >= len(body) else "中文"
+    east_asian = sum(1 for ch in body if _is_east_asian(ch))
+    letters = sum(1 for ch in body if ch.isalpha())
+    if letters <= 0:
+        return "中文"
+    return "英文" if east_asian * 2 >= letters else "中文"
 
 
 def _safe_detail(raw: str) -> str:

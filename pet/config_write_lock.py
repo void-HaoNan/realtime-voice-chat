@@ -168,8 +168,12 @@ def write_lock_path(config_dir: Path | str) -> Path:
 
 
 def _lock_key(directory: Path) -> str:
-    """进程内簿的键：规范化绝对路径（Windows 大小写不敏感，避免两种拼法各持一把）。"""
-    return os.path.normcase(os.path.abspath(str(directory)))
+    """进程内簿的键：解析符号链接/短名后的绝对路径（Windows 大小写不敏感）。"""
+    try:
+        resolved = os.path.realpath(os.path.abspath(str(directory)))
+    except OSError:
+        resolved = os.path.abspath(str(directory))
+    return os.path.normcase(resolved)
 
 
 def _open_lock_fd(path: Path) -> int:
@@ -297,7 +301,7 @@ def read_json_dict(path: Path | str) -> tuple[dict | None, str]:
         return None, "unreadable"
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "corrupt"
     if not isinstance(data, dict):
         return None, "not-object"

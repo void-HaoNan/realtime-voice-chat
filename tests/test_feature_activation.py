@@ -218,3 +218,51 @@ def test_pending_preview_follows_effective_decision_not_baseline(tmp_path):
     # 未冻结（工具/测试上下文）：沿用迁移基线预览（旧行为不变）
     fa.reset_snapshot_for_tests()
     assert fa.pending_enabled(_config(tmp_path / "raw")) == list(MIGRATION_BASELINE)
+
+
+def test_unknown_version_is_consistent_and_never_overwritten(tmp_path):
+    """未知版本：主进程/设置进程/预览都按损坏处理，且写入口不得覆盖原数据。"""
+    cfg = _config(tmp_path)
+    payload = {"version": 99, "enabled": ["weather"], "future": {"k": 1}}
+    cfg.set("feature_activation", payload)
+    assert cfg.save()
+
+    fa.freeze_for_settings_process(cfg)
+    assert fa.snapshot() == frozenset(MIGRATION_BASELINE)
+    assert fa.pending_enabled(cfg) == list(MIGRATION_BASELINE)
+
+    fa.reset_snapshot_for_tests()
+    assert fa.decide_and_freeze(cfg) == frozenset(MIGRATION_BASELINE)
+    assert _disk_payload(cfg) == payload
+
+    assert fa.write_enabled(cfg, ["todo"]) is False
+    assert _disk_payload(cfg) == payload
+
+
+def test_write_enabled_preserves_unknown_fields_on_current_version(tmp_path):
+    cfg = _config(tmp_path)
+    cfg.set("feature_activation", {"version": 1, "enabled": ["weather"], "extra": 7})
+    assert fa.write_enabled(cfg, ["todo"]) is True
+    assert _disk_payload(cfg) == {"version": 1, "enabled": ["todo"], "extra": 7}
+
+
+def test_is_active_caches_dependency_resolution_and_invalidates(monkeypatch):
+    from pet import features as features_mod
+
+    calls: list[frozenset[str]] = []
+    original = features_mod.resolve_dependencies
+
+    def _counting(enabled):
+        calls.append(frozenset(enabled))
+        return original(enabled)
+
+    monkeypatch.setattr(features_mod, "resolve_dependencies", _counting)
+    fa.freeze_snapshot_for_tests(["weather", "file_interpret", "chat"])
+    assert fa.is_active("weather") is True
+    assert fa.is_active("chat") is True
+    assert fa.is_active("todo") is False
+    assert len(calls) == 1, "同一快照重复查询不应重复解依赖"
+
+    fa.freeze_snapshot_for_tests(["weather"])
+    assert fa.is_active("file_interpret") is False
+    assert len(calls) == 2, "换快照后必须重新解依赖"

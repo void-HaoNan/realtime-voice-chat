@@ -7,6 +7,8 @@ paintEvent 渲染时自定义选区优先于主题默认 focus（同一套 cover
 
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
@@ -18,18 +20,43 @@ VIEW_ASPECT = 430.0 / 780.0
 MIN_COVER = 0.12  # 选区最小覆盖画面宽度比例
 
 
+def _finite_number(value, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _coerce_box(box) -> tuple[float, float, float, float] | None:
+    if not isinstance(box, (list, tuple)) or len(box) < 4:
+        return None
+    values = tuple(_finite_number(value, math.nan) for value in box[:4])
+    if not all(math.isfinite(value) for value in values):
+        return None
+    return values
+
+
 def clamp_box(x: float, y: float, w: float, art_ratio: float,
               aspect: float = VIEW_ASPECT) -> tuple[float, float, float, float]:
     """把选区夹回画面内并按 aspect 保纵横比。art_ratio = 图宽/图高。返回 (x, y, w, h)。"""
-    aspect = aspect if aspect > 0 else VIEW_ASPECT  # 非法比例（0/负）回退缺省，避免除零或负尺寸
+    aspect = _finite_number(aspect, VIEW_ASPECT)
+    if aspect <= 0:
+        aspect = VIEW_ASPECT  # 非法比例（0/负）回退缺省，避免除零或负尺寸
+    art_ratio = _finite_number(art_ratio, 1.0)
+    if art_ratio <= 0:
+        art_ratio = 1.0
+    x = _finite_number(x, 0.0)
+    y = _finite_number(y, 0.0)
+    w = _finite_number(w, MIN_COVER)
     # 选区像素纵横比 = aspect：(w*aw)/(h*ah) = aspect → h = w*art_ratio/aspect
     w = max(MIN_COVER, min(w, 1.0))
     h = w * art_ratio / aspect
     if h > 1.0:
         h = 1.0
         w = h * aspect / art_ratio
-    x = min(max(x, 0.0), 1.0 - w)
-    y = min(max(y, 0.0), 1.0 - h)
+    x = min(max(x, 0.0), max(0.0, 1.0 - w))
+    y = min(max(y, 0.0), max(0.0, 1.0 - h))
     return x, y, w, h
 
 
@@ -39,12 +66,20 @@ class CropCanvas(QWidget):
     def __init__(self, pixmap: QPixmap, box: tuple[float, float, float, float], parent=None,
                  view_aspect: float = VIEW_ASPECT):
         super().__init__(parent)
-        self._pix = pixmap
-        self._box = box
+        self._pix = pixmap if pixmap is not None else QPixmap()
         self._view_aspect = view_aspect
+        coerced = _coerce_box(box)
+        self._box = coerced if coerced is not None else clamp_box(
+            0.0, 0.0, 0.5, self._art_ratio(), self._view_aspect)
         self._drag_start: QPointF | None = None
         self._box_start: tuple[float, float, float, float] | None = None
         self.setMinimumSize(360, 480)
+
+    def _art_ratio(self) -> float:
+        width, height = self._pix.width(), self._pix.height()
+        if width > 0 and height > 0:
+            return width / height
+        return 1.0
 
     def box(self) -> tuple[float, float, float, float]:
         return self._box
@@ -54,12 +89,16 @@ class CropCanvas(QWidget):
         """原图在控件内 contain 显示的矩形。"""
         vw, vh = self.width(), self.height()
         aw, ah = self._pix.width(), self._pix.height()
+        if aw <= 0 or ah <= 0 or vw <= 0 or vh <= 0:
+            return QRectF()
         scale = min(vw / aw, vh / ah)
         w, h = aw * scale, ah * scale
         return QRectF((vw - w) / 2, (vh - h) / 2, w, h)
 
     def _box_rect(self) -> QRectF:
         d = self._disp_rect()
+        if d.width() <= 0 or d.height() <= 0:
+            return QRectF()
         x, y, w, h = self._box
         return QRectF(d.x() + x * d.width(), d.y() + y * d.height(),
                       w * d.width(), h * d.height())
@@ -78,10 +117,12 @@ class CropCanvas(QWidget):
         if self._drag_start is None or self._box_start is None:
             return
         d = self._disp_rect()
+        if d.width() <= 0 or d.height() <= 0:
+            return
         dx = (event.position().x() - self._drag_start.x()) / d.width()
         dy = (event.position().y() - self._drag_start.y()) / d.height()
         x0, y0, w, h = self._box_start
-        self._box = clamp_box(x0 + dx, y0 + dy, w, self._pix.width() / self._pix.height(),
+        self._box = clamp_box(x0 + dx, y0 + dy, w, self._art_ratio(),
                               self._view_aspect)
         self._emit()
 
@@ -94,11 +135,11 @@ class CropCanvas(QWidget):
         x, y, w, h = self._box
         cx, cy = x + w / 2, y + h / 2
         nw = w * factor
-        nx, ny, nw, nh = clamp_box(cx - nw / 2, 0.0, nw, self._pix.width() / self._pix.height(),
+        nx, ny, nw, nh = clamp_box(cx - nw / 2, 0.0, nw, self._art_ratio(),
                                    self._view_aspect)
         # 以当前选区中心为目标中心重算，贴边时夹回（非严格定点）
-        nx = min(max(cx - nw / 2, 0.0), 1.0 - nw)
-        ny = min(max(cy - nh / 2, 0.0), 1.0 - nh)
+        nx = min(max(cx - nw / 2, 0.0), max(0.0, 1.0 - nw))
+        ny = min(max(cy - nh / 2, 0.0), max(0.0, 1.0 - nh))
         self._box = (nx, ny, nw, nh)
         self._emit()
         event.accept()
@@ -109,7 +150,8 @@ class CropCanvas(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.fillRect(self.rect(), QColor(24, 26, 32))
         d = self._disp_rect()
-        p.drawPixmap(d, self._pix, QRectF(self._pix.rect()))
+        if not self._pix.isNull() and d.width() > 0 and d.height() > 0:
+            p.drawPixmap(d, self._pix, QRectF(self._pix.rect()))
         # 选区外压暗
         box = self._box_rect()
         overlay = QPainterPath()
@@ -144,20 +186,25 @@ class CropDialog(QDialog):
                  view_aspect: float = VIEW_ASPECT):
         super().__init__(parent)
         self.setWindowTitle(f'裁切聊天背景（{style_name}）' if style_name else '裁切聊天背景')
-        if initial_box is None:
-            ar = pixmap.width() / pixmap.height()
+        pixmap = pixmap if pixmap is not None else QPixmap()
+        width, height = pixmap.width(), pixmap.height()
+        ar = width / height if width > 0 and height > 0 else 1.0
+        aspect = _finite_number(view_aspect, VIEW_ASPECT)
+        if aspect <= 0:
+            aspect = VIEW_ASPECT
+        coerced = _coerce_box(initial_box)
+        if coerced is None:
             # 默认选区：宽度先取 0.9 上限，再交给 clamp_box 按 view_aspect 收边；
             # 横版比例可能先顶满高、竖版比例可能先顶满宽，由 clamp 自然决定。
             # 夹完按最终 (w, h) 水平/垂直居中（clamp 可能回退改 h，须用返回值重算）。
-            w = min(0.9, 1.0 * view_aspect / ar)
-            _x, _y, w, h = clamp_box((1 - w) / 2, 0.0, w, ar, view_aspect)
+            w = min(0.9, 1.0 * aspect / ar)
+            _x, _y, w, h = clamp_box((1 - w) / 2, 0.0, w, ar, aspect)
             initial_box = ((1 - w) / 2, (1 - h) / 2, w, h)
         else:
             # 既有框可能来自另一风格的存档（chat_bg_crops 按背景值存储、不区分风格）：
             # 先按当前风格比例归一，否则横版框在竖版窗里仍会以错误比例取景。
-            ar = pixmap.width() / pixmap.height()
-            initial_box = clamp_box(initial_box[0], initial_box[1], initial_box[2], ar, view_aspect)
-        self.canvas = CropCanvas(pixmap, initial_box, self, view_aspect)
+            initial_box = clamp_box(coerced[0], coerced[1], coerced[2], ar, aspect)
+        self.canvas = CropCanvas(pixmap, initial_box, self, aspect)
 
         hint = QLabel('拖拽移动选区，滚轮缩放；保存后重新打开聊天窗生效')
         hint.setStyleSheet('color:#8a8175; font-size:11px;')

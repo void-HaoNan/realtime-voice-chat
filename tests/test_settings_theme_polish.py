@@ -246,7 +246,7 @@ def _last_rule(stylesheet: str, selector: str) -> str:
 
 
 def _declaration(rule: str, prop: str) -> str:
-    match = re.search(rf"^\s*{re.escape(prop)}\s*:\s*([^;}}]+)", rule, re.MULTILINE)
+    match = re.search(rf"(?:^|;)\s*{re.escape(prop)}\s*:\s*([^;}}]+)", rule, re.MULTILINE)
     assert match, f"规则里没有 {prop}：{rule!r}"
     return match.group(1).strip()
 
@@ -322,6 +322,33 @@ def test_hover_stays_clearly_weaker_than_the_selected_state(theme, pane):
     assert hover_gap <= selected_gap * 0.4, (
         f"悬停与底色的亮度差 {hover_gap:.4f} 相对选中态 {selected_gap:.4f} 太大："
         "悬停行看起来就像被选中的那一行")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_focus_border_growth_is_padding_compensated(theme):
+    """焦点把边框从 1px 加到 2px 时 padding 同步减 1px，避免文字/内容 1px 位移。"""
+    def _px(token: str) -> int:
+        return int(token.removesuffix("px"))
+
+    def _horizontal_padding(rule: str) -> tuple[int, int]:
+        parts = [_px(token) for token in _declaration(rule, "padding").split()]
+        if len(parts) == 1:
+            return parts[0], parts[0]
+        if len(parts) in (2, 3):
+            return parts[1], parts[1]
+        return parts[3], parts[1]
+
+    stylesheet = _settings_stylesheet(theme)
+    for selector in ("QPushButton#settingsTaskTab", "QPushButton#advancedSectionToggle"):
+        normal = _last_rule(stylesheet, selector)
+        focus = _last_rule(stylesheet, selector + ":focus")
+        normal_border = _px(_declaration(normal, "border").split()[0])
+        focus_border = _px(_declaration(focus, "border").split()[0])
+        assert focus_border == 2 and normal_border == 1
+        normal_left, normal_right = _horizontal_padding(normal)
+        focus_left, focus_right = _horizontal_padding(focus)
+        assert focus_left + focus_border == normal_left + normal_border, selector
+        assert focus_right + focus_border == normal_right + normal_border, selector
 
 
 # ----------------------------------------------------------------- 5. 真实设置窗

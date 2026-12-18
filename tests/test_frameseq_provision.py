@@ -2922,3 +2922,267 @@ def test_creation_flags_hide_ffmpeg_console_on_windows(monkeypatch):
 
     monkeypatch.setattr(fp, "os", SimpleNamespace(name="posix"))
     assert fp._creation_flags() == 0
+
+
+# ---------------------------------------------------------------- WP26 回归
+def test_provision_once_cancelled_before_plan_and_sweep(tmp_path, monkeypatch):
+    """取消检查提前到 plan/hash/sweep 之前：已取消时三项重活都不进入。"""
+    videos, frameseq = _make_pack(tmp_path, {"idle": ["a.webm"]})
+    calls: list[str] = []
+    monkeypatch.setattr(fp, "plan_clips",
+                        lambda *a, **k: calls.append("plan") or [])
+    monkeypatch.setattr(fp, "pending_retirements",
+                        lambda *a, **k: calls.append("pending") or [])
+    monkeypatch.setattr(fp, "stale_current_markers",
+                        lambda *a, **k: calls.append("stale") or [])
+    monkeypatch.setattr(fp, "sweep_retired",
+                        lambda *a, **k: calls.append("sweep") or [])
+
+    report = fp.provision_once(videos, frameseq, cancelled=lambda: True)
+
+    assert (report.converted, report.retired) == (0, 0)
+    assert calls == [], f"取消后不得进入 plan/hash/sweep：{calls}"
+
+
+def test_plan_clips_cancelled_stops_before_hashing(tmp_path, monkeypatch):
+    """plan_clips 的取消检查在源哈希之前：取消后不读任何源、不出计划。"""
+    videos, frameseq = _make_pack(tmp_path, {"idle": ["a.webm", "b.webm"]})
+    calls: list[Path] = []
+    real_sha = fp.source_sha256
+    monkeypatch.setattr(fp, "source_sha256",
+                        lambda p: calls.append(Path(p)) or real_sha(p))
+
+    assert fp.plan_clips(videos, frameseq, cancelled=lambda: True) == []
+    assert calls == []
+
+
+def test_sweep_retired_cancelled_before_marker_scan(tmp_path, monkeypatch):
+    """sweep_retired 入口先查取消：已取消时不作废标记、不删目录。"""
+    videos, frameseq = _make_pack(tmp_path, {"idle": ["a.webm"]})
+    gen = _retired_past_generations(
+        videos / "idle" / "a.webm", videos, frameseq, 1)[0]
+    called: list[str] = []
+    real_clear = fp.clear_current_markers
+    monkeypatch.setattr(fp, "clear_current_markers",
+                        lambda *a, **k: called.append("clear") or real_clear(*a, **k))
+
+    assert fp.sweep_retired(videos, frameseq, cancelled=lambda: True) == []
+    assert called == []
+    assert gen.is_dir() and fp.retired_marker(gen).is_file()
+
+
+def test_terminate_quietly_escalates_to_kill_with_bounded_wait():
+    """取消收尾：terminate 后仍有界等待，超时 kill 再等；绝不停在无限 wait。"""
+    class _StubbornProc:
+        def __init__(self):
+            self.dead = False
+            self.terminated = False
+            self.killed = False
+            self.waits: list = []
+
+        def poll(self):
+            return 1 if self.dead else None
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+            self.dead = True
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            if self.dead:
+                return 1
+            raise TimeoutError("still running")
+
+    proc = _StubbornProc()
+    fp._terminate_quietly(proc, timeout=0.05)
+
+    assert proc.terminated is True and proc.killed is True
+    assert proc.dead is True
+    assert len(proc.waits) >= 2
+    assert all(w is not None and w <= 0.5 for w in proc.waits), proc.waits
+
+
+def test_convert_clip_cancel_terminates_lingering_proc_and_cleans_tmp(
+        tmp_path, monkeypatch):
+    """取消落在 communicate 返回之后：仍要 terminate/kill 收口进程并清理 tmp。"""
+    videos, frameseq = _make_pack(tmp_path, {"idle": ["a.webm"]})
+    webm = videos / "idle" / "a.webm"
+    out_dir = fp.clip_out_dir(webm, videos, frameseq)
+    tmp_dir = out_dir.with_name(out_dir.name + fp.TMP_SUFFIX)
+    cancel = threading.Event()
+
+    class _LingeringProc:
+        def __init__(self):
+            self.dead = False
+            self.terminated = False
+            self.killed = False
+            self.returncode = 0
+
+        def poll(self):
+            return 1 if self.dead else None
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+            self.dead = True
+
+        def wait(self, timeout=None):
+            if self.dead:
+                return 1
+            raise TimeoutError("still running")
+
+        def communicate(self):
+            cancel.set()
+            return b"", b""
+
+    proc = _LingeringProc()
+    monkeypatch.setattr(fp, "_popen", lambda *a, **k: proc)
+    monkeypatch.setattr(fp, "probe_fps", lambda _w: 24.0)
+
+    converted, err = fp.convert_clip(
+        webm, out_dir, exe="fake-ffmpeg", cancelled=cancel.is_set)
+
+    assert (converted, err) == (False, "")
+    assert proc.terminated is True and proc.killed is True
+    assert not tmp_dir.exists() and not out_dir.exists()
+
+
+def test_convert_clip_unexpected_exception_leaves_no_tmp(tmp_path, monkeypatch):
+    """探针/阶段二抛未预期异常：清掉 tmp 并按失败返回（不滞留半成品）。"""
+    videos, frameseq = _make_pack(tmp_path, {"idle": ["a.webm"]})
+    webm = videos / "idle" / "a.webm"
+    out_dir = fp.clip_out_dir(webm, videos, frameseq)
+    tmp_dir = out_dir.with_name(out_dir.name + fp.TMP_SUFFIX)
+
+    def _boom(_webm):
+        raise RuntimeError("probe 炸了")
+
+    converted, err = fp.convert_clip(
+        webm, out_dir, exe="fake-ffmpeg", fps_probe=_boom)
+    assert converted is False and "probe 炸了" in err
+    assert not tmp_dir.exists() and not out_dir.exists()
+
+    _install_fake_ffmpeg(monkeypatch)
+    monkeypatch.setattr(
+        fp, "unblend_frames_in_place",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("stage2 炸了")))
+    converted, err = fp.convert_clip(webm, out_dir, exe="fake-ffmpeg")
+    assert converted is False and "stage2 炸了" in err
+    assert not tmp_dir.exists() and not out_dir.exists()
+
+
+def test_source_identity_drift_does_not_write_long_backoff(tmp_path, monkeypatch):
+    """源身份漂移是瞬时状态：不计长退避（下一轮按新身份重试）。"""
+    videos, frameseq = _make_pack(tmp_path, {"idle": ["a.webm"]})
+    webm = videos / "idle" / "a.webm"
+
+    def _drift(_argv):
+        webm.write_bytes(b"changed-source-during-convert")
+
+    _install_fake_ffmpeg(monkeypatch, on_convert=_drift)
+    report = fp.provision_once(videos, frameseq)
+
+    assert report.failed == 1
+    assert fp.read_backoff(frameseq) == {}
+    assert not (frameseq / fp.BACKOFF_NAME).exists()
+
+
+def test_plan_clips_hashes_each_source_once(tmp_path, monkeypatch):
+    """同一 clip 的源 sha256 在 plan_clips 内只算一次（current_generation /
+    clip_out_dir 共用同一份摘要，不再重复读源）。"""
+    videos, frameseq = _make_pack(tmp_path, {"idle": ["a.webm", "b.webm"]})
+    _stamped(videos / "idle" / "a.webm", videos, frameseq)
+    calls: list[Path] = []
+    real_sha = fp.source_sha256
+    monkeypatch.setattr(fp, "source_sha256",
+                        lambda p: calls.append(Path(p)) or real_sha(p))
+
+    plan = fp.plan_clips(videos, frameseq)
+
+    assert [p.name for p, _ in plan] == ["b.webm"]
+    assert len(calls) == 2, f"每个 clip 只应哈希一次，实际 {calls}"
+
+
+def test_provision_once_reuses_plan_digest_for_convert(tmp_path, monkeypatch):
+    """provision_once 复用 plan 的源摘要给 convert_clip（转换前不再重算一次）。"""
+    videos, frameseq = _make_pack(tmp_path, {"idle": ["a.webm"]})
+    _install_fake_ffmpeg(monkeypatch)
+    calls: list[Path] = []
+    real_sha = fp.source_sha256
+    monkeypatch.setattr(fp, "source_sha256",
+                        lambda p: calls.append(Path(p)) or real_sha(p))
+
+    report = fp.provision_once(videos, frameseq)
+
+    assert report.converted == 1
+    # plan 一次 + 转换后身份对账一次（转换前复用缓存，不再多读）
+    assert len(calls) == 2, f"源哈希次数异常: {calls}"
+
+
+def test_publish_generation_cleans_stale_replacing_residual(tmp_path):
+    """上次回滚失败残留的 .replacing：本次发布成功后一并清理。"""
+    videos, frameseq = _make_pack(tmp_path, {"idle": ["a.webm"]})
+    target = fp.clip_out_dir(videos / "idle" / "a.webm", videos, frameseq)
+    tmp_dir = target.with_name(target.name + fp.TMP_SUFFIX)
+    aside = target.with_name(target.name + fp.REPLACE_SUFFIX)
+    tmp_dir.mkdir(parents=True)
+    (tmp_dir / "f_0001.webp").write_bytes(b"new")
+    aside.mkdir(parents=True)
+    (aside / "f_0001.webp").write_bytes(b"old")
+
+    assert fp._publish_generation(tmp_dir, target) is None
+    assert (target / "f_0001.webp").read_bytes() == b"new"
+    assert not aside.exists(), "发布成功后残留 .replacing 必须清理"
+    assert not tmp_dir.exists()
+
+
+def test_maybe_provision_single_shot_binds_context(tmp_path, monkeypatch):
+    """maybe_provision 的延迟回调必须绑定库对象上下文（库销毁即取消）。"""
+    videos, _ = _make_pack(tmp_path, {"idle": ["x.webm"]})
+    _light_clips(monkeypatch)
+    recorded: list = []
+
+    class _FakeQTimer(library_mod.QTimer):
+        @staticmethod
+        def singleShot(*a, **k):
+            recorded.append((a, k))
+
+    # 只替换 library 模块里的 QTimer 引用，不碰 PySide6 全局类（改全局类会让
+    # 模块销毁回调在 monkeypatch 撤销/GC 期间落到错误实现上触发原生崩溃）。
+    monkeypatch.setattr(library_mod, "QTimer", _FakeQTimer)
+    lib = MovieLibrary(asset_dir=videos, prewarm_enabled=False)
+    try:
+        lib.maybe_provision_frameseq()
+        assert len(recorded) == 1
+        args, _kwargs = recorded[0]
+        assert args[1] is lib, "singleShot 必须绑定 context=self"
+    finally:
+        lib.shutdown()
+
+
+def test_maybe_provision_defers_while_paused_and_resumes(tmp_path, monkeypatch):
+    """暂停态（隐藏）不启动供给并记待办；resume_warm 恢复显示后补起。"""
+    videos, _ = _make_pack(tmp_path, {"idle": ["x.webm"]})
+    _light_clips(monkeypatch)
+    monkeypatch.setattr(fp, "PROVISION_DELAY_MS", 0)
+    _install_fake_ffmpeg(monkeypatch)
+    lib = MovieLibrary(asset_dir=videos)
+    try:
+        lib._warm_paused = True
+        lib.maybe_provision_frameseq()
+        _pump_events(0.2)
+        assert lib._frameseq_worker is None
+        assert lib._frameseq_provision_deferred is True
+        assert lib._frameseq_dirs == {}
+
+        lib.resume_warm()
+        _pump_until(lambda: lib._frameseq_worker is None and bool(lib._frameseq_dirs))
+        assert lib._frameseq_provision_deferred is False
+        assert "x" in lib._frameseq_dirs
+    finally:
+        lib.shutdown()

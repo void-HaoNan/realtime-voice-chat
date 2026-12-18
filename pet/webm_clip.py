@@ -117,7 +117,7 @@ _META_FILE_CACHE: dict | None = None
 # 加载边界体检出的死条目 key（源文件已不存在）：本进程后续落盘时顺手把这些条目
 # 从磁盘文件里一并带走——一次全表体检的结论跨写复用，不必每写一条重扫全表。
 _META_FILE_CACHE_DEAD: set[str] = set()
-_META_CACHE_LOCK = threading.Lock()
+_META_CACHE_LOCK = threading.RLock()
 
 # ------------------------------------------------------------ reader 生命周期（B7）
 # 同一 clip 允许的退役 reader 上限：1 个 active reader + 1 个 retiring reader。
@@ -164,6 +164,8 @@ _UNCONFIRMED_KILL_MAX = 6
 # _Reader 记录并累计重试；达到此上限记录告警并标注 abandoned（保留追踪
 # 不再重试）——绝不静默丢弃句柄（与 _UNCONFIRMED_KILL_MAX 同一原则）。
 _CONFIRM_KILL_MAX = 6
+# 孤儿 sweep 单个 clip 的回收耗时超过此阈值（秒）记一条诊断告警（reap 阻塞可观测）。
+_REAP_SLOW_WARN_S = 0.5
 
 # 圈边界续圈宽限（秒，批8）：reader 在每圈末尾交付结束标记后驻留等续圈
 # （上层 finished → 调度 → start() re-arm 都在同一 GUI 事件序列内完成，
@@ -426,14 +428,27 @@ class _OrphanClipRegistry:
             holders = list(self._clips)
         try:
             for clip in holders:
+                clip_t0 = time.monotonic()
                 try:
                     clip._reap_retired(join_timeout=_SWEEP_JOIN_TIMEOUT)
                 except Exception:
-                    pass  # clip 已销毁等：交由 GC 兜底
+                    logger.warning(
+                        '孤儿回收失败（_reap_retired）: %s',
+                        getattr(clip, 'path', '?'), exc_info=True,
+                    )
                 try:
                     clip._sweep_unconfirmed_procs()
                 except Exception:
-                    pass
+                    logger.warning(
+                        '孤儿回收失败（_sweep_unconfirmed_procs）: %s',
+                        getattr(clip, 'path', '?'), exc_info=True,
+                    )
+                elapsed = time.monotonic() - clip_t0
+                if elapsed >= _REAP_SLOW_WARN_S:
+                    logger.warning(
+                        '孤儿回收耗时异常 %.2fs（疑似阻塞）: %s',
+                        elapsed, getattr(clip, 'path', '?'),
+                    )
             with self._lock:
                 for clip in holders:
                     if not clip._retired and not clip._has_unconfirmed_procs():
@@ -827,13 +842,14 @@ class _Reader:
     绝不静默丢弃句柄。
     """
 
-    __slots__ = ("thread", "proc", "kill_attempts", "abandoned")
+    __slots__ = ("thread", "proc", "kill_attempts", "abandoned", "tracked_at")
 
     def __init__(self, thread: threading.Thread, proc: subprocess.Popen | None) -> None:
         self.thread = thread
         self.proc = proc
         self.kill_attempts = 0
         self.abandoned = False
+        self.tracked_at = time.monotonic()
 
     def join(self, timeout: float | None = None) -> None:
         self.thread.join(timeout)
@@ -1006,13 +1022,15 @@ def _prune_meta_file_cache(cache: dict) -> None:
 
 def _get_meta_file_cache() -> dict:
     global _META_FILE_CACHE
-    if _META_FILE_CACHE is None:
-        _META_FILE_CACHE = _load_meta_file_cache()
-        _prune_meta_file_cache(_META_FILE_CACHE)  # 历史超限文件：内存即有界
-        # N3：本进程第一次读到这份文件时体检一遍死条目（源文件已删的那种），
-        # 结论同时交给写路径把磁盘文件缩小——整条链只在加载/落盘边界花钱。
-        _prune_dead_meta_file_cache(_META_FILE_CACHE)
-    return _META_FILE_CACHE
+    with _META_CACHE_LOCK:
+        if _META_FILE_CACHE is None:
+            cache = _load_meta_file_cache()
+            _prune_meta_file_cache(cache)  # 历史超限文件：内存即有界
+            # N3：本进程第一次读到这份文件时体检一遍死条目（源文件已删的那种），
+            # 结论同时交给写路径把磁盘文件缩小——整条链只在加载/落盘边界花钱。
+            _prune_dead_meta_file_cache(cache)
+            _META_FILE_CACHE = cache
+        return _META_FILE_CACHE
 
 
 def _meta_cache_file_lock():
@@ -1141,6 +1159,9 @@ class WebMClip(QObject):
         self._duration = 0.0
         self._fps = 24.0
         self.playback_speed = 1.0
+        # 当前（或最近一次）循环 reader 实际使用的 -readrate；0 = 未用循环参数。
+        # 主线程读、reader 线程在拉起进程时写（float 赋值 GIL 原子）。
+        self._reader_readrate = 0.0
 
         # 播放状态
         self._queue: queue.Queue = queue.Queue(maxsize=8)
@@ -1254,6 +1275,7 @@ class WebMClip(QObject):
         self._ended_fired = False
         self._running = False
         self._generation = 0
+        self._reader_failed_generation = 0
         # 进程内循环（批8）：reader 在每圈边界交付结束标记后驻留 _loop_gate
         # 等续圈；_natural_end_pending 标记「末帧/结束标记已交付」（区分圈末
         # 自然结束与中途打断——前者的 stop() 软停保进程，后者硬停杀进程）；
@@ -1384,9 +1406,15 @@ class WebMClip(QObject):
         abandoned（保留追踪不再重试）——绝不静默丢弃句柄。这闭合了
         try-acquire 超时跳过（_unblock_proc）依赖 owner 进 finally 杀进程的
         条件保证——即使 owner 因异常未能杀成，sweep 也会确认并补杀。
+
+        abandoned 终局处置：已标注 abandoned 的记录在其后一轮 reap 记一条
+        审计日志并清出退役池——不再永久钉住 clip/注册表，也不让 sweep 空转。
         """
         survivors = []
         for r in self._retired:
+            if r.abandoned:
+                self._dispose_abandoned_reader(r)
+                continue
             if not r.thread.is_alive():
                 if not self._confirm_or_keep(r):
                     survivors.append(r)
@@ -1402,6 +1430,19 @@ class WebMClip(QObject):
             elif not self._confirm_or_keep(r):
                 survivors.append(r)
         self._retired = survivors
+
+    def _dispose_abandoned_reader(self, r: "_Reader") -> None:
+        """abandoned 退役 reader 的终局处置：清出退役池 + 审计日志。
+
+        进程已 terminate+kill 过、确认杀不掉，留在追踪里只会永久钉住 clip 与
+        孤儿注册表（sweep 永不 discard）。记下路径/pid/追踪时长后放手。
+        """
+        tracked_s = max(0.0, time.monotonic() - r.tracked_at)
+        logger.warning(
+            '退役 reader 终局处置（确认杀不掉，清出追踪、不再钉住 clip）: '
+            'clip=%s pid=%s 追踪时长=%.1fs',
+            self.path, getattr(r.proc, 'pid', '?'), tracked_s,
+        )
 
     def _confirm_or_keep(self, r: "_Reader") -> bool:
         """确认退役 reader 进程已退出；确认成功返回 True（调用方可移出追踪）。
@@ -1467,6 +1508,10 @@ class WebMClip(QObject):
         丢失句柄。"""
         while len(self._retired) > _MAX_RETIRED_READERS:
             oldest = self._retired[0]
+            if oldest.abandoned:
+                self._dispose_abandoned_reader(oldest)
+                self._retired.pop(0)
+                continue
             oldest.thread.join(timeout=0)
             if oldest.thread.is_alive():
                 return  # 仍存活：保留追踪，池短暂超限（进程已终止，线程随管道 EOF 退出）
@@ -1560,21 +1605,24 @@ class WebMClip(QObject):
             cache_key = f"{key}|{st.st_mtime_ns}|{st.st_size}"
         except OSError:
             cache_key = key
-        cached = _META_CACHE.get(cache_key)
+        with _META_CACHE_LOCK:
+            cached = _META_CACHE.get(cache_key)
         if cached is not None:
             self._frame_count, self._duration = cached
             if self._frame_count > 0 and self._duration > 0:
                 self._fps = self._frame_count / self._duration
                 self._frame_count_exact = True  # 源自 count_frames_and_secs
             return
-        entry = _get_meta_file_cache().get(cache_key)
+        with _META_CACHE_LOCK:
+            entry = _get_meta_file_cache().get(cache_key)
         if isinstance(entry, dict) and entry.get('frames') and entry.get('duration'):
             self._frame_count = int(entry['frames'])
             self._duration = float(entry['duration'])
             if self._frame_count > 0 and self._duration > 0:
                 self._fps = self._frame_count / self._duration
                 self._frame_count_exact = True  # 源自 count_frames_and_secs
-            _META_CACHE[cache_key] = (self._frame_count, self._duration)
+            with _META_CACHE_LOCK:
+                _META_CACHE[cache_key] = (self._frame_count, self._duration)
             return
         try:
             if session_ending():
@@ -1598,7 +1646,8 @@ class WebMClip(QObject):
             if self._frame_count > 0 and self._duration > 0:
                 self._fps = self._frame_count / self._duration
                 self._frame_count_exact = True
-            _META_CACHE[cache_key] = (self._frame_count, self._duration)
+            with _META_CACHE_LOCK:
+                _META_CACHE[cache_key] = (self._frame_count, self._duration)
             _save_meta_file_cache_entry(cache_key, self._frame_count, self._duration)
         except Exception as exc:
             logger.warning('webm 元数据读取失败 %s: %s', self.path, exc)
@@ -1716,6 +1765,38 @@ class WebMClip(QObject):
         # _switch() 在 movie.start() 之前设置速率 → 未运行时必须立即落地，
         # 否则每个新 WebM 动画都会继续使用默认的 1x interval。
         self._apply_interval(self._timer_interval())
+        self._upgrade_loop_reader_readrate()
+
+    def _upgrade_loop_reader_readrate(self) -> bool:
+        """动态提速：当前循环 reader 的 -readrate 已固定，所需速率更高时重拉 reader。
+
+        -readrate 只能随进程启动参数设定，运行中无法修改；消费端 interval 已按新
+        速率缩短，若 reader 仍按旧 readrate 出帧会饥饿。仅在「已有循环 reader +
+        需要更快（speed>1 且超过当前 readrate）」时硬停并 fresh start；降速不重拉
+        （消费端变慢时队列背压/丢帧自然跟随），未起播/非循环/feed 模式均不动。
+        """
+        desired = max(1.0, self.playback_speed)
+        if self._reader_readrate <= 0 or desired <= self._reader_readrate + 1e-6:
+            return False
+        if self._cleaned or self._feed_source is not None or session_ending():
+            return False
+        if not (self._frame_count > 0 and self._frame_count_exact):
+            return False
+        if not self._running:
+            return False
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            return False
+        logger.info(
+            'webm 动态提速重拉 reader: readrate %.2f -> %.2f (%s)',
+            self._reader_readrate, desired, self.path,
+        )
+        self._hard_stop()
+        try:
+            return self.start()
+        except Exception:
+            logger.warning('webm 动态提速重拉 reader 失败: %s', self.path, exc_info=True)
+            return False
 
     @property
     def decode_throttle_divisor(self) -> int:
@@ -1809,8 +1890,18 @@ class WebMClip(QObject):
         # 复审 P1-2（批5.3）：本 clip 已被登记为订阅者（_feed_source 已置）时
         # 绝不可以 re-arm——驻留的旧 reader 在 _reader_local 里只会继续本地
         # 解码，绕过 feed 分派 = 静默双 ffmpeg。必须落 fresh start 进 feed。
-        if self._soft_parked and self._feed_source is None and self._rearm_loop_reader():
-            return True
+        if self._soft_parked and self._feed_source is None:
+            desired = max(1.0, self.playback_speed)
+            if (self._reader_readrate > 0
+                    and desired > self._reader_readrate + 1e-6):
+                # 驻留 reader 的 -readrate 已固定：丢弃后 fresh spawn 以新速率出帧。
+                self._soft_parked = False
+                self._natural_end_pending = False
+                if self._stop_evt is not None:
+                    self._stop_evt.set()
+                self._loop_gate.set()
+            elif self._rearm_loop_reader():
+                return True
 
         # 上一轮 natural end 残留的 active 线程先退役（其 ffmpeg 已自行退出）
         with self._reader_lock:
@@ -1835,6 +1926,7 @@ class WebMClip(QObject):
         # 与播放速率计算一致；reader 线程只负责解码和入队。
         self._ensure_meta()
         self._set_interval_now(self._timer_interval())
+        self._reader_readrate = 0.0
         stop_evt = threading.Event()
         ready_evt = threading.Event()
         self._stop_evt = stop_evt
@@ -1893,6 +1985,14 @@ class WebMClip(QObject):
             self._hard_stop()
             raise
         self._running = True
+        if self._reader_failed_generation == gen_id:
+            # reader 在本代启动完成前已异常退出：绝不保留假 running 状态。
+            self._running = False
+            try:
+                self._timer.stop()
+            except RuntimeError:
+                pass
+            return False
         return True
 
     def pause(self) -> None:
@@ -2100,8 +2200,11 @@ class WebMClip(QObject):
             if self._first_image is not None:
                 # 首帧已缓存（后台 warm_first_frame 或上次同步解码）：
                 # 主线程直接转 QPixmap，零阻塞、无旧帧残留窗口。
-                self._current_image = self._first_image
-                self._current_pixmap = QPixmap.fromImage(self._first_image)
+                # 显示槽用独立副本，绝不与首帧缓存别名同一 QImage
+                # （2026-09-22 崩溃消融不变量：显示槽可被清空/替换，
+                # 首帧缓存由预算 LRU 与跨库共享表持有，二者不得共享对象）。
+                self._current_image = self._first_image.copy()
+                self._current_pixmap = QPixmap.fromImage(self._current_image)
                 _ffr_evict(_ffr_touch(self))  # LRU 置顶 + 执行被逐出项（不丢弃）
             else:
                 self._current_image = None
@@ -2434,6 +2537,35 @@ class WebMClip(QObject):
           _reader_local 的拉起序列——capture/登记/兜底全复用，绝不复刻一个
           绕过追踪的新拉起，P1-1）。
         """
+        try:
+            self._reader_dispatch(stop_evt, generation, ready_evt)
+        except Exception as exc:
+            if stop_evt.is_set() or self._generation != generation:
+                logger.debug('webm reader 线程异常（已停止/换代）: %s',
+                             self.path, exc_info=True)
+                return
+            logger.exception('webm reader 线程异常: %s', self.path)
+            # 兜底：异常逃逸出 _reader_dispatch（如 feed 分支意外）时本代 reader
+            # 已死，绝不让 clip 维持 _running=True 假装还在播（冻在最后一帧）。
+            if self._generation == generation:
+                self._running = False
+                with self._reader_lock:
+                    self._reader_failed_generation = generation
+            try:
+                self.errorOccurred.emit(str(exc))
+            except Exception:
+                pass
+            try:
+                self._put_end_marker(self._queue, stop_evt, generation)
+            except Exception:
+                pass
+        finally:
+            with self._reader_lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+
+    def _reader_dispatch(self, stop_evt: threading.Event, generation: int,
+                         ready_evt: threading.Event | None = None) -> None:
         # 批 6-8b：线程启动前已被 stop/换代的 reader 零成本退出——绝不拉起
         # 任何 ffmpeg 进程（省掉「拉起→_register 发现 stale→自终止」的浪费
         # 与延迟，也杜绝 stop 无法解除的探测/解码等待）。
@@ -2524,8 +2656,12 @@ class WebMClip(QObject):
             )
             input_params = list(_FFMPEG_INPUT_PARAMS)
             if loop_frame_count > 0:
+                readrate = max(1.0, self.playback_speed)
+                self._reader_readrate = readrate
                 input_params += ['-stream_loop', '-1',
-                                 '-readrate', str(max(1.0, self.playback_speed))]
+                                 '-readrate', str(readrate)]
+            else:
+                self._reader_readrate = 0.0
             # 批11-B1：记录当前 ffmpeg 进程出生时刻并清零圈数（圈边界回收
             # 判定/日志用；reader 线程写，Reader 读同线程）。只在此处记录一次，
             # feed 路径（不拉起 ffmpeg）不会走到这里，_reader_born_at 保持 0。
@@ -2609,9 +2745,19 @@ class WebMClip(QObject):
             if self._generation != generation or stop_evt.is_set():
                 return
             logger.exception('webm 解码失败: %s', self.path)
-            self.errorOccurred.emit(str(exc))
+            if self._generation == generation:
+                self._running = False
+                with self._reader_lock:
+                    self._reader_failed_generation = generation
+            try:
+                self.errorOccurred.emit(str(exc))
+            except Exception:
+                pass
             # 异常中断也要放入结束标记，避免动画链卡在最后一帧（同样有界）。
-            self._put_end_marker(q, stop_evt, generation)
+            try:
+                self._put_end_marker(q, stop_evt, generation)
+            except Exception:
+                pass
         finally:
             with self._reader_lock:
                 if proc is not None and self._reader_proc is proc:
@@ -2810,10 +2956,20 @@ class WebMClip(QObject):
         while not stop_evt.is_set() and self._generation == generation:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                # 病态队列持续满：不能就此放弃结束标记（上层会永远停在最后一帧）。
+                # 丢弃最旧一帧腾位后强制放入结束标记，消费端恢复时仍能收到 finished。
                 logger.warning(
-                    'webm 结束标记放入超时放弃（队列持续满）: %s', self.path,
+                    'webm 结束标记放入超时，丢弃最旧帧腾位后强制放入: %s', self.path,
                 )
-                return False
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                    return True
+                except queue.Full:
+                    return False
             try:
                 q.put(None, timeout=min(0.5, remaining))
                 return True

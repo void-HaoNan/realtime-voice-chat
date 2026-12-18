@@ -73,6 +73,17 @@ def qapp():
     return app
 
 
+@pytest.fixture(autouse=True)
+def _no_background_pack_network(monkeypatch):
+    """阻止页面构造/下载器启动真实外网后台线程。"""
+    started = []
+    monkeypatch.setattr(page._RegistryLoader, "start",
+                        lambda self: started.append(list(self._urls)))
+    monkeypatch.setattr(page._BatchDownloader, "_start", lambda self: None)
+    monkeypatch.setattr(page._Downloader, "_start", lambda self: None)
+    return started
+
+
 def test_build_content_without_registry_shows_hint(tmp_path, monkeypatch, qapp):
     """默认清单地址始终存在（jsdelivr 镜像组），页面先显示后台拉取占位，不许空白。"""
     monkeypatch.setenv("PET_PACK_DIR", str(tmp_path))
@@ -138,15 +149,17 @@ def test_registry_fetch_rejects_untrusted_url():
             raise AssertionError(f"不可信地址必须被拒: {bad}")
 
 
-def test_build_content_never_blocks_gui_on_registry(monkeypatch):
+def test_build_content_never_blocks_gui_on_registry(monkeypatch, qapp):
     """构造设置页不许同步联网（终审 B12）：慢源只能影响"可下载"区块。"""
     import time
 
     from pet import character_packs_page as page
 
     monkeypatch.setenv(page.ENV_REGISTRY, "https://example.invalid/reg.json")
+    called = []
 
     def slow(url):
+        called.append(url)
         time.sleep(1.5)
         return []
 
@@ -154,8 +167,12 @@ def test_build_content_never_blocks_gui_on_registry(monkeypatch):
     started = time.perf_counter()
     widget = page.build_content(None)
     elapsed = time.perf_counter() - started
-    assert elapsed < 0.5, f"构造时被网络阻塞了 {elapsed:.2f}s"
-    widget.deleteLater()
+    try:
+        assert elapsed < 0.5, f"构造时被网络阻塞了 {elapsed:.2f}s"
+        assert called == [], "构造期不得同步调用注册表拉取"
+    finally:
+        widget.deleteLater()
+        qapp.processEvents()
 
 
 def test_use_pack_activates_restart_scoped(tmp_path, monkeypatch):

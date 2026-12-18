@@ -591,3 +591,20 @@ def test_first_frame_success_path_stays_silent(tmp_path, monkeypatch, caplog):
     assert img.width() == clip._w and img.height() == clip._h
     msgs = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert msgs == [], f"成功路径不得打日志：{msgs}"
+
+
+def test_jump_to_frame_display_copy_does_not_alias_first_image_cache(app):
+    """jumpToFrame(0) 显示槽必须是首帧缓存的独立副本（崩溃消融不变量）。"""
+    clip = WebMClip("dummy.webm")
+    first = QImage(2, 2, QImage.Format.Format_RGBA8888)
+    first.fill(0xFF112233)
+    clip._first_image = first
+    try:
+        assert clip.jumpToFrame(0) is True
+        assert clip._current_image is not first, "显示槽不得与首帧缓存别名同一 QImage"
+        original = first.pixel(0, 0)
+        clip._current_image.setPixel(0, 0, 0xFF445566)
+        assert first.pixel(0, 0) == original, "改显示槽不得污染首帧缓存"
+    finally:
+        clip.cleanup()
+        app.processEvents()

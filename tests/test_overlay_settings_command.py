@@ -472,3 +472,36 @@ def test_corrupt_encoding_or_command_type_does_not_block_next_write(tmp_path, ra
     cmd.command_path(tmp_path).write_bytes(raw)
     assert cmd.write_command(tmp_path, cmd.CMD_EXIT_SPAWNED_PETS, target=2, now=_now())
     assert cmd.consume_command(tmp_path, now=_now())["target"] == 2
+
+
+def test_oversized_pending_is_truncated_not_dropped(tmp_path, caplog):
+    now = _now()
+    entries = [
+        {"version": cmd.COMMAND_VERSION, "command": cmd.CMD_PROFILE_RESET,
+         "target": index, "issued_at": now, "id": f"id-{index}", "attempts": 0}
+        for index in range(cmd.MAX_PENDING_COMMANDS + 3)
+    ]
+    cmd.command_path(tmp_path).write_text(
+        json.dumps({"pending": entries}), encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        first = cmd.consume_command(tmp_path, now=now)
+    assert first is not None and first["target"] == 0
+    assert cmd.command_path(tmp_path).is_file(), "超长 pending 只截断，不得整队清空"
+    assert cmd.read_command(tmp_path, now=now)["target"] == 1
+    assert any("超长" in record.getMessage() for record in caplog.records)
+
+
+def test_finish_command_uses_injected_clock_and_confirms_claimed_after_max_age(tmp_path):
+    now = _now()
+    assert cmd.write_command(tmp_path, cmd.CMD_PROFILE_RESET, target=3, now=now)
+    claim = cmd.claim_command(tmp_path, now=now)
+    assert claim is not None
+    assert cmd.finish_command(tmp_path, claim, now=now + 1.0) is True
+    assert not cmd.command_path(tmp_path).exists()
+
+    assert cmd.write_command(tmp_path, cmd.CMD_PROFILE_RESET, target=4, now=now)
+    claim = cmd.claim_command(tmp_path, now=now)
+    assert claim is not None
+    assert cmd.finish_command(
+        tmp_path, claim, now=now + cmd.DEFAULT_MAX_AGE_S + 5.0) is True
+    assert not cmd.command_path(tmp_path).exists()

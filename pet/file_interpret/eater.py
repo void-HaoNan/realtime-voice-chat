@@ -79,6 +79,7 @@ def _load_stats(path: Path) -> dict:
 
 
 def _save_stats(path: Path, stats: dict) -> None:
+    tmp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -89,10 +90,11 @@ def _save_stats(path: Path, stats: dict) -> None:
         os.replace(tmp, path)
     except OSError:
         # 统计只是附加功能：写盘失败不能影响“吃”这个交互本身。
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def format_bytes(size: int) -> str:
