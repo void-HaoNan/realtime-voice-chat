@@ -342,5 +342,66 @@ def test_local_tts_warmup_waits_until_service_running(tmp_path, monkeypatch):
             thread.join(2.0)
 
 
+class _FakeAsrManager(_FakeTtsManager):
+    def ensure_running(self):
+        self.ensured += 1
+        self.events.append("asr_ensure")
+
+    def stop_owned(self):
+        self.stopped += 1
+        self.events.append("asr_stop")
+
+
+def test_local_asr_starts_before_voice_service_start(tmp_path, monkeypatch):
+    shell, cfg = _bare_shell(tmp_path, monkeypatch)
+    cfg.set("voice_chat_enabled", True)
+    cfg.set("voice_chat_asr_backend", "whisper")
+    cfg.set("voice_chat_asr_autostart", True)
+    events = []
+    manager = _FakeAsrManager(events)
+    service = _FakeService(events)
+    monkeypatch.setattr(shell, "_ensure_voice_chat_service", lambda: service)
+
+    def ensure_manager():
+        shell._asr_service_manager = manager
+        return manager
+
+    monkeypatch.setattr(shell, "_ensure_asr_service_manager", ensure_manager)
+
+    shell._sync_voice_chat_service()
+
+    assert events == ["asr_ensure", "service_start"]
+    assert service.started == 1
+    assert shell.voice_chat_service is service
+
+
+def test_build_failure_stops_owned_local_asr(tmp_path, monkeypatch):
+    shell, cfg = _bare_shell(tmp_path, monkeypatch)
+    cfg.set("voice_chat_enabled", True)
+    cfg.set("voice_chat_asr_backend", "qwen3")
+    events = []
+    manager = _FakeAsrManager(events)
+    shell._asr_service_manager = manager
+    monkeypatch.setattr(shell, "_ensure_voice_chat_service", lambda: None)
+
+    shell._sync_voice_chat_service()
+
+    assert manager.stopped == 1
+    assert shell.voice_chat_service is None
+
+
+def test_disabling_voice_chat_stops_owned_local_asr(tmp_path, monkeypatch):
+    shell, cfg = _bare_shell(tmp_path, monkeypatch)
+    cfg.set("voice_chat_enabled", False)
+    cfg.set("voice_chat_asr_backend", "whisper")
+    events = []
+    manager = _FakeAsrManager(events)
+    shell._asr_service_manager = manager
+
+    shell._sync_voice_chat_service()
+
+    assert manager.stopped == 1
+
+
 # 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
 pytestmark = pytest.mark.core

@@ -13,8 +13,9 @@ body: {"user":{"uid":…},"req_params":{"text":…,"speaker":"<2.0 音色>",
 响应是 SSE：成功码 `code=0` / `20000000`，音频是**逐片 base64**（要全部拼接）；
 `55000000`＝音色与 resource 不匹配（2.0 音色名字里带 `uranus`）。
 
-「API Key」在火山控制台「豆包语音 → API Key 管理」里生成（那串 UUID）。上面这些
-（接口地址、资源号、错误码、控制台路径）只留在这里：设置页自 2026-10-13 起只写人话，
+「API Key」与语音对话共用同一把（钥匙串 ref ``voice_chat/doubao_key``），在
+「模型与 API → 语音合成」里配置（火山控制台「豆包语音 → API Key 管理」生成的那串 UUID）。
+上面这些（接口地址、资源号、错误码、控制台路径）只留在这里：设置页只写人话，
 技术细节一律不上界面（机主原话：「现在语音界面的各种信息太复杂了」）。
 
 **音调**：2.0 接口不吃音调参数（`pitch_rate`/`pitch`/`pitch_ratio` 实测均被忽略），
@@ -39,15 +40,16 @@ from .base import TtsField, TtsProvider, TtsUnavailable, register
 PROVIDER_ID = "doubao"
 #: 展示名里的括号是「选它要付什么代价」，和 edge（免 Key）/ MiMo（需 API Key）对齐：
 #: 厂家名（火山引擎）在这里没用——用户要的是「点下去会不会让我填东西」。
-LABEL = "豆包语音 2.0（需 API Key）"
+LABEL = "豆包语音 2.0（与语音对话共用 Key）"
 ENDPOINT = "https://openspeech.bytedance.com/api/v3/tts/unidirectional/sse"
 RESOURCE_ID = "seed-tts-2.0"
 SAMPLE_RATE = 24000
-SECRET_REF = "tts/doubao_api_key"
+#: 与语音对话共用同一把豆包 Key（「模型与 API → 语音合成」）
+SECRET_REF = "voice_chat/doubao_key"
 AVAILABILITY_CODE = "doubao_key_missing"
 MISSING_MESSAGE = (
-    "豆包的 API Key 没配：在火山控制台「豆包语音 → API Key 管理」里那串 UUID，"
-    "填进设置页即可（只存系统钥匙串，不写进配置文件）。"
+    "豆包的 API Key 没配：在「模型与 API → 语音合成」里配置（与语音对话共用，"
+    "只存系统钥匙串，不写进配置文件）。"
 )
 TIMEOUT_S = 60
 #: 常用 2.0 音色（名字带 uranus 的才是 2.0；完整表见 ark-skills 的 voices.md）
@@ -64,7 +66,7 @@ VOICE_OPTIONS = (
 class DoubaoTtsProvider(TtsProvider):
     id = PROVIDER_ID
     label = LABEL
-    is_fallback = False
+    is_fallback = True
     availability_code = AVAILABILITY_CODE
     unavailable_message = MISSING_MESSAGE
     fields = (
@@ -81,7 +83,7 @@ class DoubaoTtsProvider(TtsProvider):
         ),
         TtsField(
             "api_key", "voice_chime_doubao_api_key", "API Key",
-            "去火山控制台生成。",
+            "在「模型与 API → 语音合成」配置",
             kind="secret", default="", secret_ref=SECRET_REF,
         ),
     )

@@ -40,6 +40,12 @@ edge-tts>=7.3.1,<8
 # 豆包云流式 ASR 的 WS 客户端（协议参照用户 douyin-live 实测实现）。本是 edge-tts 的
 # 传递依赖，voice_chat 直接 import，按 tests/test_runtime_dependencies.py 口径显式声明。
 aiohttp>=3.9
+# 本地语音转写（realtime_voice_chat/asr_worker.py 的 faster-whisper HTTP 工作进程）：
+# 实时语音对话的本地 ASR 后端。模型文件不随包（体积数百 MB），由
+# realtime_voice_chat/asr_service.py 自动发现缓存目录或在设置中指定模型目录；
+# 缺失时依赖探测报 not_installed，不影响豆包云后端。三个构建脚本配
+# --collect-all faster_whisper / ctranslate2 / tokenizers 保证打包版带齐。
+faster-whisper>=1.1
 
 # —— 歌词显示（可选）——
 # 「显示歌词」功能靠 Windows 系统媒体控制（SMTC）读取当前播放的曲目。

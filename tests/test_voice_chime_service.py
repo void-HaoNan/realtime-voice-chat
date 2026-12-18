@@ -240,10 +240,11 @@ def _service(tmp_path, monkeypatch, *, tts_available=True):
     _qapp()  # 服务的无主 QTimer 需要在有事件分发器的线程里才起得来（产品同口径）
     _WorkerSpy.instances = []
     monkeypatch.setattr(svc_mod, "_TTSWorker", _WorkerSpy)
-    if not tts_available:
-        # 每个 provider 一律自报不可用（不看本机装没装、有没有 Key）
-        for provider in svc_mod.tts.providers():
-            monkeypatch.setattr(type(provider), "availability", lambda self, values: True)
+    # 每个 provider 的可用性钉死：默认全部可用（不猜本机钥匙串），tts_available=False 时全部不可用
+    code = "unavailable" if not tts_available else ""
+    for provider in svc_mod.tts.providers():
+        monkeypatch.setattr(type(provider), "availability", lambda self, values, _c=code: _c)
+    monkeypatch.setattr(svc_mod.tts_secrets, "get", lambda ref: "")
     cfg = Config(base=tmp_path)
     app = _App(cfg)
     service = VoiceChimeService(app)
@@ -334,14 +335,14 @@ def test_bubble_taken_by_alert_still_reaches_the_user(tmp_path, monkeypatch, cap
     assert any("九点" in record.getMessage() for record in caplog.records), "被占要有留痕"
 
 
-def test_missing_edge_tts_degrades_to_bubble_without_synthesis(tmp_path, monkeypatch):
-    """edge-tts 缺失：只气泡提示，不起合成线程（降级路径不许静默丢弃）。"""
+def test_missing_tts_backend_degrades_to_bubble_without_synthesis(tmp_path, monkeypatch):
+    """没有可用合成后端：只气泡提示，不起合成线程（降级路径不许静默丢弃）。"""
     service, app, _cfg = _service(tmp_path, monkeypatch, tts_available=False)
     service.say_now("整点报时")
 
     assert _WorkerSpy.instances == []
     assert len(app.win.bubbles) == 1
-    assert "edge-tts" in app.win.bubbles[0][0]
+    assert "语音合成" in app.win.bubbles[0][0] or "模型与 API" in app.win.bubbles[0][0]
 
 
 def test_cached_audio_replays_without_resynthesis(tmp_path, monkeypatch):
@@ -349,15 +350,7 @@ def test_cached_audio_replays_without_resynthesis(tmp_path, monkeypatch):
     service, app, cfg = _service(tmp_path, monkeypatch)
     service.apply_config()
     sentence = "现在是上午九点整。测试台词"
-    key = cache_key(sentence, {
-        "voice": cfg.get("voice_chime_voice"),
-        "rate": cfg.get("voice_chime_rate"),
-        "pitch": cfg.get("voice_chime_pitch"),
-    })
-    cache_dir = service._cache_dir
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cached = cache_dir / f"{key}.mp3"
-    cached.write_bytes(b"fake-mp3")
+    cached = _cache_file_for(service, cfg, sentence)
 
     service.say_now(sentence)
 
@@ -428,15 +421,12 @@ def _quiet():
 
 
 def _cache_file_for(service, cfg, sentence: str) -> Path:
-    """按产品约定预置一份假缓存音频，返回其路径（用来走「缓存命中」那条出声路径）。"""
-    key = cache_key(sentence, {
-        "voice": cfg.get("voice_chime_voice"),
-        "rate": cfg.get("voice_chime_rate"),
-        "pitch": cfg.get("voice_chime_pitch"),
-    })
+    """按产品自身的 provider/cache_key 预置一份假缓存音频（走「缓存命中」出声路径）。"""
+    attempts = service._usable_attempts()
+    assert attempts, "前提：当前测试配置至少有一个可用后端"
     service._cache_dir.mkdir(parents=True, exist_ok=True)
-    cached = service._cache_dir / f"{key}.mp3"
-    cached.write_bytes(b"fake-mp3")
+    cached = service._cache_path(sentence, attempts[0])
+    cached.write_bytes(b"fake-audio")
     return cached
 
 
@@ -621,8 +611,6 @@ def test_settings_page_opens_with_invalid_persisted_values(tmp_path):
 
     page = VoiceChimeSettingsPage(cfg)
 
-    assert page.rate_spin.value() == DEFAULT_RATE
-    assert page.pitch_spin.value() == DEFAULT_PITCH
     assert page.volume_spin.value() == DEFAULT_VOLUME
     assert page.schedule_select.currentData() == "hourly"
 
@@ -637,10 +625,10 @@ def test_settings_page_round_trips_seven_keys_through_save_reload(tmp_path):
     page.enabled_check.setChecked(True)
     page.schedule_select.setCurrentData("custom")
     page.custom_edit.setText("08:30, 12:00")
-    page.voice_select.setCurrentData("zh-CN-YunxiNeural")
-    page.rate_spin.setValue(15)
-    page.pitch_spin.setValue(-10)
+    page.fallback_check.setChecked(False)
     page.volume_spin.setValue(65)
+    page.bubble_check.setChecked(False)
+    page.quote_check.setChecked(False)
     page.apply_to_config()
     cfg.save()
 
@@ -648,10 +636,10 @@ def test_settings_page_round_trips_seven_keys_through_save_reload(tmp_path):
     assert reloaded.get("voice_chime_enabled") is True
     assert reloaded.get("voice_chime_schedule") == "custom"
     assert reloaded.get("voice_chime_custom_times") == "08:30, 12:00"
-    assert reloaded.get("voice_chime_voice") == "zh-CN-YunxiNeural"
-    assert reloaded.get("voice_chime_rate") == 15
-    assert reloaded.get("voice_chime_pitch") == -10
+    assert reloaded.get("voice_chime_tts_fallback") is False
     assert reloaded.get("voice_chime_volume") == 65
+    assert reloaded.get("voice_chime_show_bubble") is False
+    assert reloaded.get("voice_chime_show_quote") is False
 
 
 def test_settings_page_preview_writes_config_and_requests_preview(tmp_path):
@@ -665,25 +653,25 @@ def test_settings_page_preview_writes_config_and_requests_preview(tmp_path):
     seen: list[str] = []
     page.preview_requested.connect(seen.append)
 
-    page.rate_spin.setValue(30)
+    page.volume_spin.setValue(30)
     page.preview_btn.click()
 
     assert seen == [""], "试听应发出一次 preview_requested"
-    assert cfg.get("voice_chime_rate") == 30, "试听前缀值须先写回内存 config"
+    assert cfg.get("voice_chime_volume") == 30, "试听前缀值须先写回内存 config"
 
 
-def test_settings_page_hint_matches_wired_voice_helper(tmp_path):
-    """音色提示必须是真接线：文案承诺「内置 20+ 款音色」，下拉里就得真能选到。"""
-    from pet.voice_chime import VOICE_OPTIONS
+def test_settings_page_engine_shortcut_emits_open_tts_settings_signal(tmp_path):
+    """引擎配置已收敛到「模型与 API → 语音合成」：本页按钮只发跳转信号。"""
     from pet.voice.chime_settings import VoiceChimeSettingsPage
 
     _qapp()
     page = VoiceChimeSettingsPage(Config(base=tmp_path))
-    data = {page.voice_select.itemData(i) for i in range(page.voice_select.count())}
-    labels = {page.voice_select.itemText(i) for i in range(page.voice_select.count())}
-    for value, label in VOICE_OPTIONS:
-        assert value in data, f"音色 {value} 未出现在音色下拉列表中"
-        assert label in labels, f"音色标签 {label} 未出现在音色下拉列表中"
+    seen: list[int] = []
+    page.open_tts_settings_requested.connect(lambda: seen.append(1))
+
+    page.engine_info_btn.click()
+
+    assert seen == [1]
 
 
 # ------------------------------------------------------------ AppShell 接线
@@ -887,18 +875,12 @@ def test_about_to_quit_stops_voice_chime_service(tmp_path, monkeypatch):
 
 
 def _cache_mp3(service, text: str) -> Path:
-    """按服务当前配置把一段文本的缓存 mp3 造出来（跳过真实合成）。"""
-    key = cache_key(
-        text,
-        {
-            "voice": service._cfg["voice"],
-            "rate": service._cfg["rate"],
-            "pitch": service._cfg["pitch"],
-        },
-    )
+    """按服务当前配置把一段文本的缓存音频造出来（跳过真实合成）。"""
+    attempts = service._usable_attempts()
+    assert attempts, "前提：当前测试配置至少有一个可用后端"
     service._cache_dir.mkdir(parents=True, exist_ok=True)
-    path = service._cache_dir / f"{key}.mp3"
-    path.write_bytes(b"\x00fake-mp3")
+    path = service._cache_path(text, attempts[0])
+    path.write_bytes(b"\x00fake-audio")
     return path
 
 
@@ -2069,40 +2051,37 @@ def test_disabled_voice_chime_startup_does_not_import_edge_tts(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def test_tts_worker_reports_missing_edge_tts_instead_of_raising(tmp_path, monkeypatch):
-    """合成线程里 import edge_tts 失败：回调带回 EDGE_TTS_MISSING，不抛给调用方。"""
-    import sys
-
+def test_tts_worker_reports_missing_doubao_key_instead_of_raising(tmp_path, monkeypatch):
+    """合成线程里 provider 自报缺凭据：回调带回可用性错误码，不抛给调用方。"""
     import pet.voice.chime_service as svc_mod
 
-    monkeypatch.setitem(sys.modules, "edge_tts", None)  # import edge_tts → ImportError
+    called: list = []
+    monkeypatch.setattr(svc_mod.tts.doubao, "_fetch", lambda *a, **k: called.append(a))
     seen: list = []
-    edge_attempt = svc_mod.tts.TtsAttempt(
-        provider="edge",
-        values={"voice": "zh-CN-XiaoxiaoNeural", "rate": 0, "pitch": 0},
-        plan={"provider": "edge", "voice": "zh-CN-XiaoxiaoNeural", "rate": "+0%",
-              "pitch": "+0Hz", "ext": "mp3"},
+    attempt = svc_mod.tts.TtsAttempt(
+        provider="doubao",
+        values={"voice": "zh_female_peiqi_uranus_bigtts", "pitch": 0, "api_key": ""},
+        plan={"provider": "doubao", "api_key": "", "speaker": "zh_female_peiqi_uranus_bigtts",
+              "pitch": 0, "ext": "mp3"},
     )
     worker = svc_mod._TTSWorker(
         "现在是上午九点整。",
-        (edge_attempt,),
+        (attempt,),
         (tmp_path / "chime.mp3",),
         lambda path, text, error: seen.append((path, text, error)),
     )
 
-    worker.run()  # 真实 run()（不是替身）：验证 import 失败的降级分支
+    worker.run()  # 真实 run()（不是替身）：验证缺 Key 的降级分支
 
-    assert [item[2] for item in seen] == [svc_mod.EDGE_TTS_MISSING]
+    assert [item[2] for item in seen] == [svc_mod.DOUBAO_KEY_MISSING]
+    assert called == [], "缺 Key 不得打网络"
 
 
-@pytest.mark.parametrize("frozen", [False, True])
-def test_service_bubbles_install_hint_when_edge_tts_import_fails(tmp_path, monkeypatch, frozen):
-    """服务收到 EDGE_TTS_MISSING → 走既有「请 pip install edge-tts」降级文案。"""
+def test_service_bubbles_provider_unavailable_hint(tmp_path, monkeypatch):
+    """服务收到 provider 可用性错误码 → 弹可操作的配置提示（不静默）。"""
     import pet.voice.chime_service as svc_mod
 
     service, app, _cfg = _service(tmp_path, monkeypatch)
-    import sys
-    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
 
     class _MissingWorker:
         def __init__(self, text, attempts, paths, on_done) -> None:
@@ -2111,17 +2090,15 @@ def test_service_bubbles_install_hint_when_edge_tts_import_fails(tmp_path, monke
 
         def start(self) -> None:
             self._on_done(
-                str(self._out_path), "现在是上午九点整。", svc_mod.EDGE_TTS_MISSING)
+                str(self._out_path), "现在是上午九点整。", svc_mod.DOUBAO_KEY_MISSING)
 
     monkeypatch.setattr(svc_mod, "_TTSWorker", _MissingWorker)
     service._fire("现在是上午九点整。", datetime(2026, 9, 15, 9, 0))
 
-    assert app.win.bubbles, "缺 edge-tts 时必须给用户可见提示（不能静默）"
+    assert app.win.bubbles, "引擎不可用时必须给用户可见提示（不能静默）"
     hint = app.win.bubbles[-1][0]
-    if frozen:
-        assert "更新" in hint and "pip install" not in hint
-    else:
-        assert "pip install edge-tts" in hint
+    assert "语音合成" in hint or "模型与 API" in hint
+    assert "pip install edge-tts" not in hint
 
 
 def test_fire_blocked_by_busy_queues_and_plays_after_synthesis_completes(tmp_path, monkeypatch):
@@ -2300,14 +2277,14 @@ def test_divination_speak_uses_the_user_backend_on_a_lazily_created_channel(tmp_
     cfg.set("click_show_self_talk", False)
     cfg.set("divination_enabled", True)
     cfg.set("divination_speak", True)
-    cfg.set("voice_chime_tts_backend", "sapi")
+    cfg.set("voice_chime_tts_backend", "doubao")
     cfg.set("voice_chime_tts_fallback", False)
     cfg.set("voice_chime_volume", 0)
-    # 每个后端都自报"可用"：合成链路由配置决定，用例不去猜本机装没装 SAPI / edge
+    # 每个后端都自报"可用"：合成链路由配置决定，用例不去猜本机装没装/有没有 Key
     _WorkerSpy.instances = []
     monkeypatch.setattr(svc_mod, "_TTSWorker", _WorkerSpy)
     for provider in svc_mod.tts.providers():
-        monkeypatch.setattr(type(provider), "availability", lambda self, values: False)
+        monkeypatch.setattr(type(provider), "availability", lambda self, values: "")
 
     shell = AppShell(_qapp(), cfg, enable_chat=False)
     channel = shell.ensure_audio_channel()
@@ -2322,7 +2299,7 @@ def test_divination_speak_uses_the_user_backend_on_a_lazily_created_channel(tmp_
 
     assert _WorkerSpy.instances, "抽签语音必须提交一次合成"
     used = {a.provider for worker in _WorkerSpy.instances for a in worker.attempts}
-    assert used == {"sapi"}, f"合成链路只许出现用户选的后端，实际 {sorted(used)}"
+    assert used == {"doubao"}, f"合成链路只许出现用户选的后端，实际 {sorted(used)}"
 
     # 预合成回来 → 排队的「抽签中...」进合成；再回来 → 交给播放器（音量必须真为 0）
     _WorkerSpy.instances[-1].finish()
@@ -2664,37 +2641,28 @@ def test_fullscreen_quiet_cut_follows_config(tmp_path, monkeypatch):
 
 
 def test_precache_worker_uses_resolved_voice(tmp_path, monkeypatch):
-    """预合成 worker 用的是 ``resolve_voice`` 替换**之后**的音色（ops-F3）。
-
-    缓存 key 用的是替换后的音色、即时合成 ``_fire`` 传的也是替换后的，只有预合成
-    这一处曾经传配置原值：音色下架时预合成会拿一把在线表里不存在的嗓子白试两轮
-    （产物还落到另一个 key 上），并正好踩进 45s 超时自愈的竞态。
-    """
-    import pet.tts.edge as edge_mod
+    """预合成 worker 用的是 ``preflight`` 替换**之后**的音色与值（ops-F3）。"""
     import pet.voice.chime_service as svc_mod
 
     service, _app, cfg = _service(tmp_path, monkeypatch)
-    # 在线表里只剩默认音色 → 配置的这把嗓子被判"已被下架"
-    # （在线表缓存随 edge 后端搬进 provider，此处钉的是 provider 的缓存）
-    monkeypatch.setattr(edge_mod, "_live_voices", frozenset({DEFAULT_VOICE}))
-    dead = "zh-CN-XiaohanNeural"
+    provider = svc_mod.tts.get("doubao")
+    replaced = "zh_female_vv_uranus_bigtts"
+    monkeypatch.setattr(
+        type(provider), "preflight",
+        lambda self, values: ({**values, "voice": replaced}, "音色已替换"),
+    )
     cfg.set("voice_chime_enabled", True)
     cfg.set("voice_chime_schedule", "hourly")
-    cfg.set("voice_chime_voice", dead)
+    cfg.set("voice_chat_tts_voice", "zh_female_peiqi_uranus_bigtts")
     service.apply_config()
-    assert service._cfg["voice"] == dead, "配置里存的仍是那把已下架的音色"
 
     # 09:59:30 距 10:00 只 30s（在 60s 预合成窗口内）→ 预合成在飞
     service._on_tick(datetime(2026, 9, 15, 9, 59, 30))
 
     assert len(_WorkerSpy.instances) == 1
     worker = _WorkerSpy.instances[0]
-    # 尝试序列里带的必须是**替换后**的音色（provider 的 preflight 换的），不是配置原值
-    assert worker.attempts[0].plan["voice"] == DEFAULT_VOICE, \
-        "worker 必须拿替换后的音色，不是配置原值"
-    # 缓存键必须与 worker 手里那份**已解析**的 attempt 同源（provider + values），
-    # 不能回头再从 _cfg 取一次：那样回退产物的文件名挂的是死音色的身份，用户显式
-    # 改成这把回退音色时会再合一遍，原音色恢复后又继续命中回退的声音。
+    assert worker.attempts[0].plan["speaker"] == replaced, \
+        "worker 必须拿 preflight 替换后的音色，不是配置原值"
     expected = cache_key(worker.text, provider_id=worker.attempts[0].provider,
                          values=worker.attempts[0].values)
     assert worker.out_path.name == f"{expected}.mp3"
@@ -3240,10 +3208,10 @@ def test_publish_gives_up_after_retry_budget_and_keeps_failure_path(tmp_path, mo
     results: list[tuple[str, str, str]] = []
     out_path = tmp_path / "chime.mp3"
     attempt = svc_mod.tts.TtsAttempt(
-        provider="edge",
-        values={"voice": DEFAULT_VOICE, "rate": 0, "pitch": 0},
-        plan={"provider": "edge", "voice": DEFAULT_VOICE, "rate": "+0%",
-              "pitch": "+0Hz", "ext": "mp3"},
+        provider="doubao",
+        values={"voice": DEFAULT_VOICE, "pitch": 0, "api_key": "k"},
+        plan={"provider": "doubao", "api_key": "k", "speaker": DEFAULT_VOICE,
+              "pitch": 0, "ext": "mp3"},
     )
     worker = svc_mod._TTSWorker(
         "现在是上午九点整。换名一直失败", (attempt,), (out_path,),
@@ -3257,7 +3225,7 @@ def test_publish_gives_up_after_retry_budget_and_keeps_failure_path(tmp_path, mo
     def fake_synth(text, plan, temp_path):
         Path(temp_path).write_bytes(b"x" * 64)
 
-    monkeypatch.setattr(svc_mod.tts.get("edge"), "synth", fake_synth)
+    monkeypatch.setattr(svc_mod.tts.get("doubao"), "synth", fake_synth)
     monkeypatch.setattr(_os, "replace", always_conflict)
 
     worker.run()
@@ -3653,65 +3621,6 @@ def test_play_file_success_keeps_exempt_respect_quiet(tmp_path, monkeypatch):
     assert service._player.plays == 1
 
 
-def test_resolve_edge_tts_proxy_reads_system_proxy(monkeypatch):
-    """#252：系统代理要传给 edge-tts——aiohttp WSS 不读环境变量（trust_env 默认 False），
-    必须显式传 proxy；读不到代理时返回 None（直连）。
-
-    代理解析随 edge 后端搬进 provider（``pet/tts/edge.py``），语义一字不变。
-    """
-    from pet.tts import edge as edge_provider
-
-    monkeypatch.setattr("urllib.request.getproxies",
-                        lambda: {"https": "http://127.0.0.1:7890", "http": "http://127.0.0.1:7890"})
-    assert edge_provider.resolve_proxy() == "http://127.0.0.1:7890"
-
-    # 只有 http 键也要认得
-    monkeypatch.setattr("urllib.request.getproxies",
-                        lambda: {"http": "http://127.0.0.1:1080"})
-    assert edge_provider.resolve_proxy() == "http://127.0.0.1:1080"
-
-    monkeypatch.setattr("urllib.request.getproxies", dict)
-    assert edge_provider.resolve_proxy() is None
-
-
-def test_synthesize_passes_proxy_to_communicate(monkeypatch, tmp_path):
-    """#252：合成路径把系统代理显式传给 edge_tts.Communicate。
-
-    合成本体现由 edge 后端承担（``EdgeTtsProvider._save``），这条断言跟着搬过去。
-    """
-    import asyncio
-    import types
-
-    from pet.tts import edge as edge_provider
-
-    captured: dict = {}
-
-    class FakeCommunicate:
-        def __init__(self, text, voice, **kwargs):
-            captured.update(kwargs)
-
-        async def save(self, path):
-            Path(path).write_bytes(b"fake")
-
-    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=FakeCommunicate))
-    monkeypatch.setattr("urllib.request.getproxies",
-                        lambda: {"https": "http://127.0.0.1:7890"})
-
-    plan = edge_provider.EdgeTtsProvider().plan({"voice": "zh-CN-XiaoyiNeural", "rate": 0, "pitch": 0})
-    asyncio.run(edge_provider.EdgeTtsProvider._save(
-        sys.modules["edge_tts"], "文本", "zh-CN-XiaoyiNeural", plan, tmp_path / "out.mp3"
-    ))
-    assert captured.get("proxy") == "http://127.0.0.1:7890"
-
-    # 无系统代理时不传 proxy（直连）
-    captured.clear()
-    monkeypatch.setattr("urllib.request.getproxies", dict)
-    asyncio.run(edge_provider.EdgeTtsProvider._save(
-        sys.modules["edge_tts"], "文本", "zh-CN-XiaoyiNeural", plan, tmp_path / "out2.mp3"
-    ))
-    assert captured.get("proxy") is None
-
-
 # ============================================================ WP14 修复回归
 
 
@@ -3933,11 +3842,11 @@ def test_cache_hit_does_not_read_keyring(tmp_path, monkeypatch):
     import pet.voice.chime_service as svc_mod
 
     service, app, cfg = _service(tmp_path, monkeypatch)
-    cfg.set("voice_chime_tts_backend", "mimo")
+    cfg.set("voice_chat_tts_backend", "doubao_cloud")
     cfg.set("voice_chime_tts_fallback", False)
     service.apply_config()
     attempts = service._cache_attempts()
-    assert attempts and attempts[0].provider == "mimo"
+    assert attempts and attempts[0].provider == "doubao"
     text = "缓存命中的台词。"
     cached = service._cache_path(text, attempts[0])
     cached.parent.mkdir(parents=True, exist_ok=True)
@@ -3956,22 +3865,25 @@ def test_usable_attempts_reads_secrets_only_for_chain_providers(tmp_path, monkey
     import pet.voice.chime_service as svc_mod
 
     service, _app, cfg = _service(tmp_path, monkeypatch)
-    cfg.set("voice_chime_tts_backend", "mimo")
+    cfg.set("voice_chat_tts_backend", "doubao_cloud")
     cfg.set("voice_chime_tts_fallback", False)
     service.apply_config()
     refs: list[str] = []
-    monkeypatch.setattr(svc_mod.tts_secrets, "get", lambda ref: refs.append(ref) or "")
-    monkeypatch.setattr(type(svc_mod.tts.get("mimo")), "availability",
-                        lambda self, values: "mimo-key-missing")
+    monkeypatch.setattr(svc_mod.tts_secrets, "get", lambda ref: refs.append(ref) or "k")
+    monkeypatch.setattr(type(svc_mod.tts.get("doubao")), "availability",
+                        lambda self, values: "doubao_key_missing")
     service._usable_attempts()
-    expected = {spec.secret_ref for spec in svc_mod.tts.secret_fields(svc_mod.tts.get("mimo"))}
-    assert set(refs) == expected, f"只该读链上 mimo 的凭据，实际 {refs}"
+    expected = {spec.secret_ref for spec in svc_mod.tts.secret_fields(svc_mod.tts.get("doubao"))}
+    assert set(refs) == expected == {"voice_chat/doubao_key"}, (
+        f"只该读链上豆包的共享凭据，实际 {refs}"
+    )
 
-    cfg.set("voice_chime_tts_backend", "edge")
+    cfg.set("voice_chat_tts_backend", "gpt_sovits")
+    cfg.set("voice_chime_tts_fallback", False)
     service.apply_config()
     refs.clear()
     service._usable_attempts()
-    assert refs == [], "edge 链没有凭据字段，不得读钥匙串"
+    assert refs == [], "GPT-SoVITS 链没有凭据字段，不得读钥匙串"
 
 
 def test_stop_then_start_keeps_queued_speech_after_cache_playback(tmp_path, monkeypatch):

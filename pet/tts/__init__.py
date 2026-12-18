@@ -22,7 +22,7 @@ from .base import (
     secret_fields,
     unregister,
 )
-from . import doubao, edge, mimo, sapi  # noqa: F401 —— import 即注册（edge 在前 = 默认后备；sapi 为离线本地后端）
+from . import doubao, gpt_sovits  # noqa: F401 —— import 即注册（仅豆包云 + 本地 GPT-SoVITS）
 
 __all__ = [
     "FIELD_KINDS",
@@ -31,15 +31,13 @@ __all__ = [
     "TtsProvider",
     "TtsUnavailable",
     "doubao",
-    "edge",
     "fallback_ids",
     "get",
+    "gpt_sovits",
     "labels",
-    "mimo",
     "provider_ids",
     "providers",
     "register",
-    "sapi",
     "secret_fields",
     "unregister",
 ]

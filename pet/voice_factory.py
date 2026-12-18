@@ -7,8 +7,10 @@
 - 注入 QTimer 调度器（泵回调落 GUI 主线程，气泡上屏安全）；
 - 组装核心的 player/tts/arbiter/danmaku 组件并调用核心 VoiceChatService。
 
-密钥走 keyring（tts_secrets）：豆包云 ASR/TTS 共用 voice_chat/doubao_key，
-LLM 用 voice_chat/llm_key（DeepSeek deepseek-flash，首 token 快）。
+密钥走 keyring（tts_secrets）：豆包云 ASR/TTS 共用 voice_chat/doubao_key；
+LLM 统一复用「模型与 API → 对话模型」当前 active provider 的密钥（空则回退
+遗留 voice_chat/llm_key + DeepSeek deepseek-flash，老用户无感）。
+本地 ASR（whisper / qwen3）不要求豆包密钥，走本机 HTTP 服务。
 缺失抛 VoiceChatUnavailable（消息含原因），宿主走可见提示，不崩不静默。
 chat 重 import 放函数内（核心包顶层轻 import 红线）。
 """
@@ -34,12 +36,163 @@ from realtime_voice_chat.tts import DoubaoCloudTts, GptSovitsLocalTts
 _DEFAULT_CLOUD_VOICE = "multi_female_sajiaoxuemei_v3_uranus_bigtts"
 #: 默认合成后端：出厂默认豆包云；显卡探测推荐且已配参考音频时本次构建切本地。
 DEFAULT_TTS_BACKEND = "doubao_cloud"
+#: 默认识别后端：出厂默认豆包云；本地引擎 whisper / qwen3 走本机 HTTP 服务。
+DEFAULT_ASR_BACKEND = "doubao_cloud"
+LOCAL_ASR_BACKENDS = ("whisper", "qwen3")
+DEFAULT_LOCAL_ASR_URL = "http://127.0.0.1:8001"
+#: 兼容老用户的遗留 LLM 密钥（模型与 API 未配置时的回退）
+LEGACY_LLM_SECRET = "voice_chat/llm_key"
+DEFAULT_LLM_BASE_URL = "https://api.deepseek.com"
+DEFAULT_LLM_CHAT_PATH = "/v1/chat/completions"
+DEFAULT_LLM_MODEL = "deepseek-flash"
 _HW_PROBE_LOCK = threading.Lock()
 _HW_PROBE_INFLIGHT: set[int] = set()
 
 
 class VoiceChatUnavailable(RuntimeError):
     """密钥/依赖缺失，无法构建语音对话服务。"""
+
+
+def resolve_asr_backend(config, *, log=None) -> str:
+    """解析本次构建使用的识别后端：whisper / qwen3 / doubao_cloud。
+
+    未知值按豆包云处理（旧配置/手改损坏时不至于静默失联）。
+    """
+    try:
+        raw = config.get("voice_chat_asr_backend")
+    except Exception:
+        raw = None
+    backend = str(raw or DEFAULT_ASR_BACKEND).strip().lower() or DEFAULT_ASR_BACKEND
+    if backend in LOCAL_ASR_BACKENDS or backend == DEFAULT_ASR_BACKEND:
+        return backend
+    if callable(log):
+        log(f"[voice] 未知 ASR 后端（{backend}），按豆包云处理")
+    return DEFAULT_ASR_BACKEND
+
+
+def is_local_asr_backend(backend: str) -> bool:
+    return str(backend or "").strip().lower() in LOCAL_ASR_BACKENDS
+
+
+def resolve_asr_url(config) -> str:
+    try:
+        raw = config.get("voice_chat_asr_url")
+    except Exception:
+        raw = ""
+    return str(raw or "").strip() or DEFAULT_LOCAL_ASR_URL
+
+
+def resolve_asr_language(config) -> str:
+    try:
+        raw = config.get("voice_chat_asr_language")
+    except Exception:
+        raw = ""
+    return str(raw or "").strip() or "zh"
+
+
+def _chat_active_provider(config):
+    try:
+        getter = getattr(config, "chat_settings", None)
+        if not callable(getter):
+            return None
+        settings = getter()
+    except Exception:
+        return None
+    return getattr(settings, "active_config", None)
+
+
+def _provider_api_key(config, provider, secrets=None) -> str:
+    ref = str(getattr(provider, "api_key_ref", "") or "").strip()
+    key = ""
+    if ref:
+        resolver = getattr(config, "resolve_api_key", None)
+        if callable(resolver):
+            try:
+                key = str(resolver(provider) or "").strip()
+            except Exception:
+                key = ""
+        if not key:
+            try:
+                store = secrets if secrets is not None else tts_secrets
+                key = str(store.get(ref) or "").strip()
+            except Exception:
+                key = ""
+    if not key:
+        key = str(getattr(provider, "api_key", "") or "").strip()
+    return key
+
+
+def resolve_llm_key(config, *, secrets=None) -> str:
+    """统一解析语音对话使用的 LLM 密钥（与 AI 对话共用当前 provider）。
+
+    优先当前 chat active provider 的密钥（keyring + provider.api_key），
+    空则回退遗留 ``voice_chat/llm_key``（老用户兼容）。
+    """
+    provider = _chat_active_provider(config)
+    if provider is not None:
+        key = _provider_api_key(config, provider, secrets)
+        if key:
+            return key
+    try:
+        store = secrets if secrets is not None else tts_secrets
+        return str(store.get(LEGACY_LLM_SECRET) or "").strip()
+    except Exception:
+        return ""
+
+
+def _safe_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+
+
+def _safe_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return int(default)
+
+
+def resolve_llm_provider(config, *, secrets=None, log=print):
+    """构建语音对话用 ProviderConfig：当前 chat active provider 优先，遗留 DeepSeek 兜底。"""
+    from pet.chat.models import ProviderConfig
+
+    provider = _chat_active_provider(config)
+    if provider is not None:
+        key = _provider_api_key(config, provider, secrets)
+        if key:
+            return ProviderConfig(
+                str(getattr(provider, "provider_id", "") or "deepseek"),
+                name=str(getattr(provider, "name", "") or "DeepSeek"),
+                base_url=(str(getattr(provider, "base_url", "") or "").strip()
+                          or DEFAULT_LLM_BASE_URL),
+                chat_path=(str(getattr(provider, "chat_path", "") or "").strip()
+                           or DEFAULT_LLM_CHAT_PATH),
+                model=(str(getattr(provider, "model", "") or "").strip()
+                       or DEFAULT_LLM_MODEL),
+                api_key_ref=str(getattr(provider, "api_key_ref", "") or ""),
+                api_key=key,
+                timeout=_safe_float(getattr(provider, "timeout", 60.0), 60.0),
+                temperature=_safe_float(getattr(provider, "temperature", 0.7), 0.7),
+                max_tokens=_safe_int(getattr(provider, "max_tokens", 512), 512),
+                verify_ssl=bool(getattr(provider, "verify_ssl", True)),
+            )
+    legacy_key = ""
+    try:
+        store = secrets if secrets is not None else tts_secrets
+        legacy_key = str(store.get(LEGACY_LLM_SECRET) or "").strip()
+    except Exception:
+        legacy_key = ""
+    if not legacy_key:
+        raise VoiceChatUnavailable(
+            "缺少模型 API Key：请在设置页「模型与 API → 对话模型」配置")
+    return ProviderConfig(
+        "deepseek", name="DeepSeek", base_url=DEFAULT_LLM_BASE_URL,
+        chat_path=DEFAULT_LLM_CHAT_PATH, model=DEFAULT_LLM_MODEL,
+        api_key_ref=LEGACY_LLM_SECRET, api_key=legacy_key,
+        temperature=0.7, max_tokens=512,
+    )
 
 
 def _default_relevance(text, meta) -> float:
@@ -238,37 +391,23 @@ def qt_connect_chat(chat, on_delta, on_finished, on_error):
 
 
 def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
-    from pet.chat.models import ProviderConfig
     from pet.chat.providers import OpenAICompatibleProvider
     from pet.chat.service import ChatService
 
     start_hw_probe_background(config, log=log)
 
-    # 本地 ASR（qwen3 / whisper）尚未接入：voice_chat_asr_url / voice_chat_asr_language
-    # 为将来本地引擎预留的配置留缝，这里暂不消费（当前 ASR 仍走豆包云）。
-    # 未接入的后端按实际落地的豆包云归一，后续密钥门禁也必须按豆包云要求密钥，
-    # 否则会出现「构建成功但麦克风 ASR 静默失联」。
-    asr_backend = str(config.get("voice_chat_asr_backend") or "doubao_cloud").strip().lower()
-    if asr_backend not in ("doubao_cloud",):
-        log(f"[voice] 本地 ASR（{asr_backend}）尚未接入，暂走豆包云")
-        asr_backend = "doubao_cloud"
+    asr_backend = resolve_asr_backend(config, log=log)
+    is_local_asr = is_local_asr_backend(asr_backend)
+    asr_url = resolve_asr_url(config)
+    asr_language = resolve_asr_language(config)
 
     backend = resolve_tts_backend(config, log=log)
     doubao_key = tts_secrets.get("voice_chat/doubao_key")
-    llm_key = tts_secrets.get("voice_chat/llm_key")
-    needs_doubao_key = asr_backend == "doubao_cloud" or backend == "doubao_cloud"
+    needs_doubao_key = asr_backend == DEFAULT_ASR_BACKEND or backend == "doubao_cloud"
     if needs_doubao_key and not doubao_key:
         raise VoiceChatUnavailable("缺少豆包云密钥：请在设置页「语音对话」里配置")
-    if not llm_key:
-        raise VoiceChatUnavailable("缺少 LLM 密钥（keyring voice_chat/llm_key）")
-    asr_key = str(doubao_key or "")
-
-    provider = ProviderConfig(
-        "deepseek", name="DeepSeek", base_url="https://api.deepseek.com",
-        chat_path="/v1/chat/completions", model="deepseek-flash",
-        api_key_ref="voice_chat/llm_key", api_key=llm_key,
-        temperature=0.7, max_tokens=512,
-    )
+    provider = resolve_llm_provider(config, log=log)
+    asr_key = "" if is_local_asr else str(doubao_key or "")
     chat = ChatService(provider=OpenAICompatibleProvider())
     # C7 会话隔离：弹幕回合用独立 ChatService 实例（同 provider 配置），
     # 麦/弹幕的 rid 与信号回调互不串话。
@@ -378,6 +517,7 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
         chat_service=chat, danmaku_chat=danmaku_chat,
         provider_config=provider, tts=tts, player=player,
         asr_key=asr_key, mic_device=mic_device, system_prompt=system_prompt,
+        asr_backend=asr_backend, asr_url=asr_url, asr_language=asr_language,
         rms_threshold=_number_setting(
             config, "voice_chat_endpoint_rms", 300.0, minimum=0.0, maximum=32768.0),
         short_ms=int(_number_setting(

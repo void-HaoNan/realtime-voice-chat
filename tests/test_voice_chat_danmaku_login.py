@@ -1062,3 +1062,18 @@ def test_login_dialog_retry_waits_old_worker_before_new_begin(qapp):
         release_first.set()
         dialog.reject()
         dialog.close()
+
+
+def test_manual_cookie_paste_wording_removed():
+    """Cookie 只在后台存：UI/结果文案不再引导手动粘贴，改为重新扫码登录。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("pet/voice_chat/danmaku_login_dialog.py", "realtime_voice_chat/danmaku_login.py"):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "手动粘贴" not in text, rel
+    from realtime_voice_chat import danmaku_login
+
+    result = danmaku_login.auto_config(object(), secrets=object(), cookie_header="", save=False)
+    assert "重新扫码" in result["detail"]
+    assert "手动粘贴" not in result["detail"]

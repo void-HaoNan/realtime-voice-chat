@@ -190,6 +190,8 @@ class VoiceChatService:
     def __init__(self, *, chat_service, provider_config, tts, player,
                  danmaku_chat=None,
                  asr_key: str = "", mic_device: int | None = None,
+                 asr_backend: str = "doubao_cloud", asr_url: str = "",
+                 asr_language: str = "zh", asr_factory=None,
                  rms_threshold: float = 300.0, short_ms: int = 160, long_ms: int = 450,
                  barge_in_factor: float = 3.0, barge_in_trigger_ms: int = 200,
                  barge_in_tail_guard_ms: int = 300, barge_in_enabled: bool = True,
@@ -210,6 +212,12 @@ class VoiceChatService:
         self._tts = tts
         self._player = player
         self._asr_key = asr_key
+        self._asr_backend = str(asr_backend or "doubao_cloud").strip().lower() or "doubao_cloud"
+        self._asr_url = str(asr_url or "").strip()
+        self._asr_language = str(asr_language or "zh").strip() or "zh"
+        self._asr_factory = asr_factory
+        #: 本地识别 stop() 后异步转写：旧会话令牌的 final 仍须被接受
+        self._asr_local_final_tokens: set[int] = set()
         self._mic_device = mic_device
         self._system_prompt = system_prompt
         self._log = log
@@ -359,13 +367,25 @@ class VoiceChatService:
         """跨线程错误：投主线程泵再通知宿主（Qt 回调不跨线程）。"""
         self._inbox.put(("error", (source, str(message or ""))))
 
-    def _asr_event_value(self, payload):
-        """解开 ASR 回调载荷并校验会话令牌；过期会话事件直接丢弃。"""
+    def _asr_is_local(self) -> bool:
+        return self._asr_backend in ("whisper", "qwen3", "local")
+
+    def _asr_event_value(self, payload, kind: str = ""):
+        """解开 ASR 回调载荷并校验会话令牌；过期会话事件直接丢弃。
+
+        本地识别 stop() 后异步转写才回调 final：该会话令牌即使已被新会话
+        推进也仍接受一次 final（避免用户紧接着开口时丢掉上一句）。
+        """
         if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], int):
             token, value = payload
-            if token != self._asr_token:
-                return False, None
-            return True, value
+            if token == self._asr_token:
+                if kind == "final":
+                    self._asr_local_final_tokens.discard(token)
+                return True, value
+            if kind == "final" and token in self._asr_local_final_tokens:
+                self._asr_local_final_tokens.discard(token)
+                return True, value
+            return False, None
         return True, payload
 
     @staticmethod
@@ -444,6 +464,7 @@ class VoiceChatService:
     def stop(self):
         self._generation += 1
         self._asr_token += 1
+        self._asr_local_final_tokens.clear()
         self._asr_connect_token += 1
         self._asr_connecting = False
         self._asr_pending = []
@@ -567,15 +588,15 @@ class VoiceChatService:
             except queue.Empty:
                 break
             if kind == "partial":
-                ok, value = self._asr_event_value(payload)
+                ok, value = self._asr_event_value(payload, kind)
                 if ok:
                     self._latest_partial = value
             elif kind == "final":
-                ok, value = self._asr_event_value(payload)
+                ok, value = self._asr_event_value(payload, kind)
                 if ok:
                     self._on_final(value)
             elif kind == "asr_error":
-                ok, value = self._asr_event_value(payload)
+                ok, value = self._asr_event_value(payload, kind)
                 if ok:
                     self._log(f"[voice] ASR 错误：{value}")
                     self._report_error("asr", value)
@@ -723,11 +744,16 @@ class VoiceChatService:
                 self._send_llm(self._spec_text, speculative=True)
         elif event == DEFINITE_END:
             self._asr_speech_pending = False
-            if self._asr is not None:
+            asr = self._asr
+            if asr is not None:
                 try:
-                    self._asr.stop()
+                    asr.stop()
                 except Exception:
                     pass
+                if self._asr_is_local():
+                    # 本地 stop 异步转写：不保留已停会话引用，下一句开新会话；
+                    # 旧会话 final 靠 _asr_local_final_tokens 放行一次。
+                    self._asr = None
         elif event == SPEECH_RESUME:
             # 说话恢复：作废未确认的投机轮（Amadeus invalidate 同思路），重新武装
             if self._speculative and self._spec_text is not None:
@@ -834,15 +860,15 @@ class VoiceChatService:
             return  # 打断重臂建连中，不得重复建连
         if self._asr is not None and not self._asr.is_closed():
             return
-        if not self._asr_key:
+        local = self._asr_is_local()
+        if not local and not self._asr_key:
             self._log("[voice] 无 ASR key，跳过建连")
             return
         token = self._asr_token + 1
         self._asr_token = token
         asr = None
         try:
-            asr = DoubaoCloudAsr(
-                api_key=self._asr_key,
+            callbacks = dict(
                 on_partial=lambda t, _tok=token: self._inbox.put(
                     ("partial", (_tok, t))),
                 on_final=lambda t, _tok=token: self._inbox.put(
@@ -851,13 +877,39 @@ class VoiceChatService:
                     ("asr_error", (_tok, str(e)))),
                 log=self._log,
             )
-            self._asr = asr
-            asr.start(timeout=10.0)
+            if local:
+                self._asr_local_final_tokens.add(token)
+                factory = self._asr_factory
+                if factory is None:
+                    from .asr import LocalWhisperAsr
+                    factory = LocalWhisperAsr
+                asr = factory(
+                    url=self._asr_url or "http://127.0.0.1:8001",
+                    language=self._asr_language,
+                    **callbacks,
+                )
+                self._asr = asr
+                asr.start(timeout=5.0)
+            else:
+                asr = DoubaoCloudAsr(
+                    api_key=self._asr_key,
+                    **callbacks,
+                )
+                self._asr = asr
+                asr.start(timeout=10.0)
         except Exception as exc:
-            self._log(f"[voice] ASR 建连失败：{exc}")
-            self._report_error_async("asr", exc)
+            if local:
+                self._log(
+                    f"[voice] 本地 ASR（{self._asr_backend}）建连失败"
+                    f"（{self._asr_url or 'http://127.0.0.1:8001'}）：{exc}")
+                self._report_error_async(
+                    "asr", f"本地语音识别服务不可用：{exc}")
+            else:
+                self._log(f"[voice] ASR 建连失败：{exc}")
+                self._report_error_async("asr", exc)
             if asr is None or self._asr is asr:
                 self._asr = None
+            self._asr_local_final_tokens.discard(token)
             if asr is not None:
                 try:
                     asr.stop()

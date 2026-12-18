@@ -425,7 +425,7 @@ class DanmakuLoginDialog(QDialog):
                 self.status_label.setText("扫码登录成功")
             else:
                 self.result_message = "登录成功但没能读取登录凭据"
-                self.status_label.setText("登录成功，但没能读取凭据；请改用手动粘贴 Cookie")
+                self.status_label.setText("登录成功，但没能读取凭据；请重新扫码登录")
             self.accept()
             return
         if name == "expired":

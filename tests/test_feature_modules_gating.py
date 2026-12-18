@@ -1728,7 +1728,7 @@ def test_voice_chat_never_written_back(tmp_path, monkeypatch):
     assert template == json.loads(raw)
     assert template_path.read_text(encoding="utf-8") == raw
 
-    _freeze_all_but("voice_chat")
+    _freeze_all_but("voice_chat", "voice")
     app, dlg = _build_dialog(tmp_path, monkeypatch)
     try:
         writes = _write_keys(dlg, monkeypatch)
@@ -1740,8 +1740,8 @@ def test_voice_chat_never_written_back(tmp_path, monkeypatch):
         app.processEvents()
 
 
-def test_voice_chat_persona_save_not_overwritten_by_ai_page(tmp_path, monkeypatch):
-    """语音页改人设、AI 页未改：保存后人设必须是语音页的新值。"""
+def test_voice_chat_page_has_no_duplicate_persona_or_llm_key(tmp_path, monkeypatch):
+    """人设/模型密钥只留单一入口：语音对话页不再挂人设提示词行与旧 LLM 密钥行。"""
     import pet.modern_settings_dialog as settings_mod
     from pet.config import Config
 
@@ -1755,9 +1755,15 @@ def test_voice_chat_persona_save_not_overwritten_by_ai_page(tmp_path, monkeypatc
     assert cfg.save()
     dlg = settings_mod.ModernSettingsDialog(cfg, include_ai=True)
     try:
-        dlg.voice_chat_page.persona_edit.setPlainText("语音页新人设")
+        page = dlg.voice_chat_page
+        assert not hasattr(page, "persona_edit")
+        assert not hasattr(page, "llm_key_edit")
+        assert "voice_chat_persona" not in page.rows
+        assert "voice_chat_llm_api_key" not in page.rows
+        # 人设唯一入口在 AI 页；保存后生效
+        dlg.ai_page.prompt.setPlainText("AI 页新人设")
         assert dlg._write_config()
-        assert dlg.config.chat_settings().default_system_prompt == "语音页新人设"
+        assert dlg.config.chat_settings().default_system_prompt == "AI 页新人设"
     finally:
         dlg.close()
         app.processEvents()
@@ -1870,14 +1876,22 @@ def _voice_chat_domain_keys(dlg) -> list[str]:
     return [row.objectName()[len("settingRow_"):] for row in _voice_chat_domain_rows(dlg)]
 
 
+_VOICE_BEHAVIOR_KEYS = frozenset({
+    "voice_chat_enabled", "voice_chat_interrupt_enabled", "voice_chat_bubble_enabled",
+    "pet_volume", "voice_chat_input_device", "voice_chat_output_device",
+    "voice_chat_endpoint_short_ms", "voice_chat_endpoint_long_ms", "voice_chat_endpoint_rms",
+    "voice_chat_danmaku_enabled", "voice_chat_danmaku_platform",
+    "voice_chat_danmaku_room_id", "voice_chat_danmaku_bili_room_id",
+    "voice_chat_danmaku_douyin_live_id", "voice_chat_danmaku_batch_window_ms",
+    "voice_chat_danmaku_cooldown_ms", "voice_chat_danmaku_speak",
+    "voice_chat_danmaku_cli_path", "voice_chat_danmaku_douyinlive_dir",
+})
+
+
 def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypatch):
-    """激活态：38 行整组落在「语音对话」域（含人设行、桌宠音量行）（紧随「语音」），「语音」域恢复原貌。
-    2026-12-17 服务生命周期批 +2 行（autostart/service_dir）；主音量批 +1 行（pet_volume）；
-    直播弹幕批 +6 行（5 个配置键行 + cookie 行）；扫码登录批 +2 行（登录行 UI-only +
-    登录工具路径行）；抖音 douyinLive 批 +1 行（douyinLive 目录行）；
-    扫码一键配置批 +1 行（顶部一键按钮 + 摘要行 UI-only）；
-    C7/§13 上下文持久化批 +1 行（清空对话记忆按钮 UI-only）；
-    模型密钥 + 弹幕朗读批 +2 行（LLM API Key 钥匙串行 / voice_chat_danmaku_speak）。"""
+    """激活态：「语音对话」域只挂 21 行行为行；识别/合成服务行归「模型与 API」域。"""
+    from pet.modern_settings_dialog import SettingRow
+
     _freeze_with_voice_chat()
     app, dlg = _build_dialog(tmp_path, monkeypatch)
     try:
@@ -1887,11 +1901,23 @@ def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypa
         assert dlg.voice_chat_page is not None
         page = _domain_page(dlg, "语音对话")
         voice_page = _domain_page(dlg, "语音")
+        model_page = _domain_page(dlg, "模型与 API")
         rows = _voice_chat_domain_rows(dlg)
-        assert len(rows) == 38, [row.objectName() for row in rows]
+        assert len(rows) == 21, [row.objectName() for row in rows]
         for row in rows:
             assert page.isAncestorOf(row), row.objectName()
             assert not voice_page.isAncestorOf(row), row.objectName()
+        # 模型/服务行不在行为域，全部落在「模型与 API」域
+        for key in ("voice_chat_asr_backend", "voice_chat_asr_service_dir",
+                    "voice_chat_tts_backend", "voice_chat_tts_url",
+                    "voice_chat_doubao_api_key", "voice_chat_hw_recommend"):
+            row = dlg.findChild(SettingRow, f"settingRow_{key}")
+            assert row is not None, key
+            assert model_page.isAncestorOf(row), key
+            assert not page.isAncestorOf(row), key
+        # 旧重复入口不再存在
+        assert dlg.findChild(SettingRow, "settingRow_voice_chat_persona") is None
+        assert dlg.findChild(SettingRow, "settingRow_voice_chat_llm_api_key") is None
         from PySide6.QtWidgets import QLabel
 
         voice_titles = [
@@ -1901,37 +1927,55 @@ def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypa
         assert "语音对话" not in voice_titles, voice_titles
         assert "语音报时" in voice_titles, voice_titles
         assert "待分类（开发期）" not in [label.text() for label in dlg.findChildren(QLabel)]
+        # 行为域里不再残留「语音识别 / 语音合成」小节标题
+        behavior_titles = [
+            label.text() for label in page.findChildren(QLabel)
+            if label.objectName() == "sectionTitle"
+        ]
+        assert "语音识别" not in behavior_titles and "语音合成" not in behavior_titles
         # 依赖显隐随行搬家仍成立：默认云后端下本地合成参数行保持收起
         hidden = [row.objectName() for row in rows if row.isHidden()]
-        assert "settingRow_voice_chat_tts_url" in hidden, hidden
+        assert "settingRow_voice_chat_danmaku_bili_room_id" in hidden, hidden
         assert "settingRow_voice_chat_enabled" not in hidden, hidden
-        # 保存照旧写回 voice_chat_* 键（行的显隐/搬家不影响写回口径）
+        # 保存写回行为键（模型键由模型与 API 域写回）
         writes = _write_keys(dlg, monkeypatch)
         assert dlg._write_config()
-        assert [k for k in writes if k.startswith("voice_chat")]
+        written = set(writes)
+        assert _VOICE_BEHAVIOR_KEYS <= written
+        assert "voice_chat_tts_url" in written
     finally:
         dlg.close()
         app.processEvents()
 
 
 def test_voice_chat_domain_inactive_shows_only_the_activate_row(tmp_path, monkeypatch):
-    """未激活：域页只有「启用语音对话」一行；保存 0 个 voice_chat 键、不碰激活集。"""
+    """未激活：域页只有「启用语音对话」一行；保存 0 个 voice_chat 行为键、不碰激活集。
+
+    语音（报时）仍激活时页面照常构造（共用合成配置），模型/服务键归「模型与 API」域
+    写回；行为键一个都不写。
+    """
+    from pet.modern_settings_dialog import SettingRow
+
     _freeze_all_but("voice_chat")
     app, dlg = _build_dialog(tmp_path, monkeypatch)
     try:
-        assert dlg.voice_chat_page is None
+        assert dlg.voice_chat_page is not None, "语音激活时构造页面以提供共享合成配置"
         assert "语音对话" in _sidebar_labels(dlg)
         assert _voice_chat_domain_keys(dlg) == ["voice_chat_activate"]
         row = _voice_chat_domain_rows(dlg)[0]
         assert row.label.text() == "启用语音对话"
         assert "重启" in row.hint_label.text()
+        model_page = _domain_page(dlg, "模型与 API")
+        assert model_page is not None
+        assert model_page.findChild(SettingRow, "settingRow_voice_chat_tts_backend") is not None
         # 行键不是配置键：默认值标记链（「行键即顶层键」回落）不会把它当 config 键
         marked = {r.objectName() for r, _c, _d in getattr(dlg, "_default_mark_rows", ())}
         assert "settingRow_voice_chat_activate" not in marked
         writes = _write_keys(dlg, monkeypatch)
         assert dlg._write_config()
-        assert not [k for k in writes if k.startswith("voice_chat")]
-        assert "feature_activation" not in writes, "开关没动过，激活集一个字都不许碰"
+        written = set(writes)
+        assert not (_VOICE_BEHAVIOR_KEYS & written), "未激活态绝不写语音对话行为键"
+        assert "feature_activation" not in written, "开关没动过，激活集一个字都不许碰"
     finally:
         dlg.close()
         app.processEvents()
@@ -1961,8 +2005,8 @@ def test_voice_chat_activate_toggle_stages_activation_without_config_keys(tmp_pa
         row.control.setChecked(True)
         writes = _write_keys(dlg, monkeypatch)
         assert dlg._write_config()
-        assert not [k for k in writes if k.startswith("voice_chat")], (
-            "未激活态绝不写 voice_chat_* 配置键"
+        assert not (_VOICE_BEHAVIOR_KEYS & set(writes)), (
+            "未激活态绝不写语音对话行为配置键"
         )
         assert "feature_activation" in writes
         enabled = dlg.config.data["feature_activation"]["enabled"]

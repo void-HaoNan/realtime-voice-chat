@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """语音对话启动服务编排器 + 右下角逐项进度弹窗的数据源。
 
-固定五步各自独立检查（只读现有 status API，不启动/不杀任何外部进程）：
-① 语音模块/开关 ② LLM+豆包密钥 ③ TTS 后端（云=密钥；本地=目录/exe/api_v2 + manager.status）
-④ 直播弹幕（平台/房间/登录/服务） ⑤ 显卡探测（hw_cache_ready，在飞=探测中）。
+固定六步各自独立检查（只读现有 status API，不启动/不杀任何外部进程）：
+① 语音模块/开关 ② LLM+豆包密钥 ③ 语音识别服务（云=密钥；本地=manager.status）
+④ TTS 后端（云=密钥；本地=目录/exe/api_v2 + manager.status）
+⑤ 直播弹幕（平台/房间/登录/服务） ⑥ 显卡探测（hw_cache_ready，在飞=探测中）。
 
 轮询：``scheduler``（宿主注入 QTimer 适配器 / 测试注入 fake）每 500ms 触发，
 直到全部步骤进入终态（ok|warn|fail|skip）或超过 ``timeout_ms``（默认 25s；
@@ -37,10 +38,11 @@ from . import voice_factory
 
 log = logging.getLogger(__name__)
 
-STEP_IDS = ("voice", "keys", "tts", "danmaku", "gpu")
+STEP_IDS = ("voice", "keys", "asr", "tts", "danmaku", "gpu")
 STEP_LABELS = {
     "voice": "语音对话开关",
     "keys": "模型与语音密钥",
+    "asr": "语音识别服务",
     "tts": "语音合成服务",
     "danmaku": "直播弹幕",
     "gpu": "显卡探测",
@@ -89,6 +91,7 @@ class StartupOrchestrator:
         config,
         *,
         tts_manager=None,
+        asr_manager=None,
         douyinlive_manager=None,
         voice_service=_VOICE_SERVICE_UNSET,
         voice_error="",
@@ -104,6 +107,7 @@ class StartupOrchestrator:
     ):
         self.config = config
         self._tts_manager = tts_manager
+        self._asr_manager = asr_manager
         self._douyinlive_manager = douyinlive_manager
         self._voice_service = voice_service
         self._voice_error = str(voice_error or "")
@@ -210,6 +214,13 @@ class StartupOrchestrator:
             if step["state"] in ("fail", "warn")
         ]
         return "；".join(lines)
+
+    def failure_items(self):
+        """失败/警告步骤明细（供主动配置弹窗收集缺项）。"""
+        return [
+            dict(step) for step in self.steps
+            if step["state"] in ("fail", "warn")
+        ]
 
     def open_settings(self):
         """「去设置」出路：调用宿主注入的 open_settings（点击通知/汇总动作）。"""
@@ -380,6 +391,8 @@ class StartupOrchestrator:
             return self._check_voice()
         if sid == "keys":
             return self._check_keys()
+        if sid == "asr":
+            return self._check_asr()
         if sid == "tts":
             return self._check_tts()
         if sid == "danmaku":
@@ -469,15 +482,31 @@ class StartupOrchestrator:
         return backend or "doubao_cloud"
 
     def _asr_backend(self):
-        raw = self.config.get("voice_chat_asr_backend") or "doubao_cloud"
-        return str(raw).strip().lower() or "doubao_cloud"
+        try:
+            backend = voice_factory.resolve_asr_backend(
+                self.config, log=lambda *_args: None)
+        except Exception:
+            log.exception("解析识别后端失败")
+            try:
+                backend = self.config.get("voice_chat_asr_backend") or "doubao_cloud"
+            except Exception:
+                backend = "doubao_cloud"
+        backend = str(backend or "").strip().lower()
+        return backend or "doubao_cloud"
+
+    def _llm_key(self):
+        try:
+            return voice_factory.resolve_llm_key(self.config, secrets=self._secrets)
+        except Exception:
+            log.exception("解析模型密钥失败")
+            return self._secret(_SECRET_LLM)
 
     def _check_keys(self):
         gate = self._enabled_gate()
         if gate:
             return ("skip", gate, None)
         missing = []
-        if not self._secret(_SECRET_LLM):
+        if not self._llm_key():
             missing.append(" LLM 密钥")
         needs_doubao = (
             self._asr_backend() == "doubao_cloud"
@@ -489,6 +518,92 @@ class StartupOrchestrator:
             detail = "；".join(f"缺少{name}：{MISSING_SUFFIX}" for name in missing)
             return ("fail", detail, SETTINGS_ACTION)
         return ("ok", "密钥已配置", None)
+
+    def _check_asr(self):
+        gate = self._enabled_gate()
+        if gate:
+            return ("skip", gate, None)
+        backend = self._asr_backend()
+        if backend == "doubao_cloud":
+            if not self._secret(_SECRET_DOUBAO):
+                return ("fail", f"缺少豆包云密钥：{MISSING_SUFFIX}", SETTINGS_ACTION)
+            return ("ok", "豆包云识别已配置", None)
+        manager = self._asr_manager_for()
+        if manager is None:
+            return ("fail", f"本地语音识别服务不可用：{MISSING_SUFFIX}", SETTINGS_ACTION)
+        try:
+            status = manager.status()
+        except Exception as exc:  # noqa: BLE001 - 状态查询失败降级为失败
+            return (
+                "fail",
+                f"本地语音识别服务状态查询失败：{type(exc).__name__}: {exc}（{MISSING_SUFFIX}）",
+                SETTINGS_ACTION,
+            )
+        status = status if isinstance(status, dict) else {}
+        state = str(status.get("state") or "").strip().lower()
+        if state == "running":
+            return ("ok", "本地语音识别服务已就绪", None)
+        if state == "starting":
+            return ("pending", "正在启动本地语音识别服务…", None)
+        reason = str(status.get("reason") or "").strip()
+        if state in ("not_installed", "model_missing", "failed", "probe_failed"):
+            base = {
+                "not_installed": "本地语音识别服务未安装",
+                "model_missing": "本地语音识别模型未下载",
+                "failed": "本地语音识别服务启动失败",
+                "probe_failed": "本地语音识别服务探测失败",
+            }[state]
+            detail = f"{base}：{reason}" if reason else base
+            return ("fail", f"{detail}（{MISSING_SUFFIX}）", SETTINGS_ACTION)
+        if state == "stopped":
+            base = "本地语音识别服务未启动"
+            if reason:
+                base = f"{base}：{reason}"
+            if bool(self.config.get("voice_chat_asr_autostart", True)):
+                return (
+                    "fail",
+                    f"{base}；去设置安装/启动（{MISSING_SUFFIX}）",
+                    SETTINGS_ACTION,
+                )
+            return (
+                "fail",
+                f"{base}：{MISSING_SUFFIX}",
+                SETTINGS_ACTION,
+            )
+        return ("pending", "等待本地语音识别服务启动…", None)
+
+    def _asr_manager_for(self):
+        if self._asr_manager is not None:
+            return self._asr_manager
+        try:
+            from realtime_voice_chat.asr_service import LocalAsrServiceManager
+
+            service_dir = str(self.config.get("voice_chat_asr_service_dir") or "").strip()
+            url = (
+                str(self.config.get("voice_chat_asr_url") or "").strip()
+                or voice_factory.DEFAULT_LOCAL_ASR_URL
+            )
+            model_dir = str(self.config.get("voice_chat_asr_model_dir") or "").strip()
+            device = str(self.config.get("voice_chat_asr_device") or "auto").strip() or "auto"
+            base_dir = getattr(self.config, "dir", None)
+            status_path = (
+                os.path.join(str(base_dir), "voice-asr-service.json")
+                if base_dir else ""
+            )
+            self._asr_manager = LocalAsrServiceManager(
+                service_dir=service_dir,
+                url=url,
+                status_path=status_path,
+                model_dir=model_dir,
+                model="",
+                device=device,
+                config_dir=str(base_dir) if base_dir else "",
+                log=lambda *_args: None,
+            )
+        except Exception:
+            log.exception("构造本地语音识别服务状态管理器失败")
+            return None
+        return self._asr_manager
 
     def _check_tts(self):
         gate = self._enabled_gate()

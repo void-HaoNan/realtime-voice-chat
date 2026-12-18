@@ -18,7 +18,10 @@ _CLASSIC_STYLE_LABEL = CHAT_UI_STYLE_LABELS['classic']
 
 
 class ChatSettingsDialog(QDialog):
-    """AI 对话设置对话框。
+    """旧版独立 AI 对话设置对话框（legacy / compat）。
+
+    已由 ``ModernSettingsDialog`` 的「AI 与对话」「模型与 API」域取代，不再接入任何菜单/
+    托盘入口；类本体保留给既有测试与旧调用方兼容，行为保持不变。
 
     支持多 Provider / API 列表：可以在一个对话框里维护多套模型服务配置，
     通过下拉框快速切换当前要使用/编辑的 API；保存后 active_provider 会切到

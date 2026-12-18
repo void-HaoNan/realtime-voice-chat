@@ -360,6 +360,9 @@ if (-not $SkipBuild) {
     # 漏掉这一行不会有任何报错（只有源文件不存在时 PyInstaller 才会挡下），因此由
     # tests/test_application_icon.py 的打包契约测试守着。见 docs\ONEDIR_PACKAGING.md
     # 「运行期应用图标」。
+    # 本地语音转写（faster-whisper）工作进程：faster_whisper 动态加载模型文件与
+    # ctranslate2/tokenizers 的 native 扩展，PyInstaller 静态分析收不全，显式 collect-all；
+    # hidden-import 兜住工作进程模块（命令行 `--local-asr-service` 路由，同 OCR worker）。
     python -m PyInstaller --noconfirm --clean --onedir --windowed --noupx `
         --name $name `
         --distpath dist-onedir `
@@ -369,6 +372,10 @@ if (-not $SkipBuild) {
         --collect-all certifi `
         --collect-all PySide6.QtMultimedia `
         --collect-all edge_tts `
+        --collect-all faster_whisper `
+        --collect-all ctranslate2 `
+        --collect-all tokenizers `
+        --hidden-import realtime_voice_chat.asr_worker `
         --collect-all aiohttp `
         --collect-all aiofiles `
         --collect-all tzdata `

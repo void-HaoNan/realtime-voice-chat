@@ -96,6 +96,10 @@ def test_page_constructs_from_empty_config(make_page):
     assert page.endpoint_long_ms_spin.value() == 450
     assert page.endpoint_rms_spin.value() == 300
     assert page.asr_language_select.currentData() == "zh"
+    assert page.asr_service_dir_edit.text() == ""
+    assert page.asr_autostart_check.isChecked() is True
+    assert page.asr_model_dir_edit.text() == ""
+    assert page.asr_device_select.currentData() == "auto"
     assert page.tts_language_select.currentData() == "zh"
     assert page.tts_url_edit.text() == "http://127.0.0.1:9880"
     assert page.secret_edit.text() == ""
@@ -133,6 +137,10 @@ def test_apply_writes_every_key(make_page):
     page.asr_backend_select.setCurrentData("qwen3")
     page.asr_url_edit.setText("  http://127.0.0.1:8001  ")
     page.asr_language_select.setCurrentData("en")
+    page.asr_service_dir_edit.setText("  D:/local-asr  ")
+    page.asr_autostart_check.setChecked(False)
+    page.asr_model_dir_edit.setText("  D:/models/whisper  ")
+    page.asr_device_select.setCurrentData("cuda")
     page.tts_backend_select.setCurrentData("gpt_sovits")
     page.tts_url_edit.setText("http://127.0.0.1:9880")
     page.tts_model_gpt_edit.setText("D:/gpt-sovits/GPT_weights/m.ckpt")
@@ -154,6 +162,10 @@ def test_apply_writes_every_key(make_page):
     assert cfg.data["voice_chat_asr_backend"] == "qwen3"
     assert cfg.data["voice_chat_asr_url"] == "http://127.0.0.1:8001"
     assert cfg.data["voice_chat_asr_language"] == "en"
+    assert cfg.data["voice_chat_asr_service_dir"] == "D:/local-asr"
+    assert cfg.data["voice_chat_asr_autostart"] is False
+    assert cfg.data["voice_chat_asr_model_dir"] == "D:/models/whisper"
+    assert cfg.data["voice_chat_asr_device"] == "cuda"
     assert cfg.data["voice_chat_tts_backend"] == "gpt_sovits"
     assert cfg.data["voice_chat_tts_url"] == "http://127.0.0.1:9880"
     assert cfg.data["voice_chat_tts_model_gpt"] == "D:/gpt-sovits/GPT_weights/m.ckpt"
@@ -204,6 +216,10 @@ def test_refresh_from_config_reads_back_without_writing(make_page):
         "voice_chat_asr_backend": "whisper",
         "voice_chat_asr_url": "http://127.0.0.1:9001",
         "voice_chat_asr_language": "zh",
+        "voice_chat_asr_service_dir": "D:/asr-service",
+        "voice_chat_asr_autostart": False,
+        "voice_chat_asr_model_dir": "D:/asr-model",
+        "voice_chat_asr_device": "cpu",
         "voice_chat_tts_backend": "gpt_sovits",
         "voice_chat_tts_url": "http://127.0.0.1:9880",
         "voice_chat_tts_model_gpt": "D:/m/gpt.ckpt",
@@ -230,6 +246,10 @@ def test_refresh_from_config_reads_back_without_writing(make_page):
     assert page.asr_backend_select.currentData() == "whisper"
     assert page.asr_url_edit.text() == "http://127.0.0.1:9001"
     assert page.asr_language_select.currentData() == "zh"
+    assert page.asr_service_dir_edit.text() == "D:/asr-service"
+    assert page.asr_autostart_check.isChecked() is False
+    assert page.asr_model_dir_edit.text() == "D:/asr-model"
+    assert page.asr_device_select.currentData() == "cpu"
     assert page.tts_backend_select.currentData() == "gpt_sovits"
     assert page.tts_model_gpt_edit.text() == "D:/m/gpt.ckpt"
     assert page.tts_model_sovits_edit.text() == "D:/m/sovits.pth"
@@ -389,6 +409,56 @@ def test_asr_url_row_only_for_local_backends(make_page):
     assert not page.rows["voice_chat_asr_url"].isVisible()
 
 
+def test_behavior_widgets_excludes_model_rows_and_old_section_headers(make_page):
+    from pet.voice_chat import settings_page as settings_page_keys
+
+    page, _ = make_page()
+    behavior = page.behavior_widgets()
+    behavior_objs = set(behavior)
+    for widget in behavior:
+        behavior_objs.update(widget.findChildren(type(page.rows["voice_chat_enabled"])))
+    behavior_ids = {id(w) for w in behavior_objs}
+    for key in (
+        "voice_chat_asr_backend", "voice_chat_asr_url", "voice_chat_asr_service_dir",
+        "voice_chat_tts_backend", "voice_chat_tts_url", "voice_chat_tts_service_dir",
+        "voice_chat_tts_model_gpt", "voice_chat_doubao_api_key",
+        "voice_chat_hw_recommend",
+    ):
+        assert id(page.rows[key]) not in behavior_ids, key
+    for key in (
+        "voice_chat_enabled", "pet_volume", "voice_chat_input_device",
+        "voice_chat_danmaku_enabled", "voice_chat_endpoint_short_ms",
+        settings_page_keys.DANMAKU_CLI_PATH_KEY,
+    ):
+        assert id(page.rows[key]) in behavior_ids, key
+    from PySide6.QtWidgets import QLabel
+
+    titles = [w.text() for w in behavior if isinstance(w, QLabel)
+              and w.objectName() == "sectionTitle"]
+    assert "语音识别" not in titles and "语音合成" not in titles
+    assert "基础设置" in titles and "直播弹幕" in titles
+    assert len(page.domain_widgets()) >= len(behavior)
+
+
+def test_asr_local_service_rows_follow_backend(make_page):
+    page, _ = make_page()
+    assert not page.rows["voice_chat_asr_service_dir"].isVisible()
+    assert not page.rows["voice_chat_asr_device"].isVisible()
+    page.asr_backend_select.setCurrentData("whisper")
+    page.tts_backend_select.setCurrentData("gpt_sovits")
+    QApplication.processEvents()
+    for key in (
+        "voice_chat_asr_url", "voice_chat_asr_service_dir",
+        "voice_chat_asr_autostart", "voice_chat_asr_model_dir", "voice_chat_asr_device",
+    ):
+        assert page.rows[key].isVisible(), key
+    assert not page.rows["voice_chat_doubao_api_key"].isVisible()
+    page.asr_backend_select.setCurrentData("doubao_cloud")
+    QApplication.processEvents()
+    assert not page.rows["voice_chat_asr_service_dir"].isVisible()
+    assert page.rows["voice_chat_doubao_api_key"].isVisible()
+
+
 def test_secret_row_only_when_a_cloud_backend_is_selected(make_page):
     page, _ = make_page()
     assert page.rows["voice_chat_doubao_api_key"].isVisible()
@@ -403,15 +473,13 @@ def test_secret_row_only_when_a_cloud_backend_is_selected(make_page):
     assert page.rows["voice_chat_doubao_api_key"].isVisible()
 
 
-def test_persona_row_roundtrip(make_page):
-    """人设入口：语音域可编辑 default_system_prompt（与 AI 对话共用单一真源）。"""
+def test_persona_row_removed_from_voice_chat_page(make_page):
+    """人设提示词只留「AI 与对话 · 人设」入口：本页不再有重复行，也不写 chat 段。"""
     page, cfg = make_page({"chat": {"default_system_prompt": "你是傲娇的猫娘小咪"}})
-    assert page.persona_edit.toPlainText() == "你是傲娇的猫娘小咪"
-    page.persona_edit.setPlainText("你是温柔的小鲸")
+    assert "voice_chat_persona" not in page.rows
+    assert not hasattr(page, "persona_edit")
     page.apply_to_config()
-    assert cfg.data["chat"]["default_system_prompt"] == "你是温柔的小鲸"
-    page.refresh_from_config()
-    assert page.persona_edit.toPlainText() == "你是温柔的小鲸"
+    assert cfg.data["chat"]["default_system_prompt"] == "你是傲娇的猫娘小咪"
 
 
 # ---------------------------------------------------------------- 直播弹幕
@@ -545,7 +613,7 @@ def test_danmaku_platform_driven_visibility_and_single_account_area(make_page):
     assert page.danmaku_start_hint.isVisible()
 
 
-def test_danmaku_paths_and_weights_live_in_advanced_fold(make_page):
+def test_danmaku_paths_live_in_advanced_fold_and_weights_in_model_section(make_page):
     from pet.voice_chat import settings_page
     from pet.settings_widgets import CollapsibleGroup
 
@@ -554,8 +622,6 @@ def test_danmaku_paths_and_weights_live_in_advanced_fold(make_page):
     assert isinstance(group, CollapsibleGroup)
     assert group.is_expanded() is False
     for key in (
-        "voice_chat_tts_model_gpt",
-        "voice_chat_tts_model_sovits",
         settings_page.DANMAKU_CLI_PATH_KEY,
         settings_page.DOUYINLIVE_DIR_KEY,
     ):
@@ -568,6 +634,18 @@ def test_danmaku_paths_and_weights_live_in_advanced_fold(make_page):
                 break
             ancestor = ancestor.parentWidget()
         assert inside, f"{key} 应在高级折叠里"
+    behavior_ids = {id(w) for w in page.behavior_widgets()}
+    for key in ("voice_chat_tts_model_gpt", "voice_chat_tts_model_sovits"):
+        row = page.rows[key]
+        assert id(row) not in behavior_ids
+        ancestor = row.parentWidget()
+        inside = False
+        while ancestor is not None:
+            if isinstance(ancestor, CollapsibleGroup):
+                inside = True
+                break
+            ancestor = ancestor.parentWidget()
+        assert not inside, f"{key} 已随语音合成归「模型与 API」域，不再在行为域高级折叠里"
 
 
 def test_asr_language_hint_does_not_promise_auto_mixed_language(make_page):
@@ -966,7 +1044,8 @@ def test_install_progress_text_four_phases():
 
 # ---------------------------------------------------------------- 新增回归：密钥 / 朗读 / 后台状态
 
-def test_llm_key_is_written_to_keychain_not_config(make_page, monkeypatch):
+def test_legacy_llm_key_ui_removed_and_not_written(make_page, monkeypatch):
+    """旧模型 API Key 行已移除（由「模型与 API · 对话模型」当前服务商密钥取代）。"""
     from pet.voice_chat import settings_page
 
     saved: dict[str, str] = {}
@@ -974,39 +1053,13 @@ def test_llm_key_is_written_to_keychain_not_config(make_page, monkeypatch):
         settings_page.tts_secrets, "set",
         lambda ref, value: saved.__setitem__(ref, value) or True)
     page, cfg = make_page()
-
-    page.llm_key_edit.setText("llm-plain-secret")
-    page.apply_to_config()
-
-    assert saved == {settings_page.LLM_KEY_REF: "llm-plain-secret"}
-    assert settings_page.LLM_KEY_REF not in cfg.data
-    assert "llm-plain-secret" not in str(cfg.data)
-    assert "voice_chat_llm_api_key" not in cfg.data
-    assert page.llm_key_edit.text() == "", "保存后输入框清空"
-    page.close()
-
-
-def test_llm_key_row_reports_state_and_clear(make_page, monkeypatch):
-    from pet.voice_chat import settings_page
-
-    store = {settings_page.LLM_KEY_REF: "llm-saved"}
-    monkeypatch.setattr(settings_page.tts_secrets, "get", lambda ref: store.get(ref, ""))
-    monkeypatch.setattr(settings_page.tts_secrets, "persisted", lambda ref: True)
-    page, _ = make_page()
     try:
-        assert page.llm_key_edit.echoMode() == page.llm_key_edit.EchoMode.Password
-        assert page.llm_key_edit.text() == "", "已保存的密钥不回显"
-        assert "已保存" in page.rows["voice_chat_llm_api_key"].hint_label.text()
-        cleared: list[str] = []
-
-        def fake_clear(ref):
-            cleared.append(ref)
-            store.pop(ref, None)
-
-        monkeypatch.setattr(settings_page.tts_secrets, "clear", fake_clear)
-        page.llm_key_clear_btn.click()
-        assert cleared == [settings_page.LLM_KEY_REF]
-        assert "还没设置" in page.rows["voice_chat_llm_api_key"].hint_label.text()
+        assert "voice_chat_llm_api_key" not in page.rows
+        assert not hasattr(page, "llm_key_edit")
+        assert not hasattr(page, "llm_secret_edit")
+        page.apply_to_config()
+        assert settings_page.LLM_KEY_REF not in saved
+        assert "voice_chat_llm_api_key" not in cfg.data
     finally:
         page.close()
 
@@ -1044,11 +1097,20 @@ def test_danmaku_speak_defaults_to_on(make_page):
     page.close()
 
 
-def test_persona_apply_skips_when_untouched(make_page):
-    page, cfg = make_page({"chat": {"default_system_prompt": "初始人设"}})
-    cfg.data["chat"] = {"default_system_prompt": "别处改的人设"}
-    page.apply_to_config()
-    assert cfg.data["chat"]["default_system_prompt"] == "别处改的人设"
+def test_apply_split_model_and_behavior_keys(make_page):
+    """保存拆分：行为键与模型键各归各的入口；apply_to_config 仍兼容两者都写。"""
+    page, cfg = make_page()
+    page.enabled_check.setChecked(True)
+    page.asr_url_edit.setText("http://127.0.0.1:8001")
+    page.apply_behavior_to_config()
+    assert cfg.data["voice_chat_enabled"] is True
+    assert "voice_chat_asr_url" not in cfg.data
+
+    page, cfg2 = make_page()
+    page.asr_url_edit.setText("http://127.0.0.1:8001")
+    page.apply_model_to_config()
+    assert cfg2.data["voice_chat_asr_url"] == "http://127.0.0.1:8001"
+    assert "voice_chat_enabled" not in cfg2.data
     page.close()
 
 

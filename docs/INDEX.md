@@ -23,9 +23,11 @@
 | [`../HANDOFF-PROMPT.md`](../HANDOFF-PROMPT.md) | 新仓接管入口：定位、架构边界、纪律、版本落点与当前进度（唯一状态入口）。 | 接手/继续开发时第一份必读；每批改动后回写进度。 |
 | [`../AGENTS.md`](../AGENTS.md) | 工程指南：核心包 `realtime_voice_chat/` 红线（stdlib + aiohttp）、桌宠适配器（Qt/PySide6）约定、文档/证据/CI 纪律与 Context pointers。 | 提交任何代码之前；改核心/适配器/打包/设置前先查 Context pointers。 |
 | [`../LICENSE`](../LICENSE) | MIT 许可，保留上游 MerZlin/dsh-pet-indesktop 署名。 | 分发、修改许可或引用授权口径时。 |
+| [`../LOCAL-ASR-安装指引.md`](../LOCAL-ASR-安装指引.md) | 本地 faster-whisper 语音转写：随包组件/模型自动查找、模型下载、状态含义与开发启动命令。 | 配置本地语音识别、排查「未安装/未启动/模型未下载/检测失败」时。 |
 | [`../update.json`](../update.json) | 在线更新清单（0.1.0，空资产；指向 `void-HaoNan/realtime-voice-chat`）。 | 发版前填写 Release 资产与摘要时。 |
 | [`PR-REPORT-TEMPLATE.md`](PR-REPORT-TEMPLATE.md) | 交付证据模板：修改文件说明 / 性能分析 / 实机运行记录。 | 写任何 PR 报告或功能批次报告前。 |
 | [`PR-REPORT-CLUSTER-AUDIT-FIX-2026-12-18.md`](PR-REPORT-CLUSTER-AUDIT-FIX-2026-12-18.md) | 全仓集群审计修复批 PR 报告：核心语音/设置启动/安装安全/桌宠稳定性/测试治理的修改文件说明、性能分析与运行记录。 | 复核本批修复范围、回滚与遗留项时。 |
+| [`PR-REPORT-SETTINGS-ASR-REFACTOR-2026-12-18.md`](PR-REPORT-SETTINGS-ASR-REFACTOR-2026-12-18.md) | 设置页/桌面宠物设置体系重构 + 本地语音转写服务 + 统一模型 API + 报时 TTS 迁移 + 缺项引导弹窗的修改文件说明、性能分析与运行记录。 | 复核本次设置/语音服务重构范围与遗留项时。 |
 | [`history/README.md`](history/README.md) | 旧仓历史归档说明与清单（PR 报告、审计、验收、发布稿、交接）。 | 追溯旧仓某个决定/先例时；不要把它当新仓现状。 |
 
 ---

@@ -70,17 +70,16 @@ def test_default_chime_config_has_all_flat_keys():
         "voice_chime_voice",
         "voice_chime_rate",
         "voice_chime_pitch",
-        "voice_chime_mimo_model",
-        "voice_chime_mimo_voice",
-        "voice_chime_mimo_style",
-        "voice_chime_sapi_rate",
-        "voice_chime_sapi_voice",
         "voice_chime_doubao_pitch",
         "voice_chime_doubao_speaker",
+        "voice_chat_tts_url",
+        "voice_chat_tts_ref_audio",
+        "voice_chat_tts_ref_text",
+        "voice_chat_tts_language",
     }
     assert cfg["voice_chime_schedule"] in SCHEDULE_KEYS
     assert cfg["voice_chime_enabled"] is False  # 默认关闭：主动打扰型功能，用户显式开启
-    assert cfg["voice_chime_tts_backend"] == DEFAULT_BACKEND  # 默认后端免凭据，开箱即有声
+    assert cfg["voice_chime_tts_backend"] == DEFAULT_BACKEND == "doubao"
     assert cfg["voice_chime_volume"] == DEFAULT_VOLUME
     assert cfg["voice_chime_show_bubble"] is DEFAULT_SHOW_BUBBLE
     assert cfg["voice_chime_show_quote"] is DEFAULT_SHOW_QUOTE
@@ -655,9 +654,9 @@ def _make_svc(cfg: dict | None = None):
     from pet.voice.chime_service import VoiceChimeService
 
     svc = object.__new__(VoiceChimeService)
-    # 凭据读空：测试不该依赖开发者机器上真实存在的钥匙串条目（否则「没配 Key
-    # 就回退 edge」这类用例会因本机存过 Key 而变脸）。只改实例，不污染模块。
-    svc._secret_values = lambda: {}
+    # 注入假豆包 Key：测试不该依赖开发者机器上真实存在的钥匙串条目，同时保证默认
+    # 后端（doubao）在纯逻辑用例里自报可用。只改实例，不污染模块。
+    svc._secret_values = lambda: {"doubao": {"api_key": "test-key"}}
     svc._cfg = {
         "show_bubble": True,
         "show_quote": True,
@@ -772,7 +771,6 @@ def test_maybe_precache_respects_window_busy_and_slot(monkeypatch, tmp_path):
         def start(self):
             started.append(1)
 
-    monkeypatch.setattr("pet.tts.edge._EDGE_TTS_AVAILABLE", True)
     monkeypatch.setattr(svc_mod, "_TTSWorker", DummyWorker)
     monkeypatch.setattr(
         svc_mod,
@@ -807,7 +805,6 @@ def test_maybe_precache_respects_window_busy_and_slot(monkeypatch, tmp_path):
 def test_maybe_precache_outside_window_does_nothing(monkeypatch, tmp_path):
     import pet.voice.chime_service as svc_mod
 
-    monkeypatch.setattr("pet.tts.edge._EDGE_TTS_AVAILABLE", True)
     monkeypatch.setattr(svc_mod, "next_chime_in_seconds", lambda _now, _cfg: 120)
     monkeypatch.setattr(
         svc_mod,
@@ -843,7 +840,6 @@ def test_fire_cache_hit_uses_bubble_sentence(monkeypatch, tmp_path):
     """缓存命中路径：语音文本进缓存键与合成，气泡用阿拉伯数字文本。"""
     import pet.voice.chime_service as svc_mod
 
-    monkeypatch.setattr("pet.tts.edge._EDGE_TTS_AVAILABLE", True)
     monkeypatch.setattr(svc_mod, "cache_key", lambda _text, *_a, **_kw: "hit")
     seen = []
     svc = _make_svc({"volume": 100})
@@ -898,7 +894,6 @@ def test_on_tick_uses_precached_bubble_text(monkeypatch, tmp_path):
     """命中预合成时，气泡复用预合成阶段算好的阿拉伯数字文本。"""
     import pet.voice.chime_service as svc_mod
 
-    monkeypatch.setattr("pet.tts.edge._EDGE_TTS_AVAILABLE", True)
     monkeypatch.setattr(svc_mod, "chime_slot", lambda dt, _cfg: "2026-09-15T15:00#hourly")
     seen = []
     svc = _make_svc({"enabled": True, "schedule": "hourly"})
@@ -955,14 +950,13 @@ def test_edge_pitch_arg(value, expected):
 
 
 def test_cache_key_stable_and_content_sensitive():
-    cfg = {"voice": "zh-CN-XiaoxiaoNeural", "rate": 0, "pitch": 0}
+    cfg = {"voice": "zh_female_peiqi_uranus_bigtts", "pitch": 15}
     key = cache_key("现在是上午九点整", cfg)
     assert isinstance(key, str) and len(key) == 16
     assert cache_key("现在是上午九点整", cfg) == key  # 同文本同配置幂等
     assert cache_key("现在是上午十点整", cfg) != key  # 文本不同键不同
-    assert cache_key("现在是上午九点整", {**cfg, "rate": 10}) != key  # rate 影响键
-    assert cache_key("现在是上午九点整", {**cfg, "pitch": 5}) != key  # pitch 影响键
-    assert cache_key("现在是上午九点整", {**cfg, "voice": "en-US-GuyNeural"}) != key
+    assert cache_key("现在是上午九点整", {**cfg, "pitch": 20}) != key  # 音调影响键
+    assert cache_key("现在是上午九点整", {**cfg, "voice": "zh_female_vv_uranus_bigtts"}) != key
 
 
 def test_normalize_chime_config_enabled_string_false_is_off():
@@ -974,29 +968,73 @@ def test_normalize_chime_config_enabled_string_false_is_off():
 
 
 def test_pick_quote_language_follows_active_backend_voice():
-    """台词语言按当前生效后端自己的音色判定，而不是只看 edge 平铺 voice。"""
+    """台词语言：豆包默认中文；本地 GPT-SoVITS 按共享合成语言（ja/en 用英文库）。"""
     now = datetime(2026, 9, 15, 1, 0)
-    mimo_en = normalize_chime_config({
-        "voice_chime_tts_backend": "mimo",
-        "voice_chime_mimo_voice": "Mia",
-        "voice_chime_voice": "zh-CN-XiaoxiaoNeural",
+    doubao = normalize_chime_config({"voice_chat_tts_backend": "doubao_cloud"})
+    assert doubao["backend"] == "doubao"
+    assert pick_quote(now, doubao) in CHINESE_QUOTES
+
+    gpt_zh = normalize_chime_config({
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_tts_language": "zh",
     })
-    assert pick_quote(now, mimo_en) in ENGLISH_QUOTES
-    mimo_zh = normalize_chime_config({
-        "voice_chime_tts_backend": "mimo",
-        "voice_chime_mimo_voice": "冰糖",
-        "voice_chime_voice": "en-US-GuyNeural",
+    assert pick_quote(now, gpt_zh) in CHINESE_QUOTES
+
+    gpt_en = normalize_chime_config({
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_tts_language": "en",
     })
-    assert pick_quote(now, mimo_zh) in CHINESE_QUOTES
-    sapi_en = normalize_chime_config({
-        "voice_chime_tts_backend": "sapi",
-        "voice_chime_sapi_voice": "Microsoft Zira Desktop - English (United States)",
-        "voice_chime_voice": "zh-CN-XiaoxiaoNeural",
+    assert pick_quote(now, gpt_en) in ENGLISH_QUOTES
+
+    gpt_ja = normalize_chime_config({
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_tts_language": "ja",
     })
-    assert pick_quote(now, sapi_en) in ENGLISH_QUOTES
-    sapi_auto = normalize_chime_config({
-        "voice_chime_tts_backend": "sapi",
-        "voice_chime_sapi_voice": "",
-        "voice_chime_voice": "en-US-GuyNeural",
+    assert pick_quote(now, gpt_ja) in ENGLISH_QUOTES
+
+
+def test_normalize_follows_shared_voice_chat_tts_backend():
+    """报时合成后端跟随共享 voice_chat_tts_backend；旧 voice_chime_tts_backend 仅作迁移。"""
+    from pet.voice_chime import clean_backend
+
+    shared_gpt = normalize_chime_config({
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chime_tts_backend": "edge",
     })
-    assert pick_quote(now, sapi_auto) in CHINESE_QUOTES
+    assert shared_gpt["backend"] == "gpt_sovits", "共享键优先，旧键被忽略"
+
+    shared_cloud = normalize_chime_config({
+        "voice_chat_tts_backend": "doubao_cloud",
+        "voice_chime_tts_backend": "gpt_sovits",
+    })
+    assert shared_cloud["backend"] == "doubao"
+
+    for legacy in ("edge", "mimo", "sapi", "bogus", ""):
+        assert normalize_chime_config({"voice_chime_tts_backend": legacy})["backend"] == "doubao"
+        assert clean_backend(legacy) == "doubao"
+
+    assert normalize_chime_config({"voice_chime_tts_backend": "gpt_sovits"})["backend"] == "gpt_sovits"
+    assert normalize_chime_config({"voice_chime_tts_backend": "doubao"})["backend"] == "doubao"
+    assert clean_backend("doubao_cloud") == "doubao"
+    assert clean_backend("GPT_SOVITS") == "gpt_sovits"
+
+
+def test_normalize_maps_shared_doubao_voice_and_gpt_sovits_fields():
+    cfg = normalize_chime_config({
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_tts_voice": "zh_female_vv_uranus_bigtts",
+        "voice_chime_doubao_pitch": 22,
+        "voice_chat_tts_url": "http://127.0.0.1:9999/",
+        "voice_chat_tts_ref_audio": "C:/ref.wav",
+        "voice_chat_tts_ref_text": "参考文本",
+        "voice_chat_tts_language": "ja",
+    })
+    doubao = cfg["providers"]["doubao"]
+    assert doubao["voice"] == "zh_female_vv_uranus_bigtts", "豆包音色优先取共享 voice_chat_tts_voice"
+    assert doubao["pitch"] == 22
+    assert doubao["api_key"] == "", "凭据不由纯逻辑层读取"
+    gpt = cfg["providers"]["gpt_sovits"]
+    assert gpt["url"] == "http://127.0.0.1:9999/"
+    assert gpt["ref_audio"] == "C:/ref.wav"
+    assert gpt["prompt_text"] == "参考文本"
+    assert gpt["language"] == "ja"

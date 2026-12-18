@@ -3,7 +3,8 @@
 
 配置键（蓝图 §5.1，顶层平铺，前缀 ``voice_chat_``）：
     voice_chat_enabled / _interrupt_enabled / _bubble_enabled
-    voice_chat_asr_backend / _asr_url / _asr_language
+    voice_chat_asr_backend / _asr_url / _asr_language / _asr_service_dir /
+    _asr_autostart / _asr_model_dir / _asr_device
     voice_chat_tts_backend / _tts_url / _tts_model_gpt / _tts_model_sovits /
     _tts_ref_audio / _tts_ref_text / _tts_language / _tts_voice
     voice_chat_input_device / _output_device
@@ -13,11 +14,17 @@
     _danmaku_batch_window_ms / _danmaku_cooldown_ms / _danmaku_speak
     （旧 ``voice_chat_danmaku_room_id`` 保留为当前平台兼容镜像，读到旧值迁移到平台键）
 
-云密钥不进 config：走 ``pet.tts_secrets``（secret_ref ``voice_chat/doubao_key`` 与
-``voice_chat/llm_key``，钥匙串 service ``dsh-pet-standalone``）。输入框只做一次性投递，
-保存后立即清空、从不回显已存的密钥；行提示只说「已保存 / 还没设置 / 没能保存上」。
-弹幕登录凭据全部走后台：B站 cookie 在钥匙串 ``voice_chat/danmaku_cookie``，抖音账号在
-钥匙串 ``voice_chat/douyin_account_id``，UI 里没有手动粘贴 cookie 的行。
+云密钥不进 config：走 ``pet.tts_secrets``（secret_ref ``voice_chat/doubao_key``，钥匙串
+service ``dsh-pet-standalone``）。输入框只做一次性投递，保存后立即清空、从不回显已存的
+密钥；行提示只说「已保存 / 还没设置 / 没能保存上」。弹幕登录凭据全部走后台：B站 cookie
+在钥匙串 ``voice_chat/danmaku_cookie``，抖音账号在钥匙串 ``voice_chat/douyin_account_id``，
+UI 里没有手动粘贴 cookie 的行。
+
+本页按「行为 / 模型服务」拆成两组行：``apply_behavior_to_config()`` 写开关/设备/弹幕等
+行为键（由「语音对话」域调用）；``apply_model_to_config()`` 写识别/合成服务键与豆包密钥
+（由「模型与 API」域调用）；``apply_to_config()`` 保留为独立页兼容入口（两者都调）。
+人设提示词与模型 API Key 分别归「AI 与对话 · 人设」和「模型与 API · 对话模型」，本页
+不再有重复入口。
 
 直播弹幕区按平台驱动分离：先选平台，再只展开当前平台的一个账号区与安装区；
 B站匿名可听（登录可选），抖音需要登录；更换/退出都要二次确认。
@@ -71,7 +78,8 @@ from realtime_voice_chat.douyinlive_service import DOUYIN_ACCOUNT_REF
 
 #: 豆包云密钥的钥匙串引用（蓝图 §5.1；与 config 键无关，明文不落配置文件）
 DOUBAO_KEY_REF = "voice_chat/doubao_key"
-#: 语音对话 LLM 密钥的钥匙串引用（与 voice_factory 消费的 ref 一致）
+#: 旧版语音对话 LLM 密钥的钥匙串引用：UI/保存已迁到「模型与 API · 对话模型」的当前服务商
+#: 配置；常量保留供运行期兼容读取老用户的钥匙串值（不再有界面入口）。
 LLM_KEY_REF = "voice_chat/llm_key"
 LLM_API_KEY_REF = LLM_KEY_REF
 #: 弹幕登录 cookie 的钥匙串引用（只在后台读写，不再有手动粘贴行）
@@ -129,8 +137,13 @@ logger = logging.getLogger("dsh-pet-standalone")
 
 ASR_BACKENDS = (
     ("doubao_cloud", "豆包云（免安装）"),
-    ("qwen3", "Qwen3-ASR（本地）（待接入，暂走豆包云）"),
-    ("whisper", "faster-whisper（本地）（待接入，暂走豆包云）"),
+    ("qwen3", "Qwen3-ASR（本地）（待接入）"),
+    ("whisper", "faster-whisper（本地）"),
+)
+ASR_DEVICES = (
+    ("auto", "自动（优先显卡）"),
+    ("cpu", "只用处理器"),
+    ("cuda", "显卡加速"),
 )
 TTS_BACKENDS = (
     ("doubao_cloud", "豆包云（免安装）"),
@@ -147,7 +160,6 @@ TTS_LANGUAGES = (
 )
 
 SECRET_HINT = "只存系统凭据库，不写进设置文件"
-LLM_SECRET_HINT = "语音对话调用模型用的 API Key；只存系统凭据库，不写进设置文件"
 #: 平台/房间提示（按当前平台动态替换）
 BILI_ROOM_HINT = "B站直播间号（短号亦可）；匿名就能连。"
 DOUYIN_ROOM_HINT = "抖音直播间号。"
@@ -636,6 +648,8 @@ class VoiceChatSettingsPage(QWidget):
         self.config = config
         self.rows: dict[str, SettingRow] = {}
         self._domain_widgets: list[QWidget] = []
+        self._behavior_widgets: list[QWidget] = []
+        self._model_widgets: list[QWidget] = []
         self._input_devices = input_devices()
         self._output_devices = output_devices()
 
@@ -660,16 +674,11 @@ class VoiceChatSettingsPage(QWidget):
         self._status_timer.setInterval(30)
         self._status_timer.timeout.connect(self._poll_account_status)
         self._force_relogin = False
-        self._persona_initial = ""
 
         # ---- 基础设置 ----
         self.enabled_check = ToggleSwitch(self)
         self.interrupt_check = ToggleSwitch(self)
         self.bubble_check = ToggleSwitch(self)
-        self.persona_edit = QPlainTextEdit(self)
-        self.persona_edit.setMinimumSize(280, 56)
-        self.persona_edit.setPlaceholderText(
-            "它是谁：写角色身份与口癖，如「你是大肥鱼，爱吐泡泡咕噜咕噜」。留空用通用默认人设。")
         self.clear_context_btn = QPushButton("清空对话记忆", self)
         self.clear_context_btn.setObjectName("voiceChatClearContext")
         self.clear_context_btn.setToolTip("清空已保存的语音对话上下文（正在运行的语音对话会立即同步）")
@@ -691,7 +700,7 @@ class VoiceChatSettingsPage(QWidget):
         self.asr_backend_select = ModernSelect(self, width=230)
         for index, (key, label) in enumerate(ASR_BACKENDS):
             self.asr_backend_select.addItem(label, key)
-            if key != DEFAULT_ASR_BACKEND:
+            if key == "qwen3":
                 self.asr_backend_select.setItemDisabled(index, True)
         self.asr_backend_select.currentIndexChanged.connect(self._refresh_dependencies)
         self.asr_url_edit = QLineEdit(self)
@@ -699,6 +708,15 @@ class VoiceChatSettingsPage(QWidget):
         self.asr_language_select = ModernSelect(self, width=170)
         for key, label in ASR_LANGUAGES:
             self.asr_language_select.addItem(label, key)
+        self.asr_service_dir_edit = QLineEdit(self)
+        self.asr_service_dir_edit.setPlaceholderText(
+            "本地识别服务目录（留空＝用桌宠自带的服务）")
+        self.asr_autostart_check = ToggleSwitch(self)
+        self.asr_model_dir_edit = QLineEdit(self)
+        self.asr_model_dir_edit.setPlaceholderText("模型目录（留空＝自动查找缓存）")
+        self.asr_device_select = ModernSelect(self, width=170)
+        for key, label in ASR_DEVICES:
+            self.asr_device_select.addItem(label, key)
 
         # ---- 语音合成 ----
         self.tts_backend_select = ModernSelect(self, width=230)
@@ -741,23 +759,6 @@ class VoiceChatSettingsPage(QWidget):
         secret_layout.setSpacing(8)
         secret_layout.addWidget(self.secret_edit)
         secret_layout.addWidget(self.secret_clear_btn)
-
-        # ---- 语音对话 LLM 密钥（只进钥匙串）----
-        self.llm_key_edit = QLineEdit(self)
-        self.llm_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.llm_key_edit.setPlaceholderText("粘贴模型 API Key（留空不变）")
-        self.llm_key_clear_btn = QPushButton("清除", self)
-        self.llm_key_clear_btn.setObjectName("voiceChatLlmKeyClear")
-        self.llm_key_clear_btn.setToolTip("清除已保存的模型密钥")
-        self.llm_key_clear_btn.clicked.connect(self._on_llm_key_clear)
-        llm_secret_box = QWidget(self)
-        llm_secret_layout = QHBoxLayout(llm_secret_box)
-        llm_secret_layout.setContentsMargins(0, 0, 0, 0)
-        llm_secret_layout.setSpacing(8)
-        llm_secret_layout.addWidget(self.llm_key_edit)
-        llm_secret_layout.addWidget(self.llm_key_clear_btn)
-        self.llm_secret_edit = self.llm_key_edit
-        self.llm_secret_clear_btn = self.llm_key_clear_btn
 
         # ---- 设备 ----
         self.input_device_select = ModernSelect(self, width=280)
@@ -920,23 +921,18 @@ class VoiceChatSettingsPage(QWidget):
         self._root.setContentsMargins(0, 0, 0, 0)
         self._root.setSpacing(14)
         self._assemble_layout(
-            hw_box, clear_context_box, secret_box, llm_secret_box,
+            hw_box, clear_context_box, secret_box,
             account_box, install_box)
 
         self.refresh_from_config()
 
     # ------------------------------------------------------------ 布局装配
-    def _assemble_layout(self, hw_box, clear_context_box, secret_box, llm_secret_box,
+    def _assemble_layout(self, hw_box, clear_context_box, secret_box,
                          account_box, install_box) -> None:
-        self._mount(self._row(
-            HW_RECOMMEND_ROW_KEY,
-            "显卡探测",
-            "首次启用语音对话后自动探测显卡；推荐本地时需填好参考音频才会启用本地合成。",
-            hw_box,
-            stacked=True,
-        ))
+        behavior = self._behavior_widgets
+        model = self._model_widgets
 
-        self._section("基础设置")
+        self._section("基础设置", behavior)
         for row in (
             self._row("voice_chat_enabled", "启用语音对话",
                       "对着麦克风说话，桌宠用语音回你。", self.enabled_check),
@@ -947,30 +943,121 @@ class VoiceChatSettingsPage(QWidget):
             self._row("pet_volume", "桌宠音量",
                       "点击与碰撞音、语音对话共用的总音量；报时与朗读仍由「语音」页单独控制。",
                       self.pet_volume_spin),
-            self._row("voice_chat_persona", "人设提示词",
-                      "决定「它是谁」：语音回复跟随这人设 + 固定口语风格；与聊天设置的人设共用。",
-                      self.persona_edit, stacked=True),
             self._row(VOICE_CONTEXT_CLEAR_ROW_KEY, "清空对话记忆",
                       "清空已保存的语音对话上下文；运行中的语音对话会立即同步，下次开启从空白开始。",
                       clear_context_box),
         ):
-            self._mount(row)
+            self._mount(row, behavior)
 
-        self._section("语音识别")
+        self._section("设备", behavior)
+        for row in (
+            self._row("voice_chat_input_device", "麦克风",
+                      "用哪只麦收音；默认跟随 Windows。", self.input_device_select),
+            self._row("voice_chat_output_device", "扬声器",
+                      "用哪个扬声器出声；默认跟随 Windows。设备热插拔后重开设置页刷新列表。",
+                      self.output_device_select),
+        ):
+            self._mount(row, behavior)
+
+        self._section("直播弹幕", behavior)
+        for row in (
+            self._row("voice_chat_danmaku_enabled", "启用弹幕接入",
+                      "听直播间弹幕，攒一会儿后语音回话；麦克风永远优先。",
+                      self.danmaku_enabled_check),
+            self._row("voice_chat_danmaku_platform", "平台",
+                      "选一个平台开始：B站匿名也能听；抖音需要扫码登录账号。",
+                      self.danmaku_platform_select),
+        ):
+            self._mount(row, behavior)
+        self._mount(self.danmaku_start_hint, behavior)
+        self._mount(self._row(
+            DANMAKU_ACCOUNT_ROW_KEY,
+            "账号与登录",
+            "B站匿名也能听，登录是可选的；更换或退出只影响桌宠这边。",
+            account_box,
+            stacked=True,
+        ), behavior)
+        self._mount(self._row(
+            DANMAKU_INSTALL_ROW_KEY,
+            "一键安装",
+            "从官方地址下载并安装到桌宠自己的目录，自动完成下载与校验。",
+            install_box,
+            stacked=True,
+        ), behavior)
+        self._mount(self._row(
+            BILI_ROOM_KEY, "B站直播间号", BILI_ROOM_HINT,
+            self.danmaku_bili_room_edit), behavior)
+        self._mount(self._row(
+            DOUYIN_LIVE_KEY, "抖音直播间号", DOUYIN_ROOM_HINT,
+            self.danmaku_douyin_room_edit), behavior)
+        self._mount(self.danmaku_shared_title, behavior)
+        self._mount(self._row(
+            "voice_chat_danmaku_batch_window_ms", "攒弹幕时长",
+            "攒够这么久的弹幕再一起回一句。", self.danmaku_batch_ms_spin), behavior)
+        self._mount(self._row(
+            "voice_chat_danmaku_cooldown_ms", "回复冷却",
+            "两段弹幕回复之间至少隔这么久，防止刷屏。", self.danmaku_cooldown_ms_spin), behavior)
+        self._mount(self._row(
+            DANMAKU_SPEAK_KEY, "朗读弹幕回复",
+            "关闭后弹幕回复只显示气泡、不朗读；麦克风对话不受影响。",
+            self.danmaku_speak_check), behavior)
+
+        self._section("断句与灵敏度", behavior)
+        for row in (
+            self._row("voice_chat_endpoint_short_ms", "短句停顿",
+                      "停顿这么久就先抢着回一句。", self.endpoint_short_ms_spin),
+            self._row("voice_chat_endpoint_long_ms", "整句停顿",
+                      "停顿这么久就算你说完了。", self.endpoint_long_ms_spin),
+            self._row("voice_chat_endpoint_rms", "说话音量阈值",
+                      "低于这个音量算安静；环境吵就调高。", self.endpoint_rms_spin),
+        ):
+            self._mount(row, behavior)
+
+        # 高级折叠：行为域只留弹幕路径覆盖（权重路径归「模型与 API · 语音合成」）。
+        # 不用 CollapsibleGroup.add_group（那会再嵌一层 SettingsSection，把独立域
+        # 的"单组"计数变成 2）；行直接放进折叠体，仍受 CollapsibleGroup 披露层级保护。
+        self.advanced_group = CollapsibleGroup("高级（一般不用改）", self)
+        advanced_rows = [
+            self._row(DANMAKU_CLI_PATH_KEY, "登录工具路径",
+                      "扫码登录工具路径；留空自动查找，一般不用填。",
+                      self.danmaku_cli_path_edit),
+            self._row(DOUYINLIVE_DIR_KEY, "抖音弹幕服务目录",
+                      "抖音弹幕服务所在目录；留空自动查找，一般不用填。",
+                      self.danmaku_douyinlive_dir_edit),
+        ]
+        for advanced_row in advanced_rows:
+            self.advanced_group.body_layout.addWidget(advanced_row)
+        self._root.addWidget(self.advanced_group)
+        behavior.append(self.advanced_group)
+
+        # ---- 模型/服务行（由「模型与 API」域认领；这里保留供独立构造/测试）----
+        self._section("语音识别", model)
         for row in (
             self._row("voice_chat_asr_backend", "识别引擎",
-                      "把你说的转成文字。本地引擎待接入，现在一律走豆包云。",
+                      "把你说的转成文字：豆包云免安装，本地 faster-whisper 需下载模型、不用云凭据。",
                       self.asr_backend_select),
             self._row("voice_chat_asr_url", "识别服务地址",
-                      "本地引擎的地址（待接入）；豆包云走官方接口，不用填。",
+                      "本地识别服务的地址；豆包云走官方接口，不用填。",
                       self.asr_url_edit),
             self._row("voice_chat_asr_language", "识别语言",
                       "你说的主要语言（当前支持中文 / 英文）。",
                       self.asr_language_select),
+            self._row("voice_chat_asr_service_dir", "本地服务目录",
+                      "本地识别服务所在目录；留空用桌宠自带的服务。",
+                      self.asr_service_dir_edit),
+            self._row("voice_chat_asr_autostart", "服务随桌宠启停",
+                      "开启语音对话时自动拉起本地识别服务，退出时一并停掉。",
+                      self.asr_autostart_check),
+            self._row("voice_chat_asr_model_dir", "模型目录",
+                      "识别模型存放的目录；留空自动查找缓存目录。",
+                      self.asr_model_dir_edit),
+            self._row("voice_chat_asr_device", "识别设备",
+                      "自动优先用显卡；也可以只用处理器或指定显卡加速。",
+                      self.asr_device_select),
         ):
-            self._mount(row)
+            self._mount(row, model)
 
-        self._section("语音合成")
+        self._section("语音合成", model)
         for row in (
             self._row("voice_chat_tts_backend", "合成引擎",
                       "桌宠用哪套嗓子；它的参数就在下面。", self.tts_backend_select),
@@ -982,7 +1069,7 @@ class VoiceChatSettingsPage(QWidget):
                       "开启语音对话时自动拉起本地合成服务，退出时带走（外部自启的服务不接管）。",
                       self.tts_autostart_check),
             self._row("voice_chat_tts_service_dir", "服务目录",
-                      "GPT-SoVITS 整合包根目录（含 runtime 与 api_v2.py）；状态见本页顶部。",
+                      "GPT-SoVITS 整合包根目录（含 runtime 与 api_v2.py）；状态见本区顶部。",
                       self.tts_service_dir_edit),
             self._row("voice_chat_tts_ref_audio", "参考音频路径",
                       "决定音色的那段人声。", self.tts_ref_audio_edit),
@@ -991,115 +1078,45 @@ class VoiceChatSettingsPage(QWidget):
                       self.tts_ref_text_edit, stacked=True),
             self._row("voice_chat_tts_language", "合成语言",
                       "中文就用中文参考音频 + 中文。", self.tts_language_select),
-            self._row("voice_chat_doubao_api_key", "豆包 API Key",
-                      SECRET_HINT, secret_box),
-            self._row("voice_chat_llm_api_key", "模型 API Key",
-                      LLM_SECRET_HINT, llm_secret_box),
-        ):
-            self._mount(row)
-
-        self._section("设备")
-        for row in (
-            self._row("voice_chat_input_device", "麦克风",
-                      "用哪只麦收音；默认跟随 Windows。", self.input_device_select),
-            self._row("voice_chat_output_device", "扬声器",
-                      "用哪个扬声器出声；默认跟随 Windows。设备热插拔后重开设置页刷新列表。",
-                      self.output_device_select),
-        ):
-            self._mount(row)
-
-        self._section("直播弹幕")
-        for row in (
-            self._row("voice_chat_danmaku_enabled", "启用弹幕接入",
-                      "听直播间弹幕，攒一会儿后语音回话；麦克风永远优先。",
-                      self.danmaku_enabled_check),
-            self._row("voice_chat_danmaku_platform", "平台",
-                      "选一个平台开始：B站匿名也能听；抖音需要扫码登录账号。",
-                      self.danmaku_platform_select),
-        ):
-            self._mount(row)
-        self._mount(self.danmaku_start_hint)
-        self._mount(self._row(
-            DANMAKU_ACCOUNT_ROW_KEY,
-            "账号与登录",
-            "B站匿名也能听，登录是可选的；更换或退出只影响桌宠这边。",
-            account_box,
-            stacked=True,
-        ))
-        self._mount(self._row(
-            DANMAKU_INSTALL_ROW_KEY,
-            "一键安装",
-            "从官方地址下载并安装到桌宠自己的目录，自动完成下载与校验。",
-            install_box,
-            stacked=True,
-        ))
-        self._mount(self._row(
-            BILI_ROOM_KEY, "B站直播间号", BILI_ROOM_HINT,
-            self.danmaku_bili_room_edit))
-        self._mount(self._row(
-            DOUYIN_LIVE_KEY, "抖音直播间号", DOUYIN_ROOM_HINT,
-            self.danmaku_douyin_room_edit))
-        self._mount(self.danmaku_shared_title)
-        self._mount(self._row(
-            "voice_chat_danmaku_batch_window_ms", "攒弹幕时长",
-            "攒够这么久的弹幕再一起回一句。", self.danmaku_batch_ms_spin))
-        self._mount(self._row(
-            "voice_chat_danmaku_cooldown_ms", "回复冷却",
-            "两段弹幕回复之间至少隔这么久，防止刷屏。", self.danmaku_cooldown_ms_spin))
-        self._mount(self._row(
-            DANMAKU_SPEAK_KEY, "朗读弹幕回复",
-            "关闭后弹幕回复只显示气泡、不朗读；麦克风对话不受影响。",
-            self.danmaku_speak_check))
-
-        self._section("断句与灵敏度")
-        for row in (
-            self._row("voice_chat_endpoint_short_ms", "短句停顿",
-                      "停顿这么久就先抢着回一句。", self.endpoint_short_ms_spin),
-            self._row("voice_chat_endpoint_long_ms", "整句停顿",
-                      "停顿这么久就算你说完了。", self.endpoint_long_ms_spin),
-            self._row("voice_chat_endpoint_rms", "说话音量阈值",
-                      "低于这个音量算安静；环境吵就调高。", self.endpoint_rms_spin),
-        ):
-            self._mount(row)
-
-        # 高级折叠：无运行期消费方的权重记录 + 路径覆盖
-        # 不用 CollapsibleGroup.add_group（那会再嵌一层 SettingsSection，把独立域
-        # 的"单组"计数变成 2）；行直接放进折叠体，仍受 CollapsibleGroup 披露层级保护。
-        self.advanced_group = CollapsibleGroup("高级（一般不用改）", self)
-        advanced_rows = [
             self._row("voice_chat_tts_model_gpt", "GPT 权重路径",
                       "权重由 GPT-SoVITS 服务端配置，此处仅记录。",
                       self.tts_model_gpt_edit),
             self._row("voice_chat_tts_model_sovits", "SoVITS 权重路径",
                       "权重由 GPT-SoVITS 服务端配置，此处仅记录。",
                       self.tts_model_sovits_edit),
-            self._row(DANMAKU_CLI_PATH_KEY, "登录工具路径",
-                      "扫码登录工具路径；留空自动查找，一般不用填。",
-                      self.danmaku_cli_path_edit),
-            self._row(DOUYINLIVE_DIR_KEY, "抖音弹幕服务目录",
-                      "抖音弹幕服务所在目录；留空自动查找，一般不用填。",
-                      self.danmaku_douyinlive_dir_edit),
-        ]
-        for advanced_row in advanced_rows:
-            self.advanced_group.body_layout.addWidget(advanced_row)
-        self._root.addWidget(self.advanced_group)
-        self._domain_widgets.append(self.advanced_group)
+            self._row(HW_RECOMMEND_ROW_KEY, "显卡探测",
+                      "首次启用语音对话后自动探测显卡；推荐本地时需填好参考音频才会启用本地合成。",
+                      hw_box, stacked=True),
+            self._row("voice_chat_doubao_api_key", "豆包 API Key",
+                      SECRET_HINT, secret_box),
+        ):
+            self._mount(row, model)
         self._root.addStretch(1)
 
-    def _section(self, title: str) -> None:
+    def _section(self, title: str, bucket: list[QWidget]) -> None:
         label = QLabel(title, self)
         label.setObjectName("sectionTitle")
         label.setWordWrap(True)
         self._root.addWidget(label)
+        bucket.append(label)
         self._domain_widgets.append(label)
 
-    def _mount(self, widget: QWidget) -> None:
+    def _mount(self, widget: QWidget, bucket: list[QWidget]) -> None:
         self._root.addWidget(widget)
+        bucket.append(widget)
         self._domain_widgets.append(widget)
 
     def domain_widgets(self) -> list[QWidget]:
-        """供「语音对话」域按显示序重新收进单张卡的单元（行/小节标题/折叠组）。"""
+        """全部显示单元（行为 + 模型），按页内创建序；保留供独立页测试兼容。"""
         return list(self._domain_widgets)
+
+    def behavior_widgets(self) -> list[QWidget]:
+        """「语音对话」域的行为行显示单元（创建序 = 显示序，不含模型/服务行）。"""
+        return list(self._behavior_widgets)
+
+    def model_widgets(self) -> list[QWidget]:
+        """「模型与 API」域的识别/合成显示单元（行由该域按行键认领）。"""
+        return list(self._model_widgets)
 
     # ------------------------------------------------------------ 行与显隐
     def _row(self, key: str, title: str, hint: str, control: QWidget,
@@ -1191,7 +1208,14 @@ class VoiceChatSettingsPage(QWidget):
             "voice_chat_tts_ref_text",
         ):
             self._set_row_visible(key, local_tts)
-        self._set_row_visible("voice_chat_asr_url", local_asr)
+        for key in (
+            "voice_chat_asr_url",
+            "voice_chat_asr_service_dir",
+            "voice_chat_asr_autostart",
+            "voice_chat_asr_model_dir",
+            "voice_chat_asr_device",
+        ):
+            self._set_row_visible(key, local_asr)
         self._set_row_visible(
             "voice_chat_doubao_api_key", cloud_tts or asr_backend == "doubao_cloud")
         self.tts_backend_changed.emit(tts_backend)
@@ -1262,13 +1286,9 @@ class VoiceChatSettingsPage(QWidget):
             row.setVisible(visible)
 
     def _refresh_secret_state(self) -> None:
-        for key, ref, base_hint in (
-            ("voice_chat_doubao_api_key", DOUBAO_KEY_REF, SECRET_HINT),
-            ("voice_chat_llm_api_key", LLM_KEY_REF, LLM_SECRET_HINT),
-        ):
-            row = self.rows.get(key)
-            if row is not None:
-                row.hint_label.setText(f"{base_hint} · {self._secret_state(ref)}")
+        row = self.rows.get("voice_chat_doubao_api_key")
+        if row is not None:
+            row.hint_label.setText(f"{SECRET_HINT} · {self._secret_state(DOUBAO_KEY_REF)}")
         self._refresh_danmaku_summary()
 
     def _refresh_account_logged_flag(self, platform: str, status: dict) -> bool:
@@ -1499,9 +1519,6 @@ class VoiceChatSettingsPage(QWidget):
             return
         get = self.config.get
 
-        chat_section = get("chat", {}) or {}
-        self._persona_initial = clean_text(chat_section.get("default_system_prompt", ""))
-        self.persona_edit.setPlainText(self._persona_initial)
         self.enabled_check.setChecked(clean_flag(get("voice_chat_enabled", False), False))
         self.interrupt_check.setChecked(
             clean_flag(get("voice_chat_interrupt_enabled", DEFAULT_INTERRUPT), DEFAULT_INTERRUPT))
@@ -1515,6 +1532,12 @@ class VoiceChatSettingsPage(QWidget):
         self.asr_url_edit.setText(clean_text(get("voice_chat_asr_url", "")))
         self.asr_language_select.setCurrentData(
             clean_choice(get("voice_chat_asr_language", DEFAULT_ASR_LANGUAGE), ASR_LANGUAGES, DEFAULT_ASR_LANGUAGE))
+        self.asr_service_dir_edit.setText(clean_text(get("voice_chat_asr_service_dir", "")))
+        self.asr_autostart_check.setChecked(
+            clean_flag(get("voice_chat_asr_autostart", True), True))
+        self.asr_model_dir_edit.setText(clean_text(get("voice_chat_asr_model_dir", "")))
+        self.asr_device_select.setCurrentData(
+            clean_choice(get("voice_chat_asr_device", "auto"), ASR_DEVICES, "auto"))
 
         self.tts_backend_select.setCurrentData(
             clean_choice(get("voice_chat_tts_backend", DEFAULT_TTS_BACKEND), TTS_BACKENDS, DEFAULT_TTS_BACKEND))
@@ -1589,31 +1612,28 @@ class VoiceChatSettingsPage(QWidget):
         self.danmaku_douyinlive_dir_edit.setText(clean_text(get(DOUYINLIVE_DIR_KEY, "")))
 
         self.secret_edit.clear()
-        self.llm_key_edit.clear()
         self._set_danmaku_status(self._default_account_status_text(platform))
         self._refresh_dependencies()
         self._refresh_hw_recommendation()
 
     def apply_to_config(self) -> None:
-        """把控件值写回 config；云密钥只进钥匙串，不产生任何 config 键。"""
+        """独立页兼容入口：模型/服务键 + 行为键一起写回。"""
+        self.apply_model_to_config()
+        self.apply_behavior_to_config()
+
+    def apply_model_to_config(self) -> None:
+        """「模型与 API」域写回：识别/合成服务参数 + 豆包云密钥（只进钥匙串）。"""
         if self.config is None:
             return
         set_value = self.config.set
 
-        persona = self.persona_edit.toPlainText().strip()
-        if persona != self._persona_initial:
-            chat_section = dict(self.config.get("chat", {}) or {})
-            chat_section["default_system_prompt"] = persona
-            set_value("chat", chat_section)
-            self._persona_initial = persona
-        set_value("voice_chat_enabled", self.enabled_check.isChecked())
-        set_value("voice_chat_interrupt_enabled", self.interrupt_check.isChecked())
-        set_value("voice_chat_bubble_enabled", self.bubble_check.isChecked())
-        set_value("pet_volume", self.pet_volume_spin.value())
-
         set_value("voice_chat_asr_backend", self.asr_backend_select.currentData() or DEFAULT_ASR_BACKEND)
         set_value("voice_chat_asr_url", self.asr_url_edit.text().strip())
         set_value("voice_chat_asr_language", self.asr_language_select.currentData() or DEFAULT_ASR_LANGUAGE)
+        set_value("voice_chat_asr_service_dir", self.asr_service_dir_edit.text().strip())
+        set_value("voice_chat_asr_autostart", self.asr_autostart_check.isChecked())
+        set_value("voice_chat_asr_model_dir", self.asr_model_dir_edit.text().strip())
+        set_value("voice_chat_asr_device", self.asr_device_select.currentData() or "auto")
 
         set_value("voice_chat_tts_backend", self.tts_backend_select.currentData() or DEFAULT_TTS_BACKEND)
         set_value("voice_chat_tts_url", self.tts_url_edit.text().strip())
@@ -1625,6 +1645,19 @@ class VoiceChatSettingsPage(QWidget):
         set_value("voice_chat_tts_ref_text", self.tts_ref_text_edit.toPlainText().strip())
         set_value("voice_chat_tts_language", self.tts_language_select.currentData() or DEFAULT_TTS_LANGUAGE)
         set_value("voice_chat_tts_voice", self.tts_voice_edit.text().strip())
+
+        self._apply_secret()
+
+    def apply_behavior_to_config(self) -> None:
+        """「语音对话」域写回：开关/音量/设备/断句/弹幕等行为键。"""
+        if self.config is None:
+            return
+        set_value = self.config.set
+
+        set_value("voice_chat_enabled", self.enabled_check.isChecked())
+        set_value("voice_chat_interrupt_enabled", self.interrupt_check.isChecked())
+        set_value("voice_chat_bubble_enabled", self.bubble_check.isChecked())
+        set_value("pet_volume", self.pet_volume_spin.value())
 
         input_device = self.input_device_select.currentData()
         set_value("voice_chat_input_device",
@@ -1657,9 +1690,6 @@ class VoiceChatSettingsPage(QWidget):
         set_value(DANMAKU_CLI_PATH_KEY, self.danmaku_cli_path_edit.text().strip())
         set_value(DOUYINLIVE_DIR_KEY, self.danmaku_douyinlive_dir_edit.text().strip())
 
-        self._apply_secret()
-        self._apply_llm_secret()
-
     # ------------------------------------------------------------ 凭据
     def _apply_secret_field(self, edit: QLineEdit, ref: str, title: str) -> None:
         text = edit.text().strip()
@@ -1679,17 +1709,9 @@ class VoiceChatSettingsPage(QWidget):
     def _apply_secret(self) -> None:
         self._apply_secret_field(self.secret_edit, DOUBAO_KEY_REF, "密钥没能保存上")
 
-    def _apply_llm_secret(self) -> None:
-        self._apply_secret_field(self.llm_key_edit, LLM_KEY_REF, "密钥没能保存上")
-
     def _on_secret_clear(self) -> None:
         tts_secrets.clear(DOUBAO_KEY_REF)
         self.secret_edit.clear()
-        self._refresh_secret_state()
-
-    def _on_llm_key_clear(self) -> None:
-        tts_secrets.clear(LLM_KEY_REF)
-        self.llm_key_edit.clear()
         self._refresh_secret_state()
 
     # ------------------------------------------------------------ 账号区动作

@@ -1,7 +1,7 @@
 # 交接文档 — realtime-voice-chat（唯一接管入口）
 
 > 给接手智能体：读完本文即可无缝接管。本文是状态唯一入口，每次改动后回写。
-> 最后更新：2026-12-18 09:40（第三批集群清理 WP22–WP30 已完成并待提交；设置页/语音服务重构启动）。
+> 最后更新：2026-12-18 10:25（第三批已提交 46e2271；设置页/桌宠设置体系 + 本地语音转写 + 统一模型 API + 报时 TTS 迁移完成并已过全量/聚焦门禁，待提交）。
 
 ## 一、项目定位（用户定稿，不得擅改）
 
@@ -24,7 +24,9 @@ realtime_voice_chat/   核心包：只依赖 stdlib + aiohttp，Qt-free
 pet/                   桌宠输出适配器（PySide6）
   ├─ voice_factory.py 装配入口（QtScheduler/qt_connect_chat/密钥/双ChatService）
   ├─ voice_chat/settings_page.py + danmaku_login_dialog.py（Qt 设置/扫码界面）
-  ├─ settings_voice_chat_domain.py（独立侧边栏域「语音对话」）
+  ├─ settings_voice_chat_domain.py（独立侧边栏域「语音对话」：只放行为行）
+  ├─ settings_model_api.py（新增「模型与 API」域：对话模型/思考联网/视觉/生成参数/语音识别/语音合成）
+  ├─ asr_status_banner.py / voice_setup_dialog.py（本地识别状态条 + 缺项主动引导弹窗）
   └─ app.py AppShell（启停/外部配置双挂钩/气泡缝/音量/通知）
 ```
 
@@ -49,6 +51,10 @@ pet/                   桌宠输出适配器（PySide6）
 - 已修：核心语音（ASR 异步建连/会话令牌、打断关闭播放期屏蔽、状态回落、零音频收尾、预录去重、播放线程停启、TTS 流关闭、HistoryWriter 收口）；设置/启动（LLM 密钥入口、danmaku_speak 行、人设单真源、B站换号/logout 语义、异步状态查询、启动编排器语义、签名补齐、自动本地 TTS/预热）；外部服务/安装安全（代次 token、checksum 不信镜像、zip 路径段校验）；桌宠窗口/气泡/提醒/指令通道/槽迁移/HDR/变调/主动识屏/harness/chat 生命周期/agent_link 安全；测试治理与 packs-index 更新。
 - 已验证：ruff 全绿；JS 桥接 8/8；全量 Python 4 个独立进程分块 8010 passed / 82 skipped / 0 failed（单进程跑到 84% 触发既有 Qt 0xc0000374，已按已知环境性处理）；PR 报告已写入 docs/PR-REPORT-CLUSTER-AUDIT-FIX-2026-12-18.md。
 - 第二批集群修复（WP13–WP21，已追加 PR 报告第二轮）：核心弹幕/仲裁/本地 TTS 代理、报时/自语、经典聊天设置/会话存储/Provider、截屏/视觉、配置/功能/热键/槽配置、设置对话框/编辑页、Overlay/提醒/气泡、更新/角色包/缓存/帧序列、应用杂项/平台收口；全量 4 分块 8169 passed / 82 skipped / 0 failed，ruff/编译全绿。
+- **设置页/桌宠设置体系重构（2026-12-18 新）**：侧栏新增「模型与 API」域集中全部模型 API 与服务配置（对话模型/深度思考与联网/视觉/生成参数/语音识别/语音合成）；「AI 与对话」只留人设/场景/通知/朗读/外观/记忆，「语音对话」只留行为行，「语音报时」只留报时行为并共享语音合成引擎；移除重复的语音 LLM Key / 人设 / 旧 TTS 后端入口；托盘/旧经典 AI 设置入口改跳现代设置；弹幕登录只留扫码（移除手动粘贴 Cookie 文案）。
+- **本地语音转写服务**：新增 `realtime_voice_chat/asr_service.py`（LocalAsrServiceManager：未安装/模型未下载/未启动/启动中/运行中/检测失败 + 原因、模型自动发现可复用 AIVideoStudio 缓存、只管理自有进程）、`asr_worker.py`（随包 HTTP worker，`--local-asr-service` 早分流）、`LocalWhisperAsr`；`faster-whisper` 进入 requirements/构建收集；`LOCAL-ASR-安装指引.md`。
+- **缺项主动弹窗**：新增 `pet/voice_setup_dialog.py`（缺模型 Key/豆包 Key/本地识别未安装·模型未下载·未启动·检测失败/GPT-SoVITS 缺目录或缺参考音频/启动错误，逐项给原因与去设置/安装指引/下载模型按钮）；启动编排增加 `asr` 步；`app.py` 启动/构建失败/错误通知命中缺项时主动弹出。
+- **报时 TTS 迁移**：`pet/tts` 只注册豆包与 GPT-SoVITS；语音报时/节日提醒/回复朗读共用 `voice_chat_tts_*` 引擎配置与共享 `voice_chat/doubao_key`；旧 `edge/mimo/sapi` 配置值自动迁移到豆包，旧后端入口移除。
 - 第三批集群清理（WP22–WP30，已追加 PR 报告第三轮）：Agent 事件协议/模型访问、聊天朗读/搜索/记忆、精灵/动画/覆盖层、设置控件/音效/杂项、WebM/帧序列/素材库、多窗/Overlay/窗口/通知、截屏/主动识屏/安静、设置指南/主题/节日/抽签/功能激活、假通过测试治理；4 分块 8361 passed / 83 skipped，10 例集成失败已修复并聚焦复测 113 passed / 1 skipped，ruff/编译全绿。
 - 待收口：用户本人实测验收 → 时序族×3 与构建发版（沿用下方收口序列）。
 

@@ -25,6 +25,7 @@ import pytest
 
 from PySide6.QtWidgets import QApplication, QWidget
 
+from pet import settings_model_api
 from pet import settings_voice_chat_domain as domain_mod
 
 PREFIX = "本地合成服务："
@@ -354,7 +355,7 @@ def test_banner_is_read_only(tmp_path):
         banner.close()
 
 
-# ---------------------------------------------------------------- 域页装配
+# ---------------------------------------------------------------- 域页装配（模型与 API）
 
 
 class _FakeDialog(QWidget):
@@ -362,53 +363,96 @@ class _FakeDialog(QWidget):
         super().__init__()
         self.config = config
         self.voice_chat_page = None
+        self.ai_page = None
 
 
-def test_active_domain_mounts_status_banner_at_page_top(tmp_path, monkeypatch):
-    monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
-    dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="gpt_sovits"))
-    try:
-        page = domain_mod.build_domain(dialog)
-        try:
-            banner = page.findChild(domain_mod.ServiceStatusBanner)
-            assert banner is not None, "激活态页顶必须有服务状态行"
-            assert page.layout().indexOf(banner) == 0, "状态行在页顶（第一个控件）"
-            sections = page.findChildren(domain_mod.SettingsSection)
-            assert not any(section.isAncestorOf(banner) for section in sections), (
-                "状态行不进 SettingsSection（不是设置项，不参与默认值/单条重置）")
-        finally:
-            page.close()
-    finally:
-        dialog.close()
+def _claim_for(dialog):
+    from pet.settings_widgets import SettingRow
+
+    claimed = set()
+
+    def claim(*keys):
+        rows = []
+        for key in keys:
+            row = dialog.findChild(SettingRow, f"settingRow_{key}")
+            if row is None and dialog.voice_chat_page is not None:
+                row = dialog.voice_chat_page.findChild(SettingRow, f"settingRow_{key}")
+            if row is not None and row not in claimed:
+                claimed.add(row)
+                rows.append(row)
+        return rows
+
+    return claim
 
 
-def test_cloud_backend_domain_keeps_status_banner_hidden(tmp_path, monkeypatch):
-    """云后端不显示状态行，但状态条仍常驻装配以便切到本地时立即显隐切换。"""
-    monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
-    dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="doubao_cloud"))
-    try:
-        page = domain_mod.build_domain(dialog)
-        try:
-            banner = page.findChild(domain_mod.ServiceStatusBanner)
-            assert banner is not None
-            assert banner.isHidden(), "云后端下状态条必须收起"
-        finally:
-            page.close()
-    finally:
-        dialog.close()
-
-
-def test_status_banner_follows_backend_switch_without_rebuild(tmp_path, monkeypatch):
-    """后端切到 gpt_sovits 状态条立即显示，切回云时收起（不是只按构造时配置）。"""
+def _patched_page(monkeypatch, config):
     from pet.voice_chat import settings_page as settings_page_mod
 
-    monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
     monkeypatch.setattr(settings_page_mod, "input_devices", lambda: [])
     monkeypatch.setattr(settings_page_mod, "output_devices", lambda: [])
     monkeypatch.setattr(settings_page_mod.tts_secrets, "get", lambda ref: "")
     monkeypatch.setattr(settings_page_mod.tts_secrets, "persisted", lambda ref: False)
     monkeypatch.setattr(settings_page_mod, "_query_bili_status", lambda: {})
     monkeypatch.setattr(settings_page_mod, "_query_douyin_status", lambda: {})
+    return settings_page_mod.VoiceChatSettingsPage(config)
+
+
+def _section_titled(domain, title):
+    from PySide6.QtWidgets import QLabel
+    from pet.settings_widgets import SettingsSection
+
+    for section in domain.findChildren(SettingsSection):
+        label = section.findChild(QLabel, "sectionTitle")
+        if label is not None and label.text() == title:
+            return section
+    return None
+
+
+def test_model_api_tts_section_mounts_status_banner_at_top(tmp_path, monkeypatch):
+    monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
+    dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="gpt_sovits"))
+    page_widget = _patched_page(monkeypatch, dialog.config)
+    dialog.voice_chat_page = page_widget
+    try:
+        domain = settings_model_api.build_domain(dialog, _claim_for(dialog))
+        assert domain is not None
+        tts_section = _section_titled(domain, "语音合成")
+        assert tts_section is not None
+        banner = tts_section.findChild(domain_mod.ServiceStatusBanner)
+        assert banner is not None, "模型与 API 语音合成小节顶部必须有本地合成服务状态条"
+        assert not banner.isHidden()
+        assert tts_section.layout().indexOf(banner) < tts_section.layout().indexOf(tts_section.card)
+        assert tts_section.isAncestorOf(banner)
+        asr_section = _section_titled(domain, "语音识别")
+        assert asr_section is not None
+        assert asr_section.findChild(QWidget, "localAsrServiceStatus") is not None
+        domain.close()
+    finally:
+        page_widget.close()
+        dialog.close()
+
+
+def test_cloud_backend_tts_section_keeps_status_banner_hidden(tmp_path, monkeypatch):
+    """云后端不显示状态条，但状态条仍常驻装配以便切到本地时立即显隐切换。"""
+    monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
+    dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="doubao_cloud"))
+    page_widget = _patched_page(monkeypatch, dialog.config)
+    dialog.voice_chat_page = page_widget
+    try:
+        domain = settings_model_api.build_domain(dialog, _claim_for(dialog))
+        tts_section = _section_titled(domain, "语音合成")
+        banner = tts_section.findChild(domain_mod.ServiceStatusBanner)
+        assert banner is not None
+        assert banner.isHidden(), "云后端下状态条必须收起"
+        domain.close()
+    finally:
+        page_widget.close()
+        dialog.close()
+
+
+def test_status_banner_follows_backend_switch_without_rebuild(tmp_path, monkeypatch):
+    """后端切到 gpt_sovits 状态条立即显示，切回云时收起（不是只按构造时配置）。"""
+    monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
 
     class _Config(StubConfig):
         def set(self, key, value):
@@ -417,23 +461,45 @@ def test_status_banner_follows_backend_switch_without_rebuild(tmp_path, monkeypa
     dialog = _FakeDialog(_Config({"voice_chat_tts_url": "http://127.0.0.1:9880",
                                   "voice_chat_tts_service_dir": SERVICE_DIR,
                                   "voice_chat_tts_backend": "doubao_cloud"}))
-    page_widget = settings_page_mod.VoiceChatSettingsPage(dialog.config)
+    page_widget = _patched_page(monkeypatch, dialog.config)
     dialog.voice_chat_page = page_widget
     try:
-        domain = domain_mod.build_domain(dialog)
-        try:
-            banner = domain.findChild(domain_mod.ServiceStatusBanner)
-            assert banner is not None and banner.isHidden()
-            page_widget.tts_backend_select.setCurrentData("gpt_sovits")
-            QApplication.processEvents()
-            assert not banner.isHidden()
-            page_widget.tts_backend_select.setCurrentData("doubao_cloud")
-            QApplication.processEvents()
-            assert banner.isHidden()
-        finally:
-            domain.close()
+        domain = settings_model_api.build_domain(dialog, _claim_for(dialog))
+        banner = domain.findChild(domain_mod.ServiceStatusBanner)
+        assert banner is not None and banner.isHidden()
+        page_widget.tts_backend_select.setCurrentData("gpt_sovits")
+        QApplication.processEvents()
+        assert not banner.isHidden()
+        page_widget.tts_backend_select.setCurrentData("doubao_cloud")
+        QApplication.processEvents()
+        assert banner.isHidden()
+        domain.close()
     finally:
         page_widget.close()
+        dialog.close()
+
+
+def test_voice_chat_domain_no_longer_mounts_status_banner(tmp_path, monkeypatch):
+    monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
+    dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="gpt_sovits"))
+    try:
+        page = domain_mod.build_domain(dialog)
+        try:
+            assert page.findChild(domain_mod.ServiceStatusBanner) is None
+            assert page.status_banner is None
+        finally:
+            page.close()
+    finally:
+        dialog.close()
+
+
+def test_no_voice_chat_page_omits_voice_sections(tmp_path, monkeypatch):
+    """没有语音对话页（语音与语音对话都未激活）时，模型与 API 不挂识别/合成小节。"""
+    dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="gpt_sovits"))
+    dialog.voice_chat_page = None
+    try:
+        assert settings_model_api.build_domain(dialog, _claim_for(dialog)) is None
+    finally:
         dialog.close()
 
 

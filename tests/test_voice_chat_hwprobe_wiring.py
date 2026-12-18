@@ -327,19 +327,21 @@ def test_hw_install_guide_button_opens_markdown(page_factory, monkeypatch):
     assert settings_page.install_guide_path().exists()
 
 
-def test_asr_local_options_marked_pending_and_disabled(page_factory):
+def test_asr_local_options_whisper_enabled_and_qwen3_pending(page_factory):
     page, _ = page_factory({})
     select = page.asr_backend_select
     assert select.currentData() == "doubao_cloud"
     cloud_index = select.findData("doubao_cloud")
     assert select.isItemDisabled(cloud_index) is False
-    for key in ("qwen3", "whisper"):
-        index = select.findData(key)
-        assert index >= 0
-        text = select.itemText(index)
-        assert "待接入" in text
-        assert "暂走豆包云" in text
-        assert select.isItemDisabled(index) is True
+    whisper_index = select.findData("whisper")
+    assert whisper_index >= 0
+    assert "本地" in select.itemText(whisper_index)
+    assert "待接入" not in select.itemText(whisper_index)
+    assert select.isItemDisabled(whisper_index) is False
+    qwen_index = select.findData("qwen3")
+    assert qwen_index >= 0
+    assert "待接入" in select.itemText(qwen_index)
+    assert select.isItemDisabled(qwen_index) is True
 
 
 def test_weight_path_hints_say_server_managed_record_only(page_factory):
@@ -381,11 +383,29 @@ def test_cloud_tts_consumes_configured_language(qapp, keys, monkeypatch):
     assert captured["body"]["language_code"] == "ja"
 
 
-# ---------------------------------------------------------------- 未接入的本地 ASR 仍按豆包云要求 key
+# ---------------------------------------------------------------- 本地 ASR 后端密钥门禁
 
 
 @pytest.mark.parametrize("asr_backend", ["qwen3", "whisper"])
-def test_unsupported_local_asr_falls_back_to_cloud_and_requires_doubao_key(
+def test_local_asr_with_cloud_tts_requires_doubao_key(
+        qapp, monkeypatch, asr_backend):
+    from pet import voice_factory as factory
+
+    monkeypatch.setattr(
+        factory.tts_secrets, "get",
+        lambda ref: "llm-key" if ref == "voice_chat/llm_key" else None,
+    )
+    cfg = FakeConfig({
+        **CACHED_NEGATIVE,
+        "voice_chat_asr_backend": asr_backend,
+        "voice_chat_tts_backend": "doubao_cloud",
+    })
+    with pytest.raises(factory.VoiceChatUnavailable, match="豆包云密钥"):
+        factory.build_voice_chat_service(cfg)
+
+
+@pytest.mark.parametrize("asr_backend", ["qwen3", "whisper"])
+def test_local_asr_with_local_tts_builds_without_doubao_key(
         qapp, monkeypatch, asr_backend):
     from pet import voice_factory as factory
 
@@ -399,23 +419,10 @@ def test_unsupported_local_asr_falls_back_to_cloud_and_requires_doubao_key(
         "voice_chat_tts_backend": "gpt_sovits",
         "voice_chat_tts_ref_audio": r"D:\ref.wav",
     })
-    logs = []
-    with pytest.raises(factory.VoiceChatUnavailable, match="豆包云密钥"):
-        factory.build_voice_chat_service(cfg, log=logs.append)
-    assert any("尚未接入" in line for line in logs), logs
-
-
-def test_unsupported_local_asr_with_doubao_key_builds_with_cloud_asr(qapp, keys):
-    from pet import voice_factory as factory
-
-    cfg = FakeConfig({
-        **CACHED_NEGATIVE,
-        "voice_chat_asr_backend": "qwen3",
-        "voice_chat_tts_backend": "gpt_sovits",
-        "voice_chat_tts_ref_audio": r"D:\ref.wav",
-    })
     svc = factory.build_voice_chat_service(cfg)
-    assert svc._asr_key == "doubao-key"
+    assert svc._asr_backend == asr_backend
+    assert svc._asr_url == "http://127.0.0.1:8001"
+    assert svc._asr_key == ""
 
 
 def test_cloud_asr_still_requires_doubao_key(qapp, monkeypatch):

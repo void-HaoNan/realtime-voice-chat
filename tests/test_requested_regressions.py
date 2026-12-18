@@ -225,11 +225,11 @@ def test_readme_ai_config_path_matches_the_real_ui():
     依据：右键菜单模板 `pet/menu_templates/modern-default-v1.json` 里**没有**
     `ai_settings` 节点（只有 `chat`=AI 对话、`modern_settings`=桌宠设置）；「AI 设置」
     只存在于**托盘**菜单（`pet/app.py` 的 `add_tray_action(menu, 'AI 设置', ...)`）。
-    设置窗里那一页叫「AI 与对话」，保存按钮是侧栏的「保存并退出」（AI 页没有存档
-    按钮，`pet/settings_widgets.sidebar_save_button`）。
+    2026-12-18 起模型/API 配置统一在「模型与 API」域（对话模型一节），保存按钮是侧栏的
+    「保存并退出」（模型与 API 页没有单独存档按钮，`pet/settings_widgets.sidebar_save_button`）。
     """
     readme = _readme_text()
-    assert "设置 → AI 与对话" in readme, "零基础配置必须写真实路径"
+    assert "设置 → 模型与 API → 对话模型" in readme, "零基础配置必须写真实路径"
     assert "保存并退出" in readme, "AI 页没有「保存」按钮，存档只有侧栏这一个入口"
     for line in readme.splitlines():
         if "AI 设置" in line:

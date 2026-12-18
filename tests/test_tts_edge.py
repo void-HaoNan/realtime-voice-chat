@@ -26,6 +26,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pet.tts import edge as edge_mod  # noqa: E402
+from pet import tts as _tts_registry  # noqa: E402
+
+# 旧模块仅供直接 import 回归；不得留在报时注册表里（否则会影响新后端回退链/界面）
+_tts_registry.unregister("edge")
 
 #: 2026-09-22 实测已从微软在线音色表消失的 10 款（我方老清单里的）
 KNOWN_DEAD_VOICES = (
@@ -276,35 +280,13 @@ def test_synth_refreshes_live_voice_list_in_background(monkeypatch, tmp_path):
     assert asyncio.get_event_loop_policy() is not None  # 用例本身不依赖事件循环状态
 
 
-# ============================================================ 服务层：提示只弹一次
-
-
-def test_service_announces_voice_substitution_once(monkeypatch):
-    """服务层把 preflight 的说明转达给用户，且同一进程内只弹一次。"""
-    from pet.voice_chime import normalize_chime_config
-    from pet.voice.chime_service import VoiceChimeService
-
-    _install_fake_edge_tts(monkeypatch, live_voices=["zh-CN-XiaoxiaoNeural"])
-    import pet.voice.chime_service as svc_mod
-
-    monkeypatch.setattr(svc_mod, "_ANNOUNCED_NOTES", set())
-
-    service = VoiceChimeService.__new__(VoiceChimeService)
-    service._cfg = normalize_chime_config({
-        "voice_chime_tts_backend": "edge",
-        "voice_chime_voice": "zh-CN-XiaohanNeural",
-    })
-    service._secret_values = lambda: {}
-    bubbles: list[str] = []
-    service._bubble = lambda note: bubbles.append(note)
-
-    first = service._usable_attempts()
-    second = service._usable_attempts()
-
-    assert first and first[0].values["voice"] == edge_mod.DEFAULT_VOICE, (
-        "已下线的音色必须被换成默认音色（否则用户只会听到静音）"
-    )
-    assert first[0].plan["voice"] == edge_mod.DEFAULT_VOICE, "plan 也要跟着换"
-    assert len(bubbles) == 1, "同一条提示每个进程只弹一次"
-    assert "晓涵" in bubbles[0]
-    assert second[0].values["voice"] == edge_mod.DEFAULT_VOICE
+def test_resolve_edge_tts_proxy_reads_system_proxy(monkeypatch):
+    """旧 edge provider 的代理读取保留回归（不再参与报时合成）。"""
+    monkeypatch.setattr("urllib.request.getproxies",
+                        lambda: {"https": "http://127.0.0.1:7890", "http": "http://127.0.0.1:7890"})
+    assert edge_mod.resolve_proxy() == "http://127.0.0.1:7890"
+    monkeypatch.setattr("urllib.request.getproxies",
+                        lambda: {"http": "http://127.0.0.1:1080"})
+    assert edge_mod.resolve_proxy() == "http://127.0.0.1:1080"
+    monkeypatch.setattr("urllib.request.getproxies", dict)
+    assert edge_mod.resolve_proxy() is None

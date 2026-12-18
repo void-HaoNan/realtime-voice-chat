@@ -48,6 +48,9 @@ class FakeConfig:
     def get(self, key, default=None):
         return self.data.get(key, default)
 
+    def chat_settings(self):
+        return getattr(self, "_chat_settings", None)
+
     def set(self, key, value):
         self.data[key] = value
         self.sets.append((key, value))
@@ -95,6 +98,18 @@ class FakeClock:
 
     def advance(self, seconds):
         self.now += float(seconds)
+
+
+class FakeAsrManager:
+    def __init__(self, state="running", reason=""):
+        self.state = state
+        self.reason = reason
+        self.calls = 0
+
+    def status(self):
+        self.calls += 1
+        return {"state": self.state, "reason": self.reason, "owned": False,
+                "url": "http://127.0.0.1:8001"}
 
 
 class FakeTTSManager:
@@ -234,6 +249,7 @@ def test_all_ok_dismisses_marks_seen_and_emits_progress(voice_active, hw_ready):
     assert [s["id"] for s in result["steps"]] == list(so.STEP_IDS)
     assert steps["voice"]["state"] == "ok"
     assert steps["keys"]["state"] == "ok"
+    assert steps["asr"]["state"] == "ok"
     assert steps["tts"]["state"] == "ok"
     assert steps["danmaku"]["state"] == "skip"
     assert steps["gpu"]["state"] == "ok"
@@ -243,7 +259,7 @@ def test_all_ok_dismisses_marks_seen_and_emits_progress(voice_active, hw_ready):
     assert orch.should_show() is False
     # 每一步都发过进度（label, state, detail）
     notified_labels = {label for label, _state, _detail in events["notify"]}
-    assert {"语音对话开关", "模型与语音密钥", "语音合成服务", "直播弹幕", "显卡探测"} <= notified_labels
+    assert {"语音对话开关", "模型与语音密钥", "语音识别服务", "语音合成服务", "直播弹幕", "显卡探测"} <= notified_labels
     # 全部就绪无需轮询
     assert orch._scheduler.starts == []
 
@@ -380,6 +396,125 @@ def test_poll_timeout_finalizes_pending_as_failure(voice_active, hw_ready):
     assert orch.needs_attention() is True
     assert scheduler.stops >= 1
     assert cfg.get("voice_chat_startup_dialog_seen") is False
+
+
+# ---------------------------------------------------------------- 本地 ASR 步骤
+def _local_asr_config(**overrides):
+    data = {
+        "voice_chat_asr_backend": "whisper",
+        "voice_chat_asr_url": "http://127.0.0.1:8001",
+        "voice_chat_asr_autostart": True,
+    }
+    data.update(overrides)
+    return FakeConfig(data)
+
+
+def test_local_asr_running_is_ok(voice_active, hw_ready):
+    cfg = _local_asr_config()
+    orch, _events = make_orch(cfg, asr_manager=FakeAsrManager(state="running"))
+    orch.start()
+    assert step_map(orch)["asr"]["state"] == "ok"
+
+
+def test_local_asr_starting_is_pending(voice_active, hw_ready):
+    cfg = _local_asr_config()
+    scheduler = FakeScheduler()
+    orch, events = make_orch(
+        cfg, asr_manager=FakeAsrManager(state="starting"), scheduler=scheduler)
+    orch.start()
+    step = step_map(orch)["asr"]
+    assert step["state"] == "pending"
+    assert "正在启动本地语音识别服务" in step["detail"]
+    assert events["dismissed"] == 0
+
+
+@pytest.mark.parametrize("state,expected", [
+    ("not_installed", "本地语音识别服务未安装"),
+    ("model_missing", "本地语音识别模型未下载"),
+    ("failed", "本地语音识别服务启动失败"),
+    ("probe_failed", "本地语音识别服务探测失败"),
+])
+def test_local_asr_bad_states_fail_with_reason(
+        voice_active, hw_ready, state, expected):
+    cfg = _local_asr_config()
+    manager = FakeAsrManager(state=state, reason="具体原因ABC")
+    orch, events = make_orch(cfg, asr_manager=manager)
+    orch.start()
+    step = step_map(orch)["asr"]
+    assert step["state"] == "fail"
+    assert expected in step["detail"]
+    assert "具体原因ABC" in step["detail"]
+    assert "去设置安装/配置" in step["detail"]
+    assert step["action"] == "settings"
+    assert events["dismissed"] == 0
+
+
+def test_local_asr_stopped_autostart_fails_with_start_hint(voice_active, hw_ready):
+    cfg = _local_asr_config()
+    orch, _events = make_orch(cfg, asr_manager=FakeAsrManager(state="stopped"))
+    orch.start()
+    step = step_map(orch)["asr"]
+    assert step["state"] == "fail"
+    assert "本地语音识别服务未启动" in step["detail"]
+    assert "去设置安装/启动" in step["detail"]
+    assert "去设置安装/配置" in step["detail"]
+
+
+def test_local_asr_stopped_without_autostart_fails(voice_active, hw_ready):
+    cfg = _local_asr_config(voice_chat_asr_autostart=False)
+    orch, _events = make_orch(cfg, asr_manager=FakeAsrManager(state="stopped"))
+    orch.start()
+    step = step_map(orch)["asr"]
+    assert step["state"] == "fail"
+    assert "本地语音识别服务未启动" in step["detail"]
+    assert "去设置安装/配置" in step["detail"]
+
+
+def test_local_asr_does_not_require_doubao_key_when_tts_local(voice_active, hw_ready):
+    cfg = FakeConfig({
+        "voice_chat_asr_backend": "whisper",
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_tts_ref_audio": r"D:\ref.wav",
+        "voice_chat_tts_service_dir": r"D:\GPT-SoVITS-v5",
+    })
+    secrets = FakeSecrets({"voice_chat/llm_key": "llm-key"})
+    orch, _events = make_orch(
+        cfg,
+        secrets=secrets,
+        asr_manager=FakeAsrManager(state="running"),
+        tts_manager=FakeTTSManager(state="running"),
+    )
+    orch.start()
+    steps = step_map(orch)
+    assert steps["keys"]["state"] == "ok"
+    assert steps["asr"]["state"] == "ok"
+    assert steps["tts"]["state"] == "ok"
+
+
+def test_keys_use_active_chat_provider_key(voice_active, hw_ready):
+    from types import SimpleNamespace
+
+    cfg = FakeConfig()
+    cfg._chat_settings = SimpleNamespace(
+        active_config=SimpleNamespace(api_key_ref="provider/openai-main", api_key=""))
+    secrets = FakeSecrets({
+        "provider/openai-main": "chat-key",
+        "voice_chat/doubao_key": "doubao-key",
+    })
+    orch, _events = make_orch(cfg, secrets=secrets)
+    orch.start()
+    assert step_map(orch)["keys"]["state"] == "ok"
+
+
+def test_failure_items_lists_only_problem_steps(voice_active, hw_ready):
+    cfg = _local_asr_config()
+    orch, _events = make_orch(
+        cfg, secrets=FakeSecrets({}), asr_manager=FakeAsrManager(state="model_missing"))
+    orch.start()
+    items = orch.failure_items()
+    ids = {item["id"] for item in items}
+    assert {"keys", "asr"} <= ids
+    assert all(item["state"] in ("fail", "warn") for item in items)
 
 
 # ---------------------------------------------------------------- 缺密钥

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ASR provider：豆包云流式（WS）实现，本地外部服务留缝（阶段 8）。
+"""ASR provider：豆包云流式（WS）实现 + 本地 faster-whisper HTTP 客户端。
 
 协议与生命周期改写自用户 douyin-live 实测实现（asr_doubao_stream.py / asr_stream.py，
 2026-11-08/11-17 实测结论），不照搬 Amadeus（AGPL）：
@@ -9,7 +9,10 @@
 - 错误帧可能 flags=0 却带序号：布局靠「长度字段==剩余字节」校验，不靠 flags 猜；
 - 按时长计费：调用方必须在没人说话时 stop() 关会话（能量端点门控）。
 
-顶层只 import stdlib；aiohttp 惰性到会话线程内（架构守卫口径同 pet/tts）。
+本地后端（LocalWhisperAsr）：start() 探活 GET /health；feed() 攒 PCM16（上限 30 秒）；
+stop() 把整段编码成 WAV 以 multipart POST 到本地工作进程 /v1/audio/transcriptions，
+解析 {"text": ...} 后回调 on_final（失败回调 on_error）。顶层只 import stdlib
+（及同包 stdlib-only 的默认地址常量）；aiohttp 惰性到会话线程内（架构守卫口径同 pet/tts）。
 关闭路径全部有超时上限（排空/EOS/终句/关闭），stop() 后会话线程不泄漏。
 """
 from __future__ import annotations
@@ -20,11 +23,19 @@ import json
 import queue
 import struct
 import threading
+import urllib.error
+import urllib.request
 import uuid
+
+from .asr_service import DEFAULT_URL
 
 URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel"
 RESOURCE = "volc.seedasr.sauc.duration"
 SAMPLE_RATE = 16000
+#: 本地转写会话的 PCM 缓冲上限（30 秒 16k/16bit 单声道）
+MAX_BUFFER_BYTES = SAMPLE_RATE * 2 * 30
+#: stop() 后等待转写线程结束的默认上限（秒）
+LOCAL_JOIN_TIMEOUT = 130.0
 
 _PROTOCOL_VERSION = 0b0001
 _HEADER_SIZE_CODE = 0b0001
@@ -443,3 +454,289 @@ class DoubaoCloudAsr:
                 return
             if await self._handle(message):
                 return
+
+
+# ---------------------------------------------------------------------- 本地 faster-whisper HTTP
+
+
+def build_wav(pcm: bytes, *, sample_rate: int = SAMPLE_RATE,
+              channels: int = 1, bits: int = 16) -> bytes:
+    """裸 PCM16 → 标准 44 字节头 WAV（16k/单声道/16bit）。"""
+    byte_rate = sample_rate * channels * bits // 8
+    block_align = channels * bits // 8
+    header = (
+        b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVE"
+        + b"fmt " + struct.pack("<IHHIIHH", 16, 1, channels, sample_rate,
+                                byte_rate, block_align, bits)
+        + b"data" + struct.pack("<I", len(pcm))
+    )
+    return header + pcm
+
+
+def _open_local_url(req: urllib.request.Request, timeout: float):
+    from .tts import build_url_opener
+
+    opener = build_url_opener(req.full_url)
+    if opener is None:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return opener.open(req, timeout=timeout)
+
+
+def _parse_json_body(body: bytes):
+    try:
+        return json.loads(body.decode("utf-8", "replace"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _response_error(body: bytes) -> str:
+    data = _parse_json_body(body)
+    if isinstance(data, dict):
+        for key in ("error", "message", "detail", "reason"):
+            value = data.get(key)
+            if value:
+                return str(value)[:300]
+    try:
+        text = body.decode("utf-8", "replace").strip()
+    except Exception:  # noqa: BLE001
+        text = ""
+    return text[:200]
+
+
+def _describe_request_error(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body = exc.read(1024 * 1024)
+        except Exception:  # noqa: BLE001
+            body = b""
+        finally:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        detail = _response_error(body)
+        return detail or f"HTTP {exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        detail = str(reason).strip() if reason is not None else str(exc)
+        return detail or type(reason or exc).__name__
+    detail = str(exc).strip()
+    return detail if detail else type(exc).__name__
+
+
+def _build_multipart(wav_bytes: bytes, *, language: str, boundary: str) -> bytes:
+    boundary_bytes = boundary.encode("ascii")
+    chunks: list[bytes] = []
+
+    def add_field(name: str, value: str) -> None:
+        chunks.append(b"--" + boundary_bytes + b"\r\n")
+        chunks.append(
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(str(value).encode("utf-8"))
+        chunks.append(b"\r\n")
+
+    def add_file(name: str, filename: str, content_type: str, data: bytes) -> None:
+        chunks.append(b"--" + boundary_bytes + b"\r\n")
+        chunks.append(
+            (f'Content-Disposition: form-data; name="{name}"; '
+             f'filename="{filename}"\r\n').encode("utf-8"))
+        chunks.append(f"Content-Type: {content_type}\r\n\r\n".encode("ascii"))
+        chunks.append(data)
+        chunks.append(b"\r\n")
+
+    add_field("language", language)
+    add_field("response_format", "json")
+    add_file("file", "audio.wav", "audio/wav", wav_bytes)
+    chunks.append(b"--" + boundary_bytes + b"--\r\n")
+    return b"".join(chunks)
+
+
+class LocalWhisperAsr:
+    """本地 faster-whisper HTTP 转写会话（与 DoubaoCloudAsr 同鸭子协议）。
+
+    start() 只探活 ``GET /health``；feed() 把 PCM16 攒进有界缓冲；stop() 关闭会话
+    并起一个守护线程，把整段音频编码成 WAV 以 multipart 发到
+    ``POST /v1/audio/transcriptions``，解析 ``{"text": ...}`` 后回调 on_final；
+    任何失败回调 on_error（中文原因）。stop() 幂等，回调不会重复触发。
+    """
+
+    name = "本地语音转写"
+
+    def __init__(self, url: str = DEFAULT_URL, *, language: str = "zh",
+                 timeout: float = 120.0, on_partial=None, on_final=None,
+                 on_error=None, log=print, tag: str = "语音对话"):
+        self._url = str(url or "").strip().rstrip("/")
+        self._language = str(language or "zh").strip() or "zh"
+        self._timeout = float(timeout or 120.0)
+        self._on_partial = on_partial
+        self._on_final = on_final
+        self._on_error = on_error
+        self._log = log if callable(log) else (lambda *_a, **_k: None)
+        self._tag = tag
+        self._lock = threading.Lock()
+        self._callback_lock = threading.Lock()
+        self._buffer = bytearray()
+        self._closed = threading.Event()
+        self._started = False
+        self._thread: threading.Thread | None = None
+        self._drop_warned = False
+        self._final_emitted = False
+        self._error_emitted = False
+
+    def availability(self) -> str:
+        return "ok" if self._url else "no_url"
+
+    # ---- 对外动作 ----
+    def start(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            if self._closed.is_set():
+                raise AsrUnavailable(f"{self.name}已关闭，不能重新 start")
+            if self._started:
+                return
+        if not self._url:
+            self._closed.set()
+            raise AsrUnavailable("未配置本地语音转写服务地址")
+        try:
+            self._probe_health(float(timeout or 5.0))
+        except AsrUnavailable:
+            self._closed.set()
+            raise
+        with self._lock:
+            self._started = True
+
+    def feed(self, pcm: bytes) -> None:
+        if not pcm:
+            return
+        with self._lock:
+            if self._closed.is_set():
+                return
+            self._buffer.extend(pcm)
+            overflow = len(self._buffer) - MAX_BUFFER_BYTES
+            if overflow > 0:
+                drop = overflow + (overflow & 1)
+                drop = min(drop, len(self._buffer))
+                del self._buffer[:drop]
+                if not self._drop_warned:
+                    self._drop_warned = True
+                    self._log(f"[{self._tag}] {self.name}音频超过 30 秒上限，已丢弃最早部分")
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            pcm = bytes(self._buffer)
+            self._buffer.clear()
+        if not pcm:
+            return
+        thread = threading.Thread(target=self._transcribe, args=(pcm,),
+                                  name=self.name, daemon=True)
+        with self._lock:
+            self._thread = thread
+        thread.start()
+
+    def join(self, timeout: float = LOCAL_JOIN_TIMEOUT) -> None:
+        with self._lock:
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def is_closed(self) -> bool:
+        return self._closed.is_set()
+
+    # ---- 内部 ----
+    def _probe_health(self, timeout: float) -> None:
+        url = f"{self._url}/health"
+        req = urllib.request.Request(url, method="GET")
+        try:
+            resp = _open_local_url(req, timeout)
+            try:
+                status = getattr(resp, "status", None) or resp.getcode()
+                body = resp.read(65536)
+            finally:
+                close = getattr(resp, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        except urllib.error.HTTPError as exc:
+            status = int(getattr(exc, "code", 0) or 0)
+            try:
+                body = exc.read(65536)
+            except Exception:  # noqa: BLE001
+                body = b""
+            finally:
+                try:
+                    exc.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            detail = _response_error(body) or f"HTTP {status}"
+            raise AsrUnavailable(f"{self.name}不可用：{detail}") from exc
+        except Exception as exc:  # noqa: BLE001 - 连接失败/超时都转成 AsrUnavailable
+            reason = getattr(exc, "reason", exc)
+            detail = str(reason).strip() or type(reason).__name__
+            raise AsrUnavailable(f"{self.name}连接失败（{self._url}）：{detail}") from exc
+        data = _parse_json_body(body)
+        healthy = (int(status or 0) == 200 and isinstance(data, dict)
+                   and data.get("ok") is True and data.get("ready", True) is not False)
+        if not healthy:
+            detail = ""
+            if isinstance(data, dict):
+                detail = str(data.get("error") or "").strip()
+            if not detail:
+                detail = f"HTTP {status}"
+            raise AsrUnavailable(f"{self.name}不可用：{detail}")
+
+    def _emit_final(self, text: str) -> None:
+        with self._callback_lock:
+            if self._final_emitted:
+                return
+            self._final_emitted = True
+        if callable(self._on_final):
+            self._on_final(text)
+
+    def _emit_error(self, message: str) -> None:
+        with self._callback_lock:
+            if self._error_emitted or self._final_emitted:
+                return
+            self._error_emitted = True
+        if callable(self._on_error):
+            self._on_error(message)
+
+    def _transcribe(self, pcm: bytes) -> None:
+        wav = build_wav(pcm)
+        boundary = f"----dshpet{uuid.uuid4().hex}"
+        body = _build_multipart(wav, language=self._language, boundary=boundary)
+        req = urllib.request.Request(
+            f"{self._url}/v1/audio/transcriptions",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            resp = _open_local_url(req, self._timeout)
+            try:
+                status = getattr(resp, "status", None) or resp.getcode()
+                raw = resp.read(1024 * 1024)
+            finally:
+                close = getattr(resp, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if int(status or 0) != 200:
+                detail = _response_error(raw) or f"HTTP {status}"
+                raise RuntimeError(detail)
+            data = _parse_json_body(raw)
+            if not isinstance(data, dict):
+                raise RuntimeError("服务响应不是 JSON 对象")
+            text = str(data.get("text") or "").strip()
+            if text:
+                self._emit_final(text)
+        except Exception as exc:  # noqa: BLE001 - 任何失败都回调 on_error 一次
+            detail = _describe_request_error(exc)
+            message = f"本地语音转写失败：{detail}"
+            self._log(f"[{self._tag}] {self.name}报错：{message}")
+            self._emit_error(message)

@@ -1,0 +1,161 @@
+# -*- coding: utf-8 -*-
+"""本地 GPT-SoVITS（api_v2）provider —— 与语音对话共用配置与本地服务。
+
+接口与 ``realtime_voice_chat/tts.py::GptSovitsLocalTts`` 同源：
+```
+POST {url}/tts
+body: {"text":…, "text_lang":"zh", "ref_audio_path":…, "prompt_text":…,
+       "prompt_lang":"zh", "media_type":"wav", "streaming_mode":false,
+       "speed_factor":1.0}
+```
+非流式一次返回完整 WAV（``RIFF....WAVE``），因此不需要 ffmpeg 转码。
+配置项复用「模型与 API → 语音合成」的共享键（``voice_chat_tts_url`` /
+``voice_chat_tts_ref_audio`` / ``voice_chat_tts_ref_text`` /
+``voice_chat_tts_language``），不再单独维护一份。
+
+回环地址请求走 ``ProxyHandler({})``：系统代理/VPN 不拦截本机 GPT-SoVITS 服务。
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from .base import TtsField, TtsProvider, TtsUnavailable, register
+
+PROVIDER_ID = "gpt_sovits"
+LABEL = "本地 GPT-SoVITS（需本地服务）"
+DEFAULT_URL = "http://127.0.0.1:9880"
+DEFAULT_LANGUAGE = "zh"
+LANGUAGES = ("zh", "ja", "en")
+AVAILABILITY_CODE = "gpt_sovits_unavailable"
+MISSING_MESSAGE = (
+    "本地 GPT-SoVITS 不可用：请在「模型与 API → 语音合成」填写参考音频路径，"
+    "并确认本地 GPT-SoVITS 服务已启动。"
+)
+TIMEOUT_S = 120
+
+
+class GptSovitsTtsProvider(TtsProvider):
+    id = PROVIDER_ID
+    label = LABEL
+    is_fallback = True
+    availability_code = AVAILABILITY_CODE
+    unavailable_message = MISSING_MESSAGE
+    fields = (
+        TtsField(
+            "url", "voice_chat_tts_url", "服务地址",
+            "GPT-SoVITS api_v2 地址",
+            kind="text", default=DEFAULT_URL,
+        ),
+        TtsField(
+            "ref_audio", "voice_chat_tts_ref_audio", "参考音频",
+            "参考音频路径",
+            kind="text", default="",
+        ),
+        TtsField(
+            "prompt_text", "voice_chat_tts_ref_text", "参考文本",
+            "参考音频对应文字",
+            kind="text", default="",
+        ),
+        TtsField(
+            "language", "voice_chat_tts_language", "合成语言",
+            "zh / ja / en",
+            kind="select", default=DEFAULT_LANGUAGE,
+            options=(("zh", "中文"), ("ja", "日语"), ("en", "英语")),
+            allow_custom=False,
+        ),
+    )
+
+    def clean(self, spec: TtsField, raw) -> object:
+        if spec.name == "language":
+            return _clean_language(raw)
+        return super().clean(spec, raw)
+
+    # ------------------------------------------------------------ 合同
+    def plan(self, values: dict) -> dict:
+        language = _clean_language(values.get("language"))
+        return {
+            "provider": self.id,
+            "ext": "wav",
+            "url": _clean_url(values.get("url")),
+            "ref_audio_path": str(values.get("ref_audio") or "").strip(),
+            "prompt_text": str(values.get("prompt_text") or "").strip(),
+            "text_lang": language,
+            "prompt_lang": language,
+            "speed_factor": 1.0,
+        }
+
+    def flavor(self, values: dict) -> str:
+        plan = self.plan(values)
+        return (
+            f"gpt_sovits|{plan['url']}|{plan['ref_audio_path']}|"
+            f"{plan['prompt_text']}|{plan['text_lang']}"
+        )
+
+    def availability(self, values: dict) -> str:
+        return "" if str(values.get("ref_audio") or "").strip() else AVAILABILITY_CODE
+
+    def synth(self, text: str, plan: dict, out_path) -> None:
+        ref_audio = str(plan.get("ref_audio_path") or "").strip()
+        if not ref_audio:
+            raise TtsUnavailable(
+                AVAILABILITY_CODE,
+                "本地 GPT-SoVITS 未配置参考音频：请在「模型与 API → 语音合成」填写参考音频路径。",
+            )
+        url = _clean_url(plan.get("url"))
+        language = _clean_language(plan.get("text_lang"))
+        payload = {
+            "text": str(text or ""),
+            "text_lang": language,
+            "ref_audio_path": ref_audio,
+            "prompt_text": str(plan.get("prompt_text") or "").strip(),
+            "prompt_lang": _clean_language(plan.get("prompt_lang") or language),
+            "media_type": "wav",
+            "streaming_mode": False,
+            "speed_factor": float(plan.get("speed_factor", 1.0) or 1.0),
+        }
+        request = urllib.request.Request(
+            f"{url}/tts",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with _open(request, TIMEOUT_S) as response:
+                audio = response.read()
+        except TtsUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 —— 统一转成可读错误
+            raise TtsUnavailable(AVAILABILITY_CODE, f"GPT-SoVITS 连接失败：{exc}") from exc
+        if not audio:
+            raise TtsUnavailable(AVAILABILITY_CODE, "GPT-SoVITS 返回空音频")
+        if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+            raise TtsUnavailable(AVAILABILITY_CODE, "GPT-SoVITS 响应不是有效的 WAV 音频")
+        target = Path(out_path)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(audio)
+        except OSError as exc:
+            raise TtsUnavailable(AVAILABILITY_CODE, f"GPT-SoVITS 产物写入失败：{exc}") from exc
+
+
+def _open(request, timeout: float = TIMEOUT_S):
+    """发请求；回环地址绕过系统代理（与豆包 provider 同一写法，也便于测试打桩）。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(request, timeout=timeout)
+
+
+def _clean_url(value) -> str:
+    text = str(value or "").strip() or DEFAULT_URL
+    return text.rstrip("/")
+
+
+def _clean_language(value) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in LANGUAGES else DEFAULT_LANGUAGE
+
+
+PROVIDER = register(GptSovitsTtsProvider())

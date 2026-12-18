@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""语音报时：调度服务 + edge-tts 合成 + QtMultimedia 播放（GUI 线程）。
+"""语音报时：调度服务 + TTS 合成（豆包云 / 本地 GPT-SoVITS）+ QtMultimedia 播放（GUI 线程）。
 
 架构（参考 pet/todo_reminder.py 与 pet/click_sound.py）：
 - 模块顶层不 import Qt：QObject / QTimer / QtMultimedia 均在方法内惰性导入，
@@ -9,13 +9,12 @@
 - 报时调度 tick（20s）→ voice_chime.is_chime_minute 判定 + 槽位盖戳幂等；
 - 文本双轨：语音用中文口播文本（build_chime_sentence，同时作为合成输入与
   缓存键），气泡用阿拉伯数字文本（build_bubble_sentence），两者解耦；
-- 合成在后台线程跑 edge_tts（asyncio），完成后经 QObject 信号（queued）
-  桥回 GUI 线程，用 QMediaPlayer + QAudioOutput 播放；
-- edge_tts **懒加载**：模块顶层只做 find_spec 探测（不 import 本体），真正的
-  import 推迟到 _TTSWorker 的合成线程里第一次合成时——edge_tts 首次 import
-  实测 ~1.4s 且常驻内存，而语音报时默认关闭、服务可能整个不 start，顶层 import
-  等于让每个用户白付这笔钱；
-- 音频缓存于 config.dir/voice_chime_cache，按“文本+音色+语速+音调”哈希
+- 合成在后台线程跑 ``pet/tts`` 注册表里的 provider（豆包云 SSE / 本地 GPT-SoVITS
+  HTTP），完成后经 QObject 信号（queued）桥回 GUI 线程，用 QMediaPlayer +
+  QAudioOutput 播放；
+- 合成后端与语音对话共用「模型与 API → 语音合成」配置（``voice_chat_tts_*``）与
+  豆包 Key（钥匙串 ``voice_chat/doubao_key``）；旧 edge/mimo/sapi 后端已移除；
+- 音频缓存于 config.dir/voice_chime_cache，按“文本+provider flavor”哈希
   去重，同句不重复合成；
 - 预合成降延迟：距下一报时点 ≤ 60s 时提前在后台线程合成该次报时音频并
   写缓存，到点直接播缓存实现近零延迟；预合成未及时完成则回退即时合成。
@@ -79,9 +78,9 @@
   不动音源，只把期限起点顺延一个窗口再查（上限只管"卡住"，掐合法在播就是"报时被
   截断"）。
 - **缓存原子落盘**：worker 先写同目录临时文件（``*.part``），完成后经
-  ``config.atomic_replace_with_retry`` 原子换名到最终缓存路径——``edge_tts.save`` 是
+  ``config.atomic_replace_with_retry`` 原子换名到最终缓存路径——provider 是
   边收边写，直接写最终路径时进程被斩（daemon worker 随退出死掉）会留下永久截断的
-  mp3，而 ``_cache_hit`` 只看"存在且非空"就会天天命中它、天天播静音。最终路径上只
+  音频，而 ``_cache_hit`` 只看"存在且非空"就会天天命中它、天天播静音。最终路径上只
   可能出现完整文件或什么都不出现；换名走重试版是因为 Windows 上目标 mp3 正被播放器
   打开时裸 ``os.replace`` 直接 WinError 5（同 key 的预合成 / 独立进程试听会撞上）；
   缓存目录里的孤儿 ``*.part`` 在服务启动时清扫（"在册"只保护本进程在飞的合成，
@@ -102,7 +101,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .. import tts, tts_secrets
-from ..tts_diagnostics import missing_dependency_hint
 from ..voice_chime import (
     build_bubble_sentence,
     build_chime_sentence,
@@ -131,7 +129,7 @@ _UNLOCK_INTERVAL_MS = int(_UNLOCK_INTERVAL_S * 1000)
 # 取值理由（不是拍脑袋）：
 # - 本机真实缓存目录 22 条报时音频实测 **1.42s ~ 7.73s**（均值 5.09s，ffmpeg 探针）；
 # - 合法文本上限 = 报时句（十余字）+ 单条台词 120 字（``voice_chime._MAX_CUSTOM_QUOTE_LEN``
-#   截断），约 130 字；语速可调到 -100%（edge-tts 下限，约半速），按 ~5 字/秒折算
+#   截断），约 130 字；语速可调慢（约半速），按 ~5 字/秒折算
 #   **理论最坏 ≈ 52s**；
 # - 取 120s = 理论最坏的两倍以上，正常长段不会被误伤；同时把"永久判忙"的持续
 #   时间封在 2 分钟以内。
@@ -176,10 +174,16 @@ def _remaining_unlock_ms(seconds: float) -> int:
 
 
 # 「缺东西」错误码：由 provider 自己声明（与 TtsProvider.availability_code 同源），
-# 服务层据此给可操作的降级提示，而不是笼统的「合成失败」。保留常量名是为了既有
-# 调用点与测试不必跟着改。
-EDGE_TTS_MISSING = tts.edge.AVAILABILITY_CODE
-MIMO_KEY_MISSING = tts.mimo.AVAILABILITY_CODE
+# 服务层据此给可操作的降级提示，而不是笼统的「合成失败」。旧名字保留为兼容别名。
+DOUBAO_KEY_MISSING = tts.doubao.AVAILABILITY_CODE
+GPT_SOVITS_UNAVAILABLE = tts.gpt_sovits.AVAILABILITY_CODE
+EDGE_TTS_MISSING = DOUBAO_KEY_MISSING  # 历史兼容别名（旧 edge 后端已移除）
+MIMO_KEY_MISSING = DOUBAO_KEY_MISSING  # 历史兼容别名（旧 MiMo 后端已移除）
+_MISSING_CODES = frozenset({DOUBAO_KEY_MISSING, GPT_SOVITS_UNAVAILABLE})
+_FALLBACK_MISSING_MESSAGE = (
+    "语音合成服务不可用：请在「模型与 API → 语音合成」配置豆包 API Key "
+    "或本地 GPT-SoVITS。"
+)
 
 # 同一条 provider 自检提示每个进程只弹一次（如「音色已下架，已改用晓晓」）
 _ANNOUNCED_NOTES: set[str] = set()
@@ -206,9 +210,8 @@ def _nonempty_file(path: Path) -> bool:
 def _cache_hit(path: Path) -> bool:
     """缓存命中判定：**最终缓存路径**上的文件存在且非空。
 
-    只判 ``exists()`` 不够——失败的合成会留下 0 字节文件（``edge_tts.save`` 先建文件
-    再写，服务端"成功"却没给音频时就留下它），那会被当成「已有缓存」，于是播出一声
-    静音且不再重新合成（实机在缓存目录里抓到过一串 0 字节 mp3）。
+    只判 ``exists()`` 不够——失败的合成可能留下 0 字节文件，那会被当成「已有缓存」，
+    于是播出一声静音且不再重新合成（实机在缓存目录里抓到过一串 0 字节 mp3）。
 
     "只认最终名"由 worker 保证：它写的是 ``*.part`` 临时文件（见 :func:`_temp_cache_path`），
     合成完成的产物经 ``os.replace`` 原子换名才出现在最终路径上，所以这里**不做**也
@@ -239,8 +242,8 @@ def _unregister_live_temp(path: Path) -> None:
 def _sweep_orphan_temp_files(cache_dir: Path) -> None:
     """清扫缓存目录里的**孤儿**临时文件（服务启动时一次）。
 
-    上一版 worker 直接把 ``edge_tts.save`` 写向最终路径，进程被斩（daemon worker
-    随退出死掉）就在缓存目录里留下半截文件，而 ``_cache_hit`` 只看"存在且非空"
+    上一版 worker 直接把合成写向最终路径，进程被斩（daemon worker 随退出死掉）
+    就在缓存目录里留下半截文件，而 ``_cache_hit`` 只看"存在且非空"
     → 天天命中、天天播静音。改成临时文件 + 原子换名后，半截产物只可能叫
     ``*.part``，所以这里**按名字模式直接删**——不按修改时间猜（"多久没动过算孤儿"
     在新进程刚起来时必然全都不算旧，等于没清）。
@@ -277,7 +280,7 @@ class _TTSWorker(threading.Thread):
 
     ``attempts`` 是本模块外的纯逻辑产物（``voice_chime.synth_attempts``），已排好
     主/备顺序；``paths`` 与之等长——每个后端各自的缓存路径（扩展名由 provider 的
-    合成计划给出：edge mp3、MiMo wav）。
+    合成计划给出：豆包 mp3、本地 GPT-SoVITS wav）。
 
     真正的合成本体在 ``TtsProvider.synth()`` 里（provider 自己惰性导入依赖、自己
     组请求），所以本类**不需要**知道任何后端的细节：加后端不用动这里。
@@ -306,18 +309,10 @@ class _TTSWorker(threading.Thread):
         self._temp_paths = [_temp_cache_path(Path(path)) for path in self._paths]
 
     def run(self) -> None:  # noqa: D102
-        try:
-            self._synthesize_attempts()
-        finally:
-            # 本线程是短命的、生命周期由本进程掌握：SAPI 若在这个线程上初始化过 COM，
-            # 收尾时配对释放（常驻 GUI 线程不释放——那份计数跟着进程活）。
-            try:
-                tts.sapi.release_thread_com()
-            except Exception:  # pragma: no cover - 非 Windows / 库缺失
-                pass
+        self._synthesize_attempts()
 
     def _synthesize_attempts(self) -> None:
-        """按尝试链逐个合成（``run`` 的本体；收尾的 COM 释放由 ``run`` 负责）。"""
+        """按尝试链逐个合成（``run`` 的本体）。"""
         errors: list[str] = []
         for index, (attempt, path) in enumerate(zip(self._attempts, self._paths)):
             temp_path = self._temp_paths[index]
@@ -338,9 +333,8 @@ class _TTSWorker(threading.Thread):
                 logger.warning("%s 当前不可用（%s），尝试下一个合成后端", provider.id, exc)
                 continue
             except Exception as exc:  # noqa: BLE001 —— 单个后端失败不该终止整条链
-                # 失败产物必须清掉：provider 多半是先建文件再写（edge_tts.save 就是），
-                # 半截/0 字节文件留在缓存目录会被后续 exists() 判定成"已有缓存"，
-                # 播出来是一声静音且再也不重合成。
+                # 失败产物必须清掉：provider 可能先建文件再写，半截/0 字节文件
+                # 留在缓存目录会被后续判定成"已有缓存"，播出来是一声静音。
                 self._discard_partial(temp_path)
                 errors.append(f"{type(exc).__name__}: {exc}")
                 logger.warning("%s 合成失败：%s", provider.id, exc)
@@ -705,7 +699,7 @@ class VoiceChimeService:
         照常冒"同口径。默认取 True 是刻意的：新调用方漏传时是"免打扰期间不出声"，
         而不是"免打扰期间突然响一声"。
 
-        返回 False 仅表示文本为空；edge-tts 不可用时只记日志、不出声（调用方的
+        返回 False 仅表示文本为空；合成服务不可用时只记日志、不出声（调用方的
         气泡照常）。
         """
         stripped = (text or "").strip()
@@ -788,8 +782,8 @@ class VoiceChimeService:
             return False
         if self._quiet_muted():
             return False
-        # 可用后端＝provider 自己跑过 ``preflight()`` 的尝试序列（音色下架会在那里换成
-        # 默认音色并把说明弹一次）；空元组就是「一个后端都用不了」，含没装 edge-tts。
+        # 可用后端＝provider 自己跑过 ``preflight()`` 的尝试序列；空元组就是
+        # 「一个后端都用不了」（缺豆包 Key 或本地 GPT-SoVITS 未配参考音频）。
         # 缓存命中先用不读钥匙串的尝试链判定：命中时省掉 keyring 查询。
         cache_attempts = self._cache_attempts()
         paths = [self._cache_path(stripped, attempt) for attempt in cache_attempts]
@@ -980,8 +974,9 @@ class VoiceChimeService:
     def _secret_values(self) -> dict[str, dict[str, str]]:
         """按 provider 声明的 secret 字段读系统钥匙串（纯逻辑层不碰凭据）。
 
-        只读当前尝试链上的 provider：未选中的后端（如默认 edge 时的 mimo/doubao）
-        绝不读钥匙串，避免 GUI 线程每次合成前逐个触发 keyring 查询。
+        只读当前尝试链上的 provider：未选中的后端绝不读钥匙串，避免 GUI 线程每次
+        合成前逐个触发 keyring 查询。豆包 Key 优先读共享的 ``voice_chat/doubao_key``，
+        读不到时回退旧 ``tts/doubao_api_key``（兼容历史配置）。
         返回 ``{provider_id: {字段名: 值}}``，注入 ``synth_attempts``；provider 若要
         新增凭据，只需在 ``fields`` 里加一个 ``kind="secret"`` 字段，这里自动跟上。
         """
@@ -992,9 +987,13 @@ class VoiceChimeService:
                 continue
             specs = tts.secret_fields(provider)
             if specs:
-                secrets_map[provider.id] = {
-                    spec.name: tts_secrets.get(spec.secret_ref) for spec in specs
-                }
+                values: dict[str, str] = {}
+                for spec in specs:
+                    value = tts_secrets.get(spec.secret_ref)
+                    if not value and provider.id == "doubao" and spec.name == "api_key":
+                        value = tts_secrets.get("tts/doubao_api_key")
+                    values[spec.name] = value
+                secrets_map[provider.id] = values
         return secrets_map
 
     def _cache_attempts(self) -> tuple[tts.TtsAttempt, ...]:
@@ -1294,9 +1293,10 @@ class VoiceChimeService:
             logger.info("报时开关已关闭，丢弃自动报时合成结果：%s", Path(path).name)
             return
         if error:
-            if error == EDGE_TTS_MISSING:
-                # 运行期才发现 edge-tts 缺失（顶层只做 find_spec 探测）：清掉可能
-                # 残留的预合成占位，再走既有缺依赖降级文案。
+            error_parts = [part.strip() for part in str(error).split("|") if part.strip()]
+            missing_code = next((part for part in error_parts if part in _MISSING_CODES), "")
+            if missing_code:
+                # provider 自报缺凭据/未配置：清掉可能残留的预合成占位，再走降级文案。
                 if role == PRECACHE_ROLE:
                     self._precache_slot = None
                     self._precache_text = None
@@ -1305,8 +1305,8 @@ class VoiceChimeService:
                 elif role == AUX_PRECACHE_ROLE:
                     # 旁路预合成没有占位要回滚——**尤其不许碰**报时那一组字段
                     # （那一段可能已经合好了，清掉就是替它白丢一次缓存）。
-                    logger.debug("旁路预合成遇缺依赖：%s", Path(path).name)
-                self._notify_missing_tts(show_bubble=role != "speak")
+                    logger.debug("旁路预合成遇后端不可用：%s", Path(path).name)
+                self._notify_missing_tts(show_bubble=role != "speak", error=missing_code)
                 return
             if role == PRECACHE_ROLE:
                 # 预合成失败：丢弃占位，到点走即时合成回退。
@@ -1823,8 +1823,22 @@ class VoiceChimeService:
             logger.exception("报时气泡降级展示失败")
         return False
 
-    def _notify_missing_tts(self, *, show_bubble: bool = True) -> None:
-        msg = missing_dependency_hint()
+    def _missing_tts_message(self, error: str = "") -> str:
+        """当前合成不可用时的用户提示（优先用 provider 自己声明的可操作文案）。"""
+        if error:
+            for provider in tts.providers():
+                if provider.availability_code == error and provider.unavailable_message:
+                    return provider.unavailable_message
+        for attempt in synth_attempts(self._cfg, secrets=self._secret_values()):
+            provider = tts.get(attempt.provider)
+            if provider is None:
+                continue
+            if provider.availability(attempt.values) and provider.unavailable_message:
+                return provider.unavailable_message
+        return _FALLBACK_MISSING_MESSAGE
+
+    def _notify_missing_tts(self, *, show_bubble: bool = True, error: str = "") -> None:
+        msg = self._missing_tts_message(error)
         logger.warning(msg)
         if show_bubble:
             self._bubble(msg)
@@ -1955,7 +1969,7 @@ class VoiceChimeService:
                 return
             files = []
             for path in cache_dir.iterdir():
-                # 各后端的产物都要算进上限：edge 出 mp3、MiMo 出 wav；
+                # 各后端的产物都要算进上限：豆包出 mp3、GPT-SoVITS 出 wav；
                 # 只 glob mp3 会让 wav 缓存无上限地涨下去（新增产物格式时
                 # 这里与 _sweep_orphan_temp_files 都要跟着认）。
                 if path.suffix.lower() not in (".mp3", ".wav"):

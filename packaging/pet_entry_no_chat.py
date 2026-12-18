@@ -32,6 +32,12 @@ if "--ocr-worker" in sys.argv:
 
     sys.exit(_run_ocr_worker())
 
+if "--local-asr-service" in sys.argv:
+    # 同 pet_entry.py：本地语音转写 HTTP 工作进程，必须在 import pet.app 之前分流。
+    from pet.__main__ import _run_local_asr_worker
+
+    sys.exit(_run_local_asr_worker())
+
 from pet.app import main
 
 if __name__ == "__main__":

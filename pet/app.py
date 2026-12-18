@@ -912,23 +912,13 @@ class PetInstance:
     def open_chat_settings(self) -> None:
         """Open settings without blocking the desktop pet window.
 
-        QDialog.exec() makes the dialog application-modal, which prevents the
-        user from dragging or interacting with the pet while editing settings.
-        Keep one modeless dialog alive instead, and refresh the chat window
-        after the dialog reports an accepted save.
+        Kept as the single entry for tray/menu/hotkey callbacks; delegates to
+        the modern settings dialog at the model/API page instead of the legacy
+        ChatSettingsDialog (which duplicated model configuration).
         """
         if not self.enable_chat:
             return
-        from .chat.settings_dialog import ChatSettingsDialog
-        if self.chat_settings_dialog is None:
-            dialog = ChatSettingsDialog(self.config, self.chat_window)
-            dialog.setModal(False)
-            dialog.setWindowModality(Qt.WindowModality.NonModal)
-            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-            dialog.finished.connect(self._chat_settings_finished)
-            self.chat_settings_dialog = dialog
-        self._update_bubble_suppression_for_settings()
-        self._present_dialog(self.chat_settings_dialog)
+        self.open_modern_settings(initial_page="models")
 
     def _chat_settings_finished(self, result: int) -> None:
         dialog = self.chat_settings_dialog
@@ -965,6 +955,30 @@ class PetInstance:
         if callable(setter):
             setter(any_open)
 
+    _SETTINGS_PAGE_ALIASES = {
+        "models": ("AI 与对话", "语音对话"),
+        "模型与 API": ("AI 与对话", "语音对话"),
+        "模型与API": ("AI 与对话", "语音对话"),
+        "voice_chat": ("语音对话",),
+    }
+
+    def _select_modern_page(self, dialog, page: str) -> bool:
+        """按页名切换设置域，兼容新别名（models/模型与 API）与旧域标题。"""
+        selector = getattr(dialog, "select_page", None)
+        if not callable(selector):
+            return False
+        target = str(page or "").strip()
+        if not target:
+            return False
+        candidates = [target, *self._SETTINGS_PAGE_ALIASES.get(target, ())]
+        for candidate in candidates:
+            try:
+                if selector(candidate):
+                    return True
+            except Exception:
+                logging.debug("设置页切换失败：%s", candidate, exc_info=True)
+        return False
+
     def open_modern_settings(self, initial_page: str | None = None) -> None:
         # 默认路径：设置页拉到独立进程（关窗即进程退出，OS 回收首开留下的
         # 字体/样式/模块高水位）。只有开关关闭或 startDetached 失败时才回退
@@ -983,10 +997,8 @@ class PetInstance:
             )
             dialog.finished.connect(self._modern_settings_finished)
             self.modern_settings_dialog = dialog
-        elif initial_page:
-            selector = getattr(self.modern_settings_dialog, "select_page", None)
-            if callable(selector):
-                selector(initial_page)
+        if initial_page:
+            self._select_modern_page(self.modern_settings_dialog, initial_page)
         self._update_bubble_suppression_for_settings()
         # 在 show 之前定位，避免 Windows 上窗口先显示默认位置再跳走（闪现小窗）
         self._present_dialog(
@@ -1289,6 +1301,11 @@ class AppShell:
         self._startup_orchestrator = None
         self._startup_toast = None
         self._startup_t0 = 0.0
+        # 语音对话缺项主动提示弹窗（modeless；每壳至多一个实例）。
+        self._voice_setup_dialog = None
+        # 本地 ASR 服务管理器（懒构建；仅本地后端需要时创建）。
+        self._asr_service_manager = None
+        self._asr_manager_key = None
         # 最近一次真正上屏的气泡文本：收气泡时凭它确认那只气泡还归语音对话，
         # 不会把随后冒出来的提醒/审批气泡一起关掉。
         self._voice_chat_bubble_text = None
@@ -2025,18 +2042,162 @@ class AppShell:
             except Exception:
                 logging.exception("语音服务错误通知失败")
         logging.warning("[voice-error/%s] %s", source, message)
+        text = str(message or "")
+        if any(key in text for key in (
+                "缺少", "密钥", "API Key", "未启动", "未安装", "不可用", "模型未")):
+            self._schedule_voice_setup_dialog()
 
     def _open_voice_chat_settings(self) -> None:
         """通知点击出路：打开桌宠设置并跳到语音对话域（失败兜底只打开设置）。"""
+        self._open_voice_settings_page("voice_chat")
+
+    def _open_voice_settings_page(self, page: str = "models") -> None:
+        """打开现代设置页并尽量定位到指定域（models / voice_chat）。"""
         try:
-            opener = getattr(self, "open_modern_settings", None)
-            if callable(opener):
-                try:
-                    opener(initial_page="voice_chat")
-                except TypeError:
-                    opener()
+            inst = getattr(self, "instance", None)
+            opener = getattr(inst, "open_modern_settings", None) if inst is not None else None
+            if not callable(opener):
+                opener = getattr(self, "open_modern_settings", None)
+            if not callable(opener):
+                logging.warning("没有可用的现代设置页入口（page=%s）", page)
+                return
+            target = str(page or "models")
+            try:
+                opener(initial_page=target)
+            except TypeError:
+                opener()
+            except Exception:
+                if target != "voice_chat":
+                    logging.exception("打开设置页 %s 失败，回退语音对话页", target)
+                    try:
+                        opener(initial_page="voice_chat")
+                        return
+                    except TypeError:
+                        opener()
+                        return
+                raise
         except Exception:
             logging.exception("打开语音设置失败")
+
+    def _open_voice_guide(self, filename: str) -> bool:
+        try:
+            from .voice_setup_dialog import open_guide_file
+            return bool(open_guide_file(filename))
+        except Exception:
+            logging.exception("打开安装指引失败：%s", filename)
+            return False
+
+    def _open_voice_url(self, url: str) -> bool:
+        try:
+            from .voice_setup_dialog import open_url
+            return bool(open_url(url))
+        except Exception:
+            logging.exception("打开链接失败：%s", url)
+            return False
+
+    def _collect_voice_setup_issues(self):
+        try:
+            from . import tts_secrets
+            from .voice_setup_dialog import collect_voice_setup_issues
+        except Exception:
+            logging.exception("加载语音配置弹窗组件失败")
+            return []
+        return collect_voice_setup_issues(
+            self.config,
+            secrets=tts_secrets,
+            tts_manager=getattr(self, "_tts_service_manager", None),
+            asr_manager=getattr(self, "_asr_service_manager", None),
+            voice_error=getattr(self, "_voice_chat_failure_text", "") or "",
+            open_settings=self._open_voice_settings_page,
+            open_guide=self._open_voice_guide,
+            open_url=self._open_voice_url,
+            recheck=self._voice_setup_recheck,
+        )
+
+    def _voice_setup_recheck(self):
+        """弹窗「重新检查」：重新收集缺项返回给弹窗刷新（空列表=已就绪）。"""
+        return self._collect_voice_setup_issues()
+
+    def _schedule_voice_setup_dialog(self, delay_ms: int = 300) -> None:
+        """无 Qt 事件循环/语音未启用时跳过；有事件循环则延迟弹出避免打断启动。"""
+        if not self._voice_chat_wanted():
+            return
+        if getattr(self, "app", None) is None:
+            return
+        try:
+            from PySide6.QtWidgets import QApplication
+            if QApplication.instance() is None:
+                return
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(max(0, int(delay_ms)), self._show_voice_setup_dialog)
+        except Exception:
+            logging.debug("调度语音配置弹窗失败", exc_info=True)
+
+    def _show_voice_setup_dialog(self) -> None:
+        """主动展示语音对话缺项弹窗（modeless；每壳一个实例）。"""
+        if not self._voice_chat_wanted():
+            return
+        if getattr(self, "app", None) is None:
+            return
+        try:
+            from PySide6.QtWidgets import QApplication
+            if QApplication.instance() is None:
+                return
+            from .voice_setup_dialog import VoiceSetupDialog
+        except Exception:
+            logging.exception("加载语音配置弹窗失败")
+            return
+        issues = self._collect_voice_setup_issues()
+        if not issues:
+            self._close_voice_setup_dialog()
+            return
+        dialog = getattr(self, "_voice_setup_dialog", None)
+        valid = False
+        if dialog is not None:
+            try:
+                import shiboken6
+                valid = shiboken6.isValid(dialog)
+            except Exception:
+                valid = True
+        if valid:
+            dialog.update_issues(issues)
+        else:
+            inst = getattr(self, "instance", None)
+            parent = getattr(inst, "win", None) if inst is not None else None
+            dialog = VoiceSetupDialog(
+                issues,
+                parent=parent,
+                open_settings=self._open_voice_settings_page,
+                open_guide=self._open_voice_guide,
+                open_url=self._open_voice_url,
+                recheck=self._voice_setup_recheck,
+            )
+            dialog.setModal(False)
+            dialog.setWindowModality(Qt.WindowModality.NonModal)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dialog.finished.connect(self._voice_setup_dialog_finished)
+            self._voice_setup_dialog = dialog
+        try:
+            if dialog.isMinimized():
+                dialog.showNormal()
+            else:
+                dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+        except Exception:
+            logging.exception("展示语音配置弹窗失败")
+
+    def _voice_setup_dialog_finished(self, *_args) -> None:
+        self._voice_setup_dialog = None
+
+    def _close_voice_setup_dialog(self) -> None:
+        dialog = getattr(self, "_voice_setup_dialog", None)
+        self._voice_setup_dialog = None
+        if dialog is not None:
+            try:
+                dialog.close()
+            except Exception:
+                logging.debug("关闭语音配置弹窗失败", exc_info=True)
 
     def _start_voice_startup_orchestrator(self) -> None:
         """启动服务编排器：首启/有缺项时右下角逐项进度，全就绪自动消失（S1）。
@@ -2057,6 +2218,7 @@ class AppShell:
             orch = StartupOrchestrator(
                 self.config,
                 tts_manager=getattr(self, "_tts_service_manager", None),
+                asr_manager=getattr(self, "_asr_service_manager", None),
                 douyinlive_manager=getattr(svc, "_danmaku_service_manager", None),
                 voice_service=svc,
                 voice_error=getattr(self, "_voice_chat_failure_text", "") or "",
@@ -2069,6 +2231,13 @@ class AppShell:
             self._startup_toast = None
             self._startup_t0 = time.monotonic()
             orch.start()
+            snapshot = orch.snapshot()
+            needs_setup = bool(snapshot.get("needs_attention")) or any(
+                step.get("state") not in ("ok", "skip")
+                for step in snapshot.get("steps", ())
+            )
+            if self._voice_chat_wanted() and needs_setup:
+                self._schedule_voice_setup_dialog()
             if (orch.is_finished() and not orch.should_show()
                     and getattr(self, "_startup_toast", None) is None):
                 self._startup_orchestrator = None
@@ -2264,6 +2433,8 @@ class AppShell:
         if text == getattr(self, "_voice_chat_failure_text", None):
             return  # 每次外部保存都会回到同步点：同一原因只提示一次
         self._voice_chat_failure_text = text
+        if self._voice_chat_wanted():
+            self._schedule_voice_setup_dialog()
         for target in self._voice_chat_bubble_targets():
             shower = getattr(target, "show_bubble", None)
             if callable(shower):
@@ -2335,6 +2506,12 @@ class AppShell:
             str(self.config.get("voice_chat_tts_service_dir") or "").strip(),
             bool(self.config.get("voice_chat_hw_local_recommended", False)),
             str(self.config.get("voice_chat_asr_backend") or "doubao_cloud").strip().lower(),
+            str(self.config.get("voice_chat_asr_url") or "").strip(),
+            str(self.config.get("voice_chat_asr_language") or "zh").strip().lower(),
+            str(self.config.get("voice_chat_asr_service_dir") or "").strip(),
+            bool(self.config.get("voice_chat_asr_autostart", True)),
+            str(self.config.get("voice_chat_asr_model_dir") or "").strip(),
+            str(self.config.get("voice_chat_asr_device") or "auto").strip().lower(),
             bool(self.config.get("voice_chat_interrupt_enabled", True)),
             _int("voice_chat_endpoint_short_ms", 160),
             _int("voice_chat_endpoint_long_ms", 450),
@@ -2371,18 +2548,20 @@ class AppShell:
                 service = None
             service = self._ensure_voice_chat_service()
             if service is None:
-                # 构建失败（缺密钥/构建入口异常）：收口可能已拉起的本地合成服务。
+                # 构建失败（缺密钥/构建入口异常）：收口可能已拉起的本地服务。
                 self._sync_tts_service_lifecycle(wanted=False)
+                self._sync_asr_service_lifecycle(wanted=False)
                 return
             if getattr(self, "voice_chat_service", None) is not service:
                 self.voice_chat_service = service
             if getattr(self, "_voice_chat_danmaku_signature", None) is None:
                 self._voice_chat_danmaku_signature = signature
             if not getattr(self, "_voice_chat_started", False):
-                # 本地 TTS 服务必须先于 VoiceChatService.start() 拉起，否则
+                # 本地 TTS / ASR 服务必须先于 VoiceChatService.start() 拉起，否则
                 # start() 内的 warmup 线程连不上服务必失败；warmup 另由
                 # _gate_local_tts_warmup 等到服务真正 running 再执行。
                 self._sync_tts_service_lifecycle(wanted=True)
+                self._sync_asr_service_lifecycle(wanted=True)
                 self._gate_local_tts_warmup(service)
                 try:
                     service.start()  # 需要 Qt 事件循环在跑（内部起 15ms 泵与播放线程）
@@ -2397,6 +2576,7 @@ class AppShell:
                     self._voice_chat_started = False
                     self._voice_chat_danmaku_signature = None
                     self._sync_tts_service_lifecycle(wanted=False)
+                    self._sync_asr_service_lifecycle(wanted=False)
                     self._voice_chat_hide_bubble()
                     self._notify_voice_chat_unavailable(
                         f"语音对话启动失败：{reason}（请检查语音设置中的密钥、音频设备与本地服务）")
@@ -2414,6 +2594,12 @@ class AppShell:
             # sticky 气泡不会被自动收起：停服时显式收一次，免得停在屏幕上
             self._voice_chat_hide_bubble()
             self._sync_tts_service_lifecycle(wanted=False)
+            self._sync_asr_service_lifecycle(wanted=False)
+        else:
+            self._sync_tts_service_lifecycle(wanted=False)
+            self._sync_asr_service_lifecycle(wanted=False)
+        if not self._voice_chat_wanted():
+            self._close_voice_setup_dialog()
 
     # ------------------------------------------------------------ 主音量（pet_volume）
     def set_pet_volume(self, value) -> None:
@@ -2558,6 +2744,75 @@ class AppShell:
                     mgr.stop_owned()
                 except Exception:
                     logging.exception("停止本地 TTS 服务失败")
+
+    def _ensure_asr_service_manager(self):
+        """懒构建本地 ASR 服务管理器；目录/地址/模型/设备改了即重建。"""
+        service_dir = str(self.config.get("voice_chat_asr_service_dir") or "")
+        url = (
+            str(self.config.get("voice_chat_asr_url") or "").strip()
+            or "http://127.0.0.1:8001"
+        )
+        model_dir = str(self.config.get("voice_chat_asr_model_dir") or "")
+        device = (
+            str(self.config.get("voice_chat_asr_device") or "auto").strip()
+            or "auto"
+        )
+        key = (service_dir, url, model_dir, device)
+        mgr = getattr(self, "_asr_service_manager", None)
+        if mgr is not None and getattr(self, "_asr_manager_key", None) == key:
+            return mgr
+        if mgr is not None:
+            try:
+                mgr.stop_owned()
+            except Exception:
+                logging.exception("重建前停止本地 ASR 服务失败")
+        from realtime_voice_chat.asr_service import LocalAsrServiceManager
+
+        base_dir = getattr(self.config, "dir", None)
+        mgr = LocalAsrServiceManager(
+            service_dir=service_dir,
+            url=url,
+            status_path=(
+                str(base_dir / "voice-asr-service.json") if base_dir else ""
+            ),
+            model_dir=model_dir,
+            model="",
+            device=device,
+            config_dir=str(base_dir) if base_dir else "",
+            log=lambda msg: logging.info("[voice-asr] %s", msg),
+        )
+        self._asr_service_manager = mgr
+        self._asr_manager_key = key
+        return mgr
+
+    def _resolved_asr_backend(self) -> str:
+        try:
+            from . import voice_factory
+            return voice_factory.resolve_asr_backend(
+                self.config, log=self._voice_chat_log)
+        except Exception:
+            logging.exception("解析语音识别后端失败")
+            raw = str(self.config.get("voice_chat_asr_backend") or "doubao_cloud")
+            return raw.strip().lower() or "doubao_cloud"
+
+    def _sync_asr_service_lifecycle(self, *, wanted: bool) -> None:
+        """本地 ASR 服务随语音对话启停：仅本地后端 + autostart 才拉起；
+        关闭/退出只 stop_owned（用户自启的外部服务绝不接管绝不杀）。"""
+        backend = self._resolved_asr_backend()
+        is_local = backend in ("whisper", "qwen3")
+        if (wanted and is_local
+                and bool(self.config.get("voice_chat_asr_autostart", True))):
+            try:
+                self._ensure_asr_service_manager().ensure_running()
+            except Exception:
+                logging.exception("本地 ASR 服务启动失败")
+        else:
+            mgr = getattr(self, "_asr_service_manager", None)
+            if mgr is not None:
+                try:
+                    mgr.stop_owned()
+                except Exception:
+                    logging.exception("停止本地 ASR 服务失败")
 
     def toggle_voice_chat_mode(self) -> None:
         """「启用/关闭语音对话」开关（右键菜单/全局热键同一条入口）。"""
@@ -3794,6 +4049,7 @@ class AppShell:
             self.festival_service.stop()
         # 实时语音对话：停麦/停泵/停播放线程（服务无主 QTimer 时同样强引用对象图）。
         self._teardown_voice_startup_orchestrator()
+        self._close_voice_setup_dialog()
         if getattr(self, "voice_chat_service", None) is not None:
             try:
                 self.voice_chat_service.stop()
@@ -3802,8 +4058,9 @@ class AppShell:
             self.voice_chat_service = None
             self._voice_chat_started = False
             self._voice_chat_danmaku_signature = None
-        # 本地合成服务随桌宠退出（仅本进程自拉起的；用户自启的不接管不杀）。
+        # 本地合成/识别服务随桌宠退出（仅本进程自拉起的；用户自启的不接管不杀）。
         self._sync_tts_service_lifecycle(wanted=False)
+        self._sync_asr_service_lifecycle(wanted=False)
         # 退出收口：停掉本进程自拉起的 dsh web（父进程退出不带走 CREATE_NO_WINDOW
         # 的子进程，实机确认桌宠退出后 node 仍活着——只能由宿主自己收）。
         # 只杀自拉起登记表里且命令行复核通过的那个：用户手动起的实例不受影响。
@@ -3939,6 +4196,18 @@ class AppShell:
                         mgr.stop_owned()
                     except Exception:
                         logging.debug("测试收口本地 TTS 服务失败", exc_info=True)
+                asr_mgr = getattr(shell, "_asr_service_manager", None)
+                if asr_mgr is not None:
+                    try:
+                        asr_mgr.stop_owned()
+                    except Exception:
+                        logging.debug("测试收口本地 ASR 服务失败", exc_info=True)
+                close_setup = getattr(shell, "_close_voice_setup_dialog", None)
+                if callable(close_setup):
+                    try:
+                        close_setup()
+                    except Exception:
+                        logging.debug("测试收口语音配置弹窗失败", exc_info=True)
                 if getattr(shell, "instance", None) is not None:
                     win = getattr(shell.instance, "win", None)
                     lib = getattr(win, "lib", None)

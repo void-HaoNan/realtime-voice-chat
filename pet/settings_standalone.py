@@ -4,12 +4,13 @@
 设置进程刻意不导入 ``pet.app``（不载素材库/ffmpeg/托盘/灵动岛），因此进程内设置页
 依赖的三项外部能力在这里用最小宿主补齐：
 
-1. **试听本地播放**：复用 ``VoiceChimeService`` 的合成+播放通路（edge-tts 懒加载、
-   音色/语速/音调/音量/缓存全部同源），只注入一个最小宿主。``voice_chime_service``
-   只在用户点「立即试听」时惰性 import——standalone 启动路径不碰它。
-   为什么不用 ``pet/sound_winmm.py`` 直放：edge-tts 产出 mp3，winmm 池只吃 PCM16
-   wav，要走通得先引入解码/转码；QMediaPlayer 是原服务里现成的播放通路，
-   复用比自建最小实现更少新代码、更少行为分叉。
+1. **试听本地播放**：复用 ``VoiceChimeService`` 的合成+播放通路（豆包云 / 本地
+   GPT-SoVITS provider、音量/缓存全部同源），只注入一个最小宿主。
+   ``voice_chime_service`` 只在用户点「立即试听」时惰性 import——standalone 启动
+   路径不碰它。为什么不用 ``pet/sound_winmm.py`` 直放：豆包产出 mp3，winmm 池只吃
+   PCM16 wav，要走通得先引入解码/转码；QMediaPlayer 是原服务里现成的播放通路，
+   复用比自建最小实现更少新代码、更少行为分叉。引擎未配置时由服务层气泡提示
+   原因（不再在设置页禁用试听）。
 
 2. **节日试听**：复用 ``FestivalReminderService.remind_now``（文案组装与让位逻辑
    同源），文本走宿主 ``system_notify``、语音走上面那条本地音频通道。
@@ -20,10 +21,7 @@
 
 from __future__ import annotations
 
-import importlib.util
 import logging
-
-from .tts_diagnostics import missing_dependency_hint
 
 logger = logging.getLogger(__name__)
 
@@ -46,14 +44,6 @@ def show_transient_notice(text: str) -> None:
         logger.debug("独立设置进程提示展示失败", exc_info=True)
 
 
-def _edge_tts_available() -> bool:
-    """不 import edge_tts 本体地探测其可用性（与 voice_chime_service 同口径）。"""
-    try:
-        return importlib.util.find_spec("edge_tts") is not None
-    except (ImportError, ValueError):
-        return False
-
-
 def _standalone_chime_class():
     """惰性取得独立进程的 VoiceChimeService 子类（首次点试听才 import 服务本体）。"""
     global _STANDALONE_CHIME_CLASS
@@ -65,7 +55,7 @@ def _standalone_chime_class():
         """独立设置进程音频通道：文本反馈改走进程内瞬时提示。
 
         原实现的 `_bubble` 先看 ``voice_chime_show_bubble`` 再退到桌宠窗口/系统
-        通知；本进程两样都没有，用户在设置页关掉气泡开关后，"edge-tts 缺失 /
+        通知；本进程两样都没有，用户在设置页关掉气泡开关后，"合成引擎未配置 /
         合成失败 / 播放器不可用"就会彻底静默（点了试听没反应）。这里只换文本
         通道（保留全部合成/播放/缓存逻辑），保证试听在任何配置下都有可见结果。
         """
@@ -127,18 +117,6 @@ class _StandaloneHost:
                 logger.debug("独立设置进程停止服务失败", exc_info=True)
 
 
-def _guard_voice_preview(dialog) -> None:
-    """edge-tts 缺失时直接禁用试听按钮并说明——比"点了没声"更清楚。"""
-    if _edge_tts_available():
-        return
-    page = getattr(dialog, "voice_chime_page", None)
-    button = getattr(page, "preview_btn", None)
-    if button is None:
-        return
-    button.setEnabled(False)
-    button.setToolTip(missing_dependency_hint())
-
-
 def preview_voice_chime(dialog, text: str = "") -> None:
     """语音报时设置页「立即试听」：走本地音频通道（不依赖主进程）。"""
     host = getattr(dialog, "_standalone_host", None)
@@ -191,5 +169,4 @@ def install_standalone_hooks(dialog) -> None:
     # PetWindow 提供）。独立进程只在对话框这一层挂同名属性；进程内实例不设该属性，
     # 因此查找仍会穿过对话框落到 PetWindow，行为逐位不变。
     dialog.on_festival_now = lambda: preview_festival(dialog)
-    _guard_voice_preview(dialog)
     dialog.finished.connect(lambda _result: host.shutdown())

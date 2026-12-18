@@ -7,20 +7,22 @@
 
 **两态（同一个侧栏域，内容互斥）**：
 
-- 激活态（``feature_activation.is_active("voice_chat")``）：域页 = 语音对话页的全部行
-  （``SettingsSection("语音对话", rows)``，与「语音报时」同一套压平装配）。行从
-  ``VoiceChatSettingsPage`` 搬进本域后，页自己的 ``_refresh_dependencies`` 仍按行对象
+- 激活态（``feature_activation.is_active("voice_chat")``）：域页 = 语音对话页的**行为行**
+  （``SettingsSection("语音对话", rows)``，与「语音报时」同一套压平装配；识别/合成服务行
+  归「模型与 API」域，由 ``voice_chat_page.behavior_widgets()`` 只取行为侧单元）。
+  行从 ``VoiceChatSettingsPage`` 搬进本域后，页自己的 ``_refresh_dependencies`` 仍按行对象
   ``setVisible``——搬家不改显隐状态。
 - 未激活态：域页**只有一行**「启用语音对话」开关 + 重启生效说明，不放别的设置行
   （没激活的模块不摆半套设置：看着能用、点下去全不生效才是误导）。
 
-**写回**：激活态调 ``voice_chat_page.apply_to_config()``（``voice_chat_*`` 平铺键；云密钥
-进钥匙串不进 config）。未激活态**不直接写 config**：``feature_activation`` 的「下次启动」
+**写回**：激活态调 ``voice_chat_page.apply_behavior_to_config()``（只写行为键；识别/合成
+服务键由对话框统一调 ``apply_model_to_config()`` 写回「模型与 API」域；云密钥进钥匙串不进
+config）。未激活态**不直接写 config**：``feature_activation`` 的「下次启动」
 集在整个设置窗里只有一份真值——功能页的 staged pending 集（``settings_features``），
 本域只是那个开关的第二个界面：拨这里的开关立刻改功能页的 pending（卡片同步），落盘由
 功能页的统一写回（``FeaturesPage.write_to_config``）完成——同一套语义：只加/删
 ``voice_chat``、盘上未知模块 ID 原样保留、没改动就一个字都不写；**绝不写任何
-``voice_chat_*`` 配置键**（「不写回」守卫的语义不变）。
+``voice_chat_*`` 行为配置键**（「不写回」守卫的语义不变）。
 
 > 为什么不自己在保存时 ``config.set("feature_activation", ...)``：功能页的写回在
 > ``_write_config`` 末尾、按它自己的 pending 集整值提交，两个写者会在同一张表上互相
@@ -31,7 +33,9 @@
 只走本模块的 :func:`write_to_config`（对话框不按行键泛写），所以它永远不会被当配置键
 写盘（``tests/test_feature_modules_gating.py`` 的「不写回」用例盯着这一点）。
 
-**激活态页顶的本地合成服务状态行**（2026-12-17，蓝图 §3.85）：设置是独立进程，
+**激活态页顶的本地合成服务状态行**（2026-12-17，蓝图 §3.85）：2026-12-18 起移到
+「模型与 API · 语音合成」小节顶部（``pet/settings_model_api.py``）；本模块仍导出
+``ServiceStatusBanner`` 类供该域与测试使用，本域不再挂载它。设置是独立进程，
 本地 GPT-SoVITS 由主进程起停，所以这里只是**只读观察窗**——读主进程写的
 ``voice-tts-service.json``（state/pid/owned/url/reason/updated_at）+ 现场 TCP 探测
 （0.5s 超时），每 2 秒刷新一次，且**只在状态行真正可见时跑**：切到别的域或关窗就
@@ -323,27 +327,13 @@ class VoiceChatDomain(QWidget):
         #: 未激活态的启用行（激活态为 ``None``）。
         self.activate_row: SettingRow | None = None
         self.activate_toggle: ToggleSwitch | None = None
-        #: 激活态页顶的本地合成服务状态行（未激活态为 ``None``：只留启用开关）。
+        #: 本地合成服务状态行已移到「模型与 API · 语音合成」；属性保留兼容。
         self.status_banner: ServiceStatusBanner | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(18)
         if self._active:
-            # 状态行常驻装配、随后端显隐切换（云后端隐藏、切到本地立即显示），
-            # 不再只在构造时按一次配置决定挂不挂。
-            self.status_banner = ServiceStatusBanner(dialog.config, parent=self)
-            layout.addWidget(self.status_banner)
-            backend = dialog.config.get("voice_chat_tts_backend") or "doubao_cloud"
-            page = getattr(dialog, "voice_chat_page", None)
-            if page is not None:
-                select = getattr(page, "tts_backend_select", None)
-                if select is not None:
-                    backend = select.currentData() or backend
-                signal = getattr(page, "tts_backend_changed", None)
-                if signal is not None:
-                    signal.connect(self._sync_status_banner)
-            self._sync_status_banner(backend)
             rows = self._page_widgets()
             if rows:
                 layout.addWidget(SettingsSection(SECTION_TITLE, rows, self))
@@ -381,10 +371,13 @@ class VoiceChatDomain(QWidget):
         banner.setVisible(str(backend or "doubao_cloud") == "gpt_sovits")
 
     def _page_widgets(self) -> list[QWidget]:
-        """语音对话页的显示单元（创建序 = 页内显示序）。页没构造 = 没有行。"""
+        """语音对话页的行为显示单元（创建序 = 页内显示序）。页没构造 = 没有行。"""
         page = getattr(self._dialog, "voice_chat_page", None)
         if page is None:
             return []
+        builder = getattr(page, "behavior_widgets", None)
+        if callable(builder):
+            return list(builder())
         builder = getattr(page, "domain_widgets", None)
         if callable(builder):
             return list(builder())
@@ -399,7 +392,11 @@ class VoiceChatDomain(QWidget):
             return
         page = getattr(self._dialog, "voice_chat_page", None)
         if page is not None:
-            page.apply_to_config()
+            writer = getattr(page, "apply_behavior_to_config", None)
+            if callable(writer):
+                writer()
+            else:
+                page.apply_to_config()
 
 
 def build_domain(dialog) -> QWidget:

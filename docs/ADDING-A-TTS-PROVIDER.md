@@ -5,8 +5,10 @@
 它」，**不需要改** `voice_chime.py` / `voice_chime_service.py` / `voice_chime_settings.py`
 （配置键由 provider 自己声明，`config.py` 会自动收编）。
 
-> 代码位置：接口与注册表 `pet/tts/base.py`；内置实现 `pet/tts/edge.py`（edge-tts）、
-> `pet/tts/mimo.py`（小米 MiMo）。契约由 `tests/test_voice_chime_mimo.py::
+> 代码位置：接口与注册表 `pet/tts/base.py`；当前生效实现 `pet/tts/doubao.py`（豆包语音 2.0，
+> 与语音对话共用 `voice_chat/doubao_key`）与 `pet/tts/gpt_sovits.py`（本地 GPT-SoVITS，
+> 复用 `voice_chat_tts_*` 配置）。`edge.py` / `mimo.py` / `sapi.py` 为历史兼容模块，
+> **不再注册进默认注册表**，旧配置值会自动迁移到豆包。契约由 `tests/test_voice_chime_mimo.py::
 > test_every_registered_provider_satisfies_the_contract` 机器化守卫。
 
 ---
@@ -59,7 +61,7 @@ PROVIDER = register(MyTtsProvider())
 ### 2. 在 `pet/tts/__init__.py` 里 import 它
 
 ```python
-from . import edge, mimo, mytts  # noqa: F401 —— import 即注册
+from . import gpt_sovits, doubao, mytts  # noqa: F401 —— import 即注册
 ```
 
 注册顺序决定设置页下拉顺序；被标了 `is_fallback = True` 的会进回退链，

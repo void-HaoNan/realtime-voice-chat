@@ -442,3 +442,102 @@ def test_same_instance_stop_start_joins_play_thread_and_reopens_history(
         assert path.exists()
     finally:
         svc.stop()
+
+# ---------------------------------------------------------------- 本地 ASR 后端
+def _fake_local_asr_class(created):
+    class FakeLocalAsr:
+        def __init__(self, url="", *, language="zh", on_partial=None,
+                     on_final=None, on_error=None, log=print, tag="语音对话"):
+            self.url = url
+            self.language = language
+            self.callbacks = (on_partial, on_final, on_error)
+            self.started = []
+            self.feeds = []
+            self.closed = False
+            self.stops = 0
+            created.append(self)
+
+        def start(self, timeout=5.0):
+            self.started.append(timeout)
+
+        def feed(self, pcm):
+            self.feeds.append(pcm)
+
+        def stop(self):
+            self.stops += 1
+            self.closed = True
+
+        def is_closed(self):
+            return self.closed
+
+    return FakeLocalAsr
+
+
+def test_local_asr_backend_opens_without_key(qapp, monkeypatch):
+    from realtime_voice_chat import asr as asr_mod
+
+    created = []
+    monkeypatch.setattr(
+        asr_mod, "LocalWhisperAsr", _fake_local_asr_class(created), raising=False)
+    svc, _chat, _tts, _player = make_service(
+        asr_backend="whisper", asr_url="http://127.0.0.1:9001", asr_language="en")
+    svc._open_asr()
+    assert len(created) == 1
+    asr = created[0]
+    assert asr.url == "http://127.0.0.1:9001"
+    assert asr.language == "en"
+    assert asr.started == [5.0]
+    assert svc._asr is asr
+
+
+def test_local_asr_late_final_accepted_after_new_session(qapp, monkeypatch):
+    from realtime_voice_chat import asr as asr_mod
+
+    created = []
+    monkeypatch.setattr(
+        asr_mod, "LocalWhisperAsr", _fake_local_asr_class(created), raising=False)
+    svc, chat, _tts, _player = make_service(asr_backend="whisper")
+    svc._state = "listening"
+    svc._open_asr()
+    old = created[-1]
+    svc._on_endpoint("definite_end")
+    assert old.stops == 1
+    assert svc._asr is None
+    # 下一句先开口（新会话令牌推进），上一句的异步 final 仍应被接受
+    svc._on_endpoint("speech_start")
+    deadline = time.monotonic() + 3.0
+    while len(created) < 2 and time.monotonic() < deadline:
+        svc._pump()
+        time.sleep(0.005)
+    assert len(created) >= 2
+    old.callbacks[1]("上一句")
+    svc._pump()
+    assert len(chat.sent) == 1
+    assert chat.sent[0][1][-1]["content"] == "上一句"
+
+
+def test_local_asr_start_failure_reports_clear_error(qapp, monkeypatch):
+    from realtime_voice_chat import asr as asr_mod
+
+    class BrokenLocalAsr:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self, timeout=5.0):
+            raise RuntimeError("service unhealthy")
+
+        def stop(self):
+            pass
+
+        def is_closed(self):
+            return True
+
+    monkeypatch.setattr(asr_mod, "LocalWhisperAsr", BrokenLocalAsr, raising=False)
+    svc, _chat, _tts, _player = make_service(asr_backend="qwen3")
+    errors = []
+    svc.on_error = lambda source, msg: errors.append((source, msg))
+    svc._open_asr()
+    svc._pump()
+    assert svc._asr is None
+    assert errors and errors[0][0] == "asr"
+    assert "本地语音识别服务不可用" in errors[0][1]

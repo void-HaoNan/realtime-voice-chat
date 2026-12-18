@@ -15,6 +15,10 @@ import threading
 import pytest
 
 sapi = pytest.importorskip("pet.tts.sapi")
+from pet import tts as _tts_registry  # noqa: E402
+
+# 旧 SAPI 模块仅供直接 import 回归；不得留在报时注册表里
+_tts_registry.unregister("sapi")
 comtypes = pytest.importorskip("comtypes")
 
 
@@ -77,23 +81,6 @@ def test_sapi_synth_writes_a_wav_from_a_background_thread(tmp_path):
         # 断言，产物大小只在本机真实语音环境里才有意义。
         pytest.skip(f"本机 SAPI 未真正产出音频（{out.stat().st_size} 字节）")
     assert out.stat().st_size > 1024
-
-
-def test_worker_thread_releases_com_on_exit(monkeypatch):
-    """合成 worker 收尾时配对释放本线程的 COM（只在**我们自己的短命线程**里）。"""
-    from pet import tts
-    from pet.voice import chime_service as vcs
-
-    calls: list[str] = []
-
-    def fake_release():
-        calls.append("release")
-
-    monkeypatch.setattr(tts.sapi, "release_thread_com", fake_release, raising=False)
-    worker = vcs._TTSWorker("文本", [], [], lambda *_a, **_k: None)
-    worker.run()   # attempts 为空 → 正常退出
-
-    assert calls == ["release"], "worker 收尾必须调用一次配对释放"
 
 
 def test_release_thread_com_is_noop_when_thread_never_initialized():

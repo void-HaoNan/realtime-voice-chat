@@ -184,6 +184,7 @@ from . import settings_pet_controls
 from . import settings_quiet
 from . import settings_reset_defaults
 from . import settings_search
+from . import settings_model_api
 from . import settings_voice_chat_domain
 
 
@@ -252,6 +253,18 @@ DIALOGUE_KEY_PARAMS = dict(PARAMETERS)
 # 自动改配置）。只登记会成为搜索目标的隐藏行；新加依赖时按需补一行
 # （灵动岛/网络信息两行随退役模块删除后，当前没有登记项）。
 _SEARCH_HIDDEN_PREREQUISITES: dict[str, str] = {}
+
+#: ``select_page`` 的深链别名（小写）→ 侧栏标题；精确标题永远优先匹配。
+_PAGE_ALIASES: dict[str, str] = {
+    "voice_chat": "语音对话",
+    "ai": "AI 与对话",
+    "models": "模型与 API",
+    "model_api": "模型与 API",
+    "models_api": "模型与 API",
+    "voice": "语音",
+    "feature": "功能",
+    "features": "功能",
+}
 
 
 def dialogue_params_hint(key: str) -> str:
@@ -820,6 +833,9 @@ class ModernSettingsDialog(QDialog):
 
             self.voice_chime_page = VoiceChimeSettingsPage(self.config, self)
             self.voice_chime_page.preview_requested.connect(self._on_voice_chime_preview)
+            open_tts = getattr(self.voice_chime_page, "open_tts_settings_requested", None)
+            if open_tts is not None:
+                open_tts.connect(lambda: self.select_page("模型与 API"))
 
         # 节日提醒设置页（行在 _rebuild_domain_navigation 中拾入「语音」总域）
         # 模块未激活：整页不构造（不挂载、不写回；「语音」域只剩语音报时组）
@@ -829,10 +845,11 @@ class ModernSettingsDialog(QDialog):
 
             self.festival_page = FestivalSettingsPage(self.config, self)
 
-        # 语音对话设置页（行在 _rebuild_domain_navigation 中拾入独立「语音对话」域）
-        # 模块未激活：整页不构造（域页只留「启用语音对话」开关，settings_voice_chat_domain）
+        # 语音对话设置页（行为行进独立「语音对话」域，模型/服务行进「模型与 API」域）
+        # 模块未激活时：语音（报时）激活也要构造本页——报时共用同一套合成配置；
+        # 两者都未激活时整页不构造（语音对话域只留「启用语音对话」开关）。
         self.voice_chat_page = None
-        if _fa.is_active("voice_chat"):
+        if _fa.is_active("voice_chat") or _fa.is_active("voice"):
             from .voice_chat.settings_page import VoiceChatSettingsPage
 
             self.voice_chat_page = VoiceChatSettingsPage(self.config, self)
@@ -1604,12 +1621,15 @@ class ModernSettingsDialog(QDialog):
         return page
 
     def select_page(self, label: str) -> bool:
-        """按侧栏标题选中页面，供右键菜单/更新通知做深链接。"""
+        """按侧栏标题选中页面，供右键菜单/更新通知做深链接（含别名）。"""
         target = str(label or "").strip()
-        for index in range(self.sidebar.count()):
-            if self.sidebar.item(index).text() == target:
-                self.sidebar.setCurrentRow(index)
-                return True
+        for candidate in (target, _PAGE_ALIASES.get(target.lower(), "")):
+            if not candidate:
+                continue
+            for index in range(self.sidebar.count()):
+                if self.sidebar.item(index).text() == candidate:
+                    self.sidebar.setCurrentRow(index)
+                    return True
         return False
 
     def _add_page(self, label: str, icon_name: str, page: QWidget) -> None:
@@ -1776,54 +1796,17 @@ class ModernSettingsDialog(QDialog):
         if self.ai_page is not None:
             # 照常 claim（防掉「待分类」并保有控件），挂载与否由语音模块决定
             chat_reply_voice_rows = claim("chat_reply_voice_enabled")
-            # 视觉能力组同理：claim 照做，挂载与否由手动视觉模块决定
-            vision_rows = claim("vision_same", "vision_model", "vision_url", "vision_key")
             appearance_rows = claim(
                 "chat_ui_style", "chat_background", "chat_background_file", "chat_background_opacity", "chat_background_fill", "chat_bg_crops", "modern_chat_card_opacity"
             )
             ai_sections = page_content(
                 [
-                    ("API 列表", claim("provider_list")),
-                    (
-                        "模型与连接",
-                        claim(
-                            "provider_name",
-                            "api_url",
-                            "model",
-                            "api_key",
-                            "system_prompt",
-                            "connection_test",
-                        ),
-                    ),
+                    ("人设", claim("system_prompt")),
                     ("场景扮演", claim("roleplay_enabled", "roleplay_scene")),
-                    (
-                        "深度思考与联网",
-                        claim(
-                            "thinking_mode",
-                            "reasoning_effort",
-                            "web_search_enabled",
-                            "web_search_engine",
-                            "web_search_key",
-                            "web_search_max_results",
-                            "web_search_fetch_pages",
-                        ),
-                    ),
                     ("系统通知", claim("system_notifications_enabled")),
                     # 回复朗读依赖语音模块（共用其音频通道）：语音未激活时不挂出
                     *([("助手回复朗读", chat_reply_voice_rows)]
                       if _fa.is_active("voice") else []),
-                    # 视觉能力组依赖手动视觉模块：模块停用时不挂出（行已被上面 claim）
-                    *([("视觉能力", vision_rows)] if _fa.is_active("vision") else []),
-                    (
-                        "生成参数（高级）",
-                        claim(
-                            "timeout",
-                            "temperature",
-                            "max_tokens",
-                            "skip_ssl",
-                        ),
-                        True,
-                    ),
                     ("对话窗口", appearance_rows),
                     # 「记忆」组（档 A 手动钉）：随 chat 模块挂出（域本身已按 chat 门控，
                     # include_ai=False 时 ai_page 不存在、这里整段不构造）。
@@ -1853,8 +1836,11 @@ class ModernSettingsDialog(QDialog):
             if self.voice_chime_page is not None else []
         )
         claimed.update(voice_chime_rows)
+        # 「模型与 API」域：认领 AI 页的模型/思考/视觉/生成参数行 + 语音对话页的识别/合成
+        # 服务行，集中装配成六节；必须赶在下面把语音对话页剩余行整表登记之前跑。
+        model_api = settings_model_api.build_domain(self, claim)
         # 语音对话的行同样在这里登记：搬进独立「语音对话」域之前它们属于本页，
-        # 不登记就会掉进「待分类（开发期）」。
+        # 不登记就会掉进「待分类（开发期）」；被「模型与 API」域认领走的行已不在页内。
         voice_chat_rows = (
             list(self.voice_chat_page.findChildren(SettingRow))
             if self.voice_chat_page is not None else []
@@ -1986,6 +1972,7 @@ class ModernSettingsDialog(QDialog):
             "菜单": menu,
             "功能": self._features_page,
             "AI 与对话": ai_sections,
+            "模型与 API": model_api,
             "自动化与联动": automation,
             "语音": voice,
             "语音对话": self.voice_chat_domain,
@@ -2307,9 +2294,13 @@ class ModernSettingsDialog(QDialog):
         # 节日提醒设置页写回（仅写 festival_reminder_* / festival_custom_* 10 键）
         if self.festival_page is not None:
             self.festival_page.apply_to_config()
-        # 「语音对话」域写回：激活态 = 语音对话页的全部 voice_chat_* 键（云密钥进钥匙串）；
-        # 未激活态没有任何 voice_chat_* 键可写——那一个「启用语音对话」开关改的是功能页
-        # 的 pending 集（下方统一写回），绝不写 voice_chat_* 键（2026-12-17 独立域改版）。
+        # 「模型与 API」域写回：识别/合成服务键 + 豆包密钥（只进钥匙串）；只要页面
+        # 构造了（voice_chat 或 voice 激活）就写，报时共用同一套合成配置。
+        if self.voice_chat_page is not None:
+            self.voice_chat_page.apply_model_to_config()
+        # 「语音对话」域写回：激活态只写行为键（开关/音量/设备/弹幕/断句）；
+        # 未激活态没有任何 voice_chat_* 行为键可写——那一个「启用语音对话」开关改的是
+        # 功能页的 pending 集（下方统一写回），绝不写行为配置键。
         settings_voice_chat_domain.write_to_config(self, self.config)
         self.config.set(
             "context_menu_appearance",

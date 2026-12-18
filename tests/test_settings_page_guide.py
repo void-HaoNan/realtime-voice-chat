@@ -285,15 +285,14 @@ def test_voice_and_festival_domains_split_into_groups(tmp_path, monkeypatch):
         for key in ("voice_chime_enabled", "voice_chime_schedule", "voice_chime_custom_times",
                     "voice_chime_volume", "voice_chime_show_bubble", "voice_chime_show_quote",
                     "voice_chime_custom_quotes_zh", "voice_chime_custom_quotes_en",
-                    "voice_chime_preview", "voice_chime_voice", "voice_chime_rate",
-                    "voice_chime_pitch"):
-            assert key in voice_rows, f"「语音报时」丢了既有行：{key}"
-        # 引擎下拉与四家后端的参数行都由 provider 声明生成（加后端不用改设置页）
-        for key in ("voice_chime_tts_backend", "voice_chime_tts_fallback",
-                    "voice_chime_doubao_speaker", "voice_chime_doubao_pitch",
-                    "voice_chime_mimo_model", "voice_chime_mimo_voice", "voice_chime_mimo_style",
-                    "voice_chime_sapi_voice", "voice_chime_sapi_rate"):
-            assert key in voice_rows, f"「语音报时」缺后端字段行：{key}"
+                    "voice_chime_preview", "voice_chime_engine_info",
+                    "voice_chime_tts_fallback"):
+            assert key in voice_rows, f"「语音报时」丢了行：{key}"
+        # 合成引擎/密钥统一迁到「模型与 API → 语音合成」：旧后端字段行不再出现在语音域
+        for key in ("voice_chime_tts_backend", "voice_chime_voice", "voice_chime_rate",
+                    "voice_chime_pitch", "voice_chime_mimo_model", "voice_chime_sapi_voice",
+                    "voice_chime_doubao_speaker"):
+            assert key not in voice_rows, f"「语音报时」仍残留旧引擎行：{key}"
         # 节日提醒按卡归属
         expected = {
             "何时提醒": ("festival_reminder_enabled", "festival_reminder_mode",
@@ -740,10 +739,10 @@ def test_anchor_bar_holds_across_jump_resize_and_domain_navigation(tmp_path, mon
         # 开窗这一刀就是带内最坏点（视口还没长回来时判据会把自己显示回来）
         _assert_bar_matches_criterion(dialog, BAND_DOMAIN, note="开窗")
         # 互动 1：跳到收起的高级组（展开会改页高，滚动范围也跟着变）
-        _page_widget, bar = _select(dialog, "AI 与对话")
+        _page_widget, bar = _select(dialog, "模型与 API")
         next(chip for chip in _chips(bar) if chip.text() == "生成参数（高级）").click()
         _settle(4)
-        _assert_bar_matches_criterion(dialog, "AI 与对话", note="跳转后")
+        _assert_bar_matches_criterion(dialog, "模型与 API", note="跳转后")
         # 互动 2：换页内标签（每页一组区，显隐门槛按该标签重算）
         _page_widget, bar = _select(dialog, "桌宠")
         tabs = _page(dialog, "桌宠").findChild(SettingsTabContainer, "settingsTaskTabs")
@@ -1005,9 +1004,9 @@ def test_clicking_a_chip_top_aligns_a_collapsed_group_in_one_click(tmp_path, mon
         dialog.resize(720, 500)
         dialog.show()
         app.processEvents()
-        _page_widget, bar = _select(dialog, "AI 与对话")
-        scroll = _page(dialog, "AI 与对话").findChild(QScrollArea, "settingsScroll")
-        target = _section(dialog, "AI 与对话", "生成参数（高级）")
+        _page_widget, bar = _select(dialog, "模型与 API")
+        scroll = _page(dialog, "模型与 API").findChild(QScrollArea, "settingsScroll")
+        target = _section(dialog, "模型与 API", "生成参数（高级）")
         assert target.card.isHidden() is True, "高级组默认收起"
         assert scroll.verticalScrollBar().maximum() > 0, "内容不够长，测不出滚动"
 
@@ -1261,8 +1260,8 @@ def test_advanced_group_shows_its_description_while_collapsed(tmp_path, monkeypa
         dialog.resize(900, 700)
         dialog.show()
         app.processEvents()
-        _select(dialog, "AI 与对话")
-        advanced = _section(dialog, "AI 与对话", "生成参数（高级）")
+        _select(dialog, "模型与 API")
+        advanced = _section(dialog, "模型与 API", "生成参数（高级）")
         assert advanced.advanced is True
         assert advanced.card.isHidden() is True
         assert advanced.description_label.isVisibleTo(advanced) is True

@@ -657,7 +657,7 @@ def test_bili_oneclick_reuse_auto_configs_room_login_and_saves(ui_env, monkeypat
         page.danmaku_cli_path_edit.setText(r"  D:\tools\bit.exe  ")
         # 故意留一处与弹幕无关的未保存编辑：一键配置不得把它吞掉
         page.asr_url_edit.setText("http://127.0.0.1:9999")
-        page.persona_edit.setPlainText("未保存的人设草稿")
+        page.endpoint_short_ms_spin.setValue(777)
         page.danmaku_scan_btn.click()
         QApplication.processEvents()
 
@@ -673,7 +673,7 @@ def test_bili_oneclick_reuse_auto_configs_room_login_and_saves(ui_env, monkeypat
         assert page.danmaku_enabled_check.isChecked() is True
         assert page.danmaku_bili_room_edit.text() == "12345"
         assert page.asr_url_edit.text() == "http://127.0.0.1:9999", "一键配置不得整页回读控件"
-        assert page.persona_edit.toPlainText() == "未保存的人设草稿"
+        assert page.endpoint_short_ms_spin.value() == 777
         assert "B站" in page.danmaku_summary_label.text()
         assert "12345" in page.danmaku_summary_label.text()
         assert page.rows[settings_page.BILI_ROOM_KEY].property("needsAttention") in (None, False)

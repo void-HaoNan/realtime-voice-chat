@@ -96,6 +96,7 @@ def _started_shell(tmp_path, monkeypatch):
 
     monkeypatch.setattr(shell, "_ensure_voice_chat_service", ensure)
     monkeypatch.setattr(shell, "_ensure_tts_service_manager", lambda: NoopTtsManager())
+    monkeypatch.setattr(shell, "_ensure_asr_service_manager", lambda: NoopTtsManager())
     shell._sync_voice_chat_service()
     assert len(built) == 1 and built[0].started == 1
     return shell, cfg, built
@@ -114,6 +115,12 @@ def _started_shell(tmp_path, monkeypatch):
         ("voice_chat_tts_service_dir", r"D:\GPT-SoVITS-v5"),
         ("voice_chat_hw_local_recommended", True),
         ("voice_chat_asr_backend", "qwen3"),
+        ("voice_chat_asr_url", "http://127.0.0.1:9001"),
+        ("voice_chat_asr_language", "en"),
+        ("voice_chat_asr_service_dir", r"D:\local-asr"),
+        ("voice_chat_asr_autostart", False),
+        ("voice_chat_asr_model_dir", r"D:\models\asr"),
+        ("voice_chat_asr_device", "cpu"),
         ("voice_chat_interrupt_enabled", False),
         ("voice_chat_danmaku_speak", False),
         ("voice_chat_danmaku_bili_room_id", "12345"),

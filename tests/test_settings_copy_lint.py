@@ -44,6 +44,9 @@ _BLACKLIST = ("SMTC", "UDP", "DNS", "甩出死区", "零初速", "网卡字节�
 _DOMAIN_WHITELIST: dict[str, frozenset[str]] = {
     # AI 域的用户就是在配 API——「API Key / API 地址」是他要处理的对象本身。
     "AI 与对话": frozenset({"API", "AI", "JSON", "SSL"}),
+    # 模型与 API（2026-12-18 新增）：把模型/API/本地服务配置集中在一处，用户要处理的就是
+    # 这些服务商名、地址与密钥对象本身；JSON/SSL 出现在高级生成参数里。
+    "模型与 API": frozenset({"API", "AI", "JSON", "SSL"}),
     # 语音域的用户在这里就要去服务商拿 Key：带上 Key 的后端（豆包 / MiMo）若不写
     # 「API Key」，用户根本不知道该填什么、去哪儿找（2026-10-14 随 provider 注册表
     # 进来：凭据行按后端声明生成）。这是他要处理的对象，不是实现黑话。

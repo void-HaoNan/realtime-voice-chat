@@ -1115,3 +1115,21 @@ reload 白名单、`set()` 归一化、`_normalize_pet_settings`、测试快照�
    离线性能实测 / 实机运行记录）并在 [`INDEX.md`](INDEX.md) 的「PR 报告存档」登记。
    `CONTEXT.md` 无新概念需要登记（「每日一签」的口径写在 `pet/divination.py` 的模块
    docstring 与设置页文案里）。
+
+### 2026-12-18（第六笔）— 设置页/桌宠设置体系重构 + 本地语音转写服务 + 统一模型 API + 报时 TTS 迁移
+
+用户需求：全量重构设置页，消除重复设置/重复入口/职责不清；参考「视频信息提取台」设置页，将模型 API 统一归类、功能设置独立分区；删除重复 Cookie 入口只留扫码登录；修复本地语音转写服务未随包安装/已安装未读；实时语音缺组件时主动弹窗并提供下载/安装按钮；语音报时改用豆包或本地 GPT-SoVITS，不再使用旧 TTS。
+
+| 项 | 口径 |
+|---|---|
+| 侧栏域 | 新增「模型与 API」（紧随「AI 与对话」，图标 `chat`）：`常规/桌宠/互动/菜单/功能/AI 与对话/模型与 API/自动化与联动/语音/语音对话/文件识别/更新`。深链别名 `models/model_api/models_api → 模型与 API`、`voice_chat → 语音对话`、`ai → AI 与对话`。 |
+| 模型与 API 分区 | 对话模型（`provider_list/provider_name/api_url/model/api_key/connection_test`，来自 AI 页）、深度思考与联网（`thinking_mode/reasoning_effort/web_search_*`）、视觉能力（`vision_*`，仅 vision 激活时挂出）、生成参数（高级）（`timeout/temperature/max_tokens/skip_ssl`）、语音识别（`voice_chat_asr_*` + 本地识别状态条）、语音合成（`voice_chat_tts_*` + `voice_chat_hw_recommend` + `voice_chat_doubao_api_key` + 本地合成状态条）。装配模块 `pet/settings_model_api.py`（modern_settings_dialog 行数预算内只留接线）。 |
+| 功能分区 | 「AI 与对话」保留人设（`system_prompt`）、场景扮演、系统通知、助手回复朗读、对话窗口外观、记忆；「语音对话」只留行为行（开关/打断/气泡/主音量/清空上下文/设备/直播弹幕/断句/高级弹幕路径）；语音报时页只留报时行为（启用/频率/自定义时间点/失败回退/音量/气泡/台词/试听/自定义台词）与「合成引擎 → 去配置」入口。 |
+| 重复入口清理 | 删除语音对话页重复的「人设提示词」与「模型 API Key」行：LLM 统一走 `chat_settings().active_config`（`voice_factory.resolve_llm_provider`，旧 `voice_chat/llm_key` 仅兼容回退）；托盘/聊天窗「AI 设置」入口改跳现代设置「模型与 API」，经典 `ChatSettingsDialog` 不再作为 UI 入口。语音报时不再保留独立的 TTS 引擎/密钥/后端字段 UI。弹幕 Cookie 只保留扫码登录（移除登录成功失败文案里的「手动粘贴 Cookie」引导）。 |
+| 新增/变更键 | `voice_chat_asr_service_dir`（默认 `""`）、`voice_chat_asr_autostart`（True）、`voice_chat_asr_model_dir`（`""`）、`voice_chat_asr_device`（`auto/cpu/cuda`，枚举外回 `auto`）；`voice_chime_tts_backend` 默认由 `edge` 改 `doubao`，旧值 `edge/mimo/sapi` 清洗迁移到 `doubao`；`voice_chat_asr_backend=whisper` 正式可用（`qwen3` 保留别名但 UI 置灰），`doubao_cloud` 为默认。均登记在 `config.py` 默认值/reload 白名单/`set()` 归一与 `features.py` 的 `voice_chat.config_keys`。 |
+| 本地语音转写 | 新增 `realtime_voice_chat/asr_worker.py`（标准库 HTTP worker：`GET /health`、`POST /v1/audio/transcriptions`，惰性 import faster-whisper）、`realtime_voice_chat/asr_service.py`（`LocalAsrServiceManager`：状态 `running/starting/stopped/failed/not_installed/model_missing/probe_failed` + 原因、模型自动发现含 AIVideoStudio 缓存、只拉起/停止自有进程）、`asr.py::LocalWhisperAsr`（批量 WAV 上传转写回调）。`pet/__main__.py` 与打包入口增加 `--local-asr-service` 早分流；`requirements.txt` 增加 `faster-whisper>=1.1`；构建脚本增加 `--collect-all faster_whisper/ctranslate2/tokenizers` 与 hidden import，服务真正随包分发。设置页状态条 `pet/asr_status_banner.py` 可见时才每 2 秒刷新，提供「重新检测 / 打开安装指引 / 下载模型」。 |
+| 报时 TTS 迁移 | `pet/tts/__init__.py` 只注册 `doubao` 与新增 `pet/tts/gpt_sovits.py`；`pet/tts/doubao.py` 密钥引用改为共享 `voice_chat/doubao_key`（服务层兼容回退旧 `tts/doubao_api_key`）；`voice_chime.normalize_chime_config` 跟随共享 `voice_chat_tts_*`；报时/节日/助手朗读统一使用同一引擎配置，失败只在两个新后端间回退。 |
+| 缺项主动引导 | 新增 `pet/voice_setup_dialog.py`：`collect_voice_setup_issues` 收集缺模型 API Key / 豆包 Key / 本地识别未安装/模型未下载/未启动/检测失败 / GPT-SoVITS 缺目录/缺参考音频/未运行 / 启动错误；`VoiceSetupDialog`（无模态）以卡片列出原因与「去设置 / 打开安装指引 / 下载模型」按钮。`startup_orchestrator` 增加第六步 `asr`（`STEP_IDS=("voice","keys","asr","tts","danmaku","gpu")`）；`app.py` 启动/服务构建失败/错误通知命中缺项时主动弹出并由 `_sync_asr_service_lifecycle` 随语音对话启停本地转写服务。 |
+| 测试 | 新增 `tests/test_local_asr_service.py`、`test_local_asr_provider.py`、`test_settings_model_api.py`、`test_asr_status_banner.py`、`test_tts_gpt_sovits.py`、`test_voice_setup_dialog.py`；同步更新设置/语音对话/启动编排/报时/工厂/服务等用例。 |
+| 恢复路径 | 本地 ASR 状态条「重新检测」即时重读配置；模型缺失按 `LOCAL-ASR-安装指引.md` 下载/指定目录；GPT-SoVITS 缺项沿用 `GPT-SOVITS-安装指引.md`；所有新键在配置清洗中回默认，无崩溃路径。 |
+

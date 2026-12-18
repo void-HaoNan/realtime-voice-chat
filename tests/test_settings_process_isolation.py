@@ -609,19 +609,18 @@ def test_standalone_preview_uses_local_channel(tmp_path, monkeypatch):
         inproc.deleteLater()
 
 
-def test_frozen_standalone_missing_tts_points_to_app_update(tmp_path, monkeypatch):
+def test_frozen_standalone_preview_stays_enabled_with_new_tts(tmp_path, monkeypatch):
+    """旧 edge-tts 前置禁用已移除：试听按钮保持可点，缺引擎时由语音通道给出可见原因。"""
     import pet.settings_standalone as standalone_mod
     from pet.modern_settings_dialog import ModernSettingsDialog
 
     _qapp()
     dialog = ModernSettingsDialog(Config(base=tmp_path), include_ai=False)
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(standalone_mod, "_edge_tts_available", lambda: False)
     try:
         standalone_mod.install_standalone_hooks(dialog)
         button = dialog.voice_chime_page.preview_btn
-        assert not button.isEnabled()
-        assert "更新" in button.toolTip()
+        assert button.isEnabled()
         assert "pip install" not in button.toolTip()
     finally:
         dialog.deleteLater()

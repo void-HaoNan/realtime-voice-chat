@@ -155,6 +155,17 @@ def _run_ocr_worker() -> int:
     return ocr_worker_main()
 
 
+def _run_local_asr_worker() -> int:
+    """--local-asr-service：本地语音转写（faster-whisper）HTTP 工作进程。
+
+    与 ``--ocr-worker`` 同一范式：不导入 pet.app、不导入 PySide，只付标准库 +
+    faster-whisper 的启动成本；路由必须在 ``from .app import main`` 之前分流。
+    """
+    from realtime_voice_chat.asr_worker import main as asr_worker_main
+
+    return asr_worker_main(sys.argv[1:])
+
+
 def _main() -> int:
     # 卸载清理走无 GUI 路径：不导入 pet.app（避免拉起 QApplication/事件循环），
     # 并与两个冻结入口共用 pet.uninstall_cleanup.main——逐步诊断输出、配置目录留痕、
@@ -168,6 +179,9 @@ def _main() -> int:
     # OCR 识别子进程：同样不导入 pet.app，而且**连 Qt 都不导入**（见 _run_ocr_worker）。
     if "--ocr-worker" in sys.argv:
         return _run_ocr_worker()
+    # 本地语音转写 HTTP 工作进程：同样不导入 pet.app / Qt（见 _run_local_asr_worker）。
+    if "--local-asr-service" in sys.argv:
+        return _run_local_asr_worker()
     from .app import main as app_main
     return app_main()
 

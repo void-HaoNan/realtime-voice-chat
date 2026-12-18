@@ -416,7 +416,7 @@ def auto_config(config, secrets=None, *, cookie_header: str | None = None,
         "detail": "",
     }
     if not header:
-        result["detail"] = "登录成功但没能读取登录凭据：请重试扫码或手动粘贴 Cookie"
+        result["detail"] = "登录成功但没能读取登录凭据：请重新扫码登录"
         return result
 
     if secrets is None:

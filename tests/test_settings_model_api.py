@@ -1,0 +1,203 @@
+# -*- coding: utf-8 -*-
+"""「模型与 API」域 + 新版信息架构的聚焦回归。"""
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+
+pytest.importorskip("PySide6")
+
+from PySide6.QtWidgets import QApplication, QLabel, QWidget  # noqa: E402
+
+import pet.modern_settings_dialog as settings_mod  # noqa: E402
+from pet.config import Config  # noqa: E402
+from pet.modern_settings_dialog import ModernSettingsDialog, SettingRow  # noqa: E402
+from pet.settings_widgets import SettingsSection  # noqa: E402
+
+
+def _qapp():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _ensure_qapp():
+    app = _qapp()
+    yield app
+    app.processEvents()
+
+
+def _dialog(tmp_path, monkeypatch, *, include_ai=True):
+    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    return ModernSettingsDialog(Config(tmp_path), include_ai=include_ai)
+
+
+def _page(dialog, title):
+    index = next(i for i in range(dialog.sidebar.count())
+                 if dialog.sidebar.item(i).text() == title)
+    return dialog.pages.widget(index)
+
+
+def _section(dialog, domain, title):
+    page = _page(dialog, domain)
+    for section in page.findChildren(SettingsSection):
+        label = section.findChild(QLabel, "sectionTitle")
+        if label is not None and label.text() == title:
+            return section
+    if title.endswith("（高级）"):
+        for section in page.findChildren(SettingsSection):
+            if section.toggle is not None and section.toggle.text() == title:
+                return section
+    raise AssertionError(f"「{domain}」里没有分区「{title}」")
+
+
+def _row(dialog, key):
+    row = dialog.findChild(SettingRow, f"settingRow_{key}")
+    assert row is not None, f"缺少设置行 {key}"
+    return row
+
+
+def test_model_api_domain_sits_after_ai_and_contains_six_sections(tmp_path, monkeypatch):
+    dialog = _dialog(tmp_path, monkeypatch)
+    try:
+        labels = [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())]
+        assert "模型与 API" in labels
+        assert labels.index("模型与 API") == labels.index("AI 与对话") + 1
+
+        titles = []
+        page = _page(dialog, "模型与 API")
+        for section in page.findChildren(SettingsSection):
+            if section.toggle is not None:
+                titles.append(section.toggle.text())
+            else:
+                label = section.findChild(QLabel, "sectionTitle")
+                if label is not None:
+                    titles.append(label.text())
+        assert titles[:6] == [
+            "对话模型", "深度思考与联网", "视觉能力", "生成参数（高级）", "语音识别", "语音合成",
+        ]
+
+        model_section = _section(dialog, "模型与 API", "对话模型")
+        for key in ("provider_list", "provider_name", "api_url", "model", "api_key", "connection_test"):
+            assert model_section.isAncestorOf(_row(dialog, key)), key
+        assert _section(dialog, "模型与 API", "深度思考与联网").isAncestorOf(
+            _row(dialog, "thinking_mode"))
+        assert _section(dialog, "模型与 API", "视觉能力").isAncestorOf(
+            _row(dialog, "vision_same"))
+        generation = _section(dialog, "模型与 API", "生成参数（高级）")
+        assert generation.advanced is True
+        assert generation.isAncestorOf(_row(dialog, "timeout"))
+
+        asr = _section(dialog, "模型与 API", "语音识别")
+        for key in ("voice_chat_asr_backend", "voice_chat_asr_url", "voice_chat_asr_language",
+                    "voice_chat_asr_service_dir", "voice_chat_asr_autostart",
+                    "voice_chat_asr_model_dir", "voice_chat_asr_device"):
+            assert asr.isAncestorOf(_row(dialog, key)), key
+        assert asr.findChild(QWidget, "localAsrServiceStatus") is not None
+
+        tts = _section(dialog, "模型与 API", "语音合成")
+        for key in ("voice_chat_tts_backend", "voice_chat_tts_voice", "voice_chat_tts_url",
+                    "voice_chat_tts_autostart", "voice_chat_tts_service_dir",
+                    "voice_chat_tts_ref_audio", "voice_chat_tts_ref_text",
+                    "voice_chat_tts_language", "voice_chat_tts_model_gpt",
+                    "voice_chat_tts_model_sovits", "voice_chat_hw_recommend",
+                    "voice_chat_doubao_api_key"):
+            assert tts.isAncestorOf(_row(dialog, key)), key
+        from pet.settings_voice_chat_domain import ServiceStatusBanner
+
+        assert tts.findChild(ServiceStatusBanner) is not None
+    finally:
+        dialog.close()
+        _qapp().processEvents()
+
+
+def test_voice_chat_domain_only_holds_behavior_rows(tmp_path, monkeypatch):
+    dialog = _dialog(tmp_path, monkeypatch)
+    try:
+        voice_domain = _page(dialog, "语音对话")
+        model_domain = _page(dialog, "模型与 API")
+        ai_domain = _page(dialog, "AI 与对话")
+        for key in ("voice_chat_enabled", "voice_chat_interrupt_enabled", "pet_volume",
+                    "voice_chat_input_device", "voice_chat_danmaku_enabled",
+                    "voice_chat_endpoint_short_ms", "voice_chat_danmaku_cli_path"):
+            row = _row(dialog, key)
+            assert voice_domain.isAncestorOf(row), key
+        for key in ("voice_chat_asr_backend", "voice_chat_asr_service_dir",
+                    "voice_chat_tts_backend", "voice_chat_tts_url",
+                    "voice_chat_doubao_api_key", "voice_chat_hw_recommend"):
+            row = _row(dialog, key)
+            assert model_domain.isAncestorOf(row), key
+            assert not voice_domain.isAncestorOf(row), key
+        # 重复入口已移除
+        assert dialog.findChild(SettingRow, "settingRow_voice_chat_persona") is None
+        assert dialog.findChild(SettingRow, "settingRow_voice_chat_llm_api_key") is None
+        # 人设行在 AI 域「人设」分区
+        assert _section(dialog, "AI 与对话", "人设").isAncestorOf(_row(dialog, "system_prompt"))
+        assert ai_domain.isAncestorOf(_row(dialog, "system_prompt"))
+        # 行为域不残留旧模型小节标题
+        titles = [label.text() for label in voice_domain.findChildren(QLabel)
+                  if label.objectName() == "sectionTitle"]
+        assert "语音识别" not in titles and "语音合成" not in titles
+    finally:
+        dialog.close()
+        _qapp().processEvents()
+
+
+def test_ai_domain_keeps_behavior_sections(tmp_path, monkeypatch):
+    dialog = _dialog(tmp_path, monkeypatch)
+    try:
+        page = _page(dialog, "AI 与对话")
+        titles = []
+        for section in page.findChildren(SettingsSection):
+            if section.toggle is not None:
+                titles.append(section.toggle.text())
+            else:
+                label = section.findChild(QLabel, "sectionTitle")
+                if label is not None:
+                    titles.append(label.text())
+        assert titles == [
+            "人设", "场景扮演", "系统通知", "助手回复朗读", "对话窗口", "记忆",
+        ]
+        for key in ("system_prompt", "roleplay_enabled", "system_notifications_enabled",
+                    "chat_reply_voice_enabled", "chat_ui_style", "chat_memory_enabled"):
+            assert page.isAncestorOf(_row(dialog, key)), key
+    finally:
+        dialog.close()
+        _qapp().processEvents()
+
+
+@pytest.mark.parametrize("alias,title", [
+    ("voice_chat", "语音对话"),
+    ("ai", "AI 与对话"),
+    ("models", "模型与 API"),
+    ("model_api", "模型与 API"),
+    ("models_api", "模型与 API"),
+    ("voice", "语音"),
+    ("feature", "功能"),
+    ("features", "功能"),
+])
+def test_select_page_accepts_aliases(tmp_path, monkeypatch, alias, title):
+    dialog = _dialog(tmp_path, monkeypatch)
+    try:
+        assert dialog.select_page(alias) is True
+        assert dialog.sidebar.currentItem().text() == title
+    finally:
+        dialog.close()
+        _qapp().processEvents()
+
+
+def test_no_chat_bundle_constructs_and_omits_chat_model_section(tmp_path, monkeypatch):
+    dialog = _dialog(tmp_path, monkeypatch, include_ai=False)
+    try:
+        assert dialog.ai_page is None
+        model_page = _page(dialog, "模型与 API")
+        assert model_page is not None
+        titles = [label.text() for label in model_page.findChildren(QLabel)
+                  if label.objectName() == "sectionTitle"]
+        assert "对话模型" not in titles
+        assert "待分类（开发期）" not in [label.text() for label in dialog.findChildren(QLabel)]
+    finally:
+        dialog.close()
+        _qapp().processEvents()

@@ -359,7 +359,7 @@ def test_streaming_scroll_only_follows_when_already_near_bottom(tmp_path: Path):
     app.processEvents()
 
 
-def test_ai_settings_is_modeless_so_pet_can_still_move(tmp_path: Path):
+def test_ai_settings_is_modeless_so_pet_can_still_move(tmp_path: Path, monkeypatch):
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
     from pet.app import AppShell
@@ -367,15 +367,19 @@ def test_ai_settings_is_modeless_so_pet_can_still_move(tmp_path: Path):
 
     app = QApplication.instance() or QApplication([])
     owner = AppShell(app, Config(tmp_path))
+    monkeypatch.setattr(owner.instance, "_try_open_settings_process",
+                        lambda initial_page=None: False)
     # 设置对话框/气泡为每窗状态，经 AppShell 路由到唯一的 PetInstance（批5.1）
     owner.instance.open_chat_settings()
-    dialog = owner.instance.chat_settings_dialog
+    # 2026-12-18：经典 AI 设置入口并入现代设置页「模型与 API」，不再弹旧 ChatSettingsDialog
+    dialog = owner.instance.modern_settings_dialog
     assert dialog is not None
     assert dialog.isModal() is False
     assert dialog.windowModality() == Qt.WindowModality.NonModal
-    dialog.reject()
-    app.processEvents()
-    assert owner.instance.chat_settings_dialog is None
+    current = owner.instance.modern_settings_dialog
+    if current is not None:
+        current.reject()
+        app.processEvents()
 
 
 def test_present_dialog_defers_until_popup_menu_closes(tmp_path: Path, monkeypatch):

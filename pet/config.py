@@ -1062,8 +1062,8 @@ class Config:
             # 声音——mimo / doubao 都要用户自备 API Key，拿它们当默认等于新装即静音；
             # edge 不需要任何凭据，且失败照走既有自动回退。只改仓库默认值，不动任何人
             # 本机 config.json 里的显式取值。
-            "voice_chime_tts_backend": "edge",  # edge / mimo / sapi / doubao
-            "voice_chime_tts_fallback": True,  # 主后端失败自动回退 edge
+            "voice_chime_tts_backend": "doubao",  # doubao / gpt_sovits（旧 edge/mimo/sapi 自动迁移到 doubao）
+            "voice_chime_tts_fallback": True,  # 主后端失败自动回退另一个新后端
             "voice_chime_mimo_model": "mimo-v2.5-tts",  # 或 mimo-v2.5-tts-voicedesign
             "voice_chime_mimo_voice": "冰糖",  # 内置音色 id（中文名即 id）
             "voice_chime_mimo_style": "",  # 风格指令（自然语言，留空用模型默认）
@@ -1082,6 +1082,11 @@ class Config:
             "voice_chat_asr_backend": "doubao_cloud",  # qwen3 / whisper / doubao_cloud
             "voice_chat_asr_url": "",  # 本地 ASR 服务地址（空 = 后端自己的默认地址）
             "voice_chat_asr_language": "zh",  # 转写语言
+            # 本地语音转写服务（faster-whisper，随应用自带 worker 启动；模型可复用本地缓存）
+            "voice_chat_asr_service_dir": "",  # 外部服务目录覆盖（空 = 由应用内置 worker 管理）
+            "voice_chat_asr_autostart": True,  # 开启语音对话时自动启动本地转写服务
+            "voice_chat_asr_model_dir": "",  # 本地模型目录（空 = 自动查找缓存/应用数据目录）
+            "voice_chat_asr_device": "auto",  # auto / cpu / cuda
             "voice_chat_tts_backend": "doubao_cloud",  # gpt_sovits / doubao_cloud
             # GPT-SoVITS api_v2.py 的默认端口（蓝图 §3.5）
             "voice_chat_tts_url": "http://127.0.0.1:9880",
@@ -1449,6 +1454,10 @@ class Config:
             "voice_chat_asr_backend",
             "voice_chat_asr_url",
             "voice_chat_asr_language",
+            "voice_chat_asr_service_dir",
+            "voice_chat_asr_autostart",
+            "voice_chat_asr_model_dir",
+            "voice_chat_asr_device",
             "voice_chat_tts_backend",
             "voice_chat_tts_url",
             "voice_chat_tts_model_gpt",
@@ -1908,6 +1917,15 @@ class Config:
             self.data.get("voice_chat_asr_url"))
         self.data["voice_chat_asr_language"] = _clean_voice_chat_language(
             self.data.get("voice_chat_asr_language"))
+        self.data["voice_chat_asr_service_dir"] = _clean_voice_chat_text(
+            self.data.get("voice_chat_asr_service_dir"))
+        self.data["voice_chat_asr_autostart"] = _bool_or_default(
+            self.data.get("voice_chat_asr_autostart"), True)
+        self.data["voice_chat_asr_model_dir"] = _clean_voice_chat_text(
+            self.data.get("voice_chat_asr_model_dir"))
+        self.data["voice_chat_asr_device"] = _clean_voice_chat_choice(
+            self.data.get("voice_chat_asr_device"),
+            ("auto", "cpu", "cuda"), "auto")
         self.data["voice_chat_tts_url"] = _clean_voice_chat_text(
             self.data.get("voice_chat_tts_url"), 300)
         self.data["voice_chat_tts_model_gpt"] = _clean_voice_chat_text(

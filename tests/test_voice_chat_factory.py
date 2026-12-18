@@ -57,7 +57,7 @@ def test_missing_asr_key_raises(qapp, monkeypatch, fake_player):
 def test_missing_llm_key_raises(qapp, monkeypatch, fake_player):
     monkeypatch.setattr(factory.tts_secrets, "get",
                         lambda ref: "k" if ref == "voice_chat/doubao_key" else None)
-    with pytest.raises(factory.VoiceChatUnavailable, match="LLM"):
+    with pytest.raises(factory.VoiceChatUnavailable, match="模型 API Key"):
         factory.build_voice_chat_service(StubConfig())
 
 
@@ -67,6 +67,74 @@ def test_build_cloud_default(qapp, keys, fake_player):
     assert isinstance(svc._tts, DoubaoCloudTts)
     assert svc._mic_device is None  # -1/缺省 → 系统默认
     assert svc._asr_key == "asr-key"
+    assert svc._asr_backend == "doubao_cloud"
+
+
+def test_llm_uses_active_chat_provider_key(qapp, monkeypatch, fake_player):
+    from types import SimpleNamespace
+
+    from pet.chat.models import ProviderConfig
+
+    class ChatConfig(StubConfig):
+        def chat_settings(self):
+            return SimpleNamespace(active_config=ProviderConfig(
+                "custom", name="Custom", base_url="https://example.test",
+                chat_path="/v1/chat", model="my-model",
+                api_key_ref="provider/custom", api_key="",
+                temperature=0.3, max_tokens=256, verify_ssl=False, timeout=30.0))
+
+        def resolve_api_key(self, provider):
+            return "chat-key"
+
+    monkeypatch.setattr(
+        factory.tts_secrets, "get",
+        lambda ref: "doubao-key" if ref == "voice_chat/doubao_key" else None)
+    svc = factory.build_voice_chat_service(ChatConfig())
+    cfg = svc._config
+    assert cfg.api_key == "chat-key"
+    assert cfg.base_url == "https://example.test"
+    assert cfg.chat_path == "/v1/chat"
+    assert cfg.model == "my-model"
+    assert cfg.temperature == 0.3
+    assert cfg.max_tokens == 256
+    assert cfg.verify_ssl is False
+
+
+def test_llm_falls_back_to_legacy_key_with_deepseek_defaults(qapp, keys, fake_player):
+    svc = factory.build_voice_chat_service(StubConfig())
+    cfg = svc._config
+    assert cfg.api_key == "llm-key"
+    assert cfg.base_url == "https://api.deepseek.com"
+    assert cfg.chat_path == "/v1/chat/completions"
+    assert cfg.model == "deepseek-flash"
+
+
+def test_local_asr_build_without_doubao_key(qapp, monkeypatch, fake_player):
+    monkeypatch.setattr(
+        factory.tts_secrets, "get",
+        lambda ref: "llm-key" if ref == "voice_chat/llm_key" else None)
+    cfg = StubConfig({
+        "voice_chat_asr_backend": "whisper",
+        "voice_chat_asr_url": "http://127.0.0.1:9001",
+        "voice_chat_asr_language": "en",
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_tts_ref_audio": r"D:\ref.wav",
+    })
+    svc = factory.build_voice_chat_service(cfg)
+    assert svc._asr_backend == "whisper"
+    assert svc._asr_url == "http://127.0.0.1:9001"
+    assert svc._asr_language == "en"
+    assert svc._asr_key == ""
+
+
+def test_local_asr_with_cloud_tts_still_requires_doubao_key(
+        qapp, monkeypatch, fake_player):
+    monkeypatch.setattr(
+        factory.tts_secrets, "get",
+        lambda ref: "llm-key" if ref == "voice_chat/llm_key" else None)
+    cfg = StubConfig({"voice_chat_asr_backend": "qwen3"})
+    with pytest.raises(factory.VoiceChatUnavailable, match="豆包云密钥"):
+        factory.build_voice_chat_service(cfg)
 
 
 def test_local_sovits_without_ref_audio_fails_fast(qapp, keys, fake_player):

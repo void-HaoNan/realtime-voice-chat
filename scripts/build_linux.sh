@@ -129,6 +129,9 @@ for variant in "${variant_list[@]}"; do
     # LICENSE / THIRD_PARTY_NOTICES.md：assets/sounds 下的内置点击音是 MeteorNOX 的
     # MIT 素材，许可正文写在仓根 THIRD_PARTY_NOTICES.md 第 1 节。只打素材不打声明，
     # 等于分发复制件却不带许可正文。两份落在产物根（Linux 的 _MEIPASS 就是产物根）。
+    # 本地语音转写（faster-whisper）工作进程：faster_whisper / ctranslate2 / tokenizers
+    # 有动态加载与 native 扩展，PyInstaller 静态分析收不全，显式 collect-all；工作进程
+    # 模块由 `--local-asr-service` 命令路由拉起，同时 hidden-import 兜底。
     args=(
         --noconfirm
         --clean
@@ -141,6 +144,10 @@ for variant in "${variant_list[@]}"; do
         --collect-all certifi
         --collect-all PySide6.QtMultimedia
         --collect-all edge_tts
+        --collect-all faster_whisper
+        --collect-all ctranslate2
+        --collect-all tokenizers
+        --hidden-import realtime_voice_chat.asr_worker
         --collect-all psutil
         --collect-all keyring
         --add-binary "$FCITX5_PLUGIN:PySide6/Qt/plugins/platforminputcontexts"

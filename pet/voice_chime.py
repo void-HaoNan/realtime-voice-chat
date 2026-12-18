@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""语音报时：纯逻辑决策层（零 Qt、零 edge_tts）。
+"""语音报时：纯逻辑决策层（零 Qt、零网络库）。
 
 模块顶部为纯函数与纯数据，可在无 GUI 环境直接导入测试；语音合成与播放
-由 pet/voice_chime_service.py 承担（后台线程 + QtMultimedia）。
+由 pet/voice/chime_service.py 承担（后台线程 + QtMultimedia）。
 
 职责：
 - 配置默认值与逐项清洗（与 config.py 平铺键对应）；
@@ -12,7 +12,8 @@
   两套文本解耦生成；
 - 台词/歌词轮换：每天把库洗成一套新排列（按日期确定性洗牌），日内按序取用；
 - 自定义台词/歌词解析（留空回退内置库）；
-- edge-tts 参数格式化（rate / pitch）。
+- 合成后端由 ``pet/tts`` 注册表提供：豆包云（doubao）或本地 GPT-SoVITS
+  （gpt_sovits），与语音对话共用「模型与 API → 语音合成」配置。
 """
 
 from __future__ import annotations
@@ -21,8 +22,6 @@ import re
 from datetime import datetime, timedelta
 
 from . import tts
-from .tts import edge as _edge_provider
-from .tts import mimo as _mimo_provider
 from .voice_chime_quotes import CHINESE_QUOTES, ENGLISH_QUOTES
 
 # 调度模式键（设置页 ModernSelect 的 data 与此对应）。
@@ -43,9 +42,10 @@ SCHEDULE_LABELS = {
     "custom": "自定义时间点",
 }
 
+# 历史兼容常量（旧 edge-tts 平铺键仍留在 config.py，不再参与合成）
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
-DEFAULT_RATE = 0  # 语速偏移（%），edge-tts 范围约 -100 ~ +100
-DEFAULT_PITCH = 0  # 音调偏移（Hz），edge-tts 范围约 -50 ~ +50
+DEFAULT_RATE = 0  # 语速偏移（%），历史兼容
+DEFAULT_PITCH = 0  # 音调偏移（Hz），历史兼容
 DEFAULT_VOLUME = 80  # 播放音量（0-100）
 DEFAULT_SHOW_BUBBLE = True  # 报时气泡开关
 DEFAULT_SHOW_QUOTE = True  # 台词/歌词开关
@@ -60,49 +60,31 @@ DEFAULT_SHOW_QUOTE = True  # 台词/歌词开关
 _MAX_CUSTOM_QUOTE_LEN = 120  # 自定义单条台词长度上限（超长截断，防误粘长文）
 
 # ---------------------------------------------------------------- 合成后端
-# 后端清单/标签来自注册表（pet/tts）：新增 provider 后这里自动跟着变，不需要改本文件。
+# 后端清单/标签来自注册表（pet/tts）：仅注册豆包云与本地 GPT-SoVITS。
 # 本模块仍是纯逻辑层：只看「后端名 + 参数 + 合成计划」，不 import 任何网络或 TTS 库——
-# 真正的合成在 provider.synth() 里，由 pet/voice_chime_service.py 的后台线程调用。
-BACKEND_EDGE = _edge_provider.PROVIDER.id
-BACKEND_MIMO = _mimo_provider.PROVIDER.id
-BACKENDS: tuple[str, ...] = tts.provider_ids()
-BACKEND_LABELS = tts.labels()
-# 默认走 edge（2026-10-13 改，原为小米 MiMo）：它免凭据，陌生人开箱即有声；mimo / doubao
-# 要用户自备 API Key，拿它们当默认等于新装即静音。失败时按 voice_chime_tts_fallback
-# 回退带 is_fallback 的后端。config.py 的 DEFAULTS 与本常量必须一致——它是「配置缺键/
-# 值非法」时的落点，两者分叉会让「默认」出现两种含义。
-DEFAULT_BACKEND = BACKEND_EDGE
+# 真正的合成在 provider.synth() 里，由 pet/voice/chime_service.py 的后台线程调用。
+BACKEND_DOUBAO = "doubao"
+BACKEND_GPT_SOVITS = "gpt_sovits"
+#: 历史别名（旧 edge / MiMo 后端已移除，统一迁移到豆包）
+BACKEND_EDGE = BACKEND_DOUBAO
+BACKEND_MIMO = BACKEND_DOUBAO
+#: 旧模块文件保留在磁盘供直接 import，但绝不参与报时注册表/回退链
+_LEGACY_BACKEND_IDS = frozenset({"edge", "mimo", "sapi"})
+
+
+def _active_providers() -> tuple[tts.TtsProvider, ...]:
+    return tuple(p for p in tts.providers() if p.id not in _LEGACY_BACKEND_IDS)
+
+
+BACKENDS: tuple[str, ...] = tuple(p.id for p in _active_providers())
+BACKEND_LABELS = {p.id: p.label for p in _active_providers()}
+# 默认走豆包云（与语音对话默认后端一致）；失败时按 voice_chime_tts_fallback
+# 回退带 is_fallback 的另一个后端（本地 GPT-SoVITS）。
+DEFAULT_BACKEND = BACKEND_DOUBAO
 DEFAULT_TTS_FALLBACK = True
+DEFAULT_DOUBAO_VOICE = "zh_female_peiqi_uranus_bigtts"
 
-# MiMo 的默认值由 provider 自己声明（设置页占位与「缺键回落」共用同一份）。
-DEFAULT_MIMO_MODEL = _mimo_provider.DEFAULT_MIMO_MODEL
-DEFAULT_MIMO_VOICE = _mimo_provider.DEFAULT_MIMO_VOICE
-DEFAULT_MIMO_STYLE = _mimo_provider.DEFAULT_MIMO_STYLE
-
-# MiMo 的历史公开符号：合成搬进 ``pet/tts/mimo.py`` 之后，这些名字仍从本模块导出，
-# 既有调用点与用例不必改 import 路径（真正的定义只有一份，不会分叉）。
-MIMO_BASE_URL = _mimo_provider.MIMO_BASE_URL
-MIMO_CHAT_PATH = _mimo_provider.MIMO_CHAT_PATH
-MIMO_MODEL = _mimo_provider.MIMO_MODEL
-MIMO_MODEL_VOICE_DESIGN = _mimo_provider.MIMO_MODEL_VOICE_DESIGN
-MIMO_MODELS = _mimo_provider.MIMO_MODELS
-MIMO_VOICE_OPTIONS = _mimo_provider.MIMO_VOICE_OPTIONS
-MIMO_STYLE_MAX_LEN = _mimo_provider.MIMO_STYLE_MAX_LEN
-MIMO_AUDIO_FORMAT = _mimo_provider.MIMO_AUDIO_FORMAT
-MIMO_TIMEOUT_S = _mimo_provider.MIMO_TIMEOUT_S
-clean_mimo_model = _mimo_provider.clean_mimo_model
-clean_mimo_voice = _mimo_provider.clean_mimo_voice
-clean_mimo_style = _mimo_provider.clean_mimo_style
-mimo_messages = _mimo_provider.mimo_messages
-mimo_payload = _mimo_provider.mimo_payload
-parse_mimo_audio = _mimo_provider.parse_mimo_audio
-
-# edge-tts 中英文音色下拉列表（value=音色名，label=友好中文标签）。
-# 2026-09-22 按微软在线音色表（``edge_tts.list_voices()``，322 款）重建：老清单里
-# 有 10 款中文音色已被下架（晓涵/晓辰/晓梦/晓墨/晓秋/晓睿/晓双/晓萱/晓颜/晓悠），
-# 留着它们只会让用户选到「合成没有声音」；这里同时补上了在线的新音色。
-# 服务层另有「配置音色不在在线表里 → 自动改用默认音色并提示」的兜底（见
-# voice_chime_service.resolve_voice），所以这份清单是快照而非唯一真相。
+# 历史 edge-tts 音色表与参数清洗函数保留为兼容导出（设置页/合成已不再使用）。
 VOICE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("zh-CN-XiaoxiaoNeural", "晓晓（女 · 自然）"),
     ("zh-CN-XiaoyiNeural", "晓伊（女 · 活泼）"),
@@ -142,8 +124,7 @@ VOICE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("en-GB-ThomasNeural", "Thomas（英音男声）"),
 )
 
-#: 2026-09-22 实测已从微软在线音色表下线的音色（老清单里的 10 款）。只用于把
-#: 「你配的那个音色已经没了」说成人话——用户看到的应当是「晓涵」而不是音色 id。
+#: 2026-09-22 实测已从微软在线音色表下线的音色（老清单里的 10 款）。
 DEPRECATED_VOICE_LABELS = {
     "zh-CN-XiaochenNeural": "晓辰",
     "zh-CN-XiaohanNeural": "晓涵",
@@ -159,7 +140,7 @@ DEPRECATED_VOICE_LABELS = {
 
 
 def voice_label(value) -> str:
-    """音色的中文名：内置清单 → 已下线映射 → 原样返回 id。给用户看的提示用它。"""
+    """音色的中文名：内置清单 → 已下线映射 → 原样返回 id（历史兼容）。"""
     voice = str(value or "").strip()
     for name, label in VOICE_OPTIONS:
         if name == voice:
@@ -204,8 +185,12 @@ def default_chime_config() -> dict:
         "voice_chime_custom_quotes_en": "",  # 自定义英文台词/歌词（一行一条，留空用内置库）
         "voice_chime_tts_backend": DEFAULT_BACKEND,  # 主后端（注册表里的 provider id）
         "voice_chime_tts_fallback": DEFAULT_TTS_FALLBACK,  # 主后端失败自动回退后备后端
+        # 历史平铺键（config.py 仍保留；不再参与合成）
+        "voice_chime_voice": DEFAULT_VOICE,
+        "voice_chime_rate": DEFAULT_RATE,
+        "voice_chime_pitch": DEFAULT_PITCH,
     }
-    for provider in tts.providers():
+    for provider in _active_providers():
         for spec in provider.fields:
             if spec.kind == "secret":
                 continue  # 凭据存系统钥匙串，不进 config
@@ -228,9 +213,17 @@ def clean_flag(value, default: bool = True) -> bool:
 
 
 def clean_backend(value) -> str:
-    """清洗合成后端 id：必须是已注册的 provider，非法值回落默认后端。"""
+    """清洗合成后端 id：新后端直通，旧后端（edge/mimo/sapi）兼容迁移到默认后端。"""
     text = str(value or "").strip().lower()
-    return text if text in tts.provider_ids() else DEFAULT_BACKEND
+    if text == BACKEND_GPT_SOVITS:
+        return BACKEND_GPT_SOVITS
+    if text in ("doubao", "doubao_cloud"):
+        return BACKEND_DOUBAO
+    if text in _LEGACY_BACKEND_IDS:
+        return DEFAULT_BACKEND
+    if text in tts.provider_ids():
+        return text
+    return DEFAULT_BACKEND
 
 
 def synth_ext(backend) -> str:
@@ -251,7 +244,10 @@ def synth_attempts(cfg: dict, secrets: dict | None = None) -> tuple[tts.TtsAttem
     backend = clean_backend(cfg.get("backend", DEFAULT_BACKEND))
     order = [backend]
     if clean_flag(cfg.get("fallback", DEFAULT_TTS_FALLBACK), DEFAULT_TTS_FALLBACK):
-        order.extend(tts.fallback_ids(exclude=backend))
+        order.extend(
+            pid for pid in tts.fallback_ids(exclude=backend)
+            if pid not in _LEGACY_BACKEND_IDS
+        )
     values_map = cfg.get("providers") or {}
     secret_map = secrets or {}
     attempts: list[tts.TtsAttempt] = []
@@ -259,7 +255,15 @@ def synth_attempts(cfg: dict, secrets: dict | None = None) -> tuple[tts.TtsAttem
         provider = tts.get(provider_id)
         if provider is None:
             continue
-        values = dict(values_map.get(provider_id) or provider.values({}))
+        raw_values = values_map.get(provider_id)
+        if raw_values is None:
+            # 紧凑调用（原始 config 映射）：让 provider 按字段 key 取值
+            raw_values = provider.values(cfg)
+            if provider_id == BACKEND_DOUBAO:
+                shared_voice = str(cfg.get("voice_chat_tts_voice", "") or "").strip()
+                if shared_voice:
+                    raw_values = {**raw_values, "voice": shared_voice}
+        values = dict(raw_values)
         injected = secret_map.get(provider_id) or {}
         for spec in tts.secret_fields(provider):
             values[spec.name] = str(injected.get(spec.name) or "")
@@ -345,23 +349,48 @@ def clean_volume(value) -> int:
     return max(0, min(100, number))
 
 
+def _resolve_backend(config) -> str:
+    """合成后端跟随语音对话共享配置 ``voice_chat_tts_backend``。
+
+    共享键存在时只认它（gpt_sovits → 本地；其余 → 豆包云）；共享键缺失时才回看
+    历史 ``voice_chime_tts_backend``（旧 edge/mimo/sapi 一律迁移到豆包）。
+    第三方注册 provider（非历史后端 id）仍允许通过旧键显式指定，供扩展与既有测试使用。
+    """
+    legacy = str(config.get("voice_chime_tts_backend", "") or "").strip().lower()
+    shared = config.get("voice_chat_tts_backend", None)
+    shared_text = str(shared or "").strip().lower()
+    if (
+        legacy in tts.provider_ids()
+        and legacy not in (_LEGACY_BACKEND_IDS | {"doubao", "doubao_cloud", "gpt_sovits"})
+        and shared_text in ("", "doubao_cloud")
+    ):
+        return legacy
+    if shared is not None and str(shared).strip():
+        return BACKEND_GPT_SOVITS if shared_text == "gpt_sovits" else BACKEND_DOUBAO
+    return BACKEND_GPT_SOVITS if legacy == "gpt_sovits" else BACKEND_DOUBAO
+
+
 def normalize_chime_config(config) -> dict:
     """从 config 对象读取并清洗语音报时全部键（config 缺失字段用默认值）。
 
-    ``providers`` 是各后端的字段值表（密钥留空，服务层按需注入）；``voice`` /
-    ``rate`` / ``pitch`` / ``mimo_*`` 是历史平铺键，供既有调用点与设置页读取，
-    值取自同一张表，两套名字不会分叉。
+    ``providers`` 是各后端的字段值表（密钥留空，服务层按需注入）；豆包音色优先取
+    共享 ``voice_chat_tts_voice``，本地 GPT-SoVITS 的地址/参考音频/语言直接读共享
+    ``voice_chat_tts_*`` 键。``voice`` / ``rate`` / ``pitch`` 仅作历史平铺兼容。
     """
     if config is None:
         config = {}
     providers: dict[str, dict] = {}
-    for provider in tts.providers():
+    for provider in _active_providers():
         values = provider.values(config)
         for spec in tts.secret_fields(provider):
             values[spec.name] = ""  # 凭据不由纯逻辑层读
         providers[provider.id] = values
-    edge_values = providers.get(BACKEND_EDGE, {})
-    mimo_values = providers.get(BACKEND_MIMO, {})
+    doubao_values = providers.get(BACKEND_DOUBAO)
+    if isinstance(doubao_values, dict):
+        shared_voice = str(config.get("voice_chat_tts_voice", "") or "").strip()
+        if shared_voice:
+            doubao_values["voice"] = shared_voice
+        doubao_values["voice"] = str(doubao_values.get("voice") or DEFAULT_DOUBAO_VOICE)
     return {
         "enabled": clean_flag(config.get("voice_chime_enabled", False), False),
         "schedule": clean_schedule(config.get("voice_chime_schedule", "hourly")),
@@ -375,18 +404,15 @@ def normalize_chime_config(config) -> dict:
         ),
         "custom_quotes_zh": clean_custom_quotes(config.get("voice_chime_custom_quotes_zh", "")),
         "custom_quotes_en": clean_custom_quotes(config.get("voice_chime_custom_quotes_en", "")),
-        "backend": clean_backend(config.get("voice_chime_tts_backend", DEFAULT_BACKEND)),
+        "backend": clean_backend(_resolve_backend(config)),
         "fallback": clean_flag(
             config.get("voice_chime_tts_fallback", DEFAULT_TTS_FALLBACK), DEFAULT_TTS_FALLBACK
         ),
         "providers": providers,
-        # —— 历史平铺键（兼容既有调用点）——
-        "voice": edge_values.get("voice", DEFAULT_VOICE),
-        "rate": edge_values.get("rate", DEFAULT_RATE),
-        "pitch": edge_values.get("pitch", DEFAULT_PITCH),
-        "mimo_model": mimo_values.get("model", DEFAULT_MIMO_MODEL),
-        "mimo_voice": mimo_values.get("voice", DEFAULT_MIMO_VOICE),
-        "mimo_style": mimo_values.get("style", DEFAULT_MIMO_STYLE),
+        # —— 历史平铺键（兼容既有调用点；不参与合成）——
+        "voice": clean_voice(config.get("voice_chime_voice", DEFAULT_VOICE)),
+        "rate": clean_rate(config.get("voice_chime_rate", DEFAULT_RATE)),
+        "pitch": clean_pitch(config.get("voice_chime_pitch", DEFAULT_PITCH)),
     }
 
 
@@ -524,29 +550,22 @@ def chime_index_in_day(now: datetime, cfg: dict) -> int:
     return now.hour  # hourly（含未知模式兜底，与 clean_schedule 的回落一致）
 
 
-_MIMO_ENGLISH_VOICES = frozenset({"mia", "chloe", "milo", "dean"})
+def _is_chinese_voice(voice, backend: str | None = None, language: str = "zh") -> bool:
+    """台词语言：豆包默认中文；GPT-SoVITS 按合成语言（ja/en 用英文库）。
 
-
-def _is_chinese_voice(voice, backend: str | None = None) -> bool:
-    """判断音色是否属于中文（空音色＝SAPI 自动挑中文）。"""
-    text = str(voice or "").strip()
-    if not text:
-        return True
-    lower = text.lower()
-    if lower.startswith("en") or "english" in lower:
+    兼容旧配置的 ``voice`` 音色串（如 ``en-US-*``）：非中文音色仍选英文台词库。
+    """
+    if backend == BACKEND_GPT_SOVITS:
+        return str(language or "zh").strip().lower() not in ("ja", "en")
+    text = str(voice or "").strip().lower()
+    if text.startswith(("en-", "en_", "en")) or "english" in text:
         return False
-    if lower.startswith("zh") or "chinese" in lower or "中文" in text:
-        return True
-    if any("\u4e00" <= ch <= "\u9fff" for ch in text):
-        return True
-    if backend == BACKEND_MIMO:
-        return lower not in _MIMO_ENGLISH_VOICES
-    return False
+    return True
 
 
 def _active_voice(cfg: dict):
     """当前实际合成后端配置的音色（兼容旧平铺 ``voice`` 键）。"""
-    backend = cfg.get("backend")
+    backend = clean_backend(cfg.get("backend", DEFAULT_BACKEND))
     providers = cfg.get("providers")
     if isinstance(providers, dict):
         values = providers.get(backend)
@@ -555,18 +574,28 @@ def _active_voice(cfg: dict):
     return cfg.get("voice", DEFAULT_VOICE), backend
 
 
+def _active_language(cfg: dict) -> str:
+    backend = clean_backend(cfg.get("backend", DEFAULT_BACKEND))
+    providers = cfg.get("providers")
+    if isinstance(providers, dict):
+        values = providers.get(backend)
+        if isinstance(values, dict):
+            return str(values.get("language") or "zh")
+    return "zh"
+
+
 def pick_quote(now: datetime, cfg: dict) -> str:
     """按「每天一套新排列 + 日内顺序取用」选取一句台词/歌词。
 
     选取规则：
-    1. 按当前生效后端自己的音色判定语言：中文音色用中文库、英文音色用英文库；
+    1. 豆包默认中文库；本地 GPT-SoVITS 的语言为 ja/en 时用英文库（否则中文库）；
        对应语言自定义条目非空时整体替换内置库（留空回退内置库）；
     2. 当日排列由 :func:`quote_day_order` 按日期算出 —— 同一天固定、跨天换新；
     3. 取当日第 :func:`chime_index_in_day` 次报时对应的条目（顺序取用、
        用尽回环），库比当天报时次数长时一天之内不会重句。
     """
     voice, backend = _active_voice(cfg)
-    chinese = _is_chinese_voice(voice, backend)
+    chinese = _is_chinese_voice(voice, backend, _active_language(cfg))
     custom = clean_custom_quotes(cfg.get("custom_quotes_zh" if chinese else "custom_quotes_en"))
     pool = custom or (CHINESE_QUOTES if chinese else ENGLISH_QUOTES)
     if not pool:
@@ -630,7 +659,7 @@ def cache_key(text: str, cfg: dict | None = None, provider_id: str | None = None
     """音频缓存文件名键：内容 + 该后端 flavor 的短哈希。
 
     flavor 由 provider 给（只含影响音频内容的参数），因此换后端 / 换音色 / 换风格都会
-    换键，不同后端的缓存不会互串；edge 的 flavor 保持历史格式，老缓存升级后仍命中。
+    换键，不同后端的缓存不会互串。
 
     ``values`` 是**实际合成输入**（``TtsAttempt.values``，可能已被 ``preflight`` 校正）：
     调用方手里已有解析结果时必须传它，而不是让本函数从 ``cfg`` 再取一次——配置里的
@@ -639,7 +668,7 @@ def cache_key(text: str, cfg: dict | None = None, provider_id: str | None = None
     import hashlib
 
     cfg = cfg or {}
-    backend = clean_backend(provider_id or cfg.get("backend", BACKEND_EDGE))
+    backend = clean_backend(provider_id or cfg.get("backend", DEFAULT_BACKEND))
     provider = tts.get(backend)
     if provider is None:
         raw = f"{text}|{backend}"
@@ -649,5 +678,9 @@ def cache_key(text: str, cfg: dict | None = None, provider_id: str | None = None
             if values is None:
                 # 紧凑调用（传的是原始 config 映射）：让 provider 自己按字段 key 取值
                 values = provider.values(cfg)
+                if backend == BACKEND_DOUBAO:
+                    shared_voice = str(cfg.get("voice_chat_tts_voice", "") or "").strip()
+                    if shared_voice:
+                        values = {**values, "voice": shared_voice}
         raw = f"{text}|{provider.flavor(values)}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]

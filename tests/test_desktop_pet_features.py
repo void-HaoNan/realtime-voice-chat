@@ -1387,7 +1387,7 @@ def test_modern_settings_panel_uses_sidebar_and_includes_ai_settings(tmp_path, m
     # 2026-09-19 新增「文件识别」域（拖文件解读，settings_file_interpret）。
     # 2026-10-21 新增「功能」域（功能模块启用/停用卡片，settings_features）。
     # 2026-12-17 新增「语音对话」独立域（紧随「语音」，settings_voice_chat_domain）。
-    expected_pages = ["常规", "桌宠", "互动", "菜单", "功能", "AI 与对话", "自动化与联动", "语音", "语音对话", "文件识别", "更新"]
+    expected_pages = ["常规", "桌宠", "互动", "菜单", "功能", "AI 与对话", "模型与 API", "自动化与联动", "语音", "语音对话", "文件识别", "更新"]
     assert [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())] == expected_pages
     assert dialog.pages.count() == len(expected_pages)
     assert dialog.search_edit.placeholderText() == "搜索设置…"
@@ -1402,12 +1402,12 @@ def test_modern_settings_panel_uses_sidebar_and_includes_ai_settings(tmp_path, m
     assert {
         "应用启动", "窗口与系统", "动画与移动", "点击反馈", "自言自语",
         "显示", "菜单外观", "对话窗口", "已配置应用", "内容与布局",
-        "模型与连接", "视觉能力",
+        "对话模型", "深度思考与联网", "视觉能力", "人设", "语音识别", "语音合成",
         # 「语音」总域只收 TTS 类设置（2026-09-17 定稿口径）：语音报时 + 节日提醒。
         # 2026-10-14 起两页各自**自建卡片**交给本域（语音报时 = 基础设置/合成后端/
         # 语音/台词歌词，节日提醒 = 何时提醒/提醒哪些日子/怎么提醒/你的生日/少用项）：
         # 不再由本域按「一组行」拼小分组，因此这里钉的是各页自己的卡片标题。
-        "语音报时", "基础设置", "合成后端", "语音", "台词/歌词",
+        "语音报时", "基础设置", "语音", "台词/歌词",
         "何时提醒", "提醒哪些日子", "怎么提醒", "你的生日", "少用项",
     }.issubset(set(section_titles))
     if hasattr(dialog, "pro_enabled_check"):
@@ -1471,7 +1471,7 @@ def test_modern_settings_panel_uses_sidebar_and_includes_ai_settings(tmp_path, m
     assert page_index(dialog.findChild(settings_mod.SettingRow, "settingRow_self_talk_texts")) == 2
     assert page_index(dialog.findChild(settings_mod.SettingRow, "settingRow_scale")) == 1
     assert page_index(dialog.findChild(settings_mod.SettingRow, "settingRow_chat_ui_style")) == sidebar_index("AI 与对话")
-    assert page_index(dialog.findChild(settings_mod.SettingRow, "settingRow_api_url")) == sidebar_index("AI 与对话")
+    assert page_index(dialog.findChild(settings_mod.SettingRow, "settingRow_api_url")) == sidebar_index("模型与 API")
     if settings_mod.sys.platform != "win32":
         assert dialog.auto_hide_fullscreen_check is None
         assert dialog.stream_capture_check is None
@@ -2063,8 +2063,8 @@ def test_modern_settings_search_locates_rows_and_return_does_not_close(tmp_path,
     dialog.search_edit.setFocus()
     dialog.search_edit.setText("API 地址")
     app.processEvents()
-    assert dialog.sidebar.currentItem().text() == "AI 与对话"  # 稳定的能力域
-    assert dialog.sidebar.currentRow() == 5  # 「功能」域（2026-10-21）在「菜单」之后；桌面组件域已随岛删除
+    assert dialog.sidebar.currentItem().text() == "模型与 API"  # API 地址归模型与 API 域
+    assert dialog.sidebar.currentRow() == 6  # 顺序：… 功能(4) → AI 与对话(5) → 模型与 API(6)
     api_row = dialog.findChild(settings_mod.SettingRow, "settingRow_api_url")
     assert api_row.property("searchMatch") is True
     QTest.keyClick(dialog.search_edit, Qt.Key.Key_Return)

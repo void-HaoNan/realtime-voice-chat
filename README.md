@@ -97,7 +97,7 @@ svc.start()
 python -m pet
 ```
 
-在设置页进入「语音对话」独立域：填写豆包云 Key / LLM Key，选择 TTS 后端（本地 GPT-SoVITS 或豆包云），按需开启「直播弹幕」（B站扫码一键配置 / 抖音 douyinLive 目录）与「桌宠音量」。服务随桌宠启停，状态行显示就绪/运行中。
+模型与 API 配置统一在设置页「模型与 API」域：①「对话模型」维护 Provider / API 地址 / 模型 / API Key（语音对话与聊天共用同一套 active provider）；②「语音识别」选择豆包云或本地 faster-whisper（本地服务状态与模型目录在同一个状态条里展示，支持复用「视频信息提取台」已下载模型）；③「语音合成」选择豆包云或本地 GPT-SoVITS（语音对话、语音报时、节日提醒共用同一引擎，状态条显示本地服务是否就绪）；豆包云密钥只需在「语音合成」填一次。在「语音对话」域配置开关/音量/麦克风/扬声器/断句/直播弹幕（B站扫码 / 抖音 douyinLive 目录）。核心语音缺少密钥或本地服务时会主动弹出配置向导，并提供安装指引/模型下载按钮。
 
 打包（onedir + Inno Setup 安装包）见 `docs/ONEDIR_PACKAGING.md`，在线更新协议见 `docs/ONLINE-UPDATE.md`。
 
@@ -107,14 +107,15 @@ python -m pet
 
 | 能力 | Provider | 说明 |
 |---|---|---|
-| **ASR** | 豆包云流式 ASR | `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel`，PCM 16k/16bit/mono；`end_window_size=800` 约 0.31s 出终句；无人说话时关闭会话控计费 |
+| **ASR** | 豆包云流式 ASR / 本地 faster-whisper | 云端 `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel`（PCM 16k/16bit/mono，无人说话关会话控计费）；本地由随包 worker 提供 OpenAI 兼容 `/v1/audio/transcriptions`，模型自动查找/可下载（见 `LOCAL-ASR-安装指引.md`） |
+| **语音报时/提醒** | 与语音对话共用 TTS | 只支持豆包云或本地 GPT-SoVITS（旧 edge/mimo/sapi 入口已移除，旧配置自动迁移到豆包） |
 | **LLM** | DeepSeek（`deepseek-flash`） | OpenAI 兼容流式；首 token 快；可换任意兼容端点（`pet.chat` provider 配置） |
 | **TTS（本地优先）** | GPT-SoVITS `api_v2` | HTTP 流式 WAV→PCM16，吐字可调；服务随桌宠启停，**已运行的外部服务只当客户端绝不接管/不杀** |
 | **TTS（云端兜底）** | 豆包云 TTS 3.0 | HTTP JSONL 流式 PCM；首包约 0.5s；无显卡或未配参考音频时默认 |
 | **B站弹幕** | 内置轻量客户端 | aiohttp + zlib，匿名 WS；`bit` CLI 可选扫码登录（cookie 入 keyring） |
 | **抖音弹幕** | 本机 `douyinLive` 外部服务 | WS `127.0.0.1:1088`；同样只读、绝不杀外部进程 |
 
-密钥只进系统 keyring（`voice_chat/doubao_key`、`voice_chat/llm_key`；弹幕 cookie 独立键），不写入 `config.json`。
+密钥只进系统 keyring（`voice_chat/doubao_key`、各聊天 Provider 的 `provider/<id>`、旧版 `voice_chat/llm_key` 仅作兼容回退；弹幕 cookie 独立键），不写入 `config.json`。
 
 ---
 
@@ -169,13 +170,13 @@ update.json              # 在线更新清单（指向本仓）
 
 ## 桌宠适配器操作说明（pet/）
 
-桌宠是默认输出形象。以下为其专属操作路径（核心引擎配置见上文「语音对话」域）。
+桌宠是默认输出形象。以下为其专属操作路径（核心引擎/模型配置统一在「模型与 API」域）。
 
 ### 快速开始（桌宠）
 
 1. 运行 `python -m pet`，右键桌宠 → 桌宠设置（或托盘菜单 → 桌宠设置）。
 2. 设置**关闭即自动保存并立即生效**（直接点 X 也保存）；少数几项要重启或重新登录才生效，见下方例外清单。
-3. 零基础配 AI：在「设置 → AI 与对话 → 模型与连接」里只需填 API Key，其余照抄默认；存档用侧栏「保存并退出」（AI 页本身没有保存按钮）。「AI 设置」入口只在**托盘**菜单，右键桌宠菜单里没有。
+3. 零基础配 AI：在「设置 → 模型与 API → 对话模型」里只需填 API Key，其余照抄默认；存档用侧栏「保存并退出」。托盘与聊天窗的「AI 设置」入口也统一跳到这一页，不再另开旧式对话框。
 4. 全局快捷键：设置 → 互动 → 快捷键（默认不绑，须含修饰键；非 Windows 只存不注册）。
 
 ### 自启与联动
