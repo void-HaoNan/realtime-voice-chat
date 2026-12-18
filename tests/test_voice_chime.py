@@ -963,3 +963,40 @@ def test_cache_key_stable_and_content_sensitive():
     assert cache_key("现在是上午九点整", {**cfg, "rate": 10}) != key  # rate 影响键
     assert cache_key("现在是上午九点整", {**cfg, "pitch": 5}) != key  # pitch 影响键
     assert cache_key("现在是上午九点整", {**cfg, "voice": "en-US-GuyNeural"}) != key
+
+
+def test_normalize_chime_config_enabled_string_false_is_off():
+    """voice_chime_enabled 字符串假值不得被裸 bool() 当成开启。"""
+    for value in ("false", "0", "off", "关", "关闭"):
+        assert normalize_chime_config({"voice_chime_enabled": value})["enabled"] is False
+    for value in ("true", "1", "on", "开", "开启"):
+        assert normalize_chime_config({"voice_chime_enabled": value})["enabled"] is True
+
+
+def test_pick_quote_language_follows_active_backend_voice():
+    """台词语言按当前生效后端自己的音色判定，而不是只看 edge 平铺 voice。"""
+    now = datetime(2026, 9, 15, 1, 0)
+    mimo_en = normalize_chime_config({
+        "voice_chime_tts_backend": "mimo",
+        "voice_chime_mimo_voice": "Mia",
+        "voice_chime_voice": "zh-CN-XiaoxiaoNeural",
+    })
+    assert pick_quote(now, mimo_en) in ENGLISH_QUOTES
+    mimo_zh = normalize_chime_config({
+        "voice_chime_tts_backend": "mimo",
+        "voice_chime_mimo_voice": "冰糖",
+        "voice_chime_voice": "en-US-GuyNeural",
+    })
+    assert pick_quote(now, mimo_zh) in CHINESE_QUOTES
+    sapi_en = normalize_chime_config({
+        "voice_chime_tts_backend": "sapi",
+        "voice_chime_sapi_voice": "Microsoft Zira Desktop - English (United States)",
+        "voice_chime_voice": "zh-CN-XiaoxiaoNeural",
+    })
+    assert pick_quote(now, sapi_en) in ENGLISH_QUOTES
+    sapi_auto = normalize_chime_config({
+        "voice_chime_tts_backend": "sapi",
+        "voice_chime_sapi_voice": "",
+        "voice_chime_voice": "en-US-GuyNeural",
+    })
+    assert pick_quote(now, sapi_auto) in CHINESE_QUOTES

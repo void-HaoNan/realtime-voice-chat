@@ -800,3 +800,65 @@ def test_the_title_logo_is_rescaled_on_screen_change_without_changing_material(q
     assert dialog._title_scaled is not first_scaled, "换屏要按新 DPR 重出"
     assert dialog._title_src is first_src, "换屏换了素材"
     dialog.close()
+
+
+# ------------------------------------------------- 新会话清空与滚动
+
+def test_start_with_image_clears_an_unsent_input_draft(qapp):
+    dialog = _dialog()
+    dialog.start_with_image(_image())
+    dialog._input.setText("还没发出去的草稿")
+
+    dialog.start_with_image(_image(60, 40))
+
+    assert dialog._input.text() == "", "新截图会话还留着上一张图的输入草稿"
+    dialog.close()
+
+
+def test_new_messages_scroll_to_the_bottom(qapp):
+    dialog = _dialog()
+    dialog.start_with_image(_image())
+    for index in range(30):
+        dialog._append_bubble(f"第 {index} 条很长的消息 " * 8,
+                              "assistant" if index % 2 else "user")
+
+    bar = dialog._scroll.verticalScrollBar()
+    _until(lambda: bar.maximum() > 0 and bar.value() == bar.maximum(), "消息滚到底")
+
+    assert bar.value() == bar.maximum()
+    dialog.close()
+
+
+def test_resolve_chat_context_rejects_a_disabled_service():
+    from pet.screen_capture.vision_bridge import resolve_chat_context
+
+    class _DisabledConfig:
+        def chat_settings(self):
+            return SimpleNamespace(
+                enabled=False,
+                active_config=ProviderConfig.from_dict(
+                    "t", {"model": "deepseek-v4-flash", "api_key": "sk-x"}),
+                default_system_prompt="sys")
+
+        def resolve_api_key(self, _provider) -> str:
+            return "sk-x"
+
+    with pytest.raises(RuntimeError) as err:
+        resolve_chat_context(_DisabledConfig())
+    assert "关闭" in str(err.value)
+
+
+def test_resolve_chat_context_rejects_a_missing_active_config():
+    from pet.screen_capture.vision_bridge import resolve_chat_context
+
+    class _NoActiveConfig:
+        def chat_settings(self):
+            return SimpleNamespace(enabled=True, active_config=None,
+                                   default_system_prompt="sys")
+
+        def resolve_api_key(self, _provider) -> str:
+            return "sk-x"
+
+    with pytest.raises(RuntimeError) as err:
+        resolve_chat_context(_NoActiveConfig())
+    assert "AI" in str(err.value)

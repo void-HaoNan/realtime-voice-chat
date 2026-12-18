@@ -1,5 +1,6 @@
 from __future__ import annotations
 import threading
+import uuid
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
@@ -35,8 +36,13 @@ class ChatSettingsDialog(QDialog):
         p = self.settings.active_config
         self._test_thread = None
         self._provider_drafts: dict[str, dict] = {}
+        self._provider_dirty_fields: set[str] = set()
         self._deleted_provider_ids: set[str] = set()
+        self._added_provider_ids: set[str] = set()
         self._loading_provider = False
+        self._prompt_dirty = False
+        self._system_notify_dirty = False
+        self._bg_dirty = False
         self._test_done.connect(self._on_test_done)
         self.setWindowTitle('AI 对话设置')
 
@@ -72,6 +78,7 @@ class ChatSettingsDialog(QDialog):
         self.key_hint.setWordWrap(True)
         self.prompt = QPlainTextEdit(self.settings.default_system_prompt)
         self.prompt.setMinimumHeight(120)
+        self.prompt.textChanged.connect(self._on_prompt_edited)
         self.timeout = QSpinBox()
         self.timeout.setRange(1, 600)
         self.timeout.setValue(int(p.timeout))
@@ -126,12 +133,16 @@ class ChatSettingsDialog(QDialog):
         bgm_lay.addWidget(self.crop_btn)
         theme_idx = self._bg_keys.index(cur[8:]) + 1 if cur.startswith('builtin:') and cur[8:] in self._bg_keys else None
         self.bg_mode.setCurrentIndex(0 if not cur else (theme_idx if theme_idx is not None else len(self._bg_keys) + 1))
+        self.bg_row = bg_row
         bg_row.setVisible(bool(cur) and theme_idx is None)
         self.bg_mode.currentIndexChanged.connect(lambda i: bg_row.setVisible(i == len(self._bg_keys) + 1))
+        self.bg_mode.currentIndexChanged.connect(self._on_bg_edited)
+        self.bg.textChanged.connect(self._on_bg_edited)
         self.skip_ssl = QCheckBox('跳过 SSL 证书验证（开着代理/梯子、本地网关或自签名证书时勾选）')
         self.skip_ssl.setChecked(not p.verify_ssl)
         self.system_notify_check = QCheckBox('对话完成 / 生成失败 / 需要授权时，在桌面右下角弹系统通知')
         self.system_notify_check.setChecked(bool(config.get("system_notifications_enabled", True)))
+        self.system_notify_check.toggled.connect(self._on_system_notify_toggled)
 
         form.insertRow(0, 'API 列表', provider_row)
         for label, w in [('Provider 名称', self.name), ('API 地址', self.url),
@@ -162,9 +173,34 @@ class ChatSettingsDialog(QDialog):
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self.add_provider_btn.clicked.connect(self._add_provider)
         self.delete_provider_btn.clicked.connect(self._delete_provider)
+        self.name.textChanged.connect(lambda *_: self._mark_provider_dirty('name'))
+        self.url.textChanged.connect(lambda *_: self._mark_provider_dirty('base_url'))
+        self.model.textChanged.connect(lambda *_: self._mark_provider_dirty('model'))
+        self.key.textChanged.connect(lambda *_: self._mark_provider_dirty('key'))
+        self.timeout.valueChanged.connect(lambda *_: self._mark_provider_dirty('timeout'))
+        self.temp.valueChanged.connect(lambda *_: self._mark_provider_dirty('temperature'))
+        self.tokens.valueChanged.connect(lambda *_: self._mark_provider_dirty('max_tokens'))
+        self.vmodel.textChanged.connect(lambda *_: self._mark_provider_dirty('vision_model'))
+        self.vsame.toggled.connect(lambda *_: self._mark_provider_dirty('vision_same_as_chat'))
+        self.vurl.textChanged.connect(lambda *_: self._mark_provider_dirty('vision_base_url'))
+        self.vkey.textChanged.connect(lambda *_: self._mark_provider_dirty('vision_key'))
+        self.skip_ssl.toggled.connect(lambda *_: self._mark_provider_dirty('verify_ssl'))
         self._update_provider_buttons()
 
     # ---------------------------------------------------------------- provider 列表
+    def _on_prompt_edited(self, *_args) -> None:
+        self._prompt_dirty = True
+
+    def _on_system_notify_toggled(self, *_args) -> None:
+        self._system_notify_dirty = True
+
+    def _on_bg_edited(self, *_args) -> None:
+        self._bg_dirty = True
+
+    def _mark_provider_dirty(self, field: str) -> None:
+        if not self._loading_provider:
+            self._provider_dirty_fields.add(field)
+
     @staticmethod
     def _provider_label(p) -> str:
         name = str(p.name or p.provider_id)
@@ -172,29 +208,44 @@ class ChatSettingsDialog(QDialog):
         return f'{name} · {model}' if model else name
 
     def _capture_current_draft(self) -> None:
-        """把当前表单的非提交态保存到草稿，切换 API 时不会丢编辑。"""
+        """把当前表单里真正改过的字段保存到草稿，未编辑字段不落草稿（脏写原则）。"""
         pid = self.settings.active_provider
         if not pid or pid not in self.settings.providers:
             return
-        existing = self._provider_drafts.get(pid, {})
+        dirty = self._provider_dirty_fields
+        if not dirty:
+            return
+        draft = dict(self._provider_drafts.get(pid, {}))
+        if 'name' in dirty:
+            draft['name'] = self.name.text().strip()
+        if 'base_url' in dirty:
+            draft['base_url'] = self.url.text().strip()
+        if 'model' in dirty:
+            draft['model'] = self.model.text().strip()
+        # 输入框为空表示“不修改/不覆盖”，保留草稿里已录入但尚未保存的 Key；
+        # 否则 _load_provider_ui() 清空输入框后会把草稿 Key 覆盖成空。
         key_text = self.key.text()
+        if key_text:
+            draft['key'] = key_text
+        if 'timeout' in dirty:
+            draft['timeout'] = float(self.timeout.value())
+        if 'temperature' in dirty:
+            draft['temperature'] = float(self.temp.value())
+        if 'max_tokens' in dirty:
+            draft['max_tokens'] = int(self.tokens.value())
+        if 'vision_model' in dirty:
+            draft['vision_model'] = self.vmodel.text().strip()
+        if 'vision_same_as_chat' in dirty:
+            draft['vision_same_as_chat'] = self.vsame.isChecked()
+        if 'vision_base_url' in dirty:
+            draft['vision_base_url'] = self.vurl.text().strip()
         vkey_text = self.vkey.text()
-        self._provider_drafts[pid] = {
-            'name': self.name.text().strip(),
-            'base_url': self.url.text().strip(),
-            'model': self.model.text().strip(),
-            # 输入框为空表示“不修改/不覆盖”，保留草稿里已录入但尚未保存的 Key；
-            # 否则 _load_provider_ui() 清空输入框后会把草稿 Key 覆盖成空。
-            'key': key_text if key_text else existing.get('key', ''),
-            'timeout': float(self.timeout.value()),
-            'temperature': float(self.temp.value()),
-            'max_tokens': int(self.tokens.value()),
-            'vision_model': self.vmodel.text().strip(),
-            'vision_same_as_chat': self.vsame.isChecked(),
-            'vision_base_url': self.vurl.text().strip(),
-            'vision_key': vkey_text if vkey_text else existing.get('vision_key', ''),
-            'verify_ssl': not self.skip_ssl.isChecked(),
-        }
+        if vkey_text:
+            draft['vision_key'] = vkey_text
+        if 'verify_ssl' in dirty:
+            draft['verify_ssl'] = not self.skip_ssl.isChecked()
+        self._provider_drafts[pid] = draft
+        dirty.clear()
 
     def _load_provider_ui(self, provider_id: str) -> None:
         p = self.settings.providers.get(provider_id)
@@ -202,19 +253,25 @@ class ChatSettingsDialog(QDialog):
             return
         draft = self._provider_drafts.get(provider_id, {})
         self.settings.active_provider = provider_id
-        self.name.setText(draft.get('name') if draft.get('name') is not None else p.name)
-        self.url.setText(draft.get('base_url') if draft.get('base_url') is not None else p.base_url)
-        self.model.setText(draft.get('model') if draft.get('model') is not None else p.model)
-        self.key.clear()
-        self.key_hint.setText(self._key_status(p))
-        self.timeout.setValue(int(draft.get('timeout', p.timeout)))
-        self.temp.setValue(float(draft.get('temperature', p.temperature)))
-        self.tokens.setValue(int(draft.get('max_tokens', p.max_tokens)))
-        self.vmodel.setText(draft.get('vision_model', p.vision_model))
-        self.vsame.setChecked(bool(draft.get('vision_same_as_chat', p.vision_same_as_chat)))
-        self.vurl.setText(draft.get('vision_base_url', p.vision_base_url))
-        self.vkey.clear()
-        self.skip_ssl.setChecked(not bool(draft.get('verify_ssl', p.verify_ssl)))
+        prev_loading = self._loading_provider
+        self._loading_provider = True
+        try:
+            self.name.setText(draft.get('name') if draft.get('name') is not None else p.name)
+            self.url.setText(draft.get('base_url') if draft.get('base_url') is not None else p.base_url)
+            self.model.setText(draft.get('model') if draft.get('model') is not None else p.model)
+            self.key.clear()
+            self.key_hint.setText(self._key_status(p))
+            self.timeout.setValue(int(draft.get('timeout', p.timeout)))
+            self.temp.setValue(float(draft.get('temperature', p.temperature)))
+            self.tokens.setValue(int(draft.get('max_tokens', p.max_tokens)))
+            self.vmodel.setText(draft.get('vision_model', p.vision_model))
+            self.vsame.setChecked(bool(draft.get('vision_same_as_chat', p.vision_same_as_chat)))
+            self.vurl.setText(draft.get('vision_base_url', p.vision_base_url))
+            self.vkey.clear()
+            self.skip_ssl.setChecked(not bool(draft.get('verify_ssl', p.verify_ssl)))
+        finally:
+            self._loading_provider = prev_loading
+            self._provider_dirty_fields.clear()
         self._update_provider_buttons()
 
     def _on_provider_changed(self, _index: int) -> None:
@@ -226,12 +283,12 @@ class ChatSettingsDialog(QDialog):
             self._load_provider_ui(pid)
 
     def _new_provider_id(self) -> str:
-        # 避免复用已删除的 provider_id：否则保存合并时新建项会被删除集合过滤掉。
+        # 随机后缀：删除/重启/重开设置后也不复用旧 ID，避免继承旧钥匙串凭据。
         used = set(self.settings.providers) | set(self._deleted_provider_ids)
-        i = len(self.settings.providers) + 1
-        while f'api-{i}' in used:
-            i += 1
-        return f'api-{i}'
+        while True:
+            candidate = f'api-{uuid.uuid4().hex[:8]}'
+            if candidate not in used:
+                return candidate
 
     def _add_provider(self) -> None:
         self._capture_current_draft()
@@ -239,41 +296,30 @@ class ChatSettingsDialog(QDialog):
         new_id = self._new_provider_id()
         new = ProviderConfig(
             new_id,
-            name=f'{base.name} 副本',
-            base_url=base.base_url,
+            name=f'{self.name.text().strip() or base.name} 副本',
+            base_url=self.url.text().strip() or base.base_url,
             chat_path=base.chat_path,
-            model=base.model,
+            model=self.model.text().strip() or base.model,
             api_key_ref=f'provider/{new_id}',
-            timeout=base.timeout,
-            temperature=base.temperature,
-            max_tokens=base.max_tokens,
-            vision_model=base.vision_model,
-            vision_same_as_chat=base.vision_same_as_chat,
-            vision_base_url=base.vision_base_url,
+            timeout=float(self.timeout.value()),
+            temperature=float(self.temp.value()),
+            max_tokens=int(self.tokens.value()),
+            vision_model=self.vmodel.text().strip(),
+            vision_same_as_chat=self.vsame.isChecked(),
+            vision_base_url=self.vurl.text().strip(),
             vision_api_key_ref=f'provider/{new_id}/vision',
-            verify_ssl=base.verify_ssl,
+            verify_ssl=not self.skip_ssl.isChecked(),
+            thinking=base.thinking,
+            reasoning_effort=base.reasoning_effort,
         )
         self.settings.providers[new_id] = new
-        # 复制当前草稿（不含 Key），方便基于同一份参数快速修改
-        self._provider_drafts[new_id] = {
-            'name': new.name,
-            'base_url': new.base_url,
-            'model': new.model,
-            'key': '',
-            'timeout': new.timeout,
-            'temperature': new.temperature,
-            'max_tokens': new.max_tokens,
-            'vision_model': new.vision_model,
-            'vision_same_as_chat': new.vision_same_as_chat,
-            'vision_base_url': new.vision_base_url,
-            'vision_key': '',
-            'verify_ssl': new.verify_ssl,
-        }
-        self.provider_combo.addItem(self._provider_label(new), new_id)
-        self.provider_combo.setCurrentIndex(self.provider_combo.count() - 1)
-        # setCurrentIndex 会触发 _on_provider_changed，但 active_provider 已在
-        # _capture_current_draft 后仍为旧值；这里显式切换并加载新配置。
-        self._capture_current_draft()
+        self._added_provider_ids.add(new_id)
+        self._loading_provider = True
+        try:
+            self.provider_combo.addItem(self._provider_label(new), new_id)
+            self.provider_combo.setCurrentIndex(self.provider_combo.count() - 1)
+        finally:
+            self._loading_provider = False
         self.settings.active_provider = new_id
         self._load_provider_ui(new_id)
         self._update_provider_buttons()
@@ -284,9 +330,12 @@ class ChatSettingsDialog(QDialog):
         pid = self.provider_combo.currentData()
         if not pid or pid not in self.settings.providers:
             return
+        self._clear_provider_credentials(pid)
         self.settings.providers.pop(pid, None)
         self._provider_drafts.pop(pid, None)
+        self._provider_dirty_fields.clear()
         self._deleted_provider_ids.add(pid)
+        self._added_provider_ids.discard(pid)
         index = self.provider_combo.currentIndex()
         self._loading_provider = True
         try:
@@ -299,6 +348,40 @@ class ChatSettingsDialog(QDialog):
             self._loading_provider = False
         self.settings.active_provider = next(iter(self.settings.providers))
         self._load_provider_ui(self.settings.active_provider)
+
+    def _clear_provider_credentials(self, provider_id: str) -> None:
+        refs = {f'provider/{provider_id}', f'provider/{provider_id}/vision'}
+        provider = self.settings.providers.get(provider_id)
+        if provider is not None:
+            if provider.api_key_ref:
+                refs.add(provider.api_key_ref)
+            if provider.vision_api_key_ref:
+                refs.add(provider.vision_api_key_ref)
+        store = SecretStore()
+        clear = getattr(store, 'clear', None)
+        if callable(clear):
+            for ref in refs:
+                try:
+                    clear(ref)
+                except Exception:
+                    pass
+            return
+        keyring_mod = getattr(store, '_keyring', None)
+        service_name = getattr(store, 'service_name', None)
+        if keyring_mod is not None and service_name:
+            for ref in refs:
+                try:
+                    keyring_mod.delete_password(service_name, ref)
+                except Exception:
+                    pass
+            return
+        setter = getattr(store, 'set', None)
+        if callable(setter):
+            for ref in refs:
+                try:
+                    setter(ref, '')
+                except Exception:
+                    pass
 
     def _update_provider_buttons(self) -> None:
         self.delete_provider_btn.setEnabled(len(self.settings.providers) > 1)
@@ -347,6 +430,7 @@ class ChatSettingsDialog(QDialog):
     def _provisional_config(self) -> ProviderConfig:
         """用表单当前值构造一份临时配置（不保存），供测试连接使用。"""
         p = self.settings.active_config
+        draft = self._provider_drafts.get(p.provider_id, {})
         return ProviderConfig(
             p.provider_id,
             self.name.text().strip() or p.name,
@@ -354,8 +438,8 @@ class ChatSettingsDialog(QDialog):
             p.chat_path,
             self.model.text().strip(),
             p.api_key_ref,
-            # 表单未填时回退钥匙串：凭据默认存系统钥匙串，直接读 api_key 为空
-            self.key.text() or p.api_key or SecretStore().get(p.api_key_ref),
+            # 表单未填时回退草稿/钥匙串：凭据默认存系统钥匙串，直接读 api_key 为空
+            self.key.text() or draft.get('key') or p.api_key or SecretStore().get(p.api_key_ref),
             float(self.timeout.value()),
             float(self.temp.value()),
             int(self.tokens.value()),
@@ -378,7 +462,10 @@ class ChatSettingsDialog(QDialog):
         self._test_thread.start()
 
     def _run_test_worker(self, provider_config: ProviderConfig):
-        ok, message = test_connection(provider_config, timeout=10.0)
+        try:
+            ok, message = test_connection(provider_config, timeout=10.0)
+        except Exception as exc:
+            ok, message = False, f'测试连接失败：{exc}'
         # 对话框可能在测试在飞时被关闭销毁（WA_DeleteOnClose）：直接
         # self._test_done.emit 会对已删 C++ 对象 RuntimeError。
         _safe_emit(self, "_test_done", ok, message)
@@ -397,15 +484,24 @@ class ChatSettingsDialog(QDialog):
             return
         if draft.get('name'):
             p.name = draft['name']
-        p.base_url = draft.get('base_url') or p.base_url
-        p.model = draft.get('model') or p.model
-        p.timeout = float(draft.get('timeout', p.timeout))
-        p.temperature = float(draft.get('temperature', p.temperature))
-        p.max_tokens = int(draft.get('max_tokens', p.max_tokens))
-        p.vision_model = draft.get('vision_model', p.vision_model)
-        p.vision_same_as_chat = bool(draft.get('vision_same_as_chat', p.vision_same_as_chat))
-        p.vision_base_url = draft.get('vision_base_url', p.vision_base_url)
-        p.verify_ssl = bool(draft.get('verify_ssl', p.verify_ssl))
+        if 'base_url' in draft:
+            p.base_url = draft['base_url'] or p.base_url
+        if 'model' in draft:
+            p.model = draft['model'] or p.model
+        if 'timeout' in draft:
+            p.timeout = float(draft['timeout'])
+        if 'temperature' in draft:
+            p.temperature = float(draft['temperature'])
+        if 'max_tokens' in draft:
+            p.max_tokens = int(draft['max_tokens'])
+        if 'vision_model' in draft:
+            p.vision_model = draft['vision_model']
+        if 'vision_same_as_chat' in draft:
+            p.vision_same_as_chat = bool(draft['vision_same_as_chat'])
+        if 'vision_base_url' in draft:
+            p.vision_base_url = draft['vision_base_url']
+        if 'verify_ssl' in draft:
+            p.verify_ssl = bool(draft['verify_ssl'])
         key = str(draft.get('key') or '')
         if key:
             p.api_key_ref = p.api_key_ref or f'provider/{provider_id}'
@@ -431,7 +527,9 @@ class ChatSettingsDialog(QDialog):
             if pid in self._deleted_provider_ids:
                 self.settings.providers.pop(pid, None)
         for pid, provider in old_settings.providers.items():
-            if pid not in self.settings.providers and pid not in self._deleted_provider_ids:
+            if (pid in self._added_provider_ids
+                    and pid not in self.settings.providers
+                    and pid not in self._deleted_provider_ids):
                 self.settings.providers[pid] = provider
         active_pid = self.provider_combo.currentData()
         if active_pid in self.settings.providers:
@@ -440,12 +538,17 @@ class ChatSettingsDialog(QDialog):
             self.settings.active_provider = next(iter(self.settings.providers))
         for pid in list(self.settings.providers):
             self._apply_draft_to_provider(pid)
-        self.settings.default_system_prompt = self.prompt.toPlainText().strip()
-        i = self.bg_mode.currentIndex()
-        bg_val = '' if i == 0 else ('builtin:' + self._bg_keys[i - 1] if i <= len(self._bg_keys) else self.bg.text().strip())
-        self.config.set('chat_background', bg_val)
-        self.config.set('system_notifications_enabled', self.system_notify_check.isChecked())
+        if self._prompt_dirty:
+            self.settings.default_system_prompt = self.prompt.toPlainText().strip()
+        if self._bg_dirty:
+            i = self.bg_mode.currentIndex()
+            bg_val = '' if i == 0 else ('builtin:' + self._bg_keys[i - 1] if i <= len(self._bg_keys) else self.bg.text().strip())
+            self.config.set('chat_background', bg_val)
+        if self._system_notify_dirty:
+            self.config.set('system_notifications_enabled', self.system_notify_check.isChecked())
         self.config.set_chat_settings(self.settings)
         if not self.config.save():
             QMessageBox.warning(self, '保存失败', '配置未能写入磁盘，改动可能在重启后丢失。\n\n配置路径：' + str(self.config.path))
+            return False
         self.accept()
+        return True

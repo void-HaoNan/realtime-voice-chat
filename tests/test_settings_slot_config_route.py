@@ -724,3 +724,102 @@ def test_form_edit_generation_still_allows_the_normal_save_path(tmp_path, app):
         dialog.deleteLater()
 
     assert pet_profiles.read_slot_profile(main.dir, 1).value("scale") == pytest.approx(0.8)
+
+
+# ------------------------------------------------------------ 13. WP17 回归
+def test_out_of_range_slot_identity_is_rejected_without_crashing(
+        tmp_path, app, caplog):
+    """slot-N 超出 0..128：拒绝分流并提示，设置窗仍能构造（不抛 SlotRangeError）。"""
+    from pet import pet_profiles
+    from pet.settings_slot_config import SlotRoutedConfig
+
+    cfg = Config(base=tmp_path, instance_id="slot-999")
+    routed = settings_slot_config.route_settings_config(cfg)
+    assert routed is cfg
+    assert "超出范围" in caplog.text
+
+    dialog = _dialog(cfg)
+    try:
+        assert dialog._write_config() is False, "越界身份保存如实失败"
+    finally:
+        dialog.deleteLater()
+
+    main = Config(base=tmp_path)
+    direct = SlotRoutedConfig(cfg, main, 999)
+    assert direct.get("scale") == pytest.approx(pet_profiles.same_source_default("scale"))
+    assert direct.reset_to_defaults() is False
+    assert direct.save_geometry({"scale": 1.0}, 0) is False
+    direct.set("scale", 1.2)
+    assert direct.save() is False
+
+
+def test_untrusted_snapshot_is_cached_across_repeated_reads(tmp_path, monkeypatch):
+    """不可信档案（坏文件/抢锁失败）一次读取后缓存，get/data 不再重复抢锁重读。"""
+    from pet import pet_profiles
+
+    main = Config(base=tmp_path)
+    assert main.save() is True
+    routed = settings_slot_config.route_settings_config(
+        Config(base=tmp_path, instance_id="slot-1"))
+    calls: list[int] = []
+
+    def fake_read(config_dir, slot, **kwargs):
+        calls.append(int(slot))
+        return pet_profiles.SlotSnapshot(
+            slot=int(slot), status="lock-unavailable", generation=None)
+
+    monkeypatch.setattr(pet_profiles, "read_slot_snapshot", fake_read)
+    for _ in range(50):
+        assert routed.get("scale") == pytest.approx(
+            pet_profiles.same_source_default("scale"))
+        assert routed.get("playback_speed") == 1.0
+        assert routed.data["scale"] == pytest.approx(
+            pet_profiles.same_source_default("scale"))
+    assert len(calls) == 1
+
+
+def test_local_key_user_customized_get_falls_back_to_main(tmp_path):
+    """本地键缺省回落与注释一致：读主配置（而不是返回 None/default）。"""
+    from pet import pet_profiles
+
+    main = Config(base=tmp_path)
+    assert main.save() is True
+    routed = settings_slot_config.route_settings_config(
+        Config(base=tmp_path, instance_id="slot-1"))
+    assert routed.get("user_customized") is False
+    routed._main.data["user_customized"] = True
+    assert routed.get("user_customized") is True
+
+    routed._main.data["user_customized"] = False
+    assert pet_profiles.write_profile_settings(
+        main.dir, 1, {"user_customized": True}).status == "ok"
+    routed.refresh_profile_view()
+    assert routed.get("user_customized") is True
+    assert routed.data["user_customized"] is True
+
+
+def test_getattr_guard_raises_attribute_error_instead_of_recursing():
+    from pet.settings_slot_config import SlotRoutedConfig
+
+    bare = SlotRoutedConfig.__new__(SlotRoutedConfig)
+    with pytest.raises(AttributeError):
+        _ = bare.any_attribute
+    with pytest.raises(AttributeError):
+        _ = bare._main
+
+
+def test_set_character_alias_goes_through_routed_save_bookkeeping(tmp_path, monkeypatch):
+    main = Config(base=tmp_path)
+    assert main.save() is True
+    routed = settings_slot_config.route_settings_config(
+        Config(base=tmp_path, instance_id="slot-1"))
+
+    routed.set_character_alias("shenshen", "小鲸鱼")
+    assert routed.get("character_aliases") == {"shenshen": "小鲸鱼"}
+    assert _read_json(main.path)["character_aliases"] == {"shenshen": "小鲸鱼"}
+    assert routed._pending_main == {}
+
+    monkeypatch.setattr(routed._main, "save", lambda: False)
+    routed.set_character_alias("shenshen", "失败草稿")
+    assert routed._pending_main["character_aliases"] == {"shenshen": "失败草稿"}
+    assert routed.last_save_failure is not None

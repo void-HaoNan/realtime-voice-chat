@@ -199,3 +199,35 @@ class TestMetaFileCacheCap:
 
         raw = json.loads((tmp_path / "meta.json").read_text(encoding="utf-8"))
         assert len(raw) == 4  # 未到上限：全部保留（单调累积不变）
+
+
+def test_byte_budget_lru_concurrent_composite_operations_are_safe():
+    import threading
+
+    cache = ByteBudgetLru(max_bytes=5000)
+    errors = []
+    barrier = threading.Barrier(8)
+
+    def worker(tid: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            for i in range(400):
+                key = f"k-{tid}-{i % 20}"
+                cache.put(key, (tid, i), byte_size=50 + (i % 7))
+                cache.get(f"k-{(tid + 1) % 8}-{i % 20}")
+                if i % 5 == 0:
+                    cache.pop(f"k-{tid}-{(i + 3) % 20}", None)
+                assert cache.total_bytes() <= cache.max_bytes()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+    assert not errors
+    assert all(not t.is_alive() for t in threads)
+    assert cache.total_bytes() <= cache.max_bytes()
+    assert sum(size for _, size in cache._data.values()) == cache.total_bytes()
+    assert len(cache) == len(cache.keys())

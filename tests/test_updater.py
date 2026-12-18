@@ -259,3 +259,53 @@ def test_latest_release_no_published_release_is_graceful(monkeypatch):
     assert release["assets"] == {}
     assert calls[0] == updater.RELEASE_API
     assert all("MerZlin" not in url for url in calls)
+
+
+def test_trusted_url_rejects_repo_substring_bypass():
+    assert updater._trusted_https_url(
+        "https://github.com/attacker/void-HaoNan/realtime-voice-chat/releases/download/v1/a.exe"
+    ) is False
+
+
+def test_download_asset_switches_mirror_on_http_exception(tmp_path, monkeypatch):
+    import hashlib
+    import http.client
+
+    payload = b"installer-payload"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    class Response:
+        headers = {"Content-Length": str(len(payload))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, size=-1):
+            nonlocal payload
+            chunk, payload = payload, b""
+            return chunk
+
+    first = "https://github.com/void-HaoNan/realtime-voice-chat/releases/download/v1/a.exe"
+    second = "https://cdn.jsdelivr.net/gh/void-HaoNan/realtime-voice-chat@v1/a.exe"
+
+    def fake_urlopen(req, *args, **kwargs):
+        url = getattr(req, "full_url", str(req))
+        if url == first:
+            raise http.client.IncompleteRead(b"")
+        return Response()
+
+    monkeypatch.setattr(updater, "trusted_urlopen", fake_urlopen)
+    path = updater.download_asset(
+        {
+            "name": "dsh-pet-standalone-webm-chat-setup.exe",
+            "urls": [first, second],
+            "size": len(b"installer-payload"),
+            "sha256": digest,
+        },
+        tmp_path,
+    )
+    assert path.read_bytes() == b"installer-payload"
+    assert not (tmp_path / (path.name + ".part")).exists()

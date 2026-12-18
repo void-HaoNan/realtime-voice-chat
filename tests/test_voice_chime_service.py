@@ -1340,7 +1340,7 @@ def test_failed_synthesis_drains_pending_speech(tmp_path, monkeypatch):
     assert service._pending_speech is None, "失败结算同样要消费队列字段（不滞留）"
     assert service._player.plays == 1, "豁免的那条被出队并播放"
     assert [Path(s).name for s in service._player.sources] == [cached.name]
-    assert any("合成失败" in msg for msg, _ms in app.win.bubbles), "error 气泡语义不变"
+    assert app.win.bubbles == [], "speak 合成失败只记日志，不弹报时风格气泡"
 
 
 def _self_starting_engagement(service, monkeypatch) -> dict:
@@ -3710,3 +3710,312 @@ def test_synthesize_passes_proxy_to_communicate(monkeypatch, tmp_path):
         sys.modules["edge_tts"], "文本", "zh-CN-XiaoyiNeural", plan, tmp_path / "out2.mp3"
     ))
     assert captured.get("proxy") is None
+
+
+# ============================================================ WP14 修复回归
+
+
+def test_apply_config_disable_cancels_queued_and_inflight_chime(tmp_path, monkeypatch):
+    """关闭报时开关：排队项与在飞合成作废，迟到的合成结果不得出声。"""
+    from datetime import datetime as _dt
+
+    service, app, cfg = _service(tmp_path, monkeypatch)
+    cfg.set("voice_chime_enabled", True)
+    cfg.set("voice_chime_schedule", "hourly")
+    service.apply_config()
+
+    # 在飞：到点报时起合成
+    service._on_tick(_dt(2026, 9, 15, 10, 0, 0))
+    assert service._busy is True and service._synthesis_governed is True
+    worker = _WorkerSpy.instances[-1]
+
+    # 同时排一条（手动试听）与一条自动报时排队：自动项必须被清，手动项保留语义
+    service._queued_fire = ("自动排队", _dt(2026, 9, 15, 10, 0), None, True, "play", True)
+    service._queued_fire_governed = True
+    cfg.set("voice_chime_enabled", False)
+    service.apply_config()
+
+    assert service._busy is False, "在飞合成锁必须松开"
+    assert service._synthesis_governed is False
+    assert service._queued_fire is None, "自动报时排队项必须清掉"
+
+    worker.finish()
+    _qapp().processEvents()
+    assert service._player.plays == 0, "迟到的旧合成结果不得出声"
+    assert app.win.bubbles == [], "关闭报时后不得再弹报时气泡"
+
+
+def test_apply_config_disable_stops_playing_auto_chime(tmp_path, monkeypatch):
+    """关闭报时开关：正在播放的自动报时立即停住。"""
+    from datetime import datetime as _dt
+
+    from pet.voice_chime import build_chime_sentence
+
+    service, _app, cfg = _service(tmp_path, monkeypatch)
+    cfg.set("voice_chime_enabled", True)
+    cfg.set("voice_chime_schedule", "hourly")
+    service.apply_config()
+    now = _dt(2026, 9, 15, 10, 0, 0)
+    sentence = build_chime_sentence(now, service._cfg)
+    _cache_file_for(service, cfg, sentence)
+
+    service._on_tick(now)
+    assert service._player.plays == 1
+    assert service._current_governed is True
+
+    cfg.set("voice_chime_enabled", False)
+    service.apply_config()
+
+    assert service._player.stops == 1, "在播的自动报时必须停住"
+    assert service._current_governed is False
+    assert service._current_respect_quiet is None
+
+
+def test_apply_config_disable_keeps_manual_say_now_usable(tmp_path, monkeypatch):
+    """手动试听不受报时开关约束：关闭报时后 say_now 仍能合成。"""
+    service, _app, cfg = _service(tmp_path, monkeypatch)
+    cfg.set("voice_chime_enabled", True)
+    service.apply_config()
+    cfg.set("voice_chime_enabled", False)
+    service.apply_config()
+    before = len(_WorkerSpy.instances)
+
+    service.say_now("手动试听文本")
+
+    assert len(_WorkerSpy.instances) == before + 1
+    assert _WorkerSpy.instances[-1].text == "手动试听文本"
+
+
+def test_ensure_player_recovers_after_partial_init_failure(tmp_path, monkeypatch):
+    """_ensure_player 半初始化失败后必须回滚，下一次调用可自愈。"""
+    import sys
+    import types
+
+    service, _app, _cfg = _service(tmp_path, monkeypatch)
+    service._player = None
+    service._audio_out = None
+    service._terminal_statuses = ()
+    del service._ensure_player
+
+    state = {"fail": True}
+
+    class _Signal:
+        def __init__(self):
+            self.slots = []
+
+        def connect(self, slot):
+            self.slots.append(slot)
+
+    class _MediaStatus:
+        EndOfMedia = "end"
+        InvalidMedia = "invalid"
+
+    class _Player:
+        MediaStatus = _MediaStatus
+
+        def __init__(self):
+            self.mediaStatusChanged = _Signal()
+            self.errorOccurred = _Signal()
+
+        def setAudioOutput(self, out):
+            self.audio_out = out
+
+    class _AudioOut:
+        def __init__(self):
+            if state["fail"]:
+                raise RuntimeError("audio device unavailable")
+
+    stub = types.ModuleType("PySide6.QtMultimedia")
+    stub.QMediaPlayer = _Player
+    stub.QAudioOutput = _AudioOut
+    monkeypatch.setitem(sys.modules, "PySide6.QtMultimedia", stub)
+
+    assert service._ensure_player() is False
+    assert service._player is None and service._audio_out is None
+    assert service._terminal_statuses == ()
+
+    state["fail"] = False
+    assert service._ensure_player() is True
+    assert service._player is not None and service._audio_out is not None
+    assert service._terminal_statuses == ("end", "invalid")
+
+
+def test_runtime_cache_cap_enforced_from_tick(tmp_path, monkeypatch):
+    """运行期缓存上限必须生效：tick 也会按节流触发裁剪，而不只在 apply_config。"""
+    service, _app, _cfg = _service(tmp_path, monkeypatch)
+    service.apply_config()
+    service.MAX_CACHE_FILES = 2
+    service._last_prune_at = 0.0
+    cache_dir = service._cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for index in range(4):
+        path = cache_dir / f"runtime-{index}.mp3"
+        path.write_bytes(b"mp3")
+        os.utime(path, (1000 + index, 1000 + index))
+
+    service._on_tick(datetime(2026, 9, 15, 9, 30, 0))
+
+    remaining = sorted(p.name for p in cache_dir.glob("*.mp3"))
+    assert len(remaining) == 2
+    assert remaining == ["runtime-2.mp3", "runtime-3.mp3"]
+
+
+def test_prune_cache_skips_stat_errors_and_retries_after_failure(tmp_path, monkeypatch):
+    """单文件 stat 失败不中止清理；目录扫描失败不推进节流时间戳。"""
+    service, _app, _cfg = _service(tmp_path, monkeypatch)
+    service.apply_config()
+    service.MAX_CACHE_FILES = 1
+    service._last_prune_at = 0.0
+    cache_dir = service._cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    bad = cache_dir / "bad.mp3"
+    for index, path in enumerate((bad, cache_dir / "a.mp3", cache_dir / "b.mp3")):
+        path.write_bytes(b"mp3")
+        os.utime(path, (1000 + index, 1000 + index))
+
+    real_stat = Path.stat
+
+    def flaky_stat(self, *args, **kwargs):
+        if self == bad:
+            raise OSError("vanished")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    service._prune_cache()
+    monkeypatch.setattr(Path, "stat", real_stat)
+    assert service._last_prune_at > 0.0
+    assert bad.exists(), "stat 失败的文件被跳过而非中止整次清理"
+    assert not (cache_dir / "a.mp3").exists()
+    assert (cache_dir / "b.mp3").exists()
+
+    # 目录扫描失败：不得推进节流时间戳，下一拍还能重试
+    service._last_prune_at = 0.0
+
+    def boom(self):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(Path, "iterdir", boom)
+    service._prune_cache()
+    assert service._last_prune_at == 0.0
+
+
+def test_speak_failure_and_missing_backend_never_bubble(tmp_path, monkeypatch):
+    """speak 契约：合成失败 / 缺后端只记日志，不弹报时风格气泡。"""
+    service, app, _cfg = _service(tmp_path, monkeypatch)
+    service.apply_config()
+    assert service.speak("节日提醒文本") is True
+    assert len(_WorkerSpy.instances) == 1
+    _WorkerSpy.instances[0].finish(error="synthesis boom")
+    _qapp().processEvents()
+    assert app.win.bubbles == []
+
+    missing, missing_app, _cfg2 = _service(tmp_path / "missing", monkeypatch, tts_available=False)
+    missing.apply_config()
+    assert missing.speak("缺后端文本") is True
+    assert missing_app.win.bubbles == []
+    assert _WorkerSpy.instances == []
+
+
+def test_speak_missing_dependency_result_never_bubbles(tmp_path, monkeypatch):
+    """speak 合成回调报缺依赖时同样不弹气泡。"""
+    import pet.voice.chime_service as svc_mod
+
+    service, app, _cfg = _service(tmp_path, monkeypatch)
+    service.apply_config()
+    assert service.speak("缺依赖文本") is True
+    _WorkerSpy.instances[0].finish(error=svc_mod.EDGE_TTS_MISSING)
+    _qapp().processEvents()
+    assert app.win.bubbles == []
+
+
+def test_cache_hit_does_not_read_keyring(tmp_path, monkeypatch):
+    """缓存命中路径不读钥匙串（即便当前后端声明了 secret 字段）。"""
+    import pet.voice.chime_service as svc_mod
+
+    service, app, cfg = _service(tmp_path, monkeypatch)
+    cfg.set("voice_chime_tts_backend", "mimo")
+    cfg.set("voice_chime_tts_fallback", False)
+    service.apply_config()
+    attempts = service._cache_attempts()
+    assert attempts and attempts[0].provider == "mimo"
+    text = "缓存命中的台词。"
+    cached = service._cache_path(text, attempts[0])
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_bytes(b"fake-wav")
+
+    refs: list[str] = []
+    monkeypatch.setattr(svc_mod.tts_secrets, "get", lambda ref: refs.append(ref) or "")
+    assert service.speak(text) is True
+
+    assert refs == [], "缓存命中不得触发钥匙串读取"
+    assert service._player.plays == 1
+
+
+def test_usable_attempts_reads_secrets_only_for_chain_providers(tmp_path, monkeypatch):
+    """合成尝试链只读链上 provider 的凭据，不扫全部后端。"""
+    import pet.voice.chime_service as svc_mod
+
+    service, _app, cfg = _service(tmp_path, monkeypatch)
+    cfg.set("voice_chime_tts_backend", "mimo")
+    cfg.set("voice_chime_tts_fallback", False)
+    service.apply_config()
+    refs: list[str] = []
+    monkeypatch.setattr(svc_mod.tts_secrets, "get", lambda ref: refs.append(ref) or "")
+    monkeypatch.setattr(type(svc_mod.tts.get("mimo")), "availability",
+                        lambda self, values: "mimo-key-missing")
+    service._usable_attempts()
+    expected = {spec.secret_ref for spec in svc_mod.tts.secret_fields(svc_mod.tts.get("mimo"))}
+    assert set(refs) == expected, f"只该读链上 mimo 的凭据，实际 {refs}"
+
+    cfg.set("voice_chime_tts_backend", "edge")
+    service.apply_config()
+    refs.clear()
+    service._usable_attempts()
+    assert refs == [], "edge 链没有凭据字段，不得读钥匙串"
+
+
+def test_stop_then_start_keeps_queued_speech_after_cache_playback(tmp_path, monkeypatch):
+    """stop() 后同一实例 start() 必须复位 _stopped，缓存命中播放期间排队的播报不丢。"""
+    service, _app, cfg = _service(tmp_path, monkeypatch)
+    service.apply_config()
+    service.stop()
+    assert service._stopped is True
+
+    service.start()
+    service._timer.stop()
+    assert service._stopped is False
+
+    first = "现在是上午九点整。第一段"
+    second = "现在是上午九点整。第二段"
+    _cache_mp3(service, first)
+    _cache_mp3(service, second)
+    service._terminal_statuses = ("END",)
+
+    service.say_now(first)
+    assert service._player.plays == 1
+    assert service.speak(second) is True
+    assert service._pending_speech == second, "通道被缓存播放接管 → 第二条排队"
+
+    service._on_media_status("END")
+
+    assert service._pending_speech is None, "排队播报必须被出队消费"
+    assert service._player.plays == 2, "排队的播报在播完后必须真的播出"
+
+
+def test_stop_invalidates_inflight_synthesis_across_restart(tmp_path, monkeypatch):
+    """stop() 递增代次：重启复用同一实例后旧在飞合成结果也不得回放。"""
+    service, _app, cfg = _service(tmp_path, monkeypatch)
+    service.apply_config()
+    service.start()
+    service._timer.stop()
+    service.say_now("停止前在飞文本")
+    worker = _WorkerSpy.instances[-1]
+
+    service.stop()
+    service.start()
+    service._timer.stop()
+    worker.finish()
+    _qapp().processEvents()
+
+    assert service._player.plays == 0
+

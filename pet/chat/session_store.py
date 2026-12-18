@@ -81,6 +81,10 @@ class _AsyncWriter:
         with self._cond:
             return {p: v for p, v in self._pending.items() if p.parent == folder}
 
+    def has_pending(self) -> bool:
+        with self._cond:
+            return bool(self._pending)
+
     # ---------------- 等待/关闭 ----------------
 
     def flush(self, timeout: float = 10.0) -> bool:
@@ -96,14 +100,15 @@ class _AsyncWriter:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     log.warning("会话写盘 flush 超时（%s/%s 已处理）", self._processed, target)
-                    self._unreported_failures = 0
                     return False
                 self._cond.wait(remaining)
-            ok = self._unreported_failures == 0
-            if not ok:
+            if self._unreported_failures:
                 log.warning("会话写盘存在失败操作（flush 返回 False）")
-            self._unreported_failures = 0
-            return ok
+                self._unreported_failures = 0
+                return False
+            if self._close_result is False:
+                return False
+            return True
 
     def close(self, timeout: float = 10.0) -> bool:
         """幂等关闭：先关提交入口再排空已接受的提交。返回第一次 close 的真实结果（粘滞）。
@@ -218,6 +223,15 @@ def _fsync_dir(folder: Path) -> None:
         os.close(fd)
 
 
+class _CloseState:
+    __slots__ = ("kind", "event", "result")
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.event = threading.Event()
+        self.result: bool | None = None
+
+
 class _WriterRegistry:
     """同目录共享 writer 的注册表 + 永久关闭屏障（N2a 模块级状态收编）。
 
@@ -261,6 +275,7 @@ class _WriterRegistry:
         # _closing_roots，该 root 的 writer_for 被拒绝，其它窗的 writer 照常
         # 可建（旧实现用全局 _closing，关 A 窗 writer 期间 B 窗 save 也被拒）。
         self._closing_roots: set[Path] = set()
+        self._root_states: dict[Path, _CloseState] = {}
         # 重叠 close_all 防护（B9 复审 P2）：_closing 是布尔，两个线程重叠
         # 进入 close_all 时，后进入者在自己的 finally 里复位标志会提前放行
         # 新 writer（第一个仍在锁外关闭旧 writer）。用关闭深度计数：最后一个
@@ -308,17 +323,18 @@ class _WriterRegistry:
         permanent=True（应用退出）：永久关闭提交入口，之后不再创建新 writer。
         permanent=False（测试隔离）：允许后续提交重建 writer。
 
-        顺序（全审 P3-5）：锁内**先置「关闭中」标志再清表**，锁外逐个 close。
-        旧实现先 clear 再逐个 close——清表后、旧 writer 关完前的窗口期里
-        并发 save() 会看到空注册表并新建同 root writer，与旧 writer 并发
-        落盘（双 writer 竞态）。置标志后该窗口期的新提交被明确拒绝；
+        顺序：锁内先置「关闭中」标志并登记每 root 的关闭状态，writer 留在
+        注册表中直到真正 close 完成后再摘除——关闭窗口期并发 load/flush 仍能
+        看到该 root 的 pending 与失败状态，不读旧盘数据、不假成功；同时置标志
+        后该窗口期的新提交被明确拒绝（不重建同 root writer，杜绝双 writer）。
         close 全部完成后复位标志，后续提交自然重建新 writer。
 
         重叠防护（B9 复审 P2）：两个线程重叠进入 close_all 时，后进入者
         不能在自己的 finally 里提前复位 _closing（第一个可能仍在锁外关闭
         旧 writer）。用 _closing_depth 计数：每个进入者 +1、finally -1，
-        仅当深度归零（最后一个关闭者完成）才复位 _closing。第二个调用拿
-        到的注册表为空时直接返回 True（实际关闭由第一个完成，幂等）。
+        仅当深度归零（最后一个关闭者完成）才复位 _closing。第二个调用遇到
+        已被第一个 close_all 认领的 root 时跳过并返回 True（实际关闭由第一个
+        完成，幂等）。
 
         永久语义（B9 R2 复审 P1 权威规则）：permanent=True 置位 _shutdown
         的同时登记永久关闭在飞计数与发起代次——供 reset_for_tests 判断
@@ -331,13 +347,42 @@ class _WriterRegistry:
                 self._permanent_epoch += 1
             self._closing_depth += 1
             self._closing = True
-            writers = list(self._writers.values())
-            self._writers.clear()
+            items: list[tuple[Path, _AsyncWriter | None, _CloseState]] = []
+            for root, writer in list(self._writers.items()):
+                state = self._root_states.get(root)
+                if state is not None:
+                    if state.kind == "all":
+                        continue
+                    items.append((root, None, state))
+                    continue
+                state = _CloseState("all")
+                self._root_states[root] = state
+                items.append((root, writer, state))
         ok = True
         try:
-            for w in writers:
-                if not w.close(timeout=timeout):
+            for root, writer, state in items:
+                if writer is None:
+                    if not state.event.wait(timeout=max(0.0, float(timeout))):
+                        ok = False
+                    elif state.result is False:
+                        ok = False
+                    continue
+                closed_ok = False
+                try:
+                    closed_ok = writer.close(timeout=timeout)
+                except Exception:
+                    log.exception("关闭会话写盘 worker 失败: %s", root)
+                    closed_ok = False
+                if not closed_ok:
                     ok = False
+                with self._lock:
+                    if closed_ok or not writer.has_pending():
+                        if self._writers.get(root) is writer:
+                            self._writers.pop(root, None)
+                    state.result = closed_ok
+                    state.event.set()
+                    if self._root_states.get(root) is state:
+                        self._root_states.pop(root, None)
         finally:
             with self._lock:
                 if permanent:
@@ -352,27 +397,49 @@ class _WriterRegistry:
         """落盘并关闭指定 root 的 writer（批5.2「退出这只」窗级收口），
         不置永久屏障——其它窗的 writer 保持不变。
 
-        批5.2 P1-7：关闭屏障改为 per-root（_closing_roots 只含目标 root），
-        关 A 窗 writer 期间 B 窗 save() 不被拒（旧实现用全局 _closing 会跨窗
-        拒绝，与 docstring「不影响其它窗」承诺相悖）。仍与 close_all 共用
-        关闭深度计数：重叠关窗期间全局 _closing 保持为真直到全部关闭者结束。
-        只 pop 目标 root，其它窗的 writer 原样保留。
+        先排空写盘再从注册表摘除 writer：关闭窗口期内并发 load/flush 仍能
+        看到该 root 的 pending 与失败状态，不读旧盘数据、不假成功。同一 root
+        的并发 close_root 串行等待首个关闭完成，避免提前撤掉屏障导致双 writer。
         """
+        deadline = time.monotonic() + max(0.0, float(timeout))
         with self._lock:
-            self._closing_roots.add(root)
-            self._closing_depth += 1
-            w = self._writers.pop(root, None)
+            state = self._root_states.get(root)
+            if state is not None:
+                owner = False
+                writer = None
+            else:
+                state = _CloseState("root")
+                self._root_states[root] = state
+                self._closing_roots.add(root)
+                self._closing_depth += 1
+                writer = self._writers.get(root)
+                owner = True
+        if not owner:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                state.event.wait(remaining)
+            return state.result is True
         ok = True
         try:
-            if w is not None and not w.close(timeout=timeout):
-                ok = False
+            if writer is not None:
+                ok = writer.close(timeout=max(0.0, deadline - time.monotonic()))
+        except Exception:
+            log.exception("关闭会话写盘 worker 失败: %s", root)
+            ok = False
         finally:
             with self._lock:
+                if writer is not None and (ok or not writer.has_pending()):
+                    if self._writers.get(root) is writer:
+                        self._writers.pop(root, None)
                 self._closing_roots.discard(root)
                 self._closing_depth -= 1
                 if self._closing_depth <= 0:
                     self._closing_depth = 0
                     self._closing = False
+                state.result = ok
+                state.event.set()
+                if self._root_states.get(root) is state:
+                    self._root_states.pop(root, None)
         return ok
 
     def reset_for_tests(self) -> None:
@@ -397,12 +464,16 @@ class _WriterRegistry:
         with self._lock:
             perm_closers_at_start = self._permanent_closers
             perm_epoch_at_start = self._permanent_epoch
-            writers = list(self._writers.values())
-            self._writers.clear()
+            # 已被 close_all/close_root 认领、正在锁外关闭的 writer 不得重复
+            # close（否则与在途 close 互等/重复释放）；仅关闭未被认领的。
+            writers = [(root, w) for root, w in self._writers.items()
+                       if root not in self._root_states]
+            for root, _w in writers:
+                self._writers.pop(root, None)
             self._closing_depth += 1
             self._closing = True  # 与 close_all 一致：关闭窗口期拒绝新 writer
         try:
-            for w in writers:
+            for _root, w in writers:
                 w.close(timeout=10.0)
         finally:
             with self._lock:
@@ -418,7 +489,9 @@ class _WriterRegistry:
                 if self._closing_depth <= 0:
                     self._closing_depth = 0
                     self._closing = False
-                self._closing_roots.clear()
+                for root in list(self._closing_roots):
+                    if root not in self._root_states:
+                        self._closing_roots.discard(root)
 
 
 # 模块级单例：共享 writer 注册表与永久关闭屏障的唯一所有权对象。

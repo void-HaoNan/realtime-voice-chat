@@ -1189,3 +1189,66 @@ def test_dropped_without_close_stays_pinned_for_inflight_delivery(tmp_path):
     for _ in range(40):
         QApplication.processEvents()
         time.sleep(0.005)
+
+
+def test_non_object_meta_does_not_break_construction(tmp_path):
+    d = tmp_path / "clip"
+    _make_frames(d, count=2)
+    (d / "meta.json").write_text("[]", encoding="utf-8")
+    clip = FrameSeqClip(d)
+    try:
+        assert clip.frameCount() == 2
+        assert clip.currentFrameNumber() == 0
+    finally:
+        clip.close()
+
+
+def test_failed_construction_leaves_no_live_clip_pin(tmp_path, monkeypatch):
+    from pet import frameseq_clip as fs
+
+    d = tmp_path / "clip"
+    _make_frames(d, count=1)
+
+    class _BoomWorker:
+        def __init__(self, *_a, **_k):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(fs, "_PrefetchWorker", _BoomWorker)
+    before = len(fs._LIVE_CLIPS)
+    with pytest.raises(RuntimeError):
+        FrameSeqClip(d)
+    assert len(fs._LIVE_CLIPS) == before
+
+
+def test_sync_fallback_bad_frame_advances_instead_of_stalling(tmp_path, monkeypatch):
+    from pet import frameseq_clip as fs
+
+    d = tmp_path / "clip"
+    _make_frames(d, count=3)
+    (d / "f_0002.webp").write_bytes(b"not a webp")
+    clip = FrameSeqClip(d)
+    now = [1000.0]
+    monkeypatch.setattr(fs, "_now", lambda: now[0])
+    monkeypatch.setattr(clip, "_request", lambda _idx: None)
+    frames = []
+    clip.frameChanged.connect(frames.append)
+    try:
+        clip.start()
+        clip._timer.stop()
+        clip._pending.clear()
+        clip._advance()                      # 等待坏帧 1
+        for _ in range(fs.PREFETCH_STALL_LIMIT):
+            now[0] += 0.6
+            clip._advance()
+        assert clip.currentFrameNumber() == 1, "坏帧必须推进播放位置"
+        assert clip._awaiting == -1
+        assert clip._stall_count == 0
+
+        clip._advance()                      # 继续到帧 2（好帧）
+        for _ in range(fs.PREFETCH_STALL_LIMIT):
+            now[0] += 0.6
+            clip._advance()
+        assert frames == [2]
+        assert clip.currentFrameNumber() == 2
+    finally:
+        clip.close()

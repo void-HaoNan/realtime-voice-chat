@@ -1281,6 +1281,7 @@ def test_proactive_settings_rows_unmounted_when_inactive(tmp_path, monkeypatch):
         for key in ("proactive_enabled", "proactive_preset", "proactive_whitelist",
                     "proactive_dry_run"):
             assert not _row_mounted(dlg, key), key
+        assert not hasattr(dlg, "pro_enabled_check"), "停用时不得构造主动识屏控件"
         labels = _domain_page_labels(dlg)
         assert "主动识屏 · 开关与节奏" not in labels
         assert "待分类（开发期）" not in labels  # 照常 claim，不掉「待分类」
@@ -1448,6 +1449,22 @@ def test_quick_launch_tab_present_by_default(tmp_path, monkeypatch):
     try:
         assert "快捷启动" in _domain_tab_labels(dlg, "菜单")
         assert _row_mounted(dlg, "quick_launch_apps")
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
+def test_quick_launch_inactive_egg_toggle_does_not_touch_deleted_editor(tmp_path, monkeypatch):
+    """快捷启动停用时旧页销毁编辑器；之后切换彩蛋等开关不得访问已删 C++ 对象。"""
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    _freeze_all_but("quick_launch")
+    app, dlg = _build_dialog(tmp_path, monkeypatch)
+    try:
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        dlg.egg_enabled_check.setChecked(False)
+        dlg.egg_enabled_check.setChecked(True)
+        assert dlg._write_config()
     finally:
         dlg.close()
         app.processEvents()

@@ -182,6 +182,7 @@ class InputArbiter:
         last = self._seen.get(key)
         if last is not None and now - last < self._dedupe_window_ms:
             return None
+        self._seen.pop(key, None)
         self._seen[key] = now
 
         self._buffer.append(DanmakuItem(text=text, meta=dict(meta or {}), ts_ms=now))
@@ -215,12 +216,12 @@ class InputArbiter:
         return float(self._relevance(text, dict(meta or {}))) >= self._min_relevance
 
     def _prune_seen(self, now: float) -> None:
-        if not self._seen:
-            return
-        expired = [key for key, ts in self._seen.items()
-                   if now - ts >= self._dedupe_window_ms]
-        for key in expired:
-            del self._seen[key]
+        seen = self._seen
+        while seen:
+            key = next(iter(seen))
+            if now - seen[key] < self._dedupe_window_ms:
+                break
+            del seen[key]
 
     @staticmethod
     def _dedupe_key(text: str,

@@ -137,17 +137,17 @@ class _ActionBar(QFrame):
         ("cancel", "取消", "exit"),
     )
 
-    def __init__(self, parent: QWidget, capabilities: dict | None = None) -> None:
+    def __init__(self, parent: QWidget, capabilities=None) -> None:
         super().__init__(parent)
         self.setObjectName("screen-capture-action-bar")
         self.setCursor(Qt.CursorShape.ArrowCursor)
         # 能力闸门（盲审 m10）：没配 AI 服务的宿主上，翻译/问答留位置、置灰、
         # 写明原因——点了才报错的旧行为是"能点但必炸"，不如不让点。
-        caps = capabilities or {}
-        disabled_reasons = {
+        self._disabled_reasons = {
             ACTION_TRANSLATE: TRANSLATION_UNAVAILABLE_REASON,
             ACTION_ASK: ASK_UNAVAILABLE_REASON,
         }
+        self._buttons: dict[str, QPushButton] = {}
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(2)
@@ -159,12 +159,11 @@ class _ActionBar(QFrame):
                 from ..context_menus.icons import vector_widget_icon
 
                 button.setIcon(vector_widget_icon(button, icon_name, 13))
-            if action_id in disabled_reasons and caps.get(action_id) is False:
-                button.setEnabled(False)
-                button.setToolTip(disabled_reasons[action_id])
             button.clicked.connect(
                 lambda _checked=False, aid=action_id: self.triggered.emit(aid))
             layout.addWidget(button)
+            self._buttons[action_id] = button
+        self.apply_capabilities(capabilities)
         self.setStyleSheet(
             "#screen-capture-action-bar {"
             "  background: rgba(250, 250, 252, 245);"
@@ -182,6 +181,24 @@ class _ActionBar(QFrame):
             "  color: rgba(29, 33, 41, 90);"
             "}"
         )
+
+    def apply_capabilities(self, capabilities) -> None:
+        if callable(capabilities):
+            try:
+                caps = capabilities()
+            except Exception:
+                caps = {}
+        else:
+            caps = capabilities or {}
+        if not isinstance(caps, dict):
+            caps = {}
+        for action_id, button in self._buttons.items():
+            reason = self._disabled_reasons.get(action_id)
+            if reason is None:
+                continue
+            disabled = caps.get(action_id) is False
+            button.setEnabled(not disabled)
+            button.setToolTip(reason if disabled else "")
 
 
 class SelectionOverlay(QWidget):
@@ -203,6 +220,7 @@ class SelectionOverlay(QWidget):
         self._frame = frame
         self._screen = screen if screen is not None else QGuiApplication.primaryScreen()
         self._memory = memory if memory is not None else _SHARED_MEMORY
+        self._capabilities = capabilities
         self._anchor: QPoint | None = None
         self._selection: SelectionRect | None = None
         self._dragging = False
@@ -280,6 +298,7 @@ class SelectionOverlay(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().showEvent(event)
+        self._action_bar.apply_capabilities(self._capabilities)
         # 键鼠都要吃：无激活窗口的覆盖层收不到 Esc/Enter。
         self.raise_()
         self.activateWindow()
@@ -341,6 +360,7 @@ class SelectionOverlay(QWidget):
         if not self._usable(selection):
             return
         bar = self._action_bar
+        bar.apply_capabilities(self._capabilities)
         bar.adjustSize()
         size = bar.sizeHint()
         if size.width() <= 0 or size.height() <= 0:

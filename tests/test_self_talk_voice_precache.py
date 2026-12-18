@@ -802,3 +802,35 @@ def test_producer_output_is_what_the_click_path_plays(tmp_path, fake_tts):
     assert played == [str(produced)]
     assert produced != stv.cache_path(cfg.dir, "好女孩……"), "注册表产物按 flavor 命名"
     assert shell.self_talk_voice_file("好女孩……") == produced
+
+
+# --------------------------------------------------------------- WP14 修复回归
+
+
+def test_cached_audio_rejects_bare_riff_header(tmp_path):
+    """4 字节 RIFF 不是有效音频：必须按残片处理。"""
+    path = stv.cache_path(tmp_path, "好女孩……")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"RIFF")
+    assert stv.cached_audio(tmp_path, "好女孩……") is None
+
+    path.write_bytes(b"RIFF\x00\x00\x00\x00")
+    assert stv.cached_audio(tmp_path, "好女孩……") is None
+
+
+def test_local_service_override_prefers_classic_over_old_flavor(tmp_path, monkeypatch, fake_tts):
+    """DSH_PET_TTS_URL 覆盖模式：经典缓存产物不得被旧 flavor 缓存压住。"""
+    provider = fake_tts()
+    cfg = _cfg(tmp_path, backend=provider.id)
+    attempts = stv._flavor_attempts(cfg)
+    flavor = stv.cache_path_for(cfg.dir, "好女孩……", attempts[0])
+    flavor.parent.mkdir(parents=True, exist_ok=True)
+    flavor.write_bytes(_wav())
+    classic = stv.cache_path(cfg.dir, "好女孩……")
+    classic.write_bytes(_wav())
+
+    assert stv.find_audio(cfg.dir, "好女孩……", cfg) == flavor, "无覆盖时仍按配置 flavor 优先"
+
+    monkeypatch.setenv(stv.SERVER_ENV, "http://127.0.0.1:9880")
+    assert stv.find_audio(cfg.dir, "好女孩……", cfg) == classic
+    assert stv.cached_audio(cfg.dir, "好女孩……", attempts) == classic

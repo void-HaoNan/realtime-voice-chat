@@ -549,3 +549,84 @@ def test_dwm_flush_is_a_noop_off_windows(monkeypatch):
     monkeypatch.setattr(controller_mod.sys, "platform", "linux")
 
     assert controller_mod._flush_dwm() is False
+
+
+# ------------------------------------------------- 屏幕拓扑变化 / 收口异常
+
+def test_primary_screen_is_re_resolved_after_a_display_change(qapp, monkeypatch):
+    from PySide6.QtGui import QGuiApplication
+
+    first = _FakeScreen(60, 60)
+    second = _FakeScreen(90, 70)
+    current = {"screen": first}
+    monkeypatch.setattr(QGuiApplication, "primaryScreen",
+                        staticmethod(lambda: current["screen"]))
+    monkeypatch.setattr(QGuiApplication, "screens",
+                        staticmethod(lambda: [current["screen"]]))
+
+    log: list[str] = []
+    overlays: list[_FakeOverlay] = []
+    settles: list = []
+
+    def factory(frame, screen):
+        overlay = _FakeOverlay(frame, screen, log)
+        overlays.append(overlay)
+        return overlay
+
+    controller = ScreenCaptureController(
+        hider=_FakeHider(log), grabber=lambda _screen: _frame(),
+        overlay_factory=factory, screen=None, settler=settles.append)
+
+    assert controller.start() is True
+    assert settles[-1] is first
+    overlays[-1].cancel("esc")
+
+    current["screen"] = second
+    assert controller.start() is True
+    assert settles[-1] is second, "显示器拓扑变化后仍在使用旧屏"
+    assert overlays[-1].screen is second
+    overlays[-1].cancel("esc")
+
+
+def test_teardown_survives_an_arbitrary_overlay_close_exception(qapp):
+    log: list[str] = []
+    overlays: list = []
+
+    class _BadCloseOverlay(_FakeOverlay):
+        def close(self) -> None:
+            self.closed = True
+            self._log.append("overlay.close")
+            raise ValueError("close boom")
+
+    def factory(frame, screen):
+        overlay = _BadCloseOverlay(frame, screen, log)
+        overlays.append(overlay)
+        return overlay
+
+    controller = ScreenCaptureController(
+        hider=_FakeHider(log), grabber=lambda _screen: _frame(),
+        overlay_factory=factory, screen=_FakeScreen(), settler=lambda _screen: None)
+    cancelled: list[str] = []
+    controller.cancelled.connect(cancelled.append)
+
+    assert controller.start() is True
+    overlays[-1].cancel("esc")
+
+    assert cancelled == ["esc"]
+    assert "restore" in log, "覆盖层关闭抛异常后窗口没被还原"
+    assert controller.phase is CapturePhase.IDLE
+    assert controller.start() is True
+
+
+def test_teardown_forces_idle_when_session_restore_raises(qapp, monkeypatch):
+    setup = _Setup()
+    assert setup.controller.start() is True
+
+    def _boom():
+        raise RuntimeError("restore boom")
+
+    monkeypatch.setattr(setup.controller._session, "restore", _boom)
+    setup.overlay.cancel("esc")
+
+    assert setup.controller.phase is CapturePhase.IDLE, "收口异常把会话卡在中间态"
+    assert setup.controller.start() is True

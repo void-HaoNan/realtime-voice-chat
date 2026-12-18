@@ -131,3 +131,24 @@ def test_legacy_fullres_disk_entry_scaled_on_read(monkeypatch, tmp_path):
     image = thumbnail.decode_representative_frame(path)
     assert not image.isNull()
     assert max(image.width(), image.height()) <= thumbnail._THUMBNAIL_MAX_SIDE
+
+
+def test_inflight_waiter_times_out_instead_of_hanging(monkeypatch, tmp_path):
+    import threading
+    import time
+
+    import pet.animation_thumbnail as thumbnail
+
+    _reset(thumbnail, monkeypatch, tmp_path)
+    monkeypatch.setattr(thumbnail, "_INFLIGHT_WAIT_TIMEOUT", 0.01)
+    path = tmp_path / "clip.webm"
+    path.write_bytes(b"clip")
+    key = (str(path.resolve()), path.stat().st_mtime_ns, path.stat().st_size)
+    thumbnail._inflight[key] = threading.Event()   # 永不 set：模拟解码挂起
+    try:
+        t0 = time.monotonic()
+        image = thumbnail.decode_representative_frame(path)
+        assert image.isNull()
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        thumbnail._inflight.pop(key, None)

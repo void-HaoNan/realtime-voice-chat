@@ -83,7 +83,7 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION_STRUCT(ctypes.Structure):
     ]
 
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _job_handle = None      # c_void_p 值（int）；永不 CloseHandle，见模块头
 _configure_failed = False
 _kernel32 = None
@@ -92,23 +92,24 @@ _kernel32 = None
 def _api():
     """惰性取 kernel32 并声明签名（不声明 argtypes 时 64 位句柄会被截断）。"""
     global _kernel32
-    if _kernel32 is not None:
-        return _kernel32
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-    kernel32.SetInformationJobObject.restype = ctypes.c_int
-    kernel32.SetInformationJobObject.argtypes = [
-        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
-    ]
-    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
-    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-    kernel32.CloseHandle.restype = ctypes.c_int
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    _kernel32 = kernel32
-    return kernel32
+    with _lock:
+        if _kernel32 is not None:
+            return _kernel32
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+        ]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        _kernel32 = kernel32
+        return kernel32
 
 
 def _ensure_job():
@@ -119,6 +120,8 @@ def _ensure_job():
     with _lock:
         if _job_handle is not None or _configure_failed:
             return _job_handle
+        kernel32 = None
+        handle = None
         try:
             kernel32 = _api()
             handle = kernel32.CreateJobObjectW(None, None)
@@ -136,11 +139,17 @@ def _ensure_job():
                     ctypes.get_last_error(), 'SetInformationJobObject 失败',
                 )
             _job_handle = handle
+            handle = None
             logger.info(
                 'ffmpeg 孤儿防护已就绪：Job Object（KILL_ON_JOB_CLOSE）——'
                 '父进程被强杀时内核连带终止 ffmpeg 子进程',
             )
         except Exception as exc:
+            if handle and kernel32 is not None:
+                try:
+                    kernel32.CloseHandle(ctypes.c_void_p(handle))
+                except Exception:
+                    pass
             _configure_failed = True
             logger.warning(
                 'ffmpeg 孤儿防护不可用（Job Object 创建失败：%s）——'

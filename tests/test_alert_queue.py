@@ -527,3 +527,97 @@ def test_context_menu_hide_does_not_swallow_timed_alert_during_menu(win, monkeyp
     assert win._alert_current["id"] == "t2", "菜单结束后应统一推进提醒队列"
     assert bubble.shown[-1]["text"] == "下一条"
     assert bubble.visible is True
+
+
+def test_preempt_reclaims_priority1_sticky_interaction(win):
+    """priority 1 的 sticky 交互被审批抢占后必须回到队列，而不是永久丢失。"""
+    actions = []
+    win.show_alert(
+        "要解读刚吃掉的吗？", buttons=[("解读", lambda: actions.append("ok"))],
+        sticky=True, alert_id="confirm", priority=1, alert_type="interaction",
+    )
+    assert win._alert_current["id"] == "confirm"
+
+    win.show_alert(
+        "需要批准", buttons=[("同意", lambda: None)],
+        sticky=True, alert_id="approval", priority=0, alert_type="approval",
+    )
+    assert win._alert_current["id"] == "approval"
+    assert [item["id"] for item in win._alert_queue] == ["confirm"]
+
+    win.resolve_alert("approval")
+    assert win._alert_current is not None
+    assert win._alert_current["id"] == "confirm"
+    assert win._alert_current["buttons"][0][0] == "解读"
+    assert win._speech_bubble.shown[-1]["text"] == "要解读刚吃掉的吗？"
+
+
+def test_legacy_restore_timed_alert_uses_remaining_duration(win):
+    """legacy 恢复存活的限时提醒按剩余 TTL 重挂，不重置整段 duration。"""
+    clock = [1000.0]
+    win._alert_clock = lambda: clock[0]
+    win.show_alert("任务完成", duration_ms=6000, sticky=False,
+                   alert_type="task_complete", alert_id="t1")
+    clock[0] += 4.0
+
+    win.set_bubble_suppressed(True)
+    win.set_bubble_suppressed(False)
+
+    shown = win._speech_bubble.shown[-1]
+    assert shown["text"] == "任务完成"
+    assert 1950 <= shown["duration_ms"] <= 2050, \
+        f"恢复必须按剩余 TTL（6000 - 4000），实得 {shown['duration_ms']}"
+
+
+def test_legacy_restore_expired_timed_alert_retires_and_pumps(win):
+    clock = [1000.0]
+    win._alert_clock = lambda: clock[0]
+    win.show_alert("任务完成", duration_ms=2000, sticky=False,
+                   alert_type="task_complete", alert_id="t1")
+    win.show_alert("下一条", duration_ms=6000, sticky=False, alert_id="t2")
+    clock[0] += 3.0
+
+    win.set_bubble_suppressed(True)
+    win.set_bubble_suppressed(False)
+
+    assert win._alert_current is not None
+    assert win._alert_current["id"] == "t2"
+    assert win._speech_bubble.shown[-1]["text"] == "下一条"
+
+
+def test_click_self_talk_text_yields_to_active_alert(win):
+    """点击台词绑定文案路径必须走提醒/粘滞优先级门禁。"""
+    from pet import window_alerts
+
+    win.show_alert("审批等待", buttons=[("同意", lambda: None)],
+                   sticky=True, alert_id="a1", priority=0)
+    before = len(win._speech_bubble.shown)
+    assert window_alerts.show_self_talk_text(win, "点击台词") is False
+    assert len(win._speech_bubble.shown) == before
+    assert win._alert_current is not None
+
+    win.resolve_alert("a1")
+    win._sticky_bubble_active = True
+    win._sticky_text = "粘滞气泡"
+    assert window_alerts.show_self_talk_text(win, "点击台词") is False
+
+
+def test_show_click_self_talk_yields_to_active_alert(win, monkeypatch):
+    from pet import window_alerts
+
+    monkeypatch.setattr(win.cfg, "click_talk_texts_for",
+                        lambda *args: ["点击台词"], raising=False)
+    win.show_alert("审批等待", sticky=True, alert_id="a1", priority=0)
+    before = len(win._speech_bubble.shown)
+    assert window_alerts.show_click_self_talk(win, "click-1") is False
+    assert len(win._speech_bubble.shown) == before
+    assert win._alert_current is not None
+
+
+def test_chat_status_yields_to_active_alert(win):
+    win.show_alert("审批等待", buttons=[("同意", lambda: None)],
+                   sticky=True, alert_id="a1", priority=0)
+    before = len(win._speech_bubble.shown)
+    win.set_chat_status("thinking", "正在思考")
+    assert len(win._speech_bubble.shown) == before
+    assert win._alert_current is not None

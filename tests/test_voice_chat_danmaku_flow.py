@@ -298,3 +298,18 @@ def test_without_arbiter_legacy_behavior_unchanged(qapp):
     assert len(chat.sent) == 1
     assert chat.sent[0][1][-1]["content"] == "你好"
     assert svc._turn_source == MIC
+
+
+def test_stop_drains_pending_danmaku_queue_before_restart(qapp):
+    clock = FakeClock()
+    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=clock)
+    svc, chat, _, _ = make_service(arb)
+    svc._mic.start = lambda device_id=None: None
+    svc._danmaku_queue.put(_evt("甲", "旧弹幕？"))
+    svc.stop()
+    assert svc._danmaku_queue.empty()
+
+    svc.start()
+    svc._pump()
+    assert chat.sent == []
+    svc.stop()

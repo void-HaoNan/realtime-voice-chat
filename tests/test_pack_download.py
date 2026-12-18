@@ -988,3 +988,107 @@ def test_http_404_switches_url_without_retry(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_recover_installs_survives_non_dict_part_doc(tmp_path):
+    """日志 part_doc 不是对象时必须按损坏处理，不许抛 AttributeError。"""
+    import json
+
+    target = tmp_path / "char"
+    target.mkdir()
+    target.joinpath(pd.JOURNAL_NAME).write_text(
+        json.dumps({"phase": "merge", "part_doc": "oops"}), encoding="utf-8")
+    info = pd.recover_installs(target)
+    assert info["merged"] == 0
+    assert not (target / pd.JOURNAL_NAME).exists()
+    assert not (target / "character.json").exists()
+
+
+def test_merge_index_survives_non_object_character_json(tmp_path):
+    import json
+
+    target = tmp_path / "char"
+    target.mkdir()
+    (target / "character.json").write_text(json.dumps(["oops"]), encoding="utf-8")
+    doc = _part_doc(clips=[
+        {"name": "c", "category": "idle", "dir": "anim/idle/c",
+         "frames": 3, "key_every": 12, "part": "core",
+         "content_sha": "a" * 64, "bytes": 1}])
+    pd._merge_index(target, doc)
+    idx = json.loads((target / "character.json").read_text(encoding="utf-8"))
+    assert [c["name"] for c in idx["clips"]] == ["c"]
+
+
+def test_http_416_rebuilds_partial_and_succeeds(tmp_path):
+    """旧半成品遇到 416 必须清理并从头重下，而不是永久卡住。"""
+    import http.server
+    import threading
+
+    class _Range416(http.server.BaseHTTPRequestHandler):
+        payload = b"q" * 4096
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            if self.headers.get("Range"):
+                self.send_response(416)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(self.payload)))
+            self.end_headers()
+            self.wfile.write(self.payload)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Range416)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/p.bin"
+        part = pd.Part(name="p.zip", urls=(url,), bytes=len(_Range416.payload),
+                       sha256=_sha(_Range416.payload))
+        (tmp_path / "p.zip.part").write_bytes(b"stale")
+        out = pd.download_part(part, tmp_path)
+        assert out.read_bytes() == _Range416.payload
+        assert not (tmp_path / "p.zip.part").exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_oversized_response_switches_source_without_retrying_same_url(tmp_path):
+    """响应超过声明字节数 → 立即失败并换源，不许同址重试 10 次。"""
+    import http.server
+    import threading
+
+    good = b"g" * 2048
+    over = good + b"extra"
+
+    class _Over(http.server.BaseHTTPRequestHandler):
+        hits: list[str] = []
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            type(self).hits.append(self.path)
+            body = over if self.path == "/over" else good
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Over)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        part = pd.Part(name="p.zip", urls=(base + "/over", base + "/good"),
+                       bytes=len(good), sha256=_sha(good))
+        out = pd.download_part(part, tmp_path)
+        assert out.read_bytes() == good
+        assert _Over.hits == ["/over", "/good"]
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -120,3 +120,60 @@ def test_show_event_replays_after_native_recreation(monkeypatch):
         overlay.close()
         overlay.deleteLater()
         app.processEvents()
+
+
+@needs_win32
+def test_fg_probe_declares_monitor_and_hwnd_signatures(monkeypatch):
+    """GetMonitorInfoW/GetWindowLongW/GetClassNameW 必须声明 argtypes/restype。"""
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+
+    from pet import platform_win
+
+    fake_u32 = SimpleNamespace(
+        MonitorFromWindow=lambda *a: 0,
+        GetWindowLongW=lambda *a: 0,
+        GetClassNameW=lambda *a: 0,
+        GetMonitorInfoW=lambda *a: 0,
+    )
+    monkeypatch.setattr(
+        platform_win.ctypes, "windll", SimpleNamespace(user32=fake_u32))
+    monkeypatch.setattr(
+        platform_win.vision_mod, "foreground_window_info", lambda: None)
+
+    assert platform_win._fg_fullscreen_probe()[0] is False
+    monitor_args = fake_u32.GetMonitorInfoW.argtypes
+    assert len(monitor_args) == 2
+    assert monitor_args[0] is wintypes.HANDLE
+    assert monitor_args[1]._type_ is platform_win._WinMonitorInfo
+    assert fake_u32.GetMonitorInfoW.restype is wintypes.BOOL
+    assert fake_u32.GetWindowLongW.argtypes == [wintypes.HWND, ctypes.c_int]
+    assert fake_u32.GetWindowLongW.restype is ctypes.c_long
+    assert fake_u32.GetClassNameW.restype is ctypes.c_int
+
+
+@needs_win32
+def test_hwnd_style_api_declares_signatures(monkeypatch):
+    """SetWindowLongW/GetWindowLongW 的 HWND 参数与返回值必须显式声明。"""
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+
+    from pet import platform_win
+
+    fake_u32 = SimpleNamespace(
+        GetWindowLongW=lambda *a: 0,
+        SetWindowLongW=lambda *a: 0,
+    )
+    monkeypatch.setattr(
+        platform_win.ctypes, "windll", SimpleNamespace(user32=fake_u32))
+
+    assert platform_win._set_windows_click_through(0x1234, True) is True
+    assert fake_u32.GetWindowLongW.argtypes == [wintypes.HWND, ctypes.c_int]
+    assert fake_u32.GetWindowLongW.restype is ctypes.c_long
+    assert fake_u32.SetWindowLongW.argtypes == [
+        wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    assert fake_u32.SetWindowLongW.restype is ctypes.c_long
+
+    assert platform_win._set_windows_no_activate(0x1234) is True

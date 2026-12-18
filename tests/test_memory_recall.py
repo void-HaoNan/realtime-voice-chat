@@ -38,6 +38,7 @@ from pet.chat.memory_recall import (
     _now,
     archive_stale_topics,
     augment_for_turn,
+    decay,
     extract_keywords,
     is_archived,
     rank_entries,
@@ -496,6 +497,49 @@ def test_missing_id_entries_get_distinct_seen_keys():
     assert len(first.seen) == 3
     second = recall(entries, query, now=NOW, seen=first.seen)
     assert [entry["text"] for entry in second.entries] == ["e0", "e1", "e3"]
+
+
+def test_missing_timestamp_entry_uses_neutral_decay_and_is_recallable():
+    legacy = {
+        "id": "legacy-no-time",
+        "text": "周三有课",
+        "source": "manual",
+        "layer": "fact",
+        "keywords": ["周三", "有课"],
+        "hits": 1,
+    }
+    assert decay(legacy, NOW) == 1.0
+    result = recall([legacy], "周三有课吗", now=NOW)
+    assert [entry["text"] for entry in result.entries] == ["周三有课"]
+    timed = _entry("周三有课", keywords=["周三", "有课"], updated_at=NOW)
+    scored = [score for score, _entry_ in rank_entries([legacy, timed], "周三有课", now=NOW)]
+    assert len(scored) == 2 and scored[0] == pytest.approx(scored[1])
+
+
+def test_augment_reports_stable_keys_for_entries_missing_id():
+    entries = []
+    for index in range(4):
+        entry = _entry(
+            f"e{index}",
+            keywords=[f"kw{index}"],
+            updated_at=NOW - timedelta(days=index),
+        )
+        entry.pop("id")
+        entries.append(entry)
+    captured: list[list[str]] = []
+    session = "memory-recall-test-missing-id"
+    try:
+        augment_for_turn(
+            entries, session, [ChatMessage("user", "上一轮")], "kw0 kw1 kw2 kw3",
+            now=NOW, note_hits=captured.append,
+        )
+    finally:
+        for key in [key for key in _SEEN if key[0] == session]:
+            _SEEN.pop(key, None)
+    assert captured and captured[-1]
+    assert "" not in captured[-1]
+    assert all(item.startswith("text:") for item in captured[-1])
+    assert len(captured[-1]) == len(set(captured[-1]))
 
 
 def test_first_turn_clears_all_seen_buckets_for_session():

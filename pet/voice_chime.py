@@ -363,7 +363,7 @@ def normalize_chime_config(config) -> dict:
     edge_values = providers.get(BACKEND_EDGE, {})
     mimo_values = providers.get(BACKEND_MIMO, {})
     return {
-        "enabled": bool(config.get("voice_chime_enabled", False)),
+        "enabled": clean_flag(config.get("voice_chime_enabled", False), False),
         "schedule": clean_schedule(config.get("voice_chime_schedule", "hourly")),
         "custom_times": clean_custom_times(config.get("voice_chime_custom_times", "")),
         "volume": clean_volume(config.get("voice_chime_volume", DEFAULT_VOLUME)),
@@ -524,17 +524,49 @@ def chime_index_in_day(now: datetime, cfg: dict) -> int:
     return now.hour  # hourly（含未知模式兜底，与 clean_schedule 的回落一致）
 
 
+_MIMO_ENGLISH_VOICES = frozenset({"mia", "chloe", "milo", "dean"})
+
+
+def _is_chinese_voice(voice, backend: str | None = None) -> bool:
+    """判断音色是否属于中文（空音色＝SAPI 自动挑中文）。"""
+    text = str(voice or "").strip()
+    if not text:
+        return True
+    lower = text.lower()
+    if lower.startswith("en") or "english" in lower:
+        return False
+    if lower.startswith("zh") or "chinese" in lower or "中文" in text:
+        return True
+    if any("\u4e00" <= ch <= "\u9fff" for ch in text):
+        return True
+    if backend == BACKEND_MIMO:
+        return lower not in _MIMO_ENGLISH_VOICES
+    return False
+
+
+def _active_voice(cfg: dict):
+    """当前实际合成后端配置的音色（兼容旧平铺 ``voice`` 键）。"""
+    backend = cfg.get("backend")
+    providers = cfg.get("providers")
+    if isinstance(providers, dict):
+        values = providers.get(backend)
+        if isinstance(values, dict) and "voice" in values:
+            return values.get("voice"), backend
+    return cfg.get("voice", DEFAULT_VOICE), backend
+
+
 def pick_quote(now: datetime, cfg: dict) -> str:
     """按「每天一套新排列 + 日内顺序取用」选取一句台词/歌词。
 
     选取规则：
-    1. 音色以 zh 开头用中文库，否则用英文库；对应语言自定义条目非空时整体
-       替换内置库（留空回退内置库）；
+    1. 按当前生效后端自己的音色判定语言：中文音色用中文库、英文音色用英文库；
+       对应语言自定义条目非空时整体替换内置库（留空回退内置库）；
     2. 当日排列由 :func:`quote_day_order` 按日期算出 —— 同一天固定、跨天换新；
     3. 取当日第 :func:`chime_index_in_day` 次报时对应的条目（顺序取用、
        用尽回环），库比当天报时次数长时一天之内不会重句。
     """
-    chinese = str(cfg.get("voice", DEFAULT_VOICE)).lower().startswith("zh")
+    voice, backend = _active_voice(cfg)
+    chinese = _is_chinese_voice(voice, backend)
     custom = clean_custom_quotes(cfg.get("custom_quotes_zh" if chinese else "custom_quotes_en"))
     pool = custom or (CHINESE_QUOTES if chinese else ENGLISH_QUOTES)
     if not pool:

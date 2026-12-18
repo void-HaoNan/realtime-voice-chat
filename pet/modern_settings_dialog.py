@@ -804,7 +804,7 @@ class ModernSettingsDialog(QDialog):
         launcher_layout.addStretch(1)
         self._add_page("快捷启动", "application", self._page_shell("快捷启动", launcher_content))
 
-        if sys.platform == "win32" and self.include_ai:
+        if sys.platform == "win32" and self.include_ai and _fa.is_active("proactive"):
             self._add_page("主动识屏", "screen", self._page_shell("主动识屏", self._proactive_page_content()))
 
         # AI rows are composed directly into the final capability domain by
@@ -905,9 +905,15 @@ class ModernSettingsDialog(QDialog):
         # 全部行（含域导航重建时才造出来的文件识别行）就位后再装「已修改」标记
         settings_default_marks.install(self)
 
+    def _quick_launch_has_apps(self) -> bool:
+        editor = getattr(self, "quick_launch_editor", None)
+        if editor is not None and shiboken6.isValid(editor):
+            return bool(editor.apps())
+        return bool(self.config.get("quick_launch_apps", DEFAULT_QUICK_LAUNCH_APPS))
+
     def _sync_menu_action_states(self, *_args) -> None:
         enabled = set(self.menu_available_actions)
-        if not self.quick_launch_editor.apps():
+        if not self._quick_launch_has_apps():
             enabled.discard("quick_launch")
         if not self.egg_enabled_check.isChecked():
             enabled.discard("ojingjing")
@@ -922,7 +928,9 @@ class ModernSettingsDialog(QDialog):
         settings_file_interpret.create_file_interpret_controls(self)
 
     def _build_proactive_controls(self) -> None:
-        """主动识屏页控件（仅 Windows + 有聊天能力时挂载）。"""
+        """主动识屏页控件（仅 Windows + 有聊天能力 + 模块激活时挂载）。"""
+        if not _fa.is_active("proactive"):
+            return
         from .proactive import effective_proactive_config
 
         pro = effective_proactive_config(self.config.get("proactive_screen", {}))
@@ -968,9 +976,15 @@ class ModernSettingsDialog(QDialog):
         self.pro_idle_check = ToggleSwitch(self)
         self.pro_idle_check.setChecked(bool(pro["require_idle"]))
         self.pro_idle_spin = BrowserSpinBox(self)
-        self.pro_idle_spin.setRange(5, 3600)
-        raw_idle = (self.config.get("proactive_screen", {}) or {}).get("min_idle_seconds", 30)
-        self.pro_idle_spin.setValue(int(raw_idle or 30))
+        self.pro_idle_spin.setRange(0, 3600)
+        raw_screen = self.config.get("proactive_screen", {})
+        idle_screen = dict(raw_screen) if isinstance(raw_screen, dict) else {}
+        if isinstance(idle_screen.get("min_idle_seconds"), bool):
+            idle_screen.pop("min_idle_seconds", None)
+        idle_screen["require_idle"] = True
+        self.pro_idle_spin.setValue(
+            int(effective_proactive_config(idle_screen)["min_idle_seconds"])
+        )
 
         self.pro_through_check = ToggleSwitch(self)
         self.pro_through_check.setChecked(bool(pro["allow_when_mouse_through"]))
@@ -1060,7 +1074,11 @@ class ModernSettingsDialog(QDialog):
         if box.clickedButton() is btn_proc and proc and proc not in lines:
             lines.append(proc)
         elif box.clickedButton() is btn_title and title:
-            rule = f"title:*{title}*"
+            escaped = "".join(
+                {"[": "[[]", "]": "[]]", "*": "[*]", "?": "[?]"}.get(ch, ch)
+                for ch in title
+            )
+            rule = f"title:*{escaped}*"
             if rule not in lines:
                 lines.append(rule)
         else:
@@ -2328,7 +2346,7 @@ class ModernSettingsDialog(QDialog):
             },
         )
         # 快捷启动模块未激活：「快捷启动」标签未挂出，编辑器值不写回
-        if _fa.is_active("quick_launch"):
+        if _fa.is_active("quick_launch") and shiboken6.isValid(self.quick_launch_editor):
             self.config.set("quick_launch_apps", self.quick_launch_editor.apps())
         if self.ai_page is not None:
             self.ai_page.save()
@@ -2345,7 +2363,8 @@ class ModernSettingsDialog(QDialog):
                 and _fa.is_active("proactive"):
             from .proactive import PRESET_DEFAULTS
 
-            pro_data = dict(self.config.get("proactive_screen", {}) or {})
+            raw_pro = self.config.get("proactive_screen", {})
+            pro_data = dict(raw_pro) if isinstance(raw_pro, dict) else {}
             preset = self.pro_preset_select.currentData()
             # 非 custom 预设下改了数值 → 自动落为 custom，否则运行时会被预设覆盖（gemini 审查发现）
             if preset in PRESET_DEFAULTS:

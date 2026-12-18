@@ -149,6 +149,31 @@ def test_duplicate_accepted_after_dedupe_window():
     assert arb.submit(DANMAKU, "A", {}) is not None
 
 
+def test_seen_pruned_incrementally_preserving_window_order():
+    clock = FakeClock()
+    arb = _arb(clock, batch_window_ms=0, cooldown_ms=0, dedupe_window_ms=1000)
+    first = arb.submit(DANMAKU, "A", {"who": "甲"})
+    arb.finish(first)
+    clock.advance(500)
+    second = arb.submit(DANMAKU, "B", {"who": "乙"})
+    arb.finish(second)
+
+    clock.advance(500)  # t=1000：A 过期被清理，B 仍在窗口内
+    third = arb.submit(DANMAKU, "A", {"who": "甲"})
+    assert third is not None
+    arb.finish(third)
+    assert list(arb._seen) == [("", "乙", "B"), ("", "甲", "A")]
+    assert arb.submit(DANMAKU, "B", {"who": "乙"}) is None
+
+    clock.advance(499)  # t=1499：A 重新入表后仍拦重复
+    assert arb.submit(DANMAKU, "A", {"who": "甲"}) is None
+    clock.advance(1)  # t=1500：B 过期，A 窗口到 2000
+    fourth = arb.submit(DANMAKU, "B", {"who": "乙"})
+    assert fourth is not None
+    arb.finish(fourth)
+    assert list(arb._seen) == [("", "甲", "A"), ("", "乙", "B")]
+
+
 def test_second_batch_waits_for_previous_danmaku_turn_to_finish():
     clock = FakeClock()
     arb = _arb(clock, batch_window_ms=0, cooldown_ms=0)

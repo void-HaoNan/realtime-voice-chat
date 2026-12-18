@@ -230,8 +230,11 @@ def build_reset_confirm_box(parent, scope=None) -> tuple[QMessageBox, QPushButto
 def confirm_reset(parent, scope=None) -> bool:
     """弹确认框并返回用户是否选择重置（取消/关框一律 False）。"""
     box, confirm = build_reset_confirm_box(parent, scope)
-    box.exec()
-    return box.clickedButton() is confirm
+    try:
+        box.exec()
+        return box.clickedButton() is confirm
+    finally:
+        box.deleteLater()
 
 
 def sync_system_autostart(host, *, config=None) -> None:
@@ -257,9 +260,20 @@ def sync_system_autostart(host, *, config=None) -> None:
     if config is None:
         return
     wanted = bool(config.get("autostart_wanted", False))
-    if autostart_mod.is_enabled() == wanted:
+    try:
+        if autostart_mod.is_enabled() == wanted:
+            return
+        applied = autostart_mod.set_enabled(wanted)
+    except Exception:
+        logging.exception("恢复默认设置：同步系统开机自启失败")
+        QMessageBox.warning(
+            host,
+            "开机自启设置失败",
+            "写入开机自启失败：可能被安全软件拦截。\n"
+            "可在设置页的「开机自启」开关里重试，或检查安全软件/系统优化工具的拦截记录。",
+        )
         return
-    if autostart_mod.set_enabled(wanted) is False:
+    if applied is False:
         QMessageBox.warning(
             host,
             "开机自启设置失败",
@@ -357,10 +371,19 @@ def on_reset_clicked(host, scope=None) -> bool:
         )
         return False
     logging.info("设置已恢复默认（%s）：%s", resolved, target.path)
-    if resolved == RESET_SCOPE_GLOBAL:
-        sync_system_autostart(host, config=target)
-    _request_runtime_alignment(host, resolved)
-    # 关窗但闸住整表写回（控件里是重置前的旧值，见模块 docstring）；
-    # flag 语义由对话框自己拥有。
-    host._close_after_external_write()
+    host._saved_via_button = True
+    try:
+        if resolved == RESET_SCOPE_GLOBAL:
+            try:
+                sync_system_autostart(host, config=target)
+            except Exception:
+                logging.exception("恢复默认设置：收敛开机自启失败")
+        try:
+            _request_runtime_alignment(host, resolved)
+        except Exception:
+            logging.exception("恢复默认设置：运行态对齐失败")
+    finally:
+        # 关窗但闸住整表写回（控件里是重置前的旧值，见模块 docstring）；
+        # flag 语义由对话框自己拥有。
+        host._close_after_external_write()
     return True

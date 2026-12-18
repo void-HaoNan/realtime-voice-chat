@@ -3,6 +3,7 @@
 import base64
 import json
 import struct
+import urllib.request
 
 import pytest
 
@@ -59,7 +60,7 @@ def test_parse_wav_header_rejects():
 def test_local_stream_parses_header_and_yields_pcm(monkeypatch):
     header = wav_header()
     resp = FakeResp(header=header, chunks=[b"\x01\x02" * 100, b"\x03\x04" * 50])
-    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", lambda *a, **k: resp)
+    monkeypatch.setattr(tts_mod, "_open_url", lambda *a, **k: resp)
     prov = GptSovitsLocalTts(ref_audio="x.wav", prompt_text="你好")
     stream = prov.open_stream("测试句子")
     assert stream.format == StreamFormat(32000, 1, 16)
@@ -70,14 +71,14 @@ def test_local_stream_parses_header_and_yields_pcm(monkeypatch):
 def test_local_connect_fail_raises(monkeypatch):
     def boom(*a, **k):
         raise OSError("connection refused")
-    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(tts_mod, "_open_url", boom)
     with pytest.raises(TtsUnavailable):
         GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
 
 
 def test_local_non_wav_raises(monkeypatch):
     resp = FakeResp(header=b"<html>error</html>" + b"\x00" * 40)
-    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", lambda *a, **k: resp)
+    monkeypatch.setattr(tts_mod, "_open_url", lambda *a, **k: resp)
     with pytest.raises(TtsUnavailable):
         GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
     assert resp.closed
@@ -98,9 +99,82 @@ def test_local_warmup_drains_and_swallows_errors(monkeypatch):
             raise OSError("cold fail")
         return FakeResp(header=header, chunks=[b"\x00\x01" * 100])
 
-    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(tts_mod, "_open_url", fake_open)
     GptSovitsLocalTts(ref_audio="x.wav").warmup(texts=("a", "b"))
     assert len(calls) == 2  # 首次失败静默，第二次正常排空
+
+
+def test_loopback_url_detection():
+    assert tts_mod.is_loopback_url("http://127.0.0.1:9880/tts")
+    assert tts_mod.is_loopback_url("http://localhost:9880/tts")
+    assert tts_mod.is_loopback_url("http://[::1]:9880/tts")
+    assert not tts_mod.is_loopback_url("https://voice.cn-beijing.volces.com/api")
+    assert not tts_mod.is_loopback_url("http://127.0.0.1.evil.com/tts")
+
+
+def test_build_url_opener_loopback_bypasses_system_proxy():
+    opener = tts_mod.build_url_opener("http://127.0.0.1:9880/tts")
+    assert opener is not None
+    # ProxyHandler({}) 在 build_opener 中会抑制默认代理处理器（空 proxies 时
+    # 不留在 handlers 列表）；最终 opener 不得含任何带代理规则的 ProxyHandler。
+    proxy_handlers = [h for h in opener.handlers
+                      if isinstance(h, urllib.request.ProxyHandler)]
+    assert all(not h.proxies for h in proxy_handlers)
+    assert tts_mod.build_url_opener("https://voice.cn-beijing.volces.com/api") is None
+
+
+def test_local_open_uses_bypass_opener_for_loopback(monkeypatch):
+    opened = []
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            opened.append((req.full_url, timeout))
+            return FakeResp(header=wav_header(), chunks=[b"\x01\x02" * 10])
+
+    monkeypatch.setattr(tts_mod, "build_url_opener", lambda url: FakeOpener())
+
+    def fail_urlopen(*a, **k):
+        raise AssertionError("loopback 不应走默认 urlopen")
+
+    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", fail_urlopen)
+    prov = GptSovitsLocalTts(ref_audio="x.wav", url="http://localhost:9880",
+                             timeout=7.0)
+    stream = prov.open_stream("测试")
+    assert b"".join(stream) == b"\x01\x02" * 10
+    assert opened == [("http://localhost:9880/tts", 7.0)]
+
+
+def test_local_non_loopback_keeps_default_proxy_policy(monkeypatch):
+    resp = FakeResp(header=wav_header(), chunks=[b"\x00\x01" * 10])
+    calls = []
+    monkeypatch.setattr(tts_mod, "build_url_opener", lambda url: None)
+    monkeypatch.setattr(
+        tts_mod.urllib.request, "urlopen",
+        lambda req, timeout=None: calls.append((req.full_url, timeout)) or resp)
+    prov = GptSovitsLocalTts(ref_audio="x.wav", url="http://192.168.1.5:9880",
+                             timeout=3.0)
+    stream = prov.open_stream("测试")
+    assert b"".join(stream) == b"\x00\x01" * 10
+    assert calls == [("http://192.168.1.5:9880/tts", 3.0)]
+
+
+def test_cloud_keeps_default_proxy_policy(monkeypatch):
+    pcm = b"\x10\x20" * 10
+    resp = FakeResp(lines=[
+        json.dumps({"event": "audio",
+                    "audio": base64.b64encode(pcm).decode()}).encode()])
+    calls = []
+
+    def fail_build(url):
+        raise AssertionError("云 TTS 不应走 loopback opener")
+
+    monkeypatch.setattr(tts_mod, "build_url_opener", fail_build)
+    monkeypatch.setattr(
+        tts_mod.urllib.request, "urlopen",
+        lambda req, timeout=None: calls.append(req.full_url) or resp)
+    stream = DoubaoCloudTts("k").open_stream("测试")
+    assert b"".join(stream) == pcm
+    assert len(calls) == 1 and "voice.cn-beijing.volces.com" in calls[0]
 
 
 def test_cloud_no_key():
@@ -136,7 +210,7 @@ def test_cloud_error_event_raises(monkeypatch):
 
 def test_local_stream_close_before_iter_closes_response(monkeypatch):
     resp = FakeResp(header=wav_header(), chunks=[b"\x01\x02" * 100])
-    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", lambda *a, **k: resp)
+    monkeypatch.setattr(tts_mod, "_open_url", lambda *a, **k: resp)
     stream = GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
     stream.close()
     assert resp.closed
@@ -145,7 +219,7 @@ def test_local_stream_close_before_iter_closes_response(monkeypatch):
 
 def test_local_stream_close_mid_iteration_closes_response(monkeypatch):
     resp = FakeResp(header=wav_header(), chunks=[b"\x01\x02" * 100, b"\x03\x04" * 100])
-    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", lambda *a, **k: resp)
+    monkeypatch.setattr(tts_mod, "_open_url", lambda *a, **k: resp)
     stream = GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
     it = iter(stream)
     assert next(it) == b"\x01\x02" * 100

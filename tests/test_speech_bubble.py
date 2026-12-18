@@ -1113,6 +1113,112 @@ def test_show_image_does_not_override_interactive_bubble():
         bubble.dismiss()
 
 
+def test_show_image_reuses_cached_decoded_pixmap(tmp_path, monkeypatch):
+    from PySide6.QtGui import QColor, QPixmap
+
+    _get_app()
+    path = tmp_path / "cached.png"
+    pixmap = QPixmap(40, 30)
+    pixmap.fill(QColor("red"))
+    assert pixmap.save(str(path))
+
+    real_pixmap = speech_bubble_module.QPixmap
+    decoded: list = []
+
+    def counting_pixmap(*args):
+        if args:
+            decoded.append(args[0])
+        return real_pixmap(*args)
+
+    monkeypatch.setattr(speech_bubble_module, "QPixmap", counting_pixmap)
+    bubble = PetSpeechBubble()
+    anchor = QRect(100, 100, 120, 120)
+    try:
+        assert bubble.show_image(str(path), anchor, 5000) is True
+        assert len(decoded) == 1
+        first_key = bubble._source_pixmap.cacheKey()
+        assert bubble.show_image(str(path), anchor, 5000) is True
+        assert len(decoded) == 1, "同一路径命中缓存后不得重复解码"
+        assert bubble._source_pixmap.cacheKey() == first_key
+    finally:
+        bubble.dismiss()
+
+
+def test_interactive_callback_exception_hides_bubble():
+    _get_app()
+    bubble = PetSpeechBubble()
+    hidden = []
+    bubble.hidden_signal.connect(lambda: hidden.append(True))
+
+    def boom():
+        raise RuntimeError("callback failed")
+
+    try:
+        bubble.show_text(
+            "审批中", QRect(100, 100, 120, 120), 0, sticky=True,
+            buttons=[("同意", boom)],
+        )
+        bubble._on_interactive_click(boom)
+        assert bubble.isVisible() is False, "回调异常后不得留下无按钮的悬空气泡"
+        assert bubble._interactive_active is False
+        assert hidden, "兜底隐藏必须发 hidden_signal 让上层恢复提醒"
+    finally:
+        bubble.dismiss()
+
+
+def test_interactive_and_quick_chat_flags_do_not_override_transparency():
+    from PySide6.QtCore import Qt as QtConst
+
+    _get_app()
+    bubble = PetSpeechBubble()
+    transparent = QtConst.WidgetAttribute.WA_TransparentForMouseEvents
+    try:
+        bubble.set_interactive(True)
+        bubble.show_text(
+            "审批中", QRect(100, 100, 120, 120), 0, sticky=True,
+            buttons=[("同意", lambda: None)],
+        )
+        assert not bubble.testAttribute(transparent)
+        bubble.set_interactive(False)
+        assert not bubble.testAttribute(transparent), \
+            "快速对话关闭不得把正在显示的交互按钮变穿透"
+        bubble._teardown_interactive()
+        assert bubble.testAttribute(transparent), "交互结束后无快速对话态应恢复穿透"
+
+        bubble.set_interactive(True)
+        bubble.show_text(
+            "审批中", QRect(100, 100, 120, 120), 0, sticky=True,
+            buttons=[("同意", lambda: None)],
+        )
+        bubble._teardown_interactive()
+        assert not bubble.testAttribute(transparent), \
+            "交互结束但快速对话可用时不得被 teardown 覆盖成穿透"
+    finally:
+        bubble.dismiss()
+
+
+def test_reflow_updates_hide_timer_without_resetting_lifetime(monkeypatch):
+    _get_app()
+    bubble = PetSpeechBubble()
+    anchor = QRect(100, 100, 120, 120)
+    try:
+        bubble.show_text("长文本", anchor, 60000)
+        original = bubble._layout_text_content
+
+        def longer(anchor_rect, **kwargs):
+            original(anchor_rect, **kwargs)
+            return 90000
+
+        monkeypatch.setattr(bubble, "_layout_text_content", longer)
+        bubble.reflow(anchor, pet_scale=1.0)
+        assert bubble._hide_timer.isActive()
+        assert bubble._hide_timer.remainingTime() > 60000, \
+            "reflow 重排后的总时长变长时必须更新隐藏定时器"
+        assert bubble._hide_total_ms == 90000
+    finally:
+        bubble.dismiss()
+
+
 def test_title_first_does_not_pollute_following_subtitle_bubble():
     _get_app()
     bubble = PetSpeechBubble()

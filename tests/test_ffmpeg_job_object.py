@@ -250,3 +250,68 @@ def test_adopt_is_defensive_and_idempotent():
     finally:
         live.kill()
         live.wait(timeout=10)
+
+
+def test_set_information_failure_closes_created_job_handle(monkeypatch):
+    """SetInformationJobObject 失败时关闭刚创建的 job 句柄，不能泄漏。"""
+    from pet import win_job
+
+    closed: list[int] = []
+
+    class FakeKernel32:
+        def CreateJobObjectW(self, *_args):
+            return 4242
+
+        def SetInformationJobObject(self, *_args):
+            return 0
+
+        def CloseHandle(self, handle):
+            closed.append(getattr(handle, "value", handle))
+            return 1
+
+    monkeypatch.setattr(win_job, "_IS_WINDOWS", True)
+    monkeypatch.setattr(win_job, "_kernel32", FakeKernel32())
+    monkeypatch.setattr(win_job, "_job_handle", None)
+    monkeypatch.setattr(win_job, "_configure_failed", False)
+
+    assert win_job._ensure_job() is None
+    assert closed == [4242]
+    assert win_job._job_handle is None
+    assert win_job._configure_failed is True
+
+
+def test_api_initialization_is_thread_safe(monkeypatch):
+    """并发首次调用 _api 只应构造一次 WinDLL 并共享同一对象。"""
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from pet import win_job
+
+    calls: list[int] = []
+
+    def fake_windll(*_args, **_kwargs):
+        calls.append(1)
+        time.sleep(0.05)
+        dll = SimpleNamespace()
+        for name in (
+            "CreateJobObjectW", "SetInformationJobObject",
+            "AssignProcessToJobObject", "OpenProcess", "CloseHandle",
+        ):
+            setattr(dll, name, lambda *_a, **_k: 0)
+        return dll
+
+    monkeypatch.setattr(win_job, "_kernel32", None)
+    monkeypatch.setattr(win_job.ctypes, "WinDLL", fake_windll)
+    results = []
+    threads = [
+        threading.Thread(target=lambda: results.append(win_job._api()))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+
+    assert len(calls) == 1
+    assert len(results) == 2 and results[0] is results[1]

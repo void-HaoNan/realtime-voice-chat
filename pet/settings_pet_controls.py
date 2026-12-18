@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from . import autostart as autostart_mod
 from . import catalog
+from . import feature_activation as _fa
 from .agent_link import AgentLinkManager
 from .config import (
     DEFAULT_CONTEXT_MENU_APPEARANCE,
@@ -673,7 +674,14 @@ def build_pet_controls(host) -> None:
     host.menu_radius_select = ModernSelect(host, width=112)
     for radius in (8, 12, 16, 18):
         host.menu_radius_select.addItem(f"{radius} px", radius)
-    host.menu_radius_select.setCurrentData(int(appearance.get("corner_radius", 12)))
+    raw_radius = appearance.get("corner_radius", 12)
+    try:
+        current_radius = int(raw_radius)
+    except (TypeError, ValueError):
+        current_radius = 12
+    if host.menu_radius_select.findData(current_radius) < 0:
+        host.menu_radius_select.addItem(f"{current_radius} px", current_radius)
+    host.menu_radius_select.setCurrentData(current_radius)
     host.menu_font_select = ModernSelect(host, width=172)
     host.menu_font_select.addItem("系统默认", "system")
     host._menu_fonts_populated = False
@@ -721,7 +729,7 @@ def build_pet_controls(host) -> None:
     )
 
 # ------------------------------------------------------------ 主动识屏
-    if sys.platform == "win32" and host.include_ai:
+    if sys.platform == "win32" and host.include_ai and _fa.is_active("proactive"):
         host._build_proactive_controls()
 
 
@@ -852,12 +860,16 @@ def _import_dialogue_template_json(host) -> None:
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
         QMessageBox.warning(host, "导入失败", f"JSON 模板无效：{exc}")
         return
-    for key, edit in host.dialogue_phrase_edits.items():
+    _dialogue_flush_scope(host)
+    global_values: dict[str, str] = {}
+    for key in host.dialogue_phrase_edits:
         value = phrases.get(key, "")
         if isinstance(value, list):
-            edit.setPlainText("\n".join(str(item) for item in value if isinstance(item, str)))
+            global_values[key] = "\n".join(str(item) for item in value if isinstance(item, str))
         elif value is not None:
-            edit.setPlainText(str(value))
+            global_values[key] = str(value)
+        else:
+            global_values[key] = ""
     # entries[].phrases 兜底：顶层 phrases 缺失/为空的 key 用 entries 补齐
     #（顶层有内容时以顶层为准，不被 entries 覆盖）。
     entries = document.get("entries")
@@ -865,32 +877,33 @@ def _import_dialogue_template_json(host) -> None:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            edit = host.dialogue_phrase_edits.get(str(entry.get("key") or "").strip())
-            if edit is None:
-                continue
-            current = phrases.get(entry["key"])
-            has_top = (
-                (isinstance(current, list) and any(isinstance(i, str) and i.strip() for i in current))
-                or (isinstance(current, str) and current.strip())
-            )
-            if has_top or edit.toPlainText().strip():
+            key = str(entry.get("key") or "").strip()
+            if key not in global_values or global_values[key].strip():
                 continue
             value = entry.get("phrases")
             if isinstance(value, list):
                 text = "\n".join(str(item) for item in value if isinstance(item, str) and item.strip())
                 if text:
-                    edit.setPlainText(text)
+                    global_values[key] = text
+            elif isinstance(value, str) and value.strip():
+                global_values[key] = value
+    host._dialogue_scope_buffer[""] = global_values
     host.dialogue_mode_select.setCurrentData("custom")
-    # agents delta（整体导入）：写入 scope buffer，供切换专属层编辑
-    _dialogue_flush_scope(host)
     raw_agents = document.get("agents")
     if isinstance(raw_agents, dict):
         for agent_key, agent_events in raw_agents.items():
             if not isinstance(agent_events, dict):
                 continue
-            host._dialogue_scope_buffer[str(agent_key)] = {
-                str(k): ("\n".join(str(i) for i in v) if isinstance(v, list) else str(v or ""))
-                for k, v in agent_events.items()
-            }
+            scope_key = str(agent_key)
+            merged = dict(host._dialogue_scope_buffer.get(scope_key) or {})
+            for key, value in agent_events.items():
+                merged[str(key)] = (
+                    "\n".join(str(item) for item in value)
+                    if isinstance(value, list) else str(value or "")
+                )
+            host._dialogue_scope_buffer[scope_key] = merged
+    current_scope = str(getattr(host, "_dialogue_scope", "") or "")
+    _load_dialogue_scope_into_editors(host, current_scope)
+    _apply_dialogue_scope_rows(host)
     host.dialogue_template_import_edit.clear()
     QMessageBox.information(host, "导入成功", "已导入全部弹窗内容模板；点击“保存并退出”后生效。")

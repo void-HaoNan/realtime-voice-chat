@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import math
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -13,7 +14,9 @@ def _safe_float(v, default, lo=None, hi=None):
     """容错数值解析：配置被手改/损坏时回退默认值而不是抛异常。"""
     try:
         x = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(x):
         return default
     if lo is not None: x = max(lo, x)
     if hi is not None: x = min(hi, x)
@@ -21,8 +24,14 @@ def _safe_float(v, default, lo=None, hi=None):
 
 def _safe_int(v, default, lo=None, hi=None):
     try:
-        x = int(float(v))
-    except (TypeError, ValueError):
+        x = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(x):
+        return default
+    try:
+        x = int(x)
+    except (OverflowError, ValueError):
         return default
     if lo is not None: x = max(lo, x)
     if hi is not None: x = min(hi, x)
@@ -212,4 +221,22 @@ class SecretStore:
             # 失败不能静默：界面会显示"已保存"，用户下次启动就发现 Key 没了
             logging.getLogger("dsh-pet-standalone").warning(
                 "保存凭据失败（%s）：%s", ref, type(exc).__name__)
+            return False
+
+    def clear(self,ref):
+        """删除钥匙串里的凭据；后端不可用或条目不存在都返回 False（不抛出）。"""
+        if not self.available or not ref: return False
+        try:
+            delete = getattr(self._keyring, "delete_password", None)
+            if callable(delete):
+                delete(self.service_name, ref)
+                return True
+            setter = getattr(self._keyring, "set_password", None)
+            if callable(setter):
+                setter(self.service_name, ref, "")
+                return True
+            return False
+        except Exception as exc:
+            logging.getLogger("dsh-pet-standalone").warning(
+                "清理凭据失败（%s）：%s", ref, type(exc).__name__)
             return False

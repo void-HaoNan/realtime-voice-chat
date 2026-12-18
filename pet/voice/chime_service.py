@@ -469,6 +469,8 @@ class VoiceChimeService:
         self._busy_since = 0.0
         self._last_prune_at = 0.0
         self._synthesis_role = "play"  # play | precache | precache_aux：区分合成完成回调的用途
+        # 本次合成是否受报时开关约束（自动报时 / 报时预合成）。关闭报时开关时据此作废在飞任务。
+        self._synthesis_governed = False
         # 本次合成是否尊重免打扰（True = 免打扰期间丢弃结果）。与 _synthesis_role
         # 同生命周期：合成开始时置位、回调里消费后复位为默认值。
         self._synthesis_respect_quiet = True
@@ -511,6 +513,8 @@ class VoiceChimeService:
         # 当前在播段是否尊重免打扰（None = 当前没有在播段）。播放出口随起播一起写，
         # 免打扰开关那一拍据此决定切不切（见 _on_quiet_state_changed）。
         self._current_respect_quiet: bool | None = None
+        # 当前在播段是否自动报时（关闭报时开关时只停这一类，手动试听/外部播报不受影响）。
+        self._current_governed = False
         # 看门狗表（单次）：手动通道（立即报时 / 设置页试听）整条生命周期都不 start()，
         # 没有 20s tick 就没人跑 ``_release_stale_busy``——worker 万一漏回调，_busy 永久
         # 卡死、通道再也不出声（此后每次手动播报都只能进队列）。所以起合成（以及起播，
@@ -541,6 +545,9 @@ class VoiceChimeService:
         self._audio_out = None
         # 合成在飞时被 busy 门拦下的待补播报（_fire 排队，_on_synthesized 补播）
         self._queued_fire: tuple | None = None
+        self._queued_fire_governed = False
+        # _on_tick 触发自动报时时经此旗标告知 _fire 该任务受报时开关约束（不改调用签名）。
+        self._fire_governed_default = False
         self._timer = QTimer()
         self._timer.setInterval(self.TICK_INTERVAL_MS)
         self._timer.timeout.connect(self._on_tick)
@@ -563,6 +570,15 @@ class VoiceChimeService:
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> None:
+        # 同一实例 stop() 后再 start() 复用：复位停止标记与上一轮残留的合成记账，
+        # 否则缓存命中起播期间排队的播报会在出队时被当成"已停止"丢弃。
+        self._stopped = False
+        self._pending_bubble = None
+        self._synthesis_now = None
+        self._synthesis_respect_quiet = True
+        self._synthesis_governed = False
+        self._queued_fire_governed = False
+        self._current_governed = False
         # 启动清扫：上一次进程被斩（daemon worker 随退出死掉）留下的孤儿 ``*.part``
         # 在这里清掉——它们永远不会被换名，留着只是垃圾（且会让缓存目录看起来有
         # 一堆"半截缓存"）。只删在册之外的，见 _sweep_orphan_temp_files。
@@ -591,6 +607,13 @@ class VoiceChimeService:
         self._busy = False
         self._busy_since = 0.0
         self._synthesis_role = "play"
+        self._synthesis_governed = False
+        self._pending_bubble = None
+        self._synthesis_now = None
+        self._synthesis_respect_quiet = True
+        self._queued_fire_governed = False
+        # 在飞合成结果作废：即便同一实例随后 start() 复用，旧回调也不得再回放。
+        self._next_synthesis_generation()
         self._disarm_unlock_timer()
         self._timer.stop()
         self._detach_quiet_listener()
@@ -608,13 +631,36 @@ class VoiceChimeService:
         直接失败）。
         """
         config = getattr(self._app, "config", None)
+        old_enabled = bool(getattr(self, "_cfg", {}).get("enabled", False))
         self._cfg = normalize_chime_config(config if config is not None else {})
         # 配置变更后预合成缓存可能失效（音色/语速/台词开关/时间点变化），丢弃。
         self._precache_slot = None
         self._precache_text = None
         self._precache_bubble = None
         self._precache_path = None
+        if old_enabled and not self._cfg.get("enabled"):
+            self._cancel_governed_chime()
         self._prune_cache()
+
+    def _cancel_governed_chime(self) -> None:
+        """报时开关关闭时作废自动报时的排队项、在飞合成与当前在播段。"""
+        if getattr(self, "_queued_fire_governed", False):
+            self._queued_fire = None
+            self._queued_fire_governed = False
+        if getattr(self, "_busy", False) and getattr(self, "_synthesis_governed", False):
+            self._next_synthesis_generation()
+            self._busy = False
+            self._busy_since = 0.0
+            self._synthesis_role = "play"
+            self._synthesis_governed = False
+            self._pending_bubble = None
+            self._synthesis_now = None
+            self._synthesis_respect_quiet = True
+            self._disarm_unlock_timer()
+        if getattr(self, "_current_governed", False):
+            self._stop_current_segment()
+        self._drain_queued_fire()
+        self._drain_pending_speech()
 
     # ------------------------------------------------------------ 对外入口
     def say_now(self, text: str = "") -> None:
@@ -744,6 +790,11 @@ class VoiceChimeService:
             return False
         # 可用后端＝provider 自己跑过 ``preflight()`` 的尝试序列（音色下架会在那里换成
         # 默认音色并把说明弹一次）；空元组就是「一个后端都用不了」，含没装 edge-tts。
+        # 缓存命中先用不读钥匙串的尝试链判定：命中时省掉 keyring 查询。
+        cache_attempts = self._cache_attempts()
+        paths = [self._cache_path(stripped, attempt) for attempt in cache_attempts]
+        if any(_cache_hit(path) for path in paths):
+            return True
         attempts = self._usable_attempts()
         if not attempts:
             logger.debug("%s：没有可用合成后端，跳过本次预合成", log_tag)
@@ -787,11 +838,13 @@ class VoiceChimeService:
         # 这一段的免打扰口径是**豁免**：免打扰在它播放期间才生效时也不掐断（它就是
         # 交互应答，同 speak(respect_quiet=False)），见 _on_quiet_state_changed。
         self._current_respect_quiet = False
+        self._current_governed = False
         if not self._play_only(str(target)):
             # 起播失败（播放器建不起来 / 设备异常）：这一段根本没在播，口径必须复位——
             # 留着 False 会让下一条判定读到上一段的残留状态（实际无害，没有在播段时
             # 免打扰切断是 no-op，但状态不干净）。_play_only 的契约不动，复位在这里做。
             self._current_respect_quiet = None
+            self._current_governed = False
             return False
         return True
 
@@ -804,6 +857,7 @@ class VoiceChimeService:
         # 本服务照样在跑同一个通道（AppShell 的懒创建门控），那时 watchdog 若被
         # enabled 短路掉，唯一的自愈入口就永远执行不到，通道永不恢复。
         self._release_stale_busy()
+        self._prune_cache()
         if not self._cfg.get("enabled"):
             return
         slot = chime_slot(now, self._cfg)
@@ -827,7 +881,11 @@ class VoiceChimeService:
             if sentence is None:
                 sentence = build_chime_sentence(now, self._cfg)
                 bubble = build_bubble_sentence(now, self._cfg)
-            self._fire(sentence, now, bubble)
+            self._fire_governed_default = True
+            try:
+                self._fire(sentence, now, bubble)
+            finally:
+                self._fire_governed_default = False
             return
         # 未命中：尝试为下一报时点预合成（距下一报时点 ≤ 窗口秒数）。
         self._maybe_precache(now)
@@ -855,12 +913,23 @@ class VoiceChimeService:
             return
         if self._busy:
             return  # 合成中，下个 tick（20s 内）再试，窗口 60s 足够
-        attempts = self._usable_attempts()
-        if not attempts:
-            return
         sentence = build_chime_sentence(next_at, self._cfg)
         bubble = build_bubble_sentence(next_at, self._cfg)
         self._cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_attempts = self._cache_attempts()
+        cached_paths = [self._cache_path(sentence, attempt) for attempt in cache_attempts]
+        cached = next((str(p) for p in cached_paths if _cache_hit(p)), None)
+        if cached:
+            # 先占位：即便本次合成未在报时点前完成，到点也会回退即时合成。
+            self._precache_slot = next_slot
+            self._precache_text = sentence
+            self._precache_bubble = bubble
+            self._precache_path = cached
+            logger.info("预合成命中已有缓存：%s", Path(cached).name)
+            return
+        attempts = self._usable_attempts()
+        if not attempts:
+            return
         paths = [self._cache_path(sentence, attempt) for attempt in attempts]
         # 先占位：即便本次合成未在报时点前完成，到点也会回退即时合成。
         self._precache_slot = next_slot
@@ -873,6 +942,7 @@ class VoiceChimeService:
         self._busy = True
         self._busy_since = time.monotonic()
         self._synthesis_role = PRECACHE_ROLE
+        self._synthesis_governed = True
         self._reararm_watchdog()
         generation = self._next_synthesis_generation()
         # 尝试序列里的音色/参数一律取 ``_usable_attempts()`` 的**结果**（provider 的
@@ -910,17 +980,37 @@ class VoiceChimeService:
     def _secret_values(self) -> dict[str, dict[str, str]]:
         """按 provider 声明的 secret 字段读系统钥匙串（纯逻辑层不碰凭据）。
 
+        只读当前尝试链上的 provider：未选中的后端（如默认 edge 时的 mimo/doubao）
+        绝不读钥匙串，避免 GUI 线程每次合成前逐个触发 keyring 查询。
         返回 ``{provider_id: {字段名: 值}}``，注入 ``synth_attempts``；provider 若要
         新增凭据，只需在 ``fields`` 里加一个 ``kind="secret"`` 字段，这里自动跟上。
         """
+        chain_ids = {attempt.provider for attempt in synth_attempts(self._cfg)}
         secrets_map: dict[str, dict[str, str]] = {}
         for provider in tts.providers():
+            if provider.id not in chain_ids:
+                continue
             specs = tts.secret_fields(provider)
             if specs:
                 secrets_map[provider.id] = {
                     spec.name: tts_secrets.get(spec.secret_ref) for spec in specs
                 }
         return secrets_map
+
+    def _cache_attempts(self) -> tuple[tts.TtsAttempt, ...]:
+        """只用于缓存键/命中判定的尝试链：不读钥匙串、不判运行期可用性。"""
+        resolved: list[tts.TtsAttempt] = []
+        for attempt in synth_attempts(self._cfg):
+            provider = tts.get(attempt.provider)
+            if provider is None:
+                continue
+            values, note = provider.preflight(attempt.values)
+            if note:
+                attempt.values = values
+                attempt.plan = provider.plan(values)
+                self._announce_once(note)
+            resolved.append(attempt)
+        return tuple(resolved)
 
     def _usable_attempts(self) -> tuple[tts.TtsAttempt, ...]:
         """可用的合成尝试序列：provider 自报不可用的先摘掉，不浪费一次往返。
@@ -968,7 +1058,7 @@ class VoiceChimeService:
 
     def _fire(self, sentence: str, now: datetime, bubble_text: str | None = None,
               *, show_bubble: bool = True, role: str = "play",
-              respect_quiet: bool = True) -> None:
+              respect_quiet: bool = True, governed: bool | None = None) -> None:
         """播报一次。
 
         语音用口播文本 ``sentence``（同时作为合成输入与缓存键）；气泡用
@@ -988,16 +1078,16 @@ class VoiceChimeService:
         C4：非预合成角色进合成/播放前先经 ``_playback_yielded`` 问让位钩子（语音
         对话播放中让位），被丢弃的只有声音、气泡照旧（与免打扰静音同口径）。
         """
+        if governed is None:
+            governed = bool(getattr(self, "_fire_governed_default", False))
+        governed = bool(governed) and role == "play"
+        self._stopped = False
         bubble = bubble_text if bubble_text is not None else build_bubble_sentence(now, self._cfg)
         if role not in PRECACHE_ROLES and self._playback_yielded(role):
             # C4：报时（含手动）在语音对话播放期间让位；被丢弃的只有声音，气泡照旧。
             logger.info("语音对话正在出声，本次播报让位（气泡照旧）：%s", sentence[:20])
             if show_bubble:
                 self._bubble(bubble)
-            return
-        attempts = self._usable_attempts()
-        if not attempts:
-            self._notify_missing_tts()
             return
         if respect_quiet and self._quiet_muted():
             # 丢弃而不是补播：报时/节日语音是时间敏感的（14:00 的报时 15:00 再响没有
@@ -1007,11 +1097,13 @@ class VoiceChimeService:
                 self._bubble(bubble)
             return
         self._cache_dir.mkdir(parents=True, exist_ok=True)
-        paths = [self._cache_path(sentence, attempt) for attempt in attempts]
         # 缓存命中（含预合成已完成）直接播放，零网络延迟；合成中不阻塞缓存播放。
+        # 命中判定先用不读钥匙串的尝试链，避免命中缓存时还去查 keyring。
         # 命中要求文件非空：失败的合成会留下 0 字节文件，只判 exists() 会把它当成
         # 「已有缓存」→ 播出一声静音且再也不重新合成。
-        for out_path in paths:
+        cache_paths = [self._cache_path(sentence, attempt)
+                       for attempt in self._cache_attempts()]
+        for out_path in cache_paths:
             if not _cache_hit(out_path):
                 continue
             if role in PRECACHE_ROLES:
@@ -1022,11 +1114,17 @@ class VoiceChimeService:
             # 切不切（见 _on_quiet_state_changed）。放在这里而不是播放方法里，是为了
             # 写入口径的地方与决定"播什么"的地方同一处。
             self._current_respect_quiet = respect_quiet
+            self._current_governed = governed
             if show_bubble:
                 self._play_and_bubble(str(out_path), sentence, bubble)
             else:
                 self._play_only(str(out_path))
             return
+        attempts = self._usable_attempts()
+        if not attempts:
+            self._notify_missing_tts(show_bubble=role != "speak")
+            return
+        paths = [self._cache_path(sentence, attempt) for attempt in attempts]
         if self._busy:
             # 合成在飞（多为本次报时的预合成）：排队待补，不得直接丢弃——
             # 到点回退即时合成正经此路径（_on_tick 在预合成未完成时调 _fire，
@@ -1036,11 +1134,13 @@ class VoiceChimeService:
             # 播放器判据会让同一方法里两条路径自相矛盾，还会把时间敏感的报时推迟到
             # 当前音频播完。通道占用的收敛点在两个出队口，不在这里。
             self._queued_fire = (sentence, now, bubble_text, show_bubble, role, respect_quiet)
+            self._queued_fire_governed = governed
             logger.info("语音报时合成在飞，排队待补：%s", sentence[:20])
             return
         self._busy = True
         self._busy_since = time.monotonic()
         self._synthesis_role = role
+        self._synthesis_governed = governed
         self._synthesis_respect_quiet = respect_quiet
         self._synthesis_now = now
         self._pending_bubble = bubble if show_bubble else None
@@ -1138,6 +1238,8 @@ class VoiceChimeService:
             return
         role = self._synthesis_role
         self._synthesis_role = "play"
+        governed = bool(getattr(self, "_synthesis_governed", False))
+        self._synthesis_governed = False
         respect_quiet = self._synthesis_respect_quiet
         self._synthesis_respect_quiet = True
         self._busy = False
@@ -1145,8 +1247,9 @@ class VoiceChimeService:
         # （手动通道没有 tick，撤了就再也没人续命），由 _disarm_unlock_timer 按剩余
         # 期限重算。若 drain 又起了新合成，_fire 会重新布一道。
         self._disarm_unlock_timer()
+        self._prune_cache()
         try:
-            self._handle_synthesized(role, path, text, error, respect_quiet)
+            self._handle_synthesized(role, path, text, error, respect_quiet, governed=governed)
         finally:
             # 任何结局（完成/失败/已停止）都必须结算排队项：_stopped 时
             # _drain 内部丢弃，其余情况补播——不能让到点报时静默消失。
@@ -1171,19 +1274,24 @@ class VoiceChimeService:
             return
         # getattr 守卫：object.__new__ 构造的测试替身没有 __init__ 属性
         queued = getattr(self, "_queued_fire", None)
+        queued_governed = bool(getattr(self, "_queued_fire_governed", False))
         self._queued_fire = None
+        self._queued_fire_governed = False
         if queued is None or self._stopped:
             return
         sentence, now, bubble_text, show_bubble, role, respect_quiet = queued
         self._fire(sentence, now, bubble_text, show_bubble=show_bubble, role=role,
-                   respect_quiet=respect_quiet)
+                   respect_quiet=respect_quiet, governed=queued_governed)
 
     def _handle_synthesized(self, role: str, path: str, text: str, error: str,
-                            respect_quiet: bool = True) -> None:
+                            respect_quiet: bool = True, governed: bool = False) -> None:
         if self._stopped:
             # stop()（关闭开关 / 应用退出）之后才回来的结果：不再回放/气泡——
             # 否则「关掉语音报时之后又响一声」，退出路径上还可能触碰正在析构的窗口。
             logger.info("语音报时已停止，丢弃迟到的合成结果：%s", Path(path).name)
+            return
+        if governed and not self._cfg.get("enabled"):
+            logger.info("报时开关已关闭，丢弃自动报时合成结果：%s", Path(path).name)
             return
         if error:
             if error == EDGE_TTS_MISSING:
@@ -1198,7 +1306,7 @@ class VoiceChimeService:
                     # 旁路预合成没有占位要回滚——**尤其不许碰**报时那一组字段
                     # （那一段可能已经合好了，清掉就是替它白丢一次缓存）。
                     logger.debug("旁路预合成遇缺依赖：%s", Path(path).name)
-                self._notify_missing_tts()
+                self._notify_missing_tts(show_bubble=role != "speak")
                 return
             if role == PRECACHE_ROLE:
                 # 预合成失败：丢弃占位，到点走即时合成回退。
@@ -1214,7 +1322,8 @@ class VoiceChimeService:
                 logger.warning("旁路预合成失败，调用方将重试：%s", error)
                 return
             logger.warning("语音报时合成失败：%s", error)
-            self._bubble(f"语音合成失败（{error[:40]}…）")
+            if role != "speak":
+                self._bubble(f"语音合成失败（{error[:40]}…）")
             return
         if role == PRECACHE_ROLE:
             # 预合成完成：仅记录缓存路径，不播放（到点由 _fire 直接播缓存）。
@@ -1258,6 +1367,7 @@ class VoiceChimeService:
                 self._pending_respect_quiet = respect_quiet
                 return
             self._current_respect_quiet = respect_quiet
+            self._current_governed = False
             self._play_only(path)
             return
         if self._player_engaged():
@@ -1271,6 +1381,7 @@ class VoiceChimeService:
             # 原 tuple 各字段原样带回（now 见 _synthesis_now 的说明）。
             self._queued_fire = (text, self._synthesis_now, self._pending_bubble,
                                 self._pending_bubble is not None, role, respect_quiet)
+            self._queued_fire_governed = bool(governed)
             return
         if self._playback_yielded("报时"):
             # 合成期间语音对话开始播放：声音让位，气泡语义不变（同免打扰静音分支）。
@@ -1279,6 +1390,7 @@ class VoiceChimeService:
                 self._bubble(self._pending_bubble)
             return
         self._current_respect_quiet = respect_quiet
+        self._current_governed = bool(governed)
         self._play_and_bubble(path, text, self._pending_bubble)
 
     def _play_and_bubble(self, path: str, text: str, bubble_text: str | None = None) -> None:
@@ -1454,6 +1566,7 @@ class VoiceChimeService:
         # 判据不成立，只剩这个标志撑着）。
         self._clear_play_pending()
         self._current_respect_quiet = None
+        self._current_governed = False
         self._drain_queued_fire()
         self._drain_pending_speech()
 
@@ -1472,6 +1585,7 @@ class VoiceChimeService:
         logger.warning("音频播放错误，按通道空出结算：%s（%s）", error, error_string)
         self._clear_play_pending()
         self._current_respect_quiet = None
+        self._current_governed = False
         self._drain_queued_fire()
         self._drain_pending_speech()
 
@@ -1504,29 +1618,37 @@ class VoiceChimeService:
                    respect_quiet=respect_quiet)
 
     def _ensure_player(self) -> bool:
-        if self._player is not None:
+        if self._player is not None and self._audio_out is not None:
             return True
+        player = None
+        audio_out = None
         try:
             from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
-            self._player = QMediaPlayer()
-            self._audio_out = QAudioOutput()
-            self._player.setAudioOutput(self._audio_out)
+            player = QMediaPlayer()
+            audio_out = QAudioOutput()
+            player.setAudioOutput(audio_out)
             # 缓存终止态枚举，供 _on_media_status 判空时使用（见该方法的说明）。
-            self._terminal_statuses = (
+            terminal_statuses = (
                 QMediaPlayer.MediaStatus.EndOfMedia,
                 QMediaPlayer.MediaStatus.InvalidMedia,
             )
             # 播完一条后排空待播队列（外部播报排队用）。
-            self._player.mediaStatusChanged.connect(self._on_media_status)
+            player.mediaStatusChanged.connect(self._on_media_status)
             # 播放错误（设备被拔 / 输出异常）同样按"通道空出"结算：这类结局既不给
             # 终止态也进不了 PlayingState，只靠终止态复位会让通道**永久判忙**
             # （见 _on_player_error 与 _player_engaged 的滞留窗口说明）。
-            self._player.errorOccurred.connect(self._on_player_error)
-            return True
+            player.errorOccurred.connect(self._on_player_error)
         except Exception:
             logger.exception("创建 QMediaPlayer 失败（检查 QtMultimedia ffmpegmediaplugin）")
+            self._player = None
+            self._audio_out = None
+            self._terminal_statuses = ()
             return False
+        self._player = player
+        self._audio_out = audio_out
+        self._terminal_statuses = terminal_statuses
+        return True
 
     # ------------------------------------------------------------ 免打扰切断
     def _attach_quiet_listener(self) -> None:
@@ -1610,6 +1732,7 @@ class VoiceChimeService:
         # 会被永久判忙（_player_engaged 的第三个子判据）。
         self._clear_play_pending()
         self._current_respect_quiet = None
+        self._current_governed = False
 
     # ------------------------------------------------------------ 提示
     def _quiet_muted(self) -> bool:
@@ -1700,10 +1823,11 @@ class VoiceChimeService:
             logger.exception("报时气泡降级展示失败")
         return False
 
-    def _notify_missing_tts(self) -> None:
+    def _notify_missing_tts(self, *, show_bubble: bool = True) -> None:
         msg = missing_dependency_hint()
         logger.warning(msg)
-        self._bubble(msg)
+        if show_bubble:
+            self._bubble(msg)
 
     def _release_stale_busy(self) -> None:
         """看门狗入口：把到点仍未结的**两个**挂钟都收掉（合成卡死 / 播放接管卡死）。
@@ -1731,6 +1855,7 @@ class VoiceChimeService:
         logger.warning("语音合成超时未回调，复位合成锁（%.0fs）", _SYNTH_TIMEOUT_S)
         self._busy = False
         self._synthesis_role = "play"
+        self._synthesis_governed = False
         # 合成那一支结了：**结算**看门狗表（同 _on_synthesized 的口径）——播放接管
         # 那一支若还挂着，必须按它的剩余期限重布，否则它的上限兜底永远不到点。
         self._disarm_unlock_timer()
@@ -1818,25 +1943,36 @@ class VoiceChimeService:
     # ------------------------------------------------------------ 缓存维护
     def _prune_cache(self) -> None:
         """缓存超上限时按修改时间清理最旧文件（节流，避免每次配置变更全扫）。"""
-        now = time.monotonic()
-        if self._last_prune_at and now - self._last_prune_at < _PRUNE_MIN_INTERVAL_S:
+        cache_dir = getattr(self, "_cache_dir", None)
+        if cache_dir is None:
             return
-        self._last_prune_at = now
+        now = time.monotonic()
+        last = getattr(self, "_last_prune_at", 0.0)
+        if last and now - last < _PRUNE_MIN_INTERVAL_S:
+            return
         try:
-            if not self._cache_dir.is_dir():
+            if not cache_dir.is_dir():
                 return
-            files = sorted(
+            files = []
+            for path in cache_dir.iterdir():
                 # 各后端的产物都要算进上限：edge 出 mp3、MiMo 出 wav；
                 # 只 glob mp3 会让 wav 缓存无上限地涨下去（新增产物格式时
                 # 这里与 _sweep_orphan_temp_files 都要跟着认）。
-                (p for p in self._cache_dir.iterdir()
-                 if p.suffix.lower() in (".mp3", ".wav") and p.is_file()),
-                key=lambda p: p.stat().st_mtime,
-            )
-            for old in files[: max(0, len(files) - self.MAX_CACHE_FILES)]:
+                if path.suffix.lower() not in (".mp3", ".wav"):
+                    continue
+                try:
+                    if not path.is_file():
+                        continue
+                    files.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+            files.sort(key=lambda item: item[0])
+            ordered = [path for _mtime, path in files]
+            self._last_prune_at = now
+            for old in ordered[: max(0, len(ordered) - self.MAX_CACHE_FILES)]:
                 try:
                     old.unlink(missing_ok=True)
                 except OSError:
                     logger.debug("清理语音缓存失败：%s", old)
         except OSError:
-            logger.debug("语音缓存目录不可访问：%s", self._cache_dir)
+            logger.debug("语音缓存目录不可访问：%s", cache_dir)

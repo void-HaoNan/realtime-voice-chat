@@ -9,6 +9,7 @@ GitHub API / CDN 多源获取，安装包则按 manifest 中的 URL 顺序回退
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -115,8 +116,8 @@ def _trusted_https_url(url: str) -> bool:
         return False
     host = parsed.hostname.lower().rstrip('.')
     if host in _TRUSTED_ASSET_HOSTS:
-        if host.endswith('github.com') and host == 'github.com':
-            return f'/{REPO}/' in parsed.path or parsed.path.startswith(f'/{REPO}/releases/')
+        if host == 'github.com':
+            return parsed.path.startswith(f'/{REPO}/')
         return True
     return False
 
@@ -304,7 +305,7 @@ def download_asset(
                 raise ValueError(f'SHA-256 mismatch: expected {expected_hash}, got {actual_hash}')
             partial.replace(final_path)
             return final_path
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             errors.append(f'{url}: {exc}')
             try:
                 partial.unlink(missing_ok=True)

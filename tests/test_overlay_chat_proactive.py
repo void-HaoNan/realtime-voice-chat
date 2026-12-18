@@ -357,6 +357,76 @@ def test_alert_bubble_click_is_noop(tmp_path):
         shell._delete_runtime_marker()
 
 
+def test_click_self_talk_and_look_bubble_yield_to_active_alert(tmp_path):
+    """提醒在屏时点击台词/识屏不得覆盖正文，也不得被无关 hidden 信号吞掉。"""
+    from PySide6.QtCore import QRect
+
+    shell, _ = _make_shell(tmp_path)
+    try:
+        shell.overlay.show()
+        shell.spawn_pet()
+        child = shell._spawned[0]
+        shell.set_sprite_visible(shell.sprite, False)
+        shell.show_alert("审批请求", alert_id="a1", sticky=True,
+                         buttons=[("同意", lambda: None)])
+        app.processEvents()
+        carrier = shell._alert_bubble
+        assert carrier is not None and carrier._raw_text == "审批请求"
+
+        assert shell._show_self_talk_text("点击台词") is False
+        shell._look_sprite = shell.sprite
+        shell._look_bubble("识屏答复")
+        assert carrier._raw_text == "审批请求", "提醒在展示时直写气泡必须让路"
+
+        shell.set_sprite_visible(shell.sprite, True)
+        main_bubble = shell._bubble_follower.bubble
+        main_bubble.show_text("普通气泡", QRect(0, 0, 10, 10), 3000)
+        main_bubble.hide()
+        assert shell._alert_current is not None
+        assert shell._alert_current["id"] == "a1"
+        assert carrier.isVisible(), "非承载气泡的 hidden 不得吞掉当前提醒"
+    finally:
+        shell.clear_spawned_pets()
+        shell._delete_runtime_marker()
+
+
+def test_child_alert_carrier_flight_and_hide_restore_on_recovery(tmp_path):
+    """子宠作为提醒承载宠：飞行/隐藏期 hidden 不推进，落地/恢复后续挂同一份。"""
+    shell, _ = _make_shell(tmp_path)
+    try:
+        shell.overlay.show()
+        shell.spawn_pet()
+        child = shell._spawned[0]
+        shell.set_sprite_visible(shell.sprite, False)
+        shell.show_alert("审批请求", alert_id="a1", sticky=True,
+                         buttons=[("同意", lambda: None)])
+        app.processEvents()
+        assert shell._alert_presenter is child
+        carrier = shell._alert_bubble
+        assert carrier is not None and carrier.isVisible()
+
+        shell._on_sprite_flight_changed(child, True)
+        assert carrier.isVisible() is False
+        assert shell._alert_current is not None
+        assert shell._alert_current["id"] == "a1"
+        assert shell._alert_presenter is child
+        shell._on_sprite_flight_changed(child, False)
+        assert shell._alert_current["id"] == "a1"
+        assert shell._alert_bubble is carrier
+        assert carrier.isVisible() is True, "落地后承载宠上的提醒必须续挂"
+
+        shell.set_sprite_visible(child, False)
+        assert shell._alert_current is not None
+        assert shell._alert_current["id"] == "a1"
+        shell.set_sprite_visible(child, True)
+        assert shell._alert_current["id"] == "a1"
+        assert shell._alert_bubble is not None
+        assert shell._alert_bubble.isVisible() is True, "恢复可见后提醒必须续挂"
+    finally:
+        shell.clear_spawned_pets()
+        shell._delete_runtime_marker()
+
+
 # ---------------------------------------------------------------- 7. 无聊天变体降级
 def test_no_chat_module_degrades_quietly(tmp_path, monkeypatch):
     """pet.chat 缺失（打包 excludes）→ ImportError 守卫静默降级为不可点。

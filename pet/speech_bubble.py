@@ -17,7 +17,9 @@ macOS 焦点问题由气泡窗口自身解决：`WindowDoesNotAcceptFocus`、
 from __future__ import annotations
 
 import logging
+import os
 import sys
+import time
 
 log = logging.getLogger(__name__)
 from math import ceil, floor
@@ -462,6 +464,9 @@ class PetSpeechBubble(QFrame):
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
+        self._hide_total_ms = 0
+        self._hide_started_at = 0.0
+        self._image_pixmap_cache: dict = {}
 
     @property
     def style_id(self) -> str:
@@ -835,7 +840,12 @@ class PetSpeechBubble(QFrame):
     def set_interactive(self, on: bool) -> None:
         """开启后气泡可被鼠标点击（用于触发快速对话），默认全透明穿透。"""
         self._interactive = bool(on)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not self._interactive)
+        self._sync_mouse_transparency()
+
+    def _sync_mouse_transparency(self) -> None:
+        """鼠标穿透由「快速对话可点」与「交互按钮临时命中」共同派生。"""
+        interactive = self._interactive or self._interactive_active
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not interactive)
 
     def set_capture_compat(self, on: bool, host: QWidget | None = None) -> None:
         """直播捕获兼容：把气泡作为桌宠主窗的子内容渲染（issue #62）。
@@ -984,8 +994,8 @@ class PetSpeechBubble(QFrame):
         if interactive:
             # 交互气泡：不自动消失 + 显示按钮 + 临时关闭鼠标穿透
             self._setup_buttons(buttons)
-            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
             self._interactive_active = True
+            self._sync_mouse_transparency()
         else:
             self._teardown_interactive()
         duration_ms = self._layout_text_content(anchor_rect, sticky=sticky, duration_ms=duration_ms)
@@ -997,8 +1007,12 @@ class PetSpeechBubble(QFrame):
         if sticky or interactive:
             # 审批等需主动关闭的气泡：不启动自动隐藏，由上层 dismiss() 收尾
             self._hide_timer.stop()
+            self._hide_total_ms = 0
+            self._hide_started_at = 0.0
         else:
-            self._hide_timer.start(max(500, int(duration_ms)))
+            self._hide_total_ms = max(500, int(duration_ms))
+            self._hide_started_at = time.monotonic()
+            self._hide_timer.start(self._hide_total_ms)
 
     def _layout_text_content(self, anchor_rect: QRect, *, sticky: bool, duration_ms: int = 3200,
                              preserve_paging: bool = False) -> int:
@@ -1185,18 +1199,32 @@ class PetSpeechBubble(QFrame):
         否则会二次隐藏已替换为下一条内容的气泡，导致其按钮被 deleteLater 清除、
         鼠标事件错乱（「第一个弹窗点击导致第二个弹窗也接收事件」）。
         """
+        clicked_text = self._raw_text
         self._teardown_interactive()
         self._hide_timer.stop()
         try:
             callback()
         except Exception:
             log.exception("交互气泡回调异常")
+            self._recover_after_interactive_error(clicked_text)
+
+    def _recover_after_interactive_error(self, clicked_text: str) -> None:
+        """回调异常后不让气泡停在无按钮、无定时器的悬空态。"""
+        try:
+            if not self.isVisible():
+                return
+            if self._interactive_active:
+                return  # 回调已挂上下一条交互气泡：不误收新气泡
+            if self._raw_text != clicked_text:
+                return
+        except RuntimeError:
+            return
+        self.hide()
 
     def _teardown_interactive(self) -> None:
         """退出交互态：恢复鼠标穿透、清空按钮行。隐藏/收起时都必须调用。"""
-        if self._interactive_active:
-            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            self._interactive_active = False
+        self._interactive_active = False
+        self._sync_mouse_transparency()
         while self._button_layout.count():
             item = self._button_layout.takeAt(0)
             w = item.widget()
@@ -1208,6 +1236,8 @@ class PetSpeechBubble(QFrame):
     def dismiss(self) -> None:
         """立即关闭当前气泡（停掉自动隐藏/翻页定时器）。供 sticky 气泡主动收尾。"""
         self._hide_timer.stop()
+        self._hide_total_ms = 0
+        self._hide_started_at = 0.0
         self._page_timer.stop()
         self._reset_paging()
         self._teardown_interactive()
@@ -1310,7 +1340,7 @@ class PetSpeechBubble(QFrame):
         # pixmap 直供（调用方已解码/预热）：跳过同步磁盘读+解码——GUI 线程
         # 上的 QPixmap(str(path)) 是大图 100ms+ 级慢帧源（py-spy 实测）。
         if pixmap is None:
-            pixmap = QPixmap(str(image_path))
+            pixmap = self._cached_image_pixmap(image_path)
         if pixmap.isNull():
             return False
         self._content_kind = "image"
@@ -1328,8 +1358,30 @@ class PetSpeechBubble(QFrame):
         self.show()
         if not _MAC:
             self.raise_()
-        self._hide_timer.start(max(500, int(duration_ms)))
+        self._hide_total_ms = max(500, int(duration_ms))
+        self._hide_started_at = time.monotonic()
+        self._hide_timer.start(self._hide_total_ms)
         return True
+
+    def _cached_image_pixmap(self, image_path) -> QPixmap:
+        """按路径 + (mtime, size) 缓存已解码 pixmap，避免重复读盘解码。"""
+        path = str(image_path)
+        key = None
+        try:
+            stat = os.stat(path)
+            key = (path, int(stat.st_mtime_ns), int(stat.st_size))
+        except OSError:
+            key = None
+        if key is not None:
+            cached = self._image_pixmap_cache.get(key)
+            if cached is not None and not cached.isNull():
+                return cached
+        pixmap = QPixmap(path)
+        if not pixmap.isNull() and key is not None:
+            if len(self._image_pixmap_cache) >= 8:
+                self._image_pixmap_cache.pop(next(iter(self._image_pixmap_cache)))
+            self._image_pixmap_cache[key] = pixmap
+        return pixmap
 
     def _layout_image_content(self, anchor_rect: QRect) -> None:
         pixmap = self._source_pixmap
@@ -1356,11 +1408,21 @@ class PetSpeechBubble(QFrame):
             self._pet_scale = float(pet_scale)
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
+        duration_ms = None
         if self._content_kind == "image":
             self._layout_image_content(anchor_rect)
         elif self._raw_text:
-            self._layout_text_content(anchor_rect, sticky=not self._hide_timer.isActive(),
-                                      preserve_paging=True)
+            sticky = not self._hide_timer.isActive()
+            duration_ms = self._layout_text_content(
+                anchor_rect, sticky=sticky, preserve_paging=True,
+                duration_ms=self._hide_total_ms or 3200)
+            if not sticky and not self._interactive_active and self._hide_timer.isActive():
+                remaining_ms = int(self._hide_timer.remainingTime())
+                if remaining_ms >= 0:
+                    elapsed_ms = max(0, int(self._hide_total_ms) - remaining_ms)
+                    total_ms = max(int(duration_ms), int(self._hide_total_ms))
+                    self._hide_total_ms = total_ms
+                    self._hide_timer.start(max(1, total_ms - elapsed_ms))
         self.adjustSize()
         self._place(anchor_rect, animate=False)
 

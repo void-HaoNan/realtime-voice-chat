@@ -513,12 +513,11 @@ class ScreenCaptureActions(QObject):
         else:
             # 能力闸门从这里注入覆盖层：翻译/问答要聊天配置（没配置就置灰写原因，
             # 别让用户点完才炸——盲审 m10）。OCR/复制是纯本地，永不置灰。
-            chat_ok = self._chat_capable()
-            caps = {"translate": chat_ok, "ask": chat_ok}
+            # 每次打开覆盖层现算，配置中途变化后按钮与执行行为一致。
             self._controller = ScreenCaptureController(
                 self,
                 overlay_factory=lambda frame, screen: SelectionOverlay(
-                    frame, screen, capabilities=caps),
+                    frame, screen, capabilities=self._overlay_capabilities()),
             )
         self._busy = False
         self._pending: tuple[int, Callable, Callable] | None = None
@@ -703,7 +702,12 @@ class ScreenCaptureActions(QObject):
 
     def _run_translate(self, context: _OpContext) -> None:
         ocr = self._ocr if self._ocr is not None else resolve_ocr_engine()
-        translator = self._translator if self._translator is not None else self._build_translator()
+        if not self._chat_ready(injected=self._translator is not None):
+            translator = None
+        elif self._translator is not None:
+            translator = self._translator
+        else:
+            translator = self._build_translator()
         self._show_progress(ScreenResult(
             title=TITLE_TRANSLATE, force_panel=True, loading=True,
             image=context.image,
@@ -731,6 +735,9 @@ class ScreenCaptureActions(QObject):
         # 原文与它那次采集的上下文一起留档：语言行重翻吃的是**这段原文**的图与选区
         self._last_ocr_source = source   # 语言行切换时拿它直接重翻，不重跑 OCR
         self._last_source_context = context
+        if translator is not None and not self._chat_ready(
+                injected=self._translator is not None):
+            translator = None
         if translator is None:
             self._finish()
             self._emit_result(ScreenResult(
@@ -763,6 +770,8 @@ class ScreenCaptureActions(QObject):
         source = self._last_ocr_source
         if not source or self._busy or self._config is None:
             return
+        if not self._chat_ready(injected=self._translator is not None):
+            return
         # 重翻也是一次独立的用户操作＝独立的一轮：它自己抽、自己收（收口只认这一轮的
         # 身份，绝不碰采集链路还在跑的那一轮）。
         self._op_seq += 1
@@ -780,11 +789,17 @@ class ScreenCaptureActions(QObject):
         config = self._config
         injected = self._translator
         if injected is not None:
-            work = lambda: injected(None, source)   # noqa: E731 - 闭包取当前值
+            def work():
+                if not self._chat_ready(injected=True):
+                    raise RuntimeError("AI 服务已关闭")
+                return injected(None, source)
         else:
             from .translate import translate_text
 
-            work = lambda: translate_text(source, config, target=target)  # noqa: E731
+            def work():
+                if not self._chat_ready(injected=False):
+                    raise RuntimeError("AI 服务已关闭")
+                return translate_text(source, config, target=target)
         self._submit(
             work,
             lambda translated: self._on_translate_done(
@@ -834,6 +849,8 @@ class ScreenCaptureActions(QObject):
         """
         self._finish()
         dialog = self._get_ask_dialog()
+        if not self._chat_ready(injected=self._ask_dialog is not None):
+            dialog = None
         if dialog is None:
             self._emit_result(ScreenResult(
                 title=TITLE_ASK, status="AI 对话通道不可用（未配置或已关闭）",
@@ -1007,6 +1024,8 @@ class ScreenCaptureActions(QObject):
         if panel is not None:
             panel.close_panel()   # 实机反馈：续聊开始后结果卡不该还挂着
         dialog = self._get_ask_dialog()
+        if not self._chat_ready(injected=self._ask_dialog is not None):
+            dialog = None
         if dialog is None:
             self._emit_result(ScreenResult(
                 title=TITLE_ASK, status="AI 对话通道不可用（未配置或已关闭）",
@@ -1051,12 +1070,24 @@ class ScreenCaptureActions(QObject):
             log.debug("快速识屏：聊天能力判定失败，按不可用处理", exc_info=True)
             return False
 
+    def _chat_ready(self, *, injected: bool = False) -> bool:
+        config = self._config
+        if config is None:
+            return bool(injected)
+        if callable(getattr(config, "chat_settings", None)):
+            return self._chat_capable()
+        return True
+
+    def _overlay_capabilities(self) -> dict:
+        chat_ok = self._chat_capable()
+        return {"translate": chat_ok, "ask": chat_ok}
+
     def _build_translator(self):
         """文本翻译器：OCR 原文 → 用户配置的聊天模型（纯文本调用，不碰视觉端点）。
 
         配置面不可用返回 None（结果浮层如实报"需要配置 AI 服务"）。
         """
-        if self._config is None:
+        if not self._chat_ready(injected=False):
             return None
         try:
             from .translate import translate_text
@@ -1064,11 +1095,19 @@ class ScreenCaptureActions(QObject):
             log.exception("快速识屏：翻译模块装载失败")
             return None
         config = self._config
-        return lambda _image, source: translate_text(source, config)
+
+        def translate(_image, source):
+            if not self._chat_ready(injected=False):
+                raise RuntimeError("AI 服务已关闭")
+            return translate_text(source, config)
+
+        return translate
 
     def _get_ask_dialog(self):
         """问答浮窗（懒造 + 复用）：配置面不可用返回 None（如实上报，不静默）。"""
         dialog = self._ask_dialog
+        if not self._chat_ready(injected=dialog is not None):
+            return None
         if dialog is not None:
             return dialog
         if self._config is None:

@@ -72,8 +72,54 @@ def _dismiss_bubble(bubble) -> None:
         return
 
 
+def _monotonic(host) -> float:
+    clock = getattr(host, "_alert_clock", None)
+    if callable(clock):
+        try:
+            return float(clock())
+        except Exception:
+            pass
+    try:
+        from .window import time as _window_time
+        return float(_window_time.monotonic())
+    except Exception:
+        import time
+        return time.monotonic()
+
+
+def _presented_key(item):
+    return item.get("id") or id(item)
+
+
+def _note_presented(host, item, duration_ms: int) -> None:
+    key = _presented_key(item)
+    if getattr(host, "_alert_presented_key", None) == key:
+        return
+    host._alert_presented_key = key
+    host._alert_presented_at = _monotonic(host)
+    host._alert_presented_ms = int(duration_ms or DEFAULT_ALERT_DURATION_MS)
+
+
+def _reset_presented(host) -> None:
+    host._alert_presented_key = None
+    host._alert_presented_at = 0.0
+    host._alert_presented_ms = 0
+
+
+def _remaining_duration_ms(host, item) -> int:
+    total = int(item.get("duration_ms") or DEFAULT_ALERT_DURATION_MS)
+    key = _presented_key(item)
+    if getattr(host, "_alert_presented_key", None) != key:
+        _note_presented(host, item, total)
+        return total
+    presented_ms = int(getattr(host, "_alert_presented_ms", 0) or total)
+    started = float(getattr(host, "_alert_presented_at", 0.0) or 0.0)
+    elapsed_ms = int(max(0.0, _monotonic(host) - started) * 1000.0)
+    return max(0, presented_ms - elapsed_ms)
+
+
 def _show_item_on(host, bubble, item) -> bool:
-    """在某只气泡上按 item 的语义呈现（sticky → 不限时 + 按钮；限时 → 原时长）。"""
+    """在某只气泡上按 item 的语义呈现（sticky → 不限时 + 按钮；限时 → 剩余时长）。"""
     if bubble is None:
         return False
     anchor = _anchor_for(host, bubble)
@@ -86,9 +132,12 @@ def _show_item_on(host, bubble, item) -> bool:
                 sticky=True, buttons=item.get("buttons"),
             )
         else:
+            duration_ms = _remaining_duration_ms(host, item)
+            if duration_ms <= 0:
+                return False
             bubble.show_text(
                 item["text"], anchor,
-                item.get("duration_ms") or DEFAULT_ALERT_DURATION_MS,
+                duration_ms,
                 pet_scale=host.scale, subtitle=item.get("subtitle", ""),
             )
     except RuntimeError:
@@ -342,6 +391,18 @@ def restore_after_suppression(host) -> None:
         # 自己的承载气泡上：抑制期被隐藏且 hidden 链路被抑制守卫截断——不重挂则
         # ``_alert_current`` 永不清除，``pump_alerts`` 永久 early-return，后续
         # 提醒全部被吞（队列死锁）。超时后走正常 hidden → 清除 → 推进闭环。
+        if (not current.get("sticky")
+                and _remaining_duration_ms(host, current) <= 0):
+            _reset_presented(host)
+            host._sticky_bubble_active = False
+            host._sticky_text = ""
+            host._sticky_subtitle = ""
+            host._sticky_buttons = None
+            host._alert_current = None
+            pump = getattr(host, "_pump_alerts", None)
+            if callable(pump):
+                pump()
+            return
         _reshow_on_carrier(host, current)
     elif current is None:
         pump = getattr(host, "_pump_alerts", None)
@@ -355,6 +416,7 @@ def restore_after_suppression(host) -> None:
         host._sticky_subtitle = ""
         host._sticky_buttons = None
         host._alert_current = None
+        _reset_presented(host)
         pump = getattr(host, "_pump_alerts", None)
         if callable(pump):
             pump()
@@ -429,6 +491,8 @@ def show_alert(host, text: str, *, subtitle: str = "", duration_ms: int = 0,
         # 同 id 正在展示：就地替换（升级文案/按钮），不排队
         cur = host._alert_current
         if cur is not None and cur.get("id") == alert_id:
+            if int(item["priority"]) > int(cur.get("priority", 3)):
+                return
             host._alert_current = item
             host._sticky_bubble_active = bool(sticky)
             host._sticky_text = item["text"]
@@ -456,7 +520,7 @@ def show_alert(host, text: str, *, subtitle: str = "", duration_ms: int = 0,
             "alert preempted alertType=%s priority=%s alertId=%s by=%s",
             old.get("alertType", ""), old.get("priority", 3), old.get("id", ""), item.get("id", ""),
         )
-        if old.get("sticky") and int(old.get("priority", 3)) >= 2:
+        if old.get("sticky"):
             host._alert_queue.appendleft(old)
             _enforce_queue_bound(host)
     if not _admit_to_queue(host, item):
@@ -489,6 +553,7 @@ def resolve_alert(host, alert_id: str) -> None:
         host._sticky_subtitle = ""
         host._sticky_buttons = None
         host._alert_current = None
+        _reset_presented(host)
         _dismiss_bubble(alert_bubble(host))
         host._pump_alerts()
         return
@@ -531,6 +596,7 @@ def clear_alerts(host) -> None:
     """清空提醒消息队列并关闭当前提醒（DSH 离线/重启时全部失效）。"""
     host._alert_queue.clear()
     host._alert_current = None
+    _reset_presented(host)
     host._sticky_bubble_active = False
     host._sticky_text = ""
     host._sticky_subtitle = ""
@@ -547,6 +613,7 @@ def hide_bubble(host) -> None:
     host._sticky_subtitle = ""
     host._sticky_buttons = None
     host._alert_current = None
+    _reset_presented(host)
     _dismiss_bubble(alert_bubble(host))
     host._pump_alerts()
 
@@ -576,6 +643,7 @@ def on_speech_bubble_hidden(host) -> None:
         else:
             # 限时提醒（硬失败/卡住）：展示结束，弹出下一条
             host._alert_current = None
+            _reset_presented(host)
             host._pump_alerts()
         return
     # 旧路径兼容：sticky 审批气泡（不经队列）被盖掉后恢复
@@ -635,6 +703,9 @@ def schedule_self_talk(host, *, after_display: bool = False) -> None:
 def show_self_talk_text(host, text: str) -> bool:
     from .window import _set_speech_bubble_interactive
     if bubble_blocked(host):
+        return False
+    if (getattr(host, "_sticky_bubble_active", False)
+            or getattr(host, "_alert_current", None) is not None):
         return False
     duration_ms = int(round(host._self_talk_duration_seconds * 1000))
     anchor = window_placement.bubble_anchor_rect(host)
@@ -772,10 +843,14 @@ def show_click_self_talk(host, click_name: str) -> bool:
     显示成功后把实际显示的文本一并朗读（图片气泡没有文本，自然不出声），
     使"听到的"与"看到的"永远是同一句。
     """
+    if (getattr(host, "_sticky_bubble_active", False)
+            or getattr(host, "_alert_current", None) is not None):
+        return False
     character_id = str(host.cfg.get('character', catalog.DEFAULT_CHARACTER))
     texts = host.cfg.click_talk_texts_for(character_id, click_name)
     if texts:
         value = random.choice(texts)
+        host._last_self_talk_text = value
         shown = host._show_self_talk_text(value)
     else:
         host._last_self_talk_text = None

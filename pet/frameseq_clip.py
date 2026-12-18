@@ -365,27 +365,25 @@ class FrameSeqClip(QObject):
 
     def __init__(self, frames_dir: Path | str, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        # 强钉入进程级存活表（与 ``_LIVE_WORKERS`` 同族防线）：worker 经 queued
-        # 信号交付 ``loaded`` 到本 clip 的 ``_on_loaded``（Python 槽）；clip 被
-        # 丢弃而未 close 时，GUI 线程析构撞上共享线程的在途交付 = UAF 段错误。
-        # 生产里 clip 本就由库缓存常驻，钉表只兜"丢弃未收口"路径；收口路径
-        # （close 的排空确认 / C++ 侧随库销毁）会摘掉条目，见 reap_retired_objects。
-        _LIVE_CLIPS.append(self)
         self._dir = Path(frames_dir)
         self._fps = DEFAULT_FPS
         #: meta.json 里的整数帧数（>0 才有效；缺失/非法 = None，计数走列目录兜底）
         self._meta_count: int | None = None
         try:
             meta = json.loads((self._dir / "meta.json").read_text(encoding="utf-8"))
-            self._fps = float(meta.get("fps") or DEFAULT_FPS)
+        except (OSError, ValueError):
+            meta = None
+        if isinstance(meta, dict):
+            try:
+                self._fps = float(meta.get("fps") or DEFAULT_FPS)
+            except (TypeError, ValueError):
+                self._fps = DEFAULT_FPS
             # 与 frameseq_provision.is_complete 同一口径：帧数必须是正整数
             # （转换器的 _write_meta 就是这么写的），浮点/字符串一律当无效。
             meta_count = meta.get("frames")
             if type(meta_count) is int and meta_count > 0:
                 self._meta_count = meta_count
-        except (OSError, ValueError):
-            pass  # 缺 meta 按默认 fps（与包内素材 24fps 一致）
-        if self._fps <= 0:
+        if not (self._fps > 0 and self._fps != float("inf")):
             self._fps = DEFAULT_FPS
         #: 帧表（M1 去物化）：按编号现推路径、帧数以 meta 为权威——构造阶段绝不
         #: glob，播放路径也不物化 Path 列表（改前每 clip 常驻 ~239 个 Path，见
@@ -442,6 +440,13 @@ class FrameSeqClip(QObject):
                                     Qt.ConnectionType.QueuedConnection)
         self._worker.retired.connect(self._on_worker_retired,
                                      Qt.ConnectionType.QueuedConnection)
+        # 强钉入进程级存活表（与 ``_LIVE_WORKERS`` 同族防线）：worker 经 queued
+        # 信号交付 ``loaded`` 到本 clip 的 ``_on_loaded``（Python 槽）；clip 被
+        # 丢弃而未 close 时，GUI 线程析构撞上共享线程的在途交付 = UAF 段错误。
+        # 生产里 clip 本就由库缓存常驻，钉表只兜"丢弃未收口"路径；收口路径
+        # （close 的排空确认 / C++ 侧随库销毁）会摘掉条目，见 reap_retired_objects。
+        # 构造末尾才入表：构造中途抛异常时不留悬空钉表条目。
+        _LIVE_CLIPS.append(self)
 
     # ---------------------------------------------------------------- 元信息
     def frameCount(self) -> int:
@@ -897,7 +902,15 @@ class FrameSeqClip(QObject):
         self._stall_count = 0
         img = QImage(str(self._frames[idx]))   # 同步兜底直读帧路径（帧表按编号现推）
         if img.isNull():
-            return  # 坏帧：保持现状，下个 tick 重新走看门狗
+            if not self._running:
+                return
+            logger.warning(
+                "frameseq 同步兜底读到坏帧（clip=%s frame=%d），跳过并推进",
+                self._dir.name, idx)
+            self._cur = idx
+            self._clear_awaiting()
+            self._request(idx + 1)
+            return
         if not self._running:
             return
         self._cur = idx

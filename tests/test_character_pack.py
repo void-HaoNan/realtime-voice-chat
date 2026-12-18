@@ -230,3 +230,49 @@ def test_core_gaps_rejects_nan_fps(tmp_path):
         "parts": ["core"], "clips": clips})
     gaps = cp.core_gaps(root, index)
     assert "待机" in gaps, f"NaN fps 必须判缺口: {gaps}"
+
+
+def _write_complete_pack(root, *, canvas=(640, 360), clip_canvas=None):
+    from pathlib import Path as _Path
+    from pet import frameseq_provision as _fp
+
+    root = _Path(root)
+    clips = []
+    for name, cat in (("待机", "idle"), ("走路", "move"), ("转身", "turn"),
+                      ("点击", "click"), ("拖拽", "drag")):
+        d = root / "anim" / cat / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "f_0001.webp").write_bytes(b"x")
+        meta = {"fps": 24.0, "frames": 1, "content_sha": "a" * 64,
+                "encoder": _fp.ENCODER_DESC}
+        if cat == "idle" and clip_canvas is not None:
+            meta["canvas"] = list(clip_canvas)
+        (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        clips.append({"name": name, "category": cat, "dir": f"anim/{cat}/{name}",
+                      "frames": 1, "key_every": 12, "part": "core",
+                      "content_sha": "a" * 64, "bytes": 1})
+    (root / "character.json").write_text(json.dumps({
+        "schema": 1, "id": "shenshen", "name": "深深", "canvas": list(canvas),
+        "fps": 24.0, "pipeline": "unblend-white-v6", "format": "lossless-frame-v1",
+        "parts": ["core"], "clips": clips}, ensure_ascii=False), encoding="utf-8")
+    return root
+
+
+def test_core_gaps_rejects_canvas_mismatch_like_admissible(tmp_path):
+    root = _write_complete_pack(tmp_path / "pack", clip_canvas=(1280, 720))
+    index = cp.load_index(root)
+    assert index is not None
+    gaps = cp.core_gaps(root, index)
+    assert "待机" in gaps, f"meta 画布与索引不一致必须判缺口: {gaps}"
+
+
+def test_set_active_write_failure_returns_false_and_cleans_tmp(tmp_path, monkeypatch):
+    root = _write_complete_pack(tmp_path / "chars" / "shenshen" / "1.0.0-base-640x360")
+
+    def boom(*_a, **_k):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(cp.os, "replace", boom)
+    assert cp.set_active(root) is False
+    assert not (root.parent / "active.json").exists()
+    assert not (root.parent / "active.json.tmp").exists()

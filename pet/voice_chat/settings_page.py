@@ -40,6 +40,7 @@ import logging
 import os
 import queue
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -95,6 +96,8 @@ DOUYINLIVE_DIR_KEY = "voice_chat_danmaku_douyinlive_dir"
 LOGIN_POLL_INTERVAL_S = 2.0
 #: 清空对话记忆行键（UI-only，不是 config 键）
 VOICE_CONTEXT_CLEAR_ROW_KEY = "voice_chat_clear_context"
+#: 跨进程清空上下文后的通知标记（配置目录内运行时文件，不写 config 键）
+CONTEXT_CLEAR_MARKER_NAME = "voice-chat-context.cleared"
 
 #: 房间号按平台分键 + 旧键兼容镜像
 BILI_ROOM_KEY = "voice_chat_danmaku_bili_room_id"
@@ -669,7 +672,7 @@ class VoiceChatSettingsPage(QWidget):
             "它是谁：写角色身份与口癖，如「你是大肥鱼，爱吐泡泡咕噜咕噜」。留空用通用默认人设。")
         self.clear_context_btn = QPushButton("清空对话记忆", self)
         self.clear_context_btn.setObjectName("voiceChatClearContext")
-        self.clear_context_btn.setToolTip("清空已保存的语音对话上下文（下次开启语音对话从空白开始）")
+        self.clear_context_btn.setToolTip("清空已保存的语音对话上下文（正在运行的语音对话会立即同步）")
         self.clear_context_btn.clicked.connect(self._on_clear_context)
         self.clear_context_status = QLabel("", self)
         self.clear_context_status.setObjectName("voiceChatClearContextStatus")
@@ -948,7 +951,7 @@ class VoiceChatSettingsPage(QWidget):
                       "决定「它是谁」：语音回复跟随这人设 + 固定口语风格；与聊天设置的人设共用。",
                       self.persona_edit, stacked=True),
             self._row(VOICE_CONTEXT_CLEAR_ROW_KEY, "清空对话记忆",
-                      "清空已保存的语音对话上下文；下次开启语音对话时从空白开始。",
+                      "清空已保存的语音对话上下文；运行中的语音对话会立即同步，下次开启从空白开始。",
                       clear_context_box),
         ):
             self._mount(row)
@@ -1142,9 +1145,25 @@ class VoiceChatSettingsPage(QWidget):
             self.clear_context_status.setText("未找到配置目录，未能清空")
             return
         if clear_history_file(path):
-            self.clear_context_status.setText("已清空（下次开启语音对话生效）")
+            self._notify_context_cleared(path)
+            self.clear_context_status.setText("已清空（正在运行的语音对话也会立即同步）")
         else:
             self.clear_context_status.setText("清空失败：请稍后重试")
+
+    def _notify_context_cleared(self, history_path: Path) -> None:
+        app_mod = sys.modules.get("pet.app")
+        handler = getattr(app_mod, "_notify_voice_chat_context_cleared", None)
+        if callable(handler):
+            try:
+                if handler():
+                    return
+            except Exception:
+                logger.debug("同步运行中的语音对话上下文失败", exc_info=True)
+        marker = Path(history_path).with_name(CONTEXT_CLEAR_MARKER_NAME)
+        try:
+            marker.write_text(str(time.time()), encoding="utf-8")
+        except OSError:
+            logger.warning("写入语音对话上下文清空标记失败：%s", marker)
 
     def _refresh_hw_recommendation(self) -> None:
         label = getattr(self, "hw_recommend_label", None)

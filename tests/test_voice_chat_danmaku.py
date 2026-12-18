@@ -8,6 +8,7 @@ import asyncio
 import base64
 import json
 import struct
+import threading
 import time
 import zlib
 from contextlib import asynccontextmanager
@@ -26,6 +27,7 @@ from realtime_voice_chat.danmaku_source import (
     ConfFetchError,
     DanmakuSource,
     DanmakuUnsupported,
+    DouyinAdapter,
     RoomConf,
     build_auth_payload,
     decompress_body,
@@ -577,6 +579,190 @@ def test_ws_close_frame_triggers_reconnect():
     source._thread.join(timeout=8.0)
     assert not source._thread.is_alive()
     assert delays == [3.0]
+
+
+def test_auth_reply_code_parsing():
+    from realtime_voice_chat.danmaku_source import _auth_reply_code
+
+    assert _auth_reply_code(b"") is None
+    assert _auth_reply_code(b"not-json") is None
+    assert _auth_reply_code(b'{"foo": 1}') is None
+    assert _auth_reply_code(b'{"code": 0}') == 0
+    assert _auth_reply_code(b'{"code": -101, "message": "bad"}') == -101
+
+
+def test_auth_reply_code_zero_marks_connected():
+    conf = RoomConf(room_id=700, token="t", host="h", port=443)
+    holder = []
+    source, logs = _make_source(on_event=lambda e: None)
+    frames = [_binary_frame(pack_packet(OP_AUTH_REPLY, b'{"code":0}', ver=1))]
+    _install_fakes(source, conf, holder, frames=frames, block_after=True)
+    source.start({"room_id": 700})
+    assert _wait_until(lambda: source.connected)
+    source.stop()
+    assert not source.connected
+
+
+def test_auth_reply_nonzero_code_not_connected_and_keeps_backoff():
+    conf = RoomConf(room_id=701, token="t", host="h", port=443)
+    holder = []
+    source, logs = _make_source(on_event=lambda e: None,
+                                backoff_initial=3.0, backoff_factor=1.5)
+    frames = [_binary_frame(pack_packet(
+        OP_AUTH_REPLY, b'{"code":-101,"message":"bad"}', ver=1))]
+    _install_fakes(source, conf, holder, frames=frames, block_after=False)
+    delays = []
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+        if len(delays) >= 2:
+            source._stop.set()
+
+    source._sleep = fake_sleep
+    source.start({"room_id": 701})
+    source._thread.join(timeout=8.0)
+    assert not source._thread.is_alive()
+    assert delays == [3.0, 4.5]
+    assert source.connected is False
+    assert any("鉴权失败" in line for line in logs)
+
+
+def test_auth_reply_unknown_body_stays_compatible():
+    conf = RoomConf(room_id=702, token="t", host="h", port=443)
+    holder = []
+    source, logs = _make_source(on_event=lambda e: None)
+    frames = [_binary_frame(pack_packet(OP_AUTH_REPLY, b"not-json", ver=1))]
+    _install_fakes(source, conf, holder, frames=frames, block_after=True)
+    source.start({"room_id": 702})
+    assert _wait_until(lambda: source.connected)
+    source.stop()
+
+
+def test_restart_after_stop_timeout_isolates_old_thread():
+    conf = RoomConf(room_id=800, token="t", host="h", port=443)
+    holder = []
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    async def fake_fetch(room_id, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(0.01)
+                except asyncio.CancelledError:
+                    continue
+        return conf
+
+    auth_ok = _binary_frame(pack_packet(OP_AUTH_REPLY, b'{"code":0}', ver=1))
+
+    def fake_open(conf_arg):
+        @asynccontextmanager
+        async def cm():
+            ws = _FakeWS([auth_ok], block_after=True)
+            holder.append(ws)
+            try:
+                yield ws
+            finally:
+                ws.closed = True
+        return cm()
+
+    source, logs = _make_source(on_event=lambda e: None)
+    source._fetch_conf = fake_fetch
+    source._open_ws = fake_open
+    source.start({"room_id": 800})
+    assert entered.wait(timeout=3.0)
+    old_thread = source._thread
+    old_stop = source._stop
+    source.stop(timeout=0.05)
+    assert old_thread.is_alive()
+
+    source.start({"room_id": 800})
+    new_thread = source._thread
+    new_stop = source._stop
+    assert new_thread is not old_thread
+    assert new_stop is not old_stop and old_stop.is_set()
+    assert _wait_until(lambda: source.connected)
+    new_loop = source._loop
+    new_task = source._main_task
+    assert new_loop is not None and new_task is not None
+
+    release.set()
+    old_thread.join(timeout=3.0)
+    assert not old_thread.is_alive()
+    assert source._loop is new_loop
+    assert source._main_task is new_task
+    assert source.connected is True
+    assert new_thread.is_alive()
+
+    source.stop()
+    assert not source.running
+
+
+def test_douyin_restart_after_stop_timeout_isolates_old_thread():
+    entered = threading.Event()
+    release = threading.Event()
+    attempts = {"n": 0}
+    holder = []
+
+    class _WS:
+        def __init__(self):
+            self.closed = False
+
+        async def send_str(self, text):
+            return None
+
+        async def receive(self):
+            await asyncio.Event().wait()
+
+    @asynccontextmanager
+    async def fake_open(base_url, live_id):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            entered.set()
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(0.01)
+                except asyncio.CancelledError:
+                    continue
+        ws = _WS()
+        holder.append(ws)
+        try:
+            yield ws
+        finally:
+            ws.closed = True
+
+    adapter = DouyinAdapter(on_event=lambda e: None, log=lambda m: None)
+    adapter._open_ws = fake_open
+    adapter.start({"live_id": "123"})
+    assert entered.wait(timeout=3.0)
+    old_thread = adapter._thread
+    old_stop = adapter._stop
+    adapter.stop(timeout=0.05)
+    assert old_thread.is_alive()
+
+    adapter.start({"live_id": "123"})
+    new_thread = adapter._thread
+    new_stop = adapter._stop
+    assert new_thread is not old_thread
+    assert new_stop is not old_stop and old_stop.is_set()
+    assert _wait_until(lambda: adapter.connected)
+    new_loop = adapter._loop
+    new_task = adapter._main_task
+    assert new_loop is not None and new_task is not None
+
+    release.set()
+    old_thread.join(timeout=3.0)
+    assert not old_thread.is_alive()
+    assert adapter._loop is new_loop
+    assert adapter._main_task is new_task
+    assert adapter.connected is True
+    assert new_thread.is_alive()
+
+    adapter.stop()
+    assert not adapter.running
 
 
 # 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）

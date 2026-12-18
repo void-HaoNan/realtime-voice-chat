@@ -202,6 +202,7 @@ class ScreenCaptureController(QObject):
         self._grabber = grabber if grabber is not None else grab_screen_image
         self._overlay_factory = overlay_factory if overlay_factory is not None else SelectionOverlay
         self._screen = screen
+        self._screen_explicit = screen is not None
         #: hide→grab 之间的等帧器（``(screen) -> ms``）；``None`` = 不等。
         #: 真机探针靠它跑"修前/修后"对照（同一份源码，只换这一个注入件）。
         self._settler = settler if settler is not None else settle_before_grab
@@ -331,7 +332,7 @@ class ScreenCaptureController(QObject):
         if overlay is not None:
             try:
                 overlay.close()
-            except RuntimeError as exc:  # 覆盖层已被 Qt 销毁
+            except Exception as exc:  # 覆盖层已销毁或宿主侧异常：收口不能因此停住
                 log.debug("快速识屏：覆盖层已不可用 (%s)", exc)
 
         hider, self._active_hider = self._active_hider, None
@@ -342,18 +343,66 @@ class ScreenCaptureController(QObject):
                 log.error("快速识屏：还原自家窗口失败 (%s)", exc)
 
         self._frame = None
-        if self._session.phase in (CapturePhase.CAPTURED, CapturePhase.CANCELLED):
+        try:
+            self._recover_session()
+        except Exception:
+            log.exception("快速识屏：会话收口失败，强制回 idle")
+            self._force_idle()
+
+    def _recover_session(self) -> None:
+        phase = self._session.phase
+        if phase in (CapturePhase.HIDING, CapturePhase.FROZEN, CapturePhase.SELECTING):
+            self._session.cancel("teardown")
+            phase = self._session.phase
+        if phase in (CapturePhase.CAPTURED, CapturePhase.CANCELLED):
             self._session.restore()
+            phase = self._session.phase
+        if phase is CapturePhase.RESTORING:
             self._session.settle()
+
+    def _force_idle(self) -> None:
+        session = self._session
+        try:
+            session._phase = CapturePhase.IDLE
+            session._selection = None
+            session._cancel_reason = None
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- 环境
 
+    @staticmethod
+    def _screen_alive(screen) -> bool:
+        if screen is None:
+            return False
+        try:
+            import shiboken6
+
+            if not shiboken6.isValid(screen):
+                return False
+        except Exception:
+            pass
+        try:
+            from PySide6.QtGui import QGuiApplication
+
+            screens = QGuiApplication.screens()
+            if screens and screen not in screens:
+                return False
+        except Exception:
+            pass
+        return True
+
     def _resolve_screen(self):
-        if self._screen is not None:
+        if self._screen_explicit and self._screen is not None:
             return self._screen
         from PySide6.QtGui import QGuiApplication
 
-        return QGuiApplication.primaryScreen()
+        primary = QGuiApplication.primaryScreen()
+        if primary is not None:
+            return primary
+        if self._screen is not None and self._screen_alive(self._screen):
+            return self._screen
+        return None
 
     def _screen_dpr(self) -> float:
         dpr = getattr(self._screen, "devicePixelRatio", None)

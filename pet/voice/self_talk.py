@@ -135,8 +135,10 @@ def _has_audio(path: Path) -> bool:
             header = handle.read(12)
     except OSError:
         return False
-    if header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+    if header[:4] != b"RIFF":
         return True
+    if len(header) < 12 or header[8:12] != b"WAVE":
+        return False
     return size >= int.from_bytes(header[4:8], "little") + 8
 
 
@@ -163,22 +165,30 @@ def _flavor_audio(config_dir, text: str, attempts=()) -> Path | None:
     return None
 
 
-def cached_audio(config_dir, text: str, attempts=()) -> Path | None:
+def cached_audio(config_dir, text: str, attempts=(), *, prefer_classic: bool | None = None) -> Path | None:
     """该句已缓存的音频文件；None = 还没合出来（或只剩残片）。
 
     顺序是**当前配置的产物 → 经典文本缓存**：``attempts`` 是当前配置解析出的合成
     尝试（``_flavor_attempts`` / ``_attempts``），按它们的 flavor 键先找；都没有才
     落回纯文本的经典缓存（外部脚本那条来源）。``attempts`` 为空时只看经典缓存，
-    那是"没有配置上下文"的调用方的语义。
+    那是"没有配置上下文"的调用方的语义。自建服务覆盖模式（``DSH_PET_TTS_URL``）
+    的产物落在经典缓存上，存在覆盖时优先经典缓存，避免被旧 flavor 产物压住。
     """
     stripped = str(text).strip()
+    if prefer_classic is None:
+        prefer_classic = bool(os.environ.get(SERVER_ENV, "").strip())
+    if prefer_classic:
+        return (_classic_audio(config_dir, stripped)
+                or _flavor_audio(config_dir, stripped, attempts))
     return (_flavor_audio(config_dir, stripped, attempts)
             or _classic_audio(config_dir, stripped))
 
 
 def find_audio(config_dir, text: str, config) -> Path | None:
-    """点击路径的查找：按**当前配置**解析出的 flavor 键 → 经典文本缓存。"""
-    return cached_audio(config_dir, text, _flavor_attempts(config))
+    """点击路径的查找：覆盖模式优先经典缓存，否则当前配置 flavor 键 → 经典文本缓存。"""
+    prefer_classic = bool(os.environ.get(SERVER_ENV, "").strip())
+    return cached_audio(config_dir, text, _flavor_attempts(config),
+                        prefer_classic=prefer_classic)
 
 
 def pick_voice(text: str) -> str:

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -154,3 +155,37 @@ def test_reload_ignores_explicit_null_for_keys_that_cannot_hold_none(tmp_path, k
     config.reload()
 
     assert config.get(key) == value
+
+
+# ---------------------------------------------------------------- 读取失败 vs 损坏
+def test_reload_transient_oserror_does_not_create_corrupt_backup(tmp_path, monkeypatch):
+    """文件被占用（OSError）是瞬时读取失败，不得备份成 .corrupt-*。"""
+    config = Config(tmp_path)
+    config.set("pet_opacity", 55)
+    assert config.save() is True
+    path = config.path
+    real_read_text = Path.read_text
+
+    def busy_read_text(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError(13, "sharing violation")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", busy_read_text)
+    assert config.reload() is False
+    assert list(path.parent.glob(f"{path.name}.corrupt-*")) == []
+    assert config.get("pet_opacity") == 55
+
+
+def test_reload_corrupt_json_backs_up_only_once(tmp_path):
+    """内容损坏才备份，且同一份损坏内容不因反复 reload 生成多份备份。"""
+    config = Config(tmp_path)
+    path = config.path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{broken-json", encoding="utf-8")
+
+    assert config.reload() is False
+    assert config.reload() is False
+    backups = list(path.parent.glob(f"{path.name}.corrupt-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "{broken-json"

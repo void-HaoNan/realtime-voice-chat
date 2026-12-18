@@ -187,9 +187,11 @@ def _now(now: datetime | None) -> datetime:
 
 
 def decay(entry: dict[str, Any], now: datetime | None = None) -> float:
-    """艾宾浩斯衰减：``0.5 ** (age_days / 14)``（未来时间按 0 天）。"""
-    age_days = max(0.0, (_now(now).timestamp() - _entry_time(entry, "updated_at", "created_at"))
-                   / _SECONDS_PER_DAY)
+    """艾宾浩斯衰减：``0.5 ** (age_days / 14)``（未来时间按 0 天；缺时间戳按中性 1.0）。"""
+    stamp = _entry_time(entry, "updated_at", "created_at")
+    if stamp <= 0:
+        return 1.0
+    age_days = max(0.0, (_now(now).timestamp() - stamp) / _SECONDS_PER_DAY)
     return 0.5 ** (age_days / HALF_LIFE_DAYS)
 
 
@@ -523,7 +525,7 @@ def augment_for_turn(
         # hits 也要累计（淘汰与注入排序都看 hits）；``last_hit_at`` 的刷新仍
         # 只留给 topic（``_apply_hit_batch`` 内部分层判断）。空列表仍会触发一次
         # 低频归档巡检（v2b 盲审 F）。
-        hit_ids = [str(entry.get("id", "")) for entry in result.entries]
+        hit_ids = [_entry_key(entry) for entry in result.entries]
         try:
             note_hits(hit_ids)
         except Exception:  # noqa: BLE001 - 命中记录失败绝不打断对话

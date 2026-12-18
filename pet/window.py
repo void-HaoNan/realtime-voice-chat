@@ -3791,14 +3791,22 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         返回**是否真上了屏**（与 overlay 壳的 ``show_bubble`` 同契约）：不可见 /
         设置页抑制期 / 提醒占位时为 False。提醒类调用方据此改道，别把"没展示"
         当成"已交付"。"""
-        if not self.isVisible() or self._bubble_suppressed:
+        if not self.isVisible() or window_alerts.bubble_blocked(self):
             return False
-        if not sticky and not buttons and getattr(self, "_alert_current", None) is not None:
-            # 有提醒在展示：普通气泡让路，绝不覆盖审批弹窗
+        if (not sticky and not buttons
+                and (getattr(self, "_alert_current", None) is not None
+                     or getattr(self, "_sticky_bubble_active", False))):
+            # 有提醒/粘滞气泡在展示：普通气泡让路，绝不覆盖审批弹窗
             return False
         # streaming=False 不传关键字：既有气泡替身/旧实现的 show_text 签名可能更窄
         stream_kw = {"streaming": True} if streaming else {}
+        _set_speech_bubble_interactive(self)
         if sticky or buttons:
+            bubble = getattr(self, "_speech_bubble", None)
+            if (bubble is not None
+                    and getattr(bubble, "_interactive_active", False)
+                    and not buttons):
+                return False
             self._sticky_bubble_active = True
             self._sticky_text = str(text)
             self._sticky_subtitle = str(subtitle or "")
@@ -3810,7 +3818,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
                 buttons=self._sticky_buttons, **stream_kw,
             )
             return True
-        _set_speech_bubble_interactive(self)
         # Match the overlay host: 音色试听/短提示不占通知槽位。
         if reserve:
             self.hold_bubble(duration_ms / 1000.0 + 2.0)
@@ -3973,6 +3980,9 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         if not text:
             return
         if not self.isVisible():
+            return
+        if (getattr(self, "_sticky_bubble_active", False)
+                or getattr(self, "_alert_current", None) is not None):
             return
         _set_speech_bubble_interactive(self)
         self._speech_bubble.show_text(

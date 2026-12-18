@@ -271,3 +271,55 @@ def test_card_shows_entry_names_and_core_note(tmp_path, monkeypatch):
     finally:
         dlg.close()
         app.processEvents()
+
+
+# ------------------------------------------------------------------ WP17 回归
+def test_unknown_version_feature_activation_is_not_downgraded_on_save(
+        tmp_path, monkeypatch):
+    """未知版本（未来版本）配置保存时不得被降级重写或丢字段。"""
+    raw = {"version": CURRENT_VERSION + 1, "enabled": ["weather"],
+           "future_field": {"keep": True}}
+    cfg = Config(base=tmp_path)
+    cfg.set("feature_activation", raw)
+    assert cfg.save() is True
+
+    dlg = _dialog(tmp_path, monkeypatch)
+    try:
+        page = _page(dlg)
+        page._cards["todo"].toggle.setChecked(True)
+        page.write_to_config(dlg.config)
+        assert dlg.config.data["feature_activation"] == raw
+        assert dlg._write_config() is True
+        assert _read_disk(dlg.config)["feature_activation"] == raw
+    finally:
+        dlg.close()
+
+
+def test_batch_buttons_sync_voice_chat_domain_toggle(tmp_path, monkeypatch):
+    """全部开启/关闭/推荐套件必须同步未激活态语音对话域的启用开关。"""
+    from pet import feature_activation as fa
+
+    fa.freeze_snapshot_for_tests([])
+    dlg = _dialog(tmp_path, monkeypatch)
+    try:
+        page = _page(dlg)
+        domain = dlg.voice_chat_domain
+        assert domain.activate_toggle is not None, "前提：语音对话模块未激活"
+        assert domain.activate_toggle.isChecked() is False
+
+        page.findChild(QPushButton, "featureEnableAll").click()
+        app.processEvents()
+        assert domain.activate_toggle.isChecked() is True
+        assert page.pending() == [spec.id for spec in all_features()]
+
+        page.findChild(QPushButton, "featureDisableAll").click()
+        app.processEvents()
+        assert domain.activate_toggle.isChecked() is False
+        assert page.pending() == []
+
+        page.findChild(QPushButton, "featurePresetRecommended").click()
+        app.processEvents()
+        assert domain.activate_toggle.isChecked() is ("voice_chat" in RECOMMENDED_SUITE)
+    finally:
+        dlg.close()
+        app.processEvents()

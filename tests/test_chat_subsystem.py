@@ -2510,6 +2510,67 @@ def test_provider_config_verify_ssl_roundtrip():
     assert p3.verify_ssl is True
 
 
+def test_chat_settings_from_dict_handles_non_finite_numbers():
+    from pet.chat.models import ChatSettings, ProviderConfig
+
+    settings = ChatSettings.from_dict({
+        "history_message_limit": "Infinity",
+        "history_char_limit": "1e999",
+        "providers": {
+            "p": {
+                "max_tokens": "Infinity",
+                "timeout": "Infinity",
+                "temperature": "NaN",
+            }
+        },
+    })
+    assert settings.history_message_limit == 40
+    assert settings.history_char_limit == 24000
+    provider = settings.providers["p"]
+    assert provider.max_tokens == 2048
+    assert provider.timeout == 60.0
+    assert provider.temperature == 0.7
+    assert ChatSettings.from_dict({"history_message_limit": float("nan")}).history_message_limit == 40
+    assert ProviderConfig.from_dict("x", {"max_tokens": float("inf")}).max_tokens == 2048
+
+
+def test_chat_settings_dialog_opens_with_infinite_config_values(tmp_path):
+    import json
+
+    from PySide6.QtWidgets import QApplication
+    from pet.chat.settings_dialog import ChatSettingsDialog
+    from pet.config import Config
+
+    app = QApplication.instance() or QApplication([])
+    cfg_dir = tmp_path / "dsh-pet-standalone"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.json").write_text(json.dumps({
+        "version": 4,
+        "chat": {
+            "history_message_limit": float("inf"),
+            "history_char_limit": float("inf"),
+            "providers": {
+                "openai-main": {
+                    "name": "DeepSeek",
+                    "base_url": "https://api.deepseek.com",
+                    "model": "m",
+                    "timeout": float("inf"),
+                    "max_tokens": float("inf"),
+                    "temperature": float("nan"),
+                }
+            },
+        },
+    }), encoding="utf-8")
+    dlg = ChatSettingsDialog(Config(tmp_path))
+    try:
+        assert dlg.timeout.value() == 60
+        assert dlg.tokens.value() == 2048
+        assert dlg.temp.value() == pytest.approx(0.7)
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
 def test_ssl_context_selection():
     assert _make_ssl_context(False).verify_mode == ssl.CERT_NONE
     assert _make_ssl_context(True).verify_mode == ssl.CERT_REQUIRED

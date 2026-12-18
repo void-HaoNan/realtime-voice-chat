@@ -1754,3 +1754,9 @@ def test_external_global_reset_does_not_wash_the_runtime_dirty_token(tmp_path, a
             "被拒的保存不许把旧草稿写进重置后的配置")
     finally:
         _drop(dialog)
+
+
+def test_discard_unverified_copy_has_no_markdown_asterisks():
+    copy = settings_close_flow.discard_unverified_copy("C:/x/config.json")
+    assert "**" not in copy
+    assert "没能核对磁盘" in copy

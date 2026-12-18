@@ -74,7 +74,15 @@ def resolve_chat_context(config) -> tuple[Any, str]:
     转成给用户看的理由，不在这里静默降级。
     """
     settings = config.chat_settings()
-    provider = copy.copy(settings.active_config)
+    if not getattr(settings, "enabled", True):
+        raise RuntimeError("AI 服务已关闭")
+    try:
+        active = getattr(settings, "active_config", None)
+    except Exception as exc:
+        raise RuntimeError("未配置可用的 AI 服务") from exc
+    if active is None:
+        raise RuntimeError("未配置可用的 AI 服务")
+    provider = copy.copy(active)
     provider.api_key = config.resolve_api_key(provider)
     return provider, str(settings.default_system_prompt or "")
 

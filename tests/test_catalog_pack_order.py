@@ -140,3 +140,71 @@ def test_geometry_is_bound_to_pack_root_not_active_pointer(tmp_path):
     assert _catalog.character_body_box("shenshen", root_b) == (20, 20, 200, 200)
     # 再读一次（走缓存）：两根仍然各自正确，互不串
     assert _catalog.character_body_box("shenshen", root_a) == (10, 10, 100, 100)
+
+
+def test_geometry_manifest_infinity_and_1e999_do_not_overflow(tmp_path):
+    import json as _json
+
+    from pet import catalog as _catalog
+
+    _catalog.clear_geometry_caches()
+    root = tmp_path / "inf-pack"
+    root.mkdir()
+    (root / "manifest.json").write_text(
+        '{"body_box": [Infinity, 0, 10, 10], "head_box": [0, 0, 1e999, 10]}',
+        encoding="utf-8")
+    assert _catalog.character_body_box("shenshen", root) is None
+    assert _catalog.character_head_box("shenshen", root) is None
+
+    (root / "manifest.json").write_text(
+        _json.dumps({"body_box": [1e999, 0, 10, 10]}), encoding="utf-8")
+    _catalog.clear_geometry_caches()
+    assert _catalog.character_body_box("shenshen", root) is None
+
+
+def test_load_character_manifest_continues_after_broken_first_candidate(tmp_path):
+    import json as _json
+
+    from pet import catalog as _catalog
+
+    video_dir = tmp_path / "shenshen" / "videos"
+    video_dir.mkdir(parents=True)
+    (video_dir / "manifest.json").write_text("{broken", encoding="utf-8")
+    (tmp_path / "shenshen" / "manifest.json").write_text(
+        _json.dumps({"name": "深深"}), encoding="utf-8")
+    assert _catalog.load_character_manifest("shenshen", video_dir) == {"name": "深深"}
+
+    (video_dir / "manifest.json").write_text("[]", encoding="utf-8")
+    assert _catalog.load_character_manifest("shenshen", video_dir) == {"name": "深深"}
+
+
+def test_empty_xdg_config_home_does_not_produce_relative_path(monkeypatch):
+    import types
+    from pathlib import Path as _Path
+
+    from pet import catalog as _catalog
+
+    monkeypatch.setattr(_catalog, "sys", types.SimpleNamespace(platform="linux", frozen=False))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    dirs = _catalog._data_character_dirs("dsh-pet-standalone")
+    assert dirs == [_Path.home() / ".config" / "dsh-pet-standalone" / "characters"]
+    assert dirs[0].is_absolute()
+
+
+def test_list_available_characters_tolerates_iterdir_oserror(tmp_path, monkeypatch):
+    from pathlib import Path as _Path
+
+    from pet import catalog as _catalog
+
+    chars = tmp_path / "chars"
+    (chars / "badchar").mkdir(parents=True)
+    monkeypatch.setattr(_catalog, "external_character_dirs", lambda: [chars])
+    real_iterdir = _Path.iterdir
+
+    def fake_iterdir(self):
+        if self.name == "badchar":
+            raise OSError("denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(_Path, "iterdir", fake_iterdir)
+    assert "shenshen" in _catalog.list_available_characters()

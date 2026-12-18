@@ -31,6 +31,7 @@ _DISK_CACHE_LIMIT = 256
 _THUMBNAIL_MAX_SIDE = 128
 _DISK_CACHE_DIR = Path(tempfile.gettempdir()) / "dsh-pet-thumbs"
 _DECODE_SEMAPHORE = threading.BoundedSemaphore(2)
+_INFLIGHT_WAIT_TIMEOUT = 30.0
 _cache_lock = threading.Lock()
 _image_cache: dict[tuple[str, int, int], QImage] = {}
 _inflight: dict[tuple[str, int, int], threading.Event] = {}
@@ -187,7 +188,7 @@ def decode_representative_frame(path: str | Path) -> QImage:
             _inflight[key] = event
 
     if not owner:
-        event.wait()
+        event.wait(_INFLIGHT_WAIT_TIMEOUT)
         with _cache_lock:
             return QImage(_image_cache.get(key, QImage()))
 

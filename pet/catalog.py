@@ -182,7 +182,8 @@ def _data_character_dirs(app_dir_name: str) -> list[Path]:
     elif sys.platform == 'darwin':
         data_root = Path.home() / 'Library' / 'Application Support' / app_dir_name
     else:
-        data_root = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / app_dir_name
+        xdg = os.environ.get('XDG_CONFIG_HOME', '').strip()
+        data_root = (Path(xdg) if xdg else Path.home() / '.config') / app_dir_name
     return [data_root / 'characters']
 
 
@@ -375,11 +376,17 @@ def resolve_character_video_dir(character_id: str) -> Path:
         if candidate.is_dir():
             return candidate
     webm_dir_path = character_video_dir(character_id)
-    if webm_dir_path.is_dir() and any(webm_dir_path.rglob('*.webm')):
-        return webm_dir_path
+    try:
+        if webm_dir_path.is_dir() and any(webm_dir_path.rglob('*.webm')):
+            return webm_dir_path
+    except OSError:
+        pass
     gif_dir_path = character_gif_video_dir(character_id)
-    if gif_dir_path.is_dir() and any(gif_dir_path.rglob('*.gif')):
-        return gif_dir_path
+    try:
+        if gif_dir_path.is_dir() and any(gif_dir_path.rglob('*.gif')):
+            return gif_dir_path
+    except OSError:
+        pass
     return webm_dir_path
 
 
@@ -399,13 +406,20 @@ def list_available_characters() -> list[str]:
             continue
         for child in entries:
             video_dir = child / 'videos'
-            legacy_ok = child.is_dir() and video_dir.is_dir() and (
-                any(video_dir.rglob('*.webm')) or any(video_dir.rglob('*.gif'))
-            )
+            try:
+                legacy_ok = child.is_dir() and video_dir.is_dir() and (
+                    any(video_dir.rglob('*.webm')) or any(video_dir.rglob('*.gif'))
+                )
+            except OSError:
+                legacy_ok = False
             # 角色包布局：``<id>/<version>-<variant>-<WxH>/character.json``
             # 不认它的话，装好的新角色不会出现在角色选择列表里（终审点名）。
-            pack_ok = child.is_dir() and any(
-                (d / 'character.json').is_file() for d in child.iterdir() if d.is_dir())
+            try:
+                pack_ok = child.is_dir() and any(
+                    (d / 'character.json').is_file()
+                    for d in child.iterdir() if d.is_dir())
+            except OSError:
+                pack_ok = False
             if legacy_ok or pack_ok:
                 cid = child.name
                 if cid not in seen:
@@ -435,10 +449,10 @@ def load_character_manifest(character_id: str, asset_dir: Path | str | None = No
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding='utf-8'))
-                if isinstance(data, dict):
-                    return data
             except Exception:
-                return None
+                continue
+            if isinstance(data, dict):
+                return data
     return None
 
 
@@ -494,12 +508,15 @@ def _body_box_scaled(root_str: str, canvas: tuple[int, int]):
         if (cw, ch) == (CANVAS_W, CANVAS_H):
             # 传统 640：与基线逐位一致——取整在 try 内（NaN 在 round 抛错也要
             # 被捕获回退 None，基线行为），先取整再校验
-            x1, y1, x2, y2 = (int(round(float(v))) for v in box)
+            try:
+                x1, y1, x2, y2 = (int(round(float(v))) for v in box)
+            except OverflowError:
+                return None
             if 0 <= x1 < x2 <= CANVAS_W and 0 <= y1 < y2 <= CANVAS_H:
                 return (x1, y1, x2, y2)
             return None
         x1, y1, x2, y2 = (float(v) for v in box)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not (0 <= x1 < x2 <= cw and 0 <= y1 < y2 <= ch):
         return None
@@ -523,14 +540,14 @@ def _head_box_scaled(root_str: str, canvas: tuple[int, int]):
                 # 非法**不落 None 而是落 body 兜底**）
                 try:
                     x1, y1, x2, y2 = (int(round(float(v))) for v in box)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     x1 = y1 = x2 = y2 = -1
                 if 0 <= x1 < x2 <= CANVAS_W and 0 <= y1 < y2 <= CANVAS_H:
                     return (x1, y1, x2, y2)
             else:
                 try:
                     fx1, fy1, fx2, fy2 = (float(v) for v in box)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     fx1 = fy1 = fx2 = fy2 = -1.0
                 if 0 <= fx1 < fx2 <= cw and 0 <= fy1 < fy2 <= ch:
                     sx, sy = CANVAS_W / cw, CANVAS_H / ch

@@ -280,3 +280,41 @@ def test_post_vision_messages_keeps_the_endpoint_and_key_discipline(monkeypatch)
     assert "独立视觉服务未配置 API Key" in str(exc_info.value)
     assert captured == {}, "视觉 Key 缺失时绝不应发起请求（聊天 Key 不得外发）"
 
+
+def test_system_idle_seconds_handles_32bit_wrap(monkeypatch):
+    """GetTickCount 32 位回绕/有符号截断后闲置秒数仍正确（开机 24.8 天后不失效）。"""
+    import sys
+    from types import SimpleNamespace
+
+    from pet import vision
+
+    class _FakeUser32:
+        def GetLastInputInfo(self, ref):  # noqa: N802
+            ref._obj.dwTime = 0xFFFFF000
+            return 1
+
+    class _Tick64:
+        restype = None
+
+        def __call__(self):
+            return 0x1_0000_0000 + 1000
+
+    class _Tick32:
+        restype = None
+
+        def __call__(self):
+            return 1000
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(vision.ctypes, "windll", SimpleNamespace(
+        user32=_FakeUser32(),
+        kernel32=SimpleNamespace(GetTickCount64=_Tick64(), GetTickCount=_Tick32()),
+    ))
+    assert abs(vision.get_system_idle_seconds() - 5.096) < 1e-6
+
+    monkeypatch.setattr(vision.ctypes, "windll", SimpleNamespace(
+        user32=_FakeUser32(),
+        kernel32=SimpleNamespace(GetTickCount=_Tick32()),
+    ))
+    assert abs(vision.get_system_idle_seconds() - 5.096) < 1e-6
+

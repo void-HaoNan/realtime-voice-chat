@@ -1109,3 +1109,78 @@ def test_dirty_value_scan_covers_every_config_key(tmp_path):
             except Exception as exc:  # noqa: BLE001 - 探针要把任何异常都记下来
                 failures.append(f"{key}={label}: {type(exc).__name__}: {exc}")
     assert failures == [], "脏值不得阻断 Config() 构造：\n" + "\n".join(failures)
+
+
+# ------------------------------------------------- 热重载归一化（WP17）
+def test_reload_normalizes_string_booleans_and_proactive_screen(tmp_path):
+    """运行期 reload 与启动加载同一口径：字符串布尔不得被 bool() 误开。"""
+    cfg = Config(base=tmp_path)
+    _write_config(tmp_path, {
+        "version": 4,
+        "proactive_screen": {
+            "enabled": "false",
+            "dry_run": "false",
+            "allow_when_mouse_through": "false",
+            "require_idle": "true",
+            "prefer_free_provider": "false",
+            "pre_cue": "false",
+            "whitelist": [" code.exe ", "", 42],
+            "dwell_seconds": "abc",
+            "min_idle_seconds": 99999,
+        },
+        "voice_chat_enabled": "false",
+        "chat_always_on_top": "false",
+        "self_talk_enabled": "false",
+        "click_sound_enabled": "false",
+        "slingshot_enabled": "false",
+        "show_dock_icon": "false",
+        "collision_sound_enabled": "false",
+        "agent_link": {"dsh": "false", "claude": "true"},
+        "menu_easter_egg": {"enabled": "false"},
+        "context_menu_appearance": {"translucent": "false"},
+    })
+
+    assert cfg.reload() is True
+    pro = cfg.data["proactive_screen"]
+    assert pro["enabled"] is False
+    assert pro["dry_run"] is False
+    assert pro["allow_when_mouse_through"] is False
+    assert pro["require_idle"] is True
+    assert pro["prefer_free_provider"] is False
+    assert pro["pre_cue"] is False
+    assert pro["whitelist"] == ["code.exe", "42"]
+    assert pro["dwell_seconds"] == 45
+    assert pro["min_idle_seconds"] == 3600
+    assert cfg.data["voice_chat_enabled"] is False
+    assert cfg.data["chat_always_on_top"] is False
+    assert cfg.data["self_talk_enabled"] is False
+    assert cfg.data["click_sound_enabled"] is False
+    assert cfg.data["slingshot_enabled"] is False
+    assert cfg.data["show_dock_icon"] is False
+    assert cfg.data["collision_sound_enabled"] is False
+    assert cfg.data["agent_link"]["dsh"] is False
+    assert cfg.data["agent_link"]["claude"] is True
+    assert cfg.data["menu_easter_egg"]["enabled"] is False
+    assert cfg.data["context_menu_appearance"]["translucent"] is False
+
+
+def test_reload_normalizes_voice_chat_endpoint_dirty_value(tmp_path):
+    """热重载后消费方 int() 不再撞到磁盘上的脏字符串。"""
+    cfg = Config(base=tmp_path)
+    _write_config(tmp_path, {
+        "version": 4,
+        "voice_chat_endpoint_short_ms": "abc",
+        "voice_chat_enabled": "false",
+    })
+    assert cfg.reload() is True
+    assert cfg.data["voice_chat_endpoint_short_ms"] == 160
+    assert cfg.data["voice_chat_enabled"] is False
+
+
+def test_set_normalizes_proactive_screen_and_hotkeys(tmp_path):
+    cfg = Config(base=tmp_path)
+    cfg.set("proactive_screen", {"enabled": "false", "dwell_seconds": "bad"})
+    assert cfg.data["proactive_screen"]["enabled"] is False
+    assert cfg.data["proactive_screen"]["dwell_seconds"] == 45
+    cfg.set("hotkey_open_chat", "alt+ctrl+p")
+    assert cfg.data["hotkey_open_chat"] == "Ctrl+Alt+P"

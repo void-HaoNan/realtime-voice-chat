@@ -1163,3 +1163,59 @@ def test_slot_page_per_pet_action_still_touches_only_this_pet(
         qapp.processEvents()
 
     assert main.path.read_text(encoding="utf-8") == before_main, "本宠 reset 不碰全局配置"
+
+
+def test_reset_cleanup_exception_still_closes_and_blocks_stale_writeback(
+        qapp, tmp_path: Path, monkeypatch):
+    """重置落盘后的收尾抛异常也必须关窗并闸住旧控件值写回。"""
+    cfg = _dirty_config(tmp_path / "appdata")
+    monkeypatch.setattr(settings_reset_defaults, "confirm_reset",
+                        lambda _parent, _scope=None: True)
+    monkeypatch.setattr(settings_reset_defaults, "_request_runtime_alignment",
+                        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("align failed")))
+    dialog = ModernSettingsDialog(cfg, include_ai=False)
+    try:
+        dialog.reset_global_defaults_btn.click()
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert getattr(dialog, "_saved_via_button", False) is True
+    finally:
+        dialog.close()
+        qapp.processEvents()
+    reloaded = Config(base=tmp_path / "appdata")
+    assert reloaded.get("pet_opacity") == 100, "旧控件值不得把刚重置的配置写回去"
+
+
+def test_reset_sync_autostart_exception_is_contained(tmp_path: Path, monkeypatch):
+    """同步系统开机自启抛非 OSError 异常时不外抛、不阻断关窗。"""
+    cfg = _dirty_config(tmp_path / "appdata")
+    monkeypatch.setattr(settings_reset_defaults, "confirm_reset",
+                        lambda _parent, _scope=None: True)
+    monkeypatch.setattr(settings_reset_defaults, "sync_system_autostart",
+                        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("autostart boom")))
+    host = _Host(cfg)
+    assert settings_reset_defaults.on_reset_clicked(host) is True
+    assert host.closed == 1
+    assert getattr(host, "_saved_via_button", False) is True
+
+
+def test_confirm_reset_releases_message_box(monkeypatch):
+    """确认框用完即排删除，反复取消不在宿主下累积隐藏子对象。"""
+    events: list[str] = []
+    confirm = object()
+
+    class _Box:
+        def exec(self):
+            events.append("exec")
+
+        def clickedButton(self):
+            return confirm
+
+        def deleteLater(self):
+            events.append("delete")
+
+    monkeypatch.setattr(
+        settings_reset_defaults, "build_reset_confirm_box",
+        lambda _parent, _scope=None: (_Box(), confirm),
+    )
+    assert settings_reset_defaults.confirm_reset(None) is True
+    assert events == ["exec", "delete"]

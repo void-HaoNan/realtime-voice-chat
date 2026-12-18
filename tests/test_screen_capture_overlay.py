@@ -713,3 +713,21 @@ def test_the_action_bar_gates_chat_dependent_actions_by_capability(qapp):
     for name in ("ocr", "copy"):
         assert bar.findChild(QPushButton, f"screen-capture-action-{name}").isEnabled() is True
     overlay.close()
+
+
+def test_action_bar_capabilities_can_be_refreshed_when_config_changes(qapp):
+    state = {"chat": False}
+    overlay = SelectionOverlay(
+        screen=_FakeScreen(800, 600), memory=SelectionMemory(),
+        capabilities=lambda: {"translate": state["chat"], "ask": state["chat"]})
+    _drag(overlay, (100, 100), (300, 220))
+    bar = overlay.action_bar()
+    translate = bar.findChild(QPushButton, "screen-capture-action-translate")
+    assert translate.isEnabled() is False
+
+    state["chat"] = True
+    _drag(overlay, (120, 120), (320, 240))
+
+    assert translate.isEnabled() is True
+    assert translate.toolTip() == ""
+    overlay.close()

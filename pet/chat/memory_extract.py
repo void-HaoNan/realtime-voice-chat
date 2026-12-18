@@ -48,8 +48,9 @@ EXTRACT_INTERVAL_SECONDS = 30.0
 _DIALOGUE_PART_CHARS = 1000
 _DIALOGUE_TOTAL_CHARS = 2000
 #: 现有记忆注入提炼 prompt 的上限（render_injection 自带硬上限 1200）。
-#: 提炼响应阅读上限：超出按无操作处理（解析预算）。
-_RESPONSE_CHAR_LIMIT = 4000
+#: 提炼响应阅读上限：与 max_tokens=2048 协调，避免正常带 keywords 的
+#: JSON 被过早切断；超过上限仍截断并记告警，解析侧会尽量恢复完整操作。
+_RESPONSE_CHAR_LIMIT = 16000
 #: 单次合并的操作数 / 单条操作文本上限（超预算截断）。
 _MAX_OPS = 8
 _OP_TEXT_CHARS = 200
@@ -117,18 +118,82 @@ def _clean_keywords(value: Any) -> list[str]:
     return cleaned
 
 
+def _validate_ops(data: list[Any]) -> list[dict[str, Any]]:
+    ops: list[dict[str, Any]] = []
+    for item in data[:_MAX_OPS]:
+        if not isinstance(item, dict):
+            continue
+        op = str(item.get("op", "")).strip().upper()
+        op_text = str(item.get("text", "")).strip()[:_OP_TEXT_CHARS]
+        if op not in _VALID_OPS or not op_text:
+            continue
+        parsed: dict[str, Any] = {"op": op, "text": op_text}
+        layer = str(item.get("layer", "")).strip().lower()
+        if layer in _EXTRACT_LAYERS:
+            parsed["layer"] = layer
+        keywords = _clean_keywords(item.get("keywords"))
+        if keywords:
+            parsed["keywords"] = keywords
+        ops.append(parsed)
+    return ops
+
+
+def _salvage_ops(text: str) -> list[dict[str, Any]]:
+    """从被截断的 JSON 数组里捞取完整的 ``{...}`` 操作对象。"""
+    start = text.find("[")
+    if start < 0:
+        return []
+    items: list[Any] = []
+    depth = 0
+    in_string = False
+    escaped = False
+    obj_start = -1
+    for index in range(start + 1, len(text)):
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            if depth == 0:
+                obj_start = index
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and obj_start >= 0:
+                    try:
+                        item = json.loads(text[obj_start:index + 1])
+                    except ValueError:
+                        item = None
+                    if isinstance(item, dict):
+                        items.append(item)
+                    obj_start = -1
+        elif ch == "]" and depth == 0:
+            break
+    return _validate_ops(items)
+
+
 def parse_ops(raw: str) -> list[dict[str, Any]]:
     """容错解析提炼输出为操作列表；解析失败 / 超预算按无操作（[]）处理。
 
     先整串 ``json.loads``，失败再截取首个 ``[`` 到末个 ``]``（模型在 JSON 前后
-    包了废话的形态）；逐项校验：必须是 dict、op 在 ADD/UPDATE/FORGET 内、text
-    非空（strip 后，截到单条上限）；操作总数截到 _MAX_OPS。
+    包了废话的形态）；仍失败（输出被截断）时逐个捞取完整的 ``{...}`` 操作对象
+    容错恢复，避免硬截断把整批合法操作切坏丢弃。逐项校验：必须是 dict、op 在
+    ADD/UPDATE/FORGET 内、text 非空（strip 后，截到单条上限）；操作总数截到
+    _MAX_OPS。
 
     v2a：合法 ``layer``（fact/lesson/topic）与非空 ``keywords`` 原样带出；
     老格式缺这两个字段时不补键（合并侧按 fact + 现场 bigram 兜底），保证
     老 ops 的解析结果逐字节兼容。
     """
-    text = str(raw or "").strip()[:_RESPONSE_CHAR_LIMIT]
+    text = str(raw or "").strip()
     if not text:
         return []
     candidates = [text]
@@ -142,24 +207,8 @@ def parse_ops(raw: str) -> list[dict[str, Any]]:
             continue
         if not isinstance(data, list):
             continue
-        ops: list[dict[str, Any]] = []
-        for item in data[:_MAX_OPS]:
-            if not isinstance(item, dict):
-                continue
-            op = str(item.get("op", "")).strip().upper()
-            op_text = str(item.get("text", "")).strip()[:_OP_TEXT_CHARS]
-            if op not in _VALID_OPS or not op_text:
-                continue
-            parsed: dict[str, Any] = {"op": op, "text": op_text}
-            layer = str(item.get("layer", "")).strip().lower()
-            if layer in _EXTRACT_LAYERS:
-                parsed["layer"] = layer
-            keywords = _clean_keywords(item.get("keywords"))
-            if keywords:
-                parsed["keywords"] = keywords
-            ops.append(parsed)
-        return ops
-    return []
+        return _validate_ops(data)
+    return _salvage_ops(text)
 
 
 def _effective_chars(text: str) -> int:
@@ -291,16 +340,32 @@ def _complete(provider, messages: list[dict[str, Any]], config) -> str:
             # 输出被服务端截断：这批多半解析不出，但必须留下线索而不是静默丢弃。
             log.warning("记忆提炼输出被 max_tokens 截断，本批可能丢失")
         content = message.get("content") if isinstance(message, dict) else ""
-        return str(content or "")[:_RESPONSE_CHAR_LIMIT]
+        text = str(content or "")
+        if len(text) > _RESPONSE_CHAR_LIMIT:
+            log.warning(
+                "记忆提炼输出超过 %d 字符被截断（%d 字符），可能丢失部分操作",
+                _RESPONSE_CHAR_LIMIT, len(text),
+            )
+            text = text[:_RESPONSE_CHAR_LIMIT]
+        return text
     cancel = threading.Event()
     parts: list[str] = []
     used = 0
+    truncated = False
     for chunk in provider.stream(messages, config, cancel):
         if not isinstance(chunk, str):
             continue  # StreamEvent（reasoning/status）：提炼只看正文
         parts.append(chunk)
         used += len(chunk)
-        if used >= _RESPONSE_CHAR_LIMIT:
+        if used > _RESPONSE_CHAR_LIMIT:
+            truncated = True
             cancel.set()
             break
-    return "".join(parts)[:_RESPONSE_CHAR_LIMIT]
+    text = "".join(parts)
+    if truncated or len(text) > _RESPONSE_CHAR_LIMIT:
+        log.warning(
+            "记忆提炼输出超过 %d 字符被截断，可能丢失部分操作",
+            _RESPONSE_CHAR_LIMIT,
+        )
+        text = text[:_RESPONSE_CHAR_LIMIT]
+    return text

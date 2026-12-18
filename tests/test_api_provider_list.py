@@ -141,3 +141,192 @@ def test_modern_ai_page_provider_list_add_switch_delete(tmp_path, monkeypatch):
     finally:
         dlg.close()
         _app().processEvents()
+
+
+def test_chat_settings_delete_provider_clears_keyring_credentials(tmp_path, monkeypatch):
+    import pet.chat.settings_dialog as sd
+    from pet.chat.settings_dialog import ChatSettingsDialog
+
+    app = _app()
+    cleared: list[str] = []
+
+    class FakeStore:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, _ref):
+            return ""
+
+        def set(self, _ref, _value):
+            return True
+
+        def clear(self, ref):
+            cleared.append(ref)
+            return True
+
+    monkeypatch.setattr(sd, "SecretStore", FakeStore)
+    dlg = ChatSettingsDialog(Config(tmp_path))
+    try:
+        dlg._add_provider()
+        pid = dlg.settings.active_provider
+        dlg._delete_provider()
+        assert f"provider/{pid}" in cleared
+        assert f"provider/{pid}/vision" in cleared
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
+def test_chat_settings_provider_id_not_reused_after_reopen(tmp_path):
+    from pet.chat.settings_dialog import ChatSettingsDialog
+
+    app = _app()
+    cfg = Config(tmp_path)
+    dlg = ChatSettingsDialog(cfg)
+    try:
+        dlg._add_provider()
+        first_pid = dlg.settings.active_provider
+        assert dlg.save() is True
+    finally:
+        dlg.close()
+        app.processEvents()
+
+    dlg2 = ChatSettingsDialog(Config(tmp_path))
+    try:
+        assert first_pid in dlg2.settings.providers
+        dlg2._delete_provider()
+        assert first_pid not in dlg2.settings.providers
+        assert dlg2.save() is True
+    finally:
+        dlg2.close()
+        app.processEvents()
+
+    dlg3 = ChatSettingsDialog(Config(tmp_path))
+    try:
+        dlg3._add_provider()
+        second_pid = dlg3.settings.active_provider
+        assert second_pid != first_pid
+        assert second_pid in dlg3.settings.providers
+    finally:
+        dlg3.close()
+        app.processEvents()
+
+
+def test_chat_settings_test_connection_empty_or_invalid_url_does_not_hang(tmp_path):
+    import time
+
+    from pet.chat.settings_dialog import ChatSettingsDialog
+
+    app = _app()
+    for url in ("", "not-a-url"):
+        dlg = ChatSettingsDialog(Config(tmp_path))
+        try:
+            dlg.url.setText(url)
+            dlg._run_test()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                app.processEvents()
+                if dlg.test.isEnabled() and dlg.result.text():
+                    break
+                time.sleep(0.01)
+            assert dlg.test.isEnabled() is True
+            assert dlg.test.text() == "测试连接"
+            assert dlg.result.text()
+            assert "API 地址无效" in dlg.result.text() or "失败" in dlg.result.text()
+        finally:
+            dlg.close()
+            app.processEvents()
+
+
+def test_chat_settings_test_worker_exception_always_reports_done(tmp_path, monkeypatch):
+    import time
+
+    import pet.chat.settings_dialog as sd
+    from pet.chat.settings_dialog import ChatSettingsDialog
+
+    app = _app()
+    monkeypatch.setattr(sd, "test_connection", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    dlg = ChatSettingsDialog(Config(tmp_path))
+    try:
+        dlg._run_test()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if dlg.test.isEnabled() and dlg.result.text():
+                break
+            time.sleep(0.01)
+        assert dlg.test.isEnabled() is True
+        assert dlg.test.text() == "测试连接"
+        assert "boom" in dlg.result.text()
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
+def test_chat_settings_save_failure_keeps_dialog_open(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    import pet.chat.settings_dialog as sd
+    from pet.chat.settings_dialog import ChatSettingsDialog
+
+    app = _app()
+    cfg = Config(tmp_path)
+    warnings: list = []
+    monkeypatch.setattr(sd.QMessageBox, "warning", lambda *a, **k: warnings.append(a))
+    monkeypatch.setattr(cfg, "save", lambda: False)
+    dlg = ChatSettingsDialog(cfg)
+    try:
+        dlg.prompt.setPlainText("未保存的新人设")
+        assert dlg.save() is False
+        assert warnings
+        assert QDialog.result(dlg) != QDialog.DialogCode.Accepted
+        assert dlg.prompt.toPlainText() == "未保存的新人设"
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
+def test_chat_settings_dirty_fields_preserve_external_edits(tmp_path):
+    from pet.chat.settings_dialog import ChatSettingsDialog
+
+    app = _app()
+    cfg = Config(tmp_path)
+    assert cfg.save() is True
+    dlg = ChatSettingsDialog(cfg)
+    try:
+        external = Config(tmp_path)
+        settings = external.chat_settings()
+        settings.default_system_prompt = "外部人设"
+        settings.active_config.model = "external-model"
+        external.set_chat_settings(settings)
+        external.set("system_notifications_enabled", False)
+        assert external.save() is True
+
+        assert dlg.save() is True
+        reloaded = Config(tmp_path).chat_settings()
+        assert reloaded.default_system_prompt == "外部人设"
+        assert reloaded.active_config.model == "external-model"
+        assert Config(tmp_path).get("system_notifications_enabled") is False
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
+def test_chat_settings_edited_prompt_and_provider_persist(tmp_path):
+    from pet.chat.settings_dialog import ChatSettingsDialog
+
+    app = _app()
+    cfg = Config(tmp_path)
+    dlg = ChatSettingsDialog(cfg)
+    try:
+        dlg.prompt.setPlainText("本地新人设")
+        dlg.model.setText("local-model")
+        dlg.system_notify_check.setChecked(False)
+        assert dlg.save() is True
+        reloaded = Config(tmp_path).chat_settings()
+        assert reloaded.default_system_prompt == "本地新人设"
+        assert reloaded.active_config.model == "local-model"
+        assert Config(tmp_path).get("system_notifications_enabled") is False
+    finally:
+        dlg.close()
+        app.processEvents()

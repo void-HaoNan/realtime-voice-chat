@@ -1,6 +1,7 @@
 from __future__ import annotations
 import functools
-import json, ssl, threading, urllib.error, urllib.request
+import http.client
+import json, ssl, threading, urllib.error, urllib.parse, urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -43,6 +44,45 @@ def _is_cert_verify_error(reason) -> bool:
 
 _CERT_HINT = '；如为代理/梯子拦截或自签名证书，可在 AI 设置中勾选"跳过 SSL 证书验证"后重试'
 
+_ORIGINAL_URLOPEN = urllib.request.urlopen
+
+
+def _origin_of(url: str) -> tuple[str, str, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or '').lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == 'https' else 80 if scheme == 'http' else None
+    return scheme, host, port
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_scheme, old_host, old_port = _origin_of(req.full_url)
+        new_scheme, new_host, new_port = _origin_of(newurl)
+        if (old_scheme not in ('http', 'https')
+                or new_scheme != old_scheme
+                or new_host != old_host
+                or new_port != old_port):
+            raise urllib.error.HTTPError(
+                req.full_url, code,
+                f'拒绝重定向到非受信或降级地址：{newurl}', headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _urlopen(req, timeout, context):
+    if urllib.request.urlopen is not _ORIGINAL_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout, context=context)
+    handlers = [_SameOriginRedirectHandler()]
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
+
 
 def build_browser_headers(extra: dict | None = None) -> dict[str, str]:
     """构造带浏览器特征的请求头，降低 Cloudflare 等 WAF 的机器人误判。
@@ -71,20 +111,24 @@ def test_connection(config, timeout: float = 10.0):
         headers = build_browser_headers({'Content-Type': 'application/json'})
         if config.api_key: headers['Authorization'] = f'Bearer {config.api_key}'
         req = urllib.request.Request(endpoint, data=json.dumps(payload, ensure_ascii=False).encode('utf-8'), headers=headers, method='POST')
-        with urllib.request.urlopen(req, timeout=timeout, context=_make_ssl_context(config.verify_ssl)) as resp:
+        with _urlopen(req, timeout=timeout, context=_make_ssl_context(config.verify_ssl)) as resp:
             resp.read(4096)
             return True, f'连接成功（HTTP {resp.status}）'
     except urllib.error.HTTPError as exc:
         detail = exc.read(2048).decode('utf-8', 'replace')
-        msg = _safe_error_detail(detail)
+        msg = _safe_error_detail(detail) if detail.strip() else str(exc.reason or 'Provider 请求失败')
         if exc.code in (401, 403): return False, f'认证失败（HTTP {exc.code}）：{msg}'
         return False, f'请求失败（HTTP {exc.code}）：{msg}'
     except urllib.error.URLError as exc:
         reason = exc.reason
         hint = _CERT_HINT if _is_cert_verify_error(reason) else ''
         return False, f'网络连接失败：{reason}{hint}'
-    except OSError as exc:
+    except ValueError as exc:
+        return False, f'API 地址无效：{exc}'
+    except (http.client.HTTPException, OSError) as exc:
         return False, f'网络请求失败：{exc}'
+    except Exception as exc:
+        return False, f'请求失败：{exc}'
 
 def normalize_chat_endpoint(base_url,chat_path='/v1/chat/completions'):
     base=str(base_url or '').strip().rstrip('/'); path=str(chat_path or '/v1/chat/completions').strip(); path=path if path.startswith('/') else '/'+path
@@ -96,6 +140,10 @@ def normalize_chat_endpoint(base_url,chat_path='/v1/chat/completions'):
 class ProviderError(RuntimeError):
     def __init__(self,message,status=None): self.status=status; super().__init__(f'HTTP {status}: {message}' if status else message)
 
+_SSE_EVENT_BOUNDARY = _re.compile(
+    rb'\r\n\r\n|\r\n\n|\r\n\r|\n\r\n|\r\r\n|\n\n|\n\r|\r\r')
+
+
 class SSEParser:
     def __init__(self): self._buffer=b''; self.done=False; self.finish_reason=None
     def feed_events(self,chunk:bytes):
@@ -103,13 +151,11 @@ class SSEParser:
         if len(self._buffer)>1024*1024: raise ProviderError('SSE 缓冲超过 1MB 上限（服务端未按事件分隔）')  # 审查 GLM-M5：防异常 provider 无界堆积
         out=[]
         while True:
-            found=None
-            for marker in (b'\r\n\r\n',b'\n\n'):
-                i=self._buffer.find(marker)
-                if i>=0: found=(i,marker); break
-            if not found: break
-            i,marker=found; event=self._buffer[:i]; self._buffer=self._buffer[i+len(marker):]; data=[]
-            for line in event.replace(b'\r\n',b'\n').split(b'\n'):
+            match=_SSE_EVENT_BOUNDARY.search(self._buffer)
+            if not match: break
+            event=self._buffer[:match.start()]; self._buffer=self._buffer[match.end():]; data=[]
+            normalized=event.replace(b'\r\n',b'\n').replace(b'\r',b'\n')
+            for line in normalized.split(b'\n'):
                 if line and not line.startswith(b':') and line.startswith(b'data:'): data.append(line[5:].lstrip().decode('utf-8','replace'))
             if not data: continue
             payload_text='\n'.join(data).strip()
@@ -214,13 +260,17 @@ class OpenAICompatibleProvider:
         headers=build_browser_headers({'Content-Type':'application/json','Accept':accept})
         if config.api_key: headers['Authorization']=f'Bearer {config.api_key}'
         req=urllib.request.Request(endpoint,data=json.dumps(payload,ensure_ascii=False).encode('utf-8'),headers=headers,method='POST')
-        try: return urllib.request.urlopen(req,timeout=config.timeout,context=_make_ssl_context(config.verify_ssl))
+        try: return _urlopen(req,timeout=config.timeout,context=_make_ssl_context(config.verify_ssl))
         except urllib.error.HTTPError as exc:
-            detail=exc.read(2048).decode('utf-8','replace'); raise ProviderError(_safe_error_detail(detail),exc.code) from exc
+            detail=exc.read(2048).decode('utf-8','replace')
+            msg=_safe_error_detail(detail) if detail.strip() else str(exc.reason or 'Provider 请求失败')
+            raise ProviderError(msg,exc.code) from exc
         except urllib.error.URLError as exc:
             reason=exc.reason; hint=_CERT_HINT if _is_cert_verify_error(reason) else ''
             raise ProviderError(f'网络连接失败：{reason}{hint}') from exc
-        except OSError as exc: raise ProviderError(f'网络请求失败：{exc}') from exc
+        except ValueError as exc:
+            raise ProviderError(f'API 地址无效：{exc}') from exc
+        except (http.client.HTTPException, OSError) as exc: raise ProviderError(f'网络请求失败：{exc}') from exc
 
     def stream(self,messages:list[dict[str,Any]],config:ProviderConfig,cancel_event:threading.Event,response_holder:list|None=None)->Iterator[str]:
         web=getattr(config,'web_search',None)
@@ -267,8 +317,14 @@ class OpenAICompatibleProvider:
         except ValueError as exc: raise ProviderError('Provider 返回了无效 JSON') from exc
         if isinstance(data,dict) and data.get('error'):
             err=data['error']; raise ProviderError(str(err.get('message','Provider 返回错误') if isinstance(err,dict) else err))
-        try: return data['choices'][0]['message'] or {}
+        try:
+            choice=data['choices'][0]
+            message=choice['message'] or {}
         except (KeyError,IndexError,TypeError) as exc: raise ProviderError('Provider 返回格式不符合 Chat Completions') from exc
+        finish_reason=choice.get('finish_reason') if isinstance(choice,dict) else None
+        if finish_reason and isinstance(message,dict):
+            message={**message,'finish_reason':finish_reason}
+        return message
 
     def _run_tool(self,name,args,web,config,timeout):
         """执行一次工具调用 → (给模型的结果文本, 是否成功, 状态提示列表)。"""

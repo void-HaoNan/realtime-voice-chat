@@ -166,10 +166,10 @@ def _mac_set_window_all_spaces(view_id: int) -> bool:
     """让合成窗加入所有 Spaces；每次显示时重放，以覆盖原生窗口重建。"""
     if sys.platform != 'darwin':
         return False
-    from PySide6.QtGui import QGuiApplication
-    if QGuiApplication.platformName() != 'cocoa':
-        return False  # offscreen 的 winId 不是 NSView 指针
     try:
+        from PySide6.QtGui import QGuiApplication
+        if QGuiApplication.platformName() != 'cocoa':
+            return False  # offscreen 的 winId 不是 NSView 指针
         import ctypes
         import ctypes.util
 

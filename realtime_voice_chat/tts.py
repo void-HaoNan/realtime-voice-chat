@@ -12,9 +12,11 @@ audio_params.format=pcm 逐片 base64（协议照 pet/tts/doubao.py 2026-10-13 �
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import struct
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -39,6 +41,35 @@ def parse_wav_header(header: bytes) -> StreamFormat:
     if audio_format != 1:
         raise ValueError(f"非 PCM 格式: {audio_format}")
     return StreamFormat(sample_rate=rate, channels=channels, bits=bits)
+
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(str(url or "")).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def build_url_opener(url: str):
+    """loopback 返回绕过系统代理的 opener；其余返回 None 走默认 urlopen。"""
+    if is_loopback_url(url):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return None
+
+
+def _open_url(req: urllib.request.Request, timeout: float):
+    opener = build_url_opener(req.full_url)
+    if opener is None:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return opener.open(req, timeout=timeout)
 
 
 class TtsStream:
@@ -134,7 +165,7 @@ class GptSovitsLocalTts:
             headers={"Content-Type": "application/json"},
         )
         try:
-            resp = urllib.request.urlopen(req, timeout=self._timeout)
+            resp = _open_url(req, self._timeout)
         except (urllib.error.URLError, OSError) as exc:
             raise TtsUnavailable(f"GPT-SoVITS 连接失败：{exc}") from exc
         header = resp.read(44)

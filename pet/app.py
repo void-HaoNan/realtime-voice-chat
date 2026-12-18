@@ -72,6 +72,21 @@ _persona_pickers = weakref.WeakKeyDictionary()
 _LIVE_SHELLS: "weakref.WeakSet" = weakref.WeakSet()
 
 
+def _notify_voice_chat_context_cleared() -> bool:
+    """设置页删除上下文后，同步本进程内仍在运行的语音对话服务（跨进程走标记文件）。"""
+    handled = False
+    for shell in list(_LIVE_SHELLS):
+        clear = getattr(shell, "_clear_running_voice_chat_history", None)
+        if not callable(clear):
+            continue
+        handled = True
+        try:
+            clear()
+        except Exception:
+            logging.exception("清空语音对话上下文：同步运行中的服务失败")
+    return handled
+
+
 class _BackgroundResult(QObject):
     done = Signal(bool, object)
 
@@ -590,33 +605,46 @@ class PetInstance:
         if character_id == current:
             return
 
-        # 先保存配置，即使后续加载失败也记住用户选择
         self.config.set('character', character_id)
-        self.config.save()
-
         try:
-            # 预创建新库，失败则保留当前角色（在动旧窗口之前完成）
+            # 预创建新库，失败则回滚并保留当前角色（在动旧窗口之前完成）
             lib = self._create_library(character_id)
         except Exception as exc:
+            self.config.set('character', current)
             logging.exception('切换角色失败: %s', character_id)
             _show_startup_error('切换角色失败', str(exc))
             return
 
         logging.info('切换角色: %s -> %s', current, character_id)
 
-        # 批5.2 P1-1：碰撞会话由**本窗**自持（每窗一个）——热切换
-        # 只重建本窗的 session（detach 旧窗 client → 停/重建本窗会话 →
-        # 新窗 attach 到新会话）。C2 前向地雷（多窗下任一窗热切换拆共享进程级
-        # IPC）随「不再共享」自然消解。
-        # 4.4a：碰撞 IPC 会话随多进程多宠退役层停用；热切换只做解码侧收尾。
-        # 批5.3 起共享解码为进程级 hub（DecodeFanoutHub），不随热切换停；
-        # 窗侧只经 _broker_unregister 逐素材收尾。
         old_win = self.win
-        old_win.detach_decode_sessions()
+        old_agent = getattr(old_win, 'agent_link_manager', None)
+        old_proactive = getattr(old_win, 'proactive_watcher', None)
+        try:
+            self._build_window(
+                character_id, lib=lib, build_tray=(self is self.shell.instance))
+        except Exception as exc:
+            self.config.set('character', current)
+            if self.win is old_win:
+                old_win.agent_link_manager = old_agent
+                old_win.proactive_watcher = old_proactive
+            logging.exception('切换角色失败: %s', character_id)
+            _show_startup_error('切换角色失败', str(exc))
+            return
+
+        try:
+            self.config.save()
+        except Exception:
+            logging.exception('保存切换后的角色失败: %s', character_id)
+
+        # 新窗已成功建好才解绑旧窗（解码会话/共享子系统）；失败路径旧窗保持完整绑定。
+        try:
+            old_win.detach_decode_sessions()
+        except Exception:
+            logging.exception('切换角色：解绑旧窗解码会话失败')
         old_win.agent_link_manager = None
         old_win.proactive_watcher = None
-        # 主窗热切换才换托盘（进程级单托盘）；非主窗热切换不动共享托盘。
-        self._build_window(character_id, lib=lib, build_tray=(self is self.shell.instance))
+
         if self.enable_chat:
             for chat_window in (self.legacy_chat_window, self.modern_chat_window):
                 if chat_window is not None:
@@ -917,9 +945,14 @@ class PetInstance:
 
     def _update_bubble_suppression_for_settings(self) -> None:
         """任一设置窗口打开/独立设置进程存活时暂停桌宠气泡，避免气泡盖住设置界面。"""
-        if getattr(self, "win", None) is None:
-            return
         shell = getattr(self, "shell", None)
+        win = getattr(self, "win", None)
+        overlay = getattr(shell, "_overlay_shell", None) if shell is not None else None
+        if overlay is None and shell is not None:
+            overlay = getattr(shell, "win", None)
+        target = win if win is not None else overlay
+        if target is None:
+            return
         # 独立设置进程在跑时主进程没有对话框对象，只能看 shell 上的存活标记：
         # 锁文件存在期由 AppShell 维护（watcher 立即 + 3s 轮询兜底清除）。
         external_settings = bool(getattr(shell, "_settings_child_active", False)) if shell is not None else False
@@ -928,7 +961,9 @@ class PetInstance:
             or getattr(self, "chat_settings_dialog", None) is not None
             or external_settings
         )
-        self.win.set_bubble_suppressed(any_open)
+        setter = getattr(target, "set_bubble_suppressed", None)
+        if callable(setter):
+            setter(any_open)
 
     def open_modern_settings(self, initial_page: str | None = None) -> None:
         # 默认路径：设置页拉到独立进程（关窗即进程退出，OS 回收首开留下的
@@ -1114,12 +1149,23 @@ class PetInstance:
             logging.exception("同步识屏问答到会话记录失败")
 
     def _set_autostart(self, enabled: bool, win=None) -> bool:
-        ok = autostart_mod.set_enabled(bool(enabled))
-        self.config.set("autostart_wanted", bool(enabled))
+        enabled = bool(enabled)
+        ok = autostart_mod.set_enabled(enabled)
+        if ok:
+            actual = enabled
+        else:
+            try:
+                actual = bool(autostart_mod.is_enabled())
+            except Exception:
+                actual = bool(self.config.get("autostart_wanted", False))
+        self.config.set("autostart_wanted", actual)
         self.config.save()
         target = win or self.win
         if target is not None and not ok:
-            target.show_bubble("开机自启写入失败，请检查系统登录项或安全软件设置。", duration_ms=6000)
+            target.show_bubble(
+                f"开机自启设置失败，系统当前仍为{'开启' if actual else '关闭'}状态，请检查系统登录项或安全软件设置。",
+                duration_ms=6000,
+            )
         return ok
 
     def _check_autostart_wanted(self) -> None:
@@ -2858,6 +2904,8 @@ class AppShell:
         """设置进程存活轮询：崩溃/漏事件时兜底解除气泡抑制；顺带消费指令。"""
         # 4.4a：D12 指令消费的轮询兜底（目录 watcher 漏事件/网络盘等场景）。
         self._consume_settings_command()
+        self._sync_voice_chat_context_presence(
+            cleared=self._consume_voice_chat_context_clear_marker())
         self._refresh_legacy_profile_if_changed()
         if not bool(getattr(self, "_settings_child_active", False)):
             return
@@ -3025,6 +3073,54 @@ class AppShell:
         self._settings_watch_timer.setInterval(3000)
         self._settings_watch_timer.timeout.connect(self._poll_settings_process)
         self._watch_config_file()
+        self._sync_voice_chat_context_presence(
+            cleared=self._consume_voice_chat_context_clear_marker())
+
+    def _context_clear_marker_path(self):
+        config_dir = getattr(self.config, "dir", None)
+        if config_dir is None:
+            return None
+        try:
+            from .voice_chat.settings_page import CONTEXT_CLEAR_MARKER_NAME
+        except Exception:
+            CONTEXT_CLEAR_MARKER_NAME = "voice-chat-context.cleared"
+        return Path(config_dir) / CONTEXT_CLEAR_MARKER_NAME
+
+    def _clear_running_voice_chat_history(self) -> None:
+        service = getattr(self, "voice_chat_service", None)
+        clear = getattr(service, "clear_history", None)
+        if not callable(clear):
+            return
+        try:
+            clear()
+        except Exception:
+            logging.exception("清空语音对话上下文：同步运行中的服务失败")
+
+    def _consume_voice_chat_context_clear_marker(self) -> bool:
+        marker = self._context_clear_marker_path()
+        if marker is None:
+            return False
+        try:
+            if not marker.exists():
+                return False
+            marker.unlink()
+        except OSError:
+            return False
+        self._clear_running_voice_chat_history()
+        return True
+
+    def _context_history_path(self):
+        from realtime_voice_chat.context import context_file_path
+
+        return context_file_path(self.config)
+
+    def _sync_voice_chat_context_presence(self, *, cleared: bool = False) -> None:
+        path = self._context_history_path()
+        present = bool(path is not None and path.exists())
+        previous = getattr(self, "_voice_chat_context_present", None)
+        if not cleared and previous is True and not present:
+            self._clear_running_voice_chat_history()
+        self._voice_chat_context_present = present
 
     def _watch_config_file(self) -> None:
         """确保 config.json 在监视列表里（os.replace 换 inode 后被 Qt 自动移除）。"""
@@ -3074,6 +3170,8 @@ class AppShell:
         self._refresh_legacy_profile_if_changed()
         # 4.4a：D12 指令通道的目录侧消费（原子 os.replace 会在目录里产生事件）。
         self._consume_settings_command()
+        self._sync_voice_chat_context_presence(
+            cleared=self._consume_voice_chat_context_clear_marker())
         if self._config_signature() != getattr(self, "_last_config_signature", None):
             self._arm_config_reload()
         # 锁文件出现 = 设置进程已起来（启动窗口结束）；锁文件消失 = 设置进程
@@ -4513,10 +4611,27 @@ class AppShell:
             if self.instance is None:
                 return
             win = self.instance.win
-            if win is None:
+            if win is not None:
+                win.show()
+                win.raise_()
                 return
-            win.show()
-            win.raise_()
+            overlay = getattr(self, "_overlay_shell", None)
+            if overlay is None:
+                return
+            selector = getattr(overlay, "select_slot", None)
+            if callable(selector):
+                try:
+                    if selector(0):
+                        return
+                except Exception:
+                    logging.exception("Dock 菜单显示桌宠：overlay 定位主宠失败")
+            set_visible = getattr(overlay, "set_pet_visible", None)
+            if callable(set_visible):
+                set_visible(True)
+            sprite = getattr(overlay, "sprite", None)
+            set_sprite_visible = getattr(overlay, "set_sprite_visible", None)
+            if sprite is not None and callable(set_sprite_visible):
+                set_sprite_visible(sprite, True)
 
         # N-2：Dock 菜单只装一次，动作必须动态解析当前主窗实例——
         # 主窗经「退出这只」退掉并提升新主窗后，绑旧实例会把死窗复活。
@@ -4525,7 +4640,9 @@ class AppShell:
         if self.enable_chat:
             menu.addAction("AI 对话", lambda: self.instance is not None and self.instance.open_chat())
         menu.addSeparator()
-        quit_callback = getattr(self.app, "quit", None)
+        quit_callback = getattr(self, "request_app_quit", None)
+        if not callable(quit_callback):
+            quit_callback = getattr(self.app, "quit", None)
         if callable(quit_callback):
             menu.addAction("退出", quit_callback)
         install_dock_menu = getattr(menu, "setAsDockMenu", None)

@@ -141,3 +141,16 @@ def test_petwindow_covers_normal_and_capture_mode_on_darwin(monkeypatch, tmp_pat
     finally:
         win.close()
         app.processEvents()
+
+
+def test_mac_spaces_platform_check_never_raises(monkeypatch):
+    """QGuiApplication.platformName() 异常必须被吞掉并返回 False。"""
+    from PySide6.QtGui import QGuiApplication
+
+    monkeypatch.setattr(platform_mac.sys, "platform", "darwin")
+
+    def boom():
+        raise RuntimeError("platform unavailable")
+
+    monkeypatch.setattr(QGuiApplication, "platformName", boom)
+    assert platform_mac._mac_set_window_all_spaces(0) is False

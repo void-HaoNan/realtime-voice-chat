@@ -215,7 +215,11 @@ class SlotRoutedConfig:
     @property
     def data(self) -> dict:
         """有效配置数据 = 主配置（``get`` 的读源，非 per-slot 键都从这里来）。"""
-        return {**self._main.data, **self._cleaned_slot_data(), **self._pending_slot}
+        slot_data = self._cleaned_slot_data()
+        raw_slot = self._slot_values()
+        local = {key: raw_slot[key] for key in SLOT_LOCAL_KEYS
+                 if isinstance(raw_slot, dict) and raw_slot.get(key) is not None}
+        return {**self._main.data, **slot_data, **local, **self._pending_slot}
 
     # ------------------------------------------------------------ 读写路由
     def get(self, key, default=None):
@@ -233,7 +237,7 @@ class SlotRoutedConfig:
             if key in self._pending_slot:
                 return self._pending_slot[key]
             value = self._slot_values().get(key)
-            return value if value is not None else default
+            return value if value is not None else self._main.get(key, default)
         return self._main.get(key, default)
 
     def set(self, key, value):
@@ -358,7 +362,13 @@ class SlotRoutedConfig:
         刚被自己作废的基线会让他此后每一次保存都被判"过期"——那是把用户关在门外，不是
         保护。解钉后下一次读按当前磁盘代次重新取基线。
         """
-        snapshot = pet_profiles.read_slot_snapshot(self._instance.dir, self._slot_id)
+        try:
+            snapshot = pet_profiles.read_slot_snapshot(self._instance.dir, self._slot_id)
+        except pet_profiles.SlotRangeError as exc:
+            logging.warning("恢复默认（本宠）：槽编号越界，未做任何改动: %s", exc)
+            self._pinned_edit_generation = _UNPINNED
+            self._invalidate_slot_snapshot()
+            return False
         if snapshot.status != "ok":
             logging.warning(
                 "恢复默认（本宠）：档案或代次不可信（%s），未做任何改动: %s",
@@ -395,8 +405,12 @@ class SlotRoutedConfig:
         弹回去（#304 的「闪一下」）。只刷新只读视图（``refresh_profile_view`` 同一
         接缝），用户草稿与 ``_pinned_edit_generation`` 一个都不碰。
         """
-        ok = pet_profiles.write_profile_geometry(
-            self.dir, self._slot_id, geometry, generation=generation).ok
+        try:
+            ok = pet_profiles.write_profile_geometry(
+                self.dir, self._slot_id, geometry, generation=generation).ok
+        except pet_profiles.SlotRangeError as exc:
+            logging.warning("保存这只桌宠的几何失败：槽编号越界 (%s)", exc)
+            return False
         if ok:
             self.refresh_profile_view()
         return ok
@@ -483,9 +497,27 @@ class SlotRoutedConfig:
         self._slot_values()
         return self._slot_snapshot.generation
 
+    def set_character_alias(self, character_id: str, name: str) -> None:
+        """角色别名走路由保存：与其它全局键同一套 pending / 失败描述记账。"""
+        aliases = self._main.data.get("character_aliases")
+        aliases = dict(aliases) if isinstance(aliases, dict) else {}
+        clean = (name or "").strip()[:24]
+        if clean:
+            aliases[character_id] = clean
+        else:
+            aliases.pop(character_id, None)
+        self.set("character_aliases", aliases)
+        self.save()
+
     def __getattr__(self, name):
         """其余属性面一律转发主配置（chat / 角色别名 / 点击台词 / 密钥 / 域入口）。"""
-        return getattr(self._main, name)
+        if name.startswith("_"):
+            raise AttributeError(name)
+        try:
+            main = object.__getattribute__(self, "_main")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(main, name)
 
     # ------------------------------------------------------------ 清洗读源
     def _cleaned_slot_value(self, key, raw_value):
@@ -501,7 +533,8 @@ class SlotRoutedConfig:
     # ------------------------------------------------------------ 落盘内部
     def _invalidate_slot_snapshot(self) -> None:
         """作废档案快照与清洗读源（落盘/重读后按需重取，两者同代）。"""
-        if not self._pending_slot:
+        if (not self._pending_slot or self._slot_snapshot is None
+                or self._slot_snapshot.status != "ok"):
             self._slot_snapshot = None
             self._slot_reader = None
 
@@ -513,9 +546,15 @@ class SlotRoutedConfig:
         会被静默抹掉）。之后 ``reload()`` 作废快照重读只影响**显示**，不影响这个基线
         ——写路径只认基线（见 :meth:`_flush_slot`）。
         """
-        if self._slot_snapshot is None or self._slot_snapshot.status != "ok":
-            self._slot_snapshot = pet_profiles.read_slot_snapshot(
-                self._instance.dir, self._slot_id)
+        if self._slot_snapshot is None:
+            slot_id = self._slot_id
+            if not pet_profiles.SLOT_MIN <= slot_id <= pet_profiles.SLOT_MAX:
+                self._slot_snapshot = pet_profiles.SlotSnapshot(
+                    slot=slot_id, status="corrupt", generation=None,
+                    reason=f"槽编号 {slot_id} 超出 {pet_profiles.SLOT_MIN}..{pet_profiles.SLOT_MAX}")
+            else:
+                self._slot_snapshot = pet_profiles.read_slot_snapshot(
+                    self._instance.dir, slot_id)
             self._slot_reader = None
             if (self._pinned_edit_generation is _UNPINNED
                     and self._slot_snapshot.status == "ok"):
@@ -565,20 +604,29 @@ class SlotRoutedConfig:
             self._invalidate_slot_snapshot()
             return True
         flag = bool(pending.pop("user_customized")) if "user_customized" in pending else None
+        if self._slot_snapshot is not None and self._slot_snapshot.status != "ok":
+            self._slot_snapshot = None
+            self._slot_reader = None
         generation = self._pin_edit_generation()
         if generation is None:
             snapshot = self._slot_snapshot
             status = snapshot.status if snapshot is not None else ""
+            try:
+                failure_path = str(pet_profiles.slot_profile_path(
+                    self._instance.dir, self._slot_id))
+            except pet_profiles.SlotRangeError:
+                failure_path = str(getattr(self._instance, "path", ""))
             self._last_slot_failure = SaveFailure(
                 kind=classify_slot_status(status), status=status,
                 reason=str(getattr(snapshot, "reason", "") or "档案或代次不可信"),
-                path=str(pet_profiles.slot_profile_path(self._instance.dir, self._slot_id)))
+                path=failure_path)
             logging.warning(
                 "保存这只桌宠的独立设置失败：档案或代次不可信，一个字节都没写（%s）",
                 status or "unknown")
             if flag is not None:
                 pending["user_customized"] = flag
             self._pending_slot = {**pending, **self._pending_slot}
+            self._invalidate_slot_snapshot()
             return False
         result = pet_profiles.write_profile_settings(
             self._instance.dir, self._slot_id, pending, user_customized=flag,
@@ -734,6 +782,12 @@ def route_settings_config(config):
     slot_id = overlay_settings_command.slot_from_instance_id(identity)
     base = getattr(config, "dir", None)
     if base is None:
+        return config
+    if slot_id is not None and not (
+            pet_profiles.SLOT_MIN <= slot_id <= pet_profiles.SLOT_MAX):
+        logging.warning(
+            "配置身份 %r 的槽编号 %s 超出范围 %s..%s：拒绝分流（设置窗按原配置打开，保存将被拒绝）",
+            identity, slot_id, pet_profiles.SLOT_MIN, pet_profiles.SLOT_MAX)
         return config
     if slot_id is None:
         if identity:

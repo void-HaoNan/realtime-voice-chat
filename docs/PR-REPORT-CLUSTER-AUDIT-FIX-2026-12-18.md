@@ -220,3 +220,142 @@
 
 - 未新增持久化 config 键；新增 2 个 UI 行（LLM 密钥行写 keyring `voice_chat/llm_key`，弹幕朗读行写既有 `voice_chat_danmaku_speak`），语音域行数 36→38（测试已同步）。
 - 回滚：按文件回退本批修改即可；LLM 密钥写入 keyring 的条目需用户在设置页清除或手动删除。
+
+
+---
+
+## 第二轮：第二批集群修复（2026-12-18）
+
+> 本批在第一轮提交 `cf77b1f` 之后追加：9 个并行工作包（WP13–WP21），覆盖剩余高优先级 P2/P3 与未修项。
+
+### 第二轮修改文件说明
+
+#### 实现
+
+| 文件 | 增删 | 改动意图 |
+|---|---|---|
+| `pet/animation_thumbnail.py` | +2 / -1 | 在途解码等待超时 |
+| `pet/app.py` | +141 / -24 | overlay 设置气泡抑制、切角色失败回滚解绑、自启同步系统态、Dock overlay 显示/退出、清空上下文运行期同步；撤回 --slot/offset 变更保持既有契约 |
+| `pet/catalog.py` | +34 / -17 | Infinity/1e999 防溢出、manifest 候选续试、XDG 空值回退、iterdir 容错 |
+| `pet/character_pack.py` | +32 / -34 | core_gaps 复用 admissible（含画布）；set_active 写失败返回 False |
+| `pet/chat/memory_extract.py` | +91 / -26 | 移除 4000 字符硬截断；截断 JSON 抢救操作；finish_reason 截断检测 |
+| `pet/chat/memory_recall.py` | +6 / -4 | 缺时间戳中性衰减；缺 id 命中键统一 |
+| `pet/chat/models.py` | +30 / -3 | _safe_int/_safe_float 防 Overflow/Infinity；SecretStore.clear |
+| `pet/chat/providers.py` | +71 / -15 | SSE 混合换行解析；同源重定向处理器防 Authorization 泄露；错误元组返回 |
+| `pet/chat/service.py` | +20 / -5 | 多模态/图片消息记忆提炼取当前轮用户文本 |
+| `pet/chat/session_store.py` | +102 / -29 | close_root/close_all 排空后再摘 writer、并发 close_root 串行、flush 失败粘滞、reset 跳过在途关闭 |
+| `pet/chat/settings_dialog.py` | +187 / -84 | 删除 Provider 清 keyring/ID 不复用、测试连接异常兜底、保存失败不关闭、脏写合并 |
+| `pet/config.py` | +144 / -20 | reload 保留 web_search key 并归一化/损坏备份去重/布尔统一清洗 |
+| `pet/frame_cache.py` | +39 / -29 | ByteBudgetLru 复合操作加锁线程安全 |
+| `pet/frameseq_clip.py` | +24 / -11 | 非对象 meta 容错/失败构造不残留；坏帧同步兜底推进 |
+| `pet/hotkey_spec.py` | +5 / -4 | num+ 混合大小写归一 |
+| `pet/hotkeys.py` | +11 / -1 | 重复绑定预检明确原因 |
+| `pet/modern_settings_dialog.py` | +28 / -9 | QuickLaunchEditor 已删保护、proactive 页门控/坏值清洗、白名单通配符转义 |
+| `pet/overlay_shell.py` | +95 / -17 | 点击台词/识屏走提醒门禁；hidden 不吞提醒；子宠承载恢复；跨窗 bounds 先更新；菜单回调等 destroyed |
+| `pet/pack_download.py` | +21 / -7 | 416 重建/超声明字节换源/损坏 journal/非对象 character.json 容错 |
+| `pet/platform_mac.py` | +3 / -3 | platformName 检查移入 try |
+| `pet/platform_win.py` | +17 / -2 | GetMonitorInfoW/HWND API 签名 |
+| `pet/screen_capture/actions.py` | +47 / -8 | 翻译/问答能力每次现算并在执行入口校验 enabled/active_config |
+| `pet/screen_capture/ask_dialog.py` | +15 / -3 | 新会话清输入/滚到底并防删除后定时器异常 |
+| `pet/screen_capture/controller.py` | +53 / -4 | 缓存 screen 随拓扑失效；teardown 异常兜底回 IDLE |
+| `pet/screen_capture/overlay.py` | +26 / -6 | 动作条能力可动态刷新 |
+| `pet/screen_capture/result_panel.py` | +13 / -7 | 同原文重翻保持语言选择；空正文隐藏复制按钮 |
+| `pet/screen_capture/vision_bridge.py` | +9 / -1 | resolve_chat_context 显式拒绝关闭/未配置服务 |
+| `pet/settings_close_flow.py` | +1 / -1 | 去除用户文案 Markdown 星号 |
+| `pet/settings_features.py` | +24 / -6 | 未知版本不降级保存；批量按钮同步语音域 toggle |
+| `pet/settings_hotkeys.py` | +68 / -3 | 未激活模块热键行隐藏/不写回；重复绑定预检提示 |
+| `pet/settings_menu_layout_editor.py` | +50 / -9 | 损坏布局清洗、删除子菜单保留子项、空别名不二次嵌套、空 action 列表语义 |
+| `pet/settings_pet_controls.py` | +34 / -21 | 模板导入全局/Agent 层正确合并；menu_radius 保留配置值；proactive 门控 |
+| `pet/settings_reset_defaults.py` | +33 / -10 | 重置收尾异常隔离保关闭/防旧值回写；确认框释放 |
+| `pet/settings_slot_config.py` | +65 / -11 | 越界 slot 身份安全拒绝；不可信快照缓存；本地键回落一致；getattr 递归保护 |
+| `pet/speech_bubble.py` | +72 / -10 | 图片解码缓存、交互回调异常兜底、reflow 保留剩余寿命、穿透派生统一 |
+| `pet/updater.py` | +4 / -3 | 可信 GitHub 路径前缀精确校验；HTTPException 换镜像 |
+| `pet/vision.py` | +13 / -3 | GetTickCount64/回绕处理；Any 导入 |
+| `pet/voice/chime_service.py` | +172 / -36 | 停用取消排队/在飞报时、播放器半初始化自愈、缓存上限运行期生效、speak 不弹气泡、锁屏懒读、stop→start 复位 |
+| `pet/voice/self_talk.py` | +15 / -5 | _has_audio 校验完整 RIFF/WAVE；DSH_PET_TTS_URL 覆盖优先经典缓存 |
+| `pet/voice_chat/settings_page.py` | +22 / -3 | 清空上下文跨进程标记 + 本进程直清 |
+| `pet/voice_chime.py` | +36 / -4 | 字符串 false 归一；语言按实际后端 voice 推导 |
+| `pet/win_job.py` | +27 / -18 | SetInformationJobObject 失败关句柄；_api 初始化加锁 |
+| `pet/window.py` | +14 / -4 | 普通/sticky 气泡遵循提醒门禁，交互气泡不被覆盖 |
+| `pet/window_alerts.py` | +78 / -3 | priority1 sticky 回队；同 ID 优先级门禁；台词让路；legacy 限时剩余 TTL |
+| `realtime_voice_chat/arbiter.py` | +7 / -6 | 去重表 _prune_seen 改增量清理，保留 120s 窗口 |
+| `realtime_voice_chat/danmaku_source.py` | +222 / -72 | 每代独立 stop Event/代次隔离，B站 op=8 鉴权 code 校验与旧线程隔离 |
+| `realtime_voice_chat/tts.py` | +32 / -1 | 本地 loopback TTS 用 ProxyHandler({}) 绕过系统代理；is_loopback_url 精确 IP 校验 |
+
+#### 测试（新增/更新回归）
+
+| 文件 | 增删 |
+|---|---|
+| `tests/test_alert_queue.py` | +94 / -0 |
+| `tests/test_animation_thumbnail_cache.py` | +21 / -0 |
+| `tests/test_api_provider_list.py` | +189 / -0 |
+| `tests/test_catalog_pack_order.py` | +68 / -0 |
+| `tests/test_character_pack.py` | +46 / -0 |
+| `tests/test_chat_memory_extract.py` | +35 / -0 |
+| `tests/test_chat_service.py` | +46 / -0 |
+| `tests/test_chat_subsystem.py` | +61 / -0 |
+| `tests/test_chat_thinking_web_search.py` | +96 / -1 |
+| `tests/test_config_key_migration.py` | +35 / -0 |
+| `tests/test_config_reload_null.py` | +35 / -0 |
+| `tests/test_config_schema.py` | +75 / -0 |
+| `tests/test_feature_modules_gating.py` | +17 / -0 |
+| `tests/test_ffmpeg_job_object.py` | +65 / -0 |
+| `tests/test_frameseq_clip.py` | +63 / -0 |
+| `tests/test_hotkeys.py` | +29 / -0 |
+| `tests/test_memory_recall.py` | +44 / -0 |
+| `tests/test_menu_tree_release.py` | +3 / -1 |
+| `tests/test_meta_cache_budget.py` | +32 / -0 |
+| `tests/test_overlay_chat_proactive.py` | +70 / -0 |
+| `tests/test_overlay_shell.py` | +102 / -0 |
+| `tests/test_pack_download.py` | +104 / -0 |
+| `tests/test_platform_mac_shadow.py` | +13 / -0 |
+| `tests/test_platform_non_rude.py` | +57 / -0 |
+| `tests/test_screen_capture_actions.py` | +130 / -0 |
+| `tests/test_screen_capture_ask_dialog.py` | +62 / -0 |
+| `tests/test_screen_capture_controller.py` | +81 / -0 |
+| `tests/test_screen_capture_overlay.py` | +18 / -0 |
+| `tests/test_screen_capture_result_panel.py` | +45 / -0 |
+| `tests/test_self_talk_voice_precache.py` | +32 / -0 |
+| `tests/test_session_store_async.py` | +186 / -6 |
+| `tests/test_settings_features.py` | +52 / -0 |
+| `tests/test_settings_reset_defaults.py` | +56 / -0 |
+| `tests/test_settings_slot_config_route.py` | +99 / -0 |
+| `tests/test_settings_stale_form_exit.py` | +6 / -0 |
+| `tests/test_speech_bubble.py` | +106 / -0 |
+| `tests/test_updater.py` | +50 / -0 |
+| `tests/test_vision.py` | +38 / -0 |
+| `tests/test_voice_chat_arbiter.py` | +25 / -0 |
+| `tests/test_voice_chat_danmaku.py` | +186 / -0 |
+| `tests/test_voice_chat_danmaku_flow.py` | +15 / -0 |
+| `tests/test_voice_chat_settings_page.py` | +62 / -0 |
+| `tests/test_voice_chat_tts.py` | +80 / -6 |
+| `tests/test_voice_chime.py` | +37 / -0 |
+| `tests/test_voice_chime_service.py` | +310 / -1 |
+| `tests/test_window_pause.py` | +47 / -0 |
+| `tests/test_settings_hotkeys.py` | +107 / -0 |
+| `tests/test_settings_menu_layout_editor.py` | +164 / -0 |
+| `tests/test_settings_pet_controls.py` | +236 / -0 |
+| `tests/test_voice_app_misc.py` | +242 / -0 |
+
+### 第二轮性能分析
+
+**方法**：Windows 11 / Python 3.12.10 / 旧仓 venv / Qt offscreen；全量 4 分块顺序执行（每块独立进程）。
+
+| 指标 | 实测 | 说明 |
+|---|---|---|
+| 全量测试（4 分块） | 2078+1673+2375+2043 = **8169 passed / 82 skipped / 0 failed**；耗时 379.36s + 271.74s + 566.18s + 153.38s = 1370.66s | 无新增失败；新增 159 条回归用例 |
+| 静态检查 / 编译 | ruff All checks passed；py_compile COMPILE_OK | 修改的 92 个 Python 文件 |
+| 去重清理 | `_prune_seen` 由每条弹幕 O(n) 全表扫描改为按插入顺序增量清理（过期项均摊 O(1)） | 热门直播间弹幕稳态开销不再随 _seen 增长 |
+| 弹幕线程/服务收口 | stop→start 竞态测试全部通过；close_all/close_root 排空后摘 writer | 不新增网络/磁盘调用；减少重启后旧线程残留 |
+| GUI 线程查询 | screen capture 能力/聊天下拉、设置页账号查询改为现算/后台缓存 | 无新增线程常驻；设置/打开覆盖层不再同步外发 |
+| 缓存/内存 | 弹幕图片 pixmap 实例级缓存上限 8；frame_cache 加锁行为不变；无新增持久数据 | 缓存有界 |
+
+### 第二轮实机运行记录
+
+- 全量首跑（4 分块）发现并修复：speech_bubble reflow 重启隐藏计时（4 例）、overlay 菜单 deferred 回调等待语义与时序测试（1 例）、settings_features 推荐套件不含语音域的新测试预期、经典 settings_dialog result 属性遮蔽测试、ask_dialog 删除后 QTimer 与滚动布局、session_store reset 与在途永久关闭并发死锁、TTS loopback 精确 host/opener 断言、voice_app_misc 回滚磁盘断言及故意保留的 --slot/offset 契约（已撤回 WP21 的破坏性行为变更）。
+- 定向复测：`pytest -q` 修复后失败文件 **57 passed in 6.28s**；气泡/窗口/overlay 受影响族 **164 passed in 8.97s**；重跑 chunk0 `2078 passed, 67 skipped, 379.36s`、chunk1 `1673 passed, 10 skipped, 271.74s`、chunk2 `2375 passed, 3 skipped, 566.18s`、chunk3 `2043 passed, 2 skipped, 153.38s`，全部 EXIT:0。
+- 证据定位：`.scratch/chunk2-*.log`、`.scratch/chunk2-fix-*.log`、`.scratch/batch2-focused.log`；未实机验证项仍为真实麦克风/扬声器/桌面交互与真房弹幕（待用户实测验收）。
+
+### 第二轮未完成 / 后续
+
+- 仍保留审查 P2/P3 清单中未纳入本批的低优先级项（`.scratch/swarm-p2.txt` / `swarm-test-p2.txt`）；`pet/chat/memory.py` 需同步使用 `_entry_key` 缺 id 回退键（跨包记录）；`pet/hotkeys.py` 系统级重复注册失败原因仍由设置页预检兜底。

@@ -7,6 +7,24 @@ from .models import ProviderConfig
 from .providers import OpenAICompatibleProvider, StreamEvent
 
 log = logging.getLogger(__name__)
+
+def _extract_user_text(messages) -> str:
+    for m in reversed(messages):
+        if not isinstance(m, dict) or m.get('role') != 'user':
+            continue
+        content = m.get('content')
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                str(item.get('text', ''))
+                for item in content
+                if isinstance(item, dict) and item.get('type') == 'text'
+            ]
+            return '\n'.join(part for part in parts if part)
+        return ''
+    return ''
+
 class _Worker(QThread):
     delta_received=Signal(str); completed=Signal(str); failed=Signal(str); stopped_by_user=Signal()
     # 非正文事件：(kind, text)，kind 为 'reasoning'（思考过程）或 'status'（联网进度）
@@ -113,11 +131,8 @@ class ChatService(QObject):
         self.stop()
     def send(self,messages:list[dict[str,Any]],config:ProviderConfig,request_id=None):
         self.stop(); rid=request_id or uuid.uuid4().hex; cancel=threading.Event(); worker=_Worker(self.provider,messages,config,cancel); self._request_id=rid; self._cancel=cancel; self._worker=worker
-        # 档 B 提炼上下文：本轮最后一条纯文本用户消息（图片等多模态形态不提炼）
-        self._extract_user_text=None; self._extract_config=config
-        for m in reversed(messages):
-            if isinstance(m,dict) and m.get('role')=='user' and isinstance(m.get('content'),str):
-                self._extract_user_text=m['content']; break
+        # 档 B 提炼上下文：本轮最后一条用户消息（多模态 list 取其中的 text 段）
+        self._extract_user_text=_extract_user_text(messages) or None; self._extract_config=config
         self._workers.add(worker)
         # 全部显式 QueuedConnection：worker 线程 emit 的信号若直连 lambda
         # 会在 worker 线程执行 _delta/_cleanup 等，与 GUI 线程的 busy()/

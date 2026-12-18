@@ -728,6 +728,23 @@ def _ws_message_bytes(msg: Any) -> bytes | None:
     return None
 
 
+def _auth_reply_code(body: bytes) -> int | None:
+    """op=8 回包 body 的 code；无 body/非 JSON/无 code 返回 None（按旧行为兼容）。"""
+    text = (body or b"").decode("utf-8", "ignore").strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or "code" not in payload:
+        return None
+    try:
+        return int(payload.get("code"))
+    except (TypeError, ValueError):
+        return -1
+
+
 class DanmakuSource:
     """B站直播弹幕轻客户端。
 
@@ -752,6 +769,7 @@ class DanmakuSource:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._main_task: asyncio.Task | None = None
         self._state_lock = threading.Lock()
+        self._generation = 0
         self._connected = False
         self._room_id = 0
         self._cookie = ""
@@ -771,11 +789,22 @@ class DanmakuSource:
     def connected(self) -> bool:
         return self._connected
 
+    def _set_connected(self, gen: int, stop: threading.Event,
+                       value: bool) -> None:
+        with self._state_lock:
+            if gen != self._generation:
+                return
+            if value and stop.is_set():
+                return
+            self._connected = value
+
     # ---- 生命周期 ----
     def start(self, cfg: Any = None) -> None:
         """启动采集线程；重复 start 在已运行时直接返回。"""
         with self._state_lock:
-            if self._thread is not None and self._thread.is_alive():
+            thread = self._thread
+            if (thread is not None and thread.is_alive()
+                    and not self._stop.is_set()):
                 return
             room_id = self._room_id_from_cfg(cfg)
             if not room_id:
@@ -783,27 +812,38 @@ class DanmakuSource:
             self._room_id = room_id
             self._cookie = self._cookie_from_cfg(cfg)
             self._auth_uid, self._auth_buvid3 = cookie_identity(self._cookie)
-            self._stop.clear()
+            self._generation += 1
+            gen = self._generation
+            stop = threading.Event()
+            self._stop = stop
+            self._loop = None
+            self._main_task = None
             self._backoff.reset()
             self._connected = False
             self._thread = threading.Thread(
-                target=self._thread_main, name="voice-danmaku", daemon=True)
+                target=self._thread_main, args=(gen, stop),
+                name="voice-danmaku", daemon=True)
             self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
         """停止采集并关闭 WS；可重复调用。"""
-        self._stop.set()
-        loop = self._loop
-        task = self._main_task
+        with self._state_lock:
+            gen = self._generation
+            stop = self._stop
+            stop.set()
+            loop = self._loop
+            task = self._main_task
+            thread = self._thread
         if loop is not None and task is not None and not loop.is_closed():
             try:
                 loop.call_soon_threadsafe(task.cancel)
             except RuntimeError:
                 pass
-        thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=timeout)
-        self._connected = False
+        with self._state_lock:
+            if gen == self._generation:
+                self._connected = False
 
     @staticmethod
     def _room_id_from_cfg(cfg: Any) -> int:
@@ -825,13 +865,19 @@ class DanmakuSource:
         return ""
 
     # ---- 线程入口 ----
-    def _thread_main(self) -> None:
+    def _thread_main(self, gen: int, stop: threading.Event) -> None:
         loop = asyncio.new_event_loop()
-        self._loop = loop
+        with self._state_lock:
+            if gen != self._generation:
+                loop.close()
+                return
+            self._loop = loop
         asyncio.set_event_loop(loop)
         try:
-            task = loop.create_task(self._run_forever())
-            self._main_task = task
+            task = loop.create_task(self._run_forever(gen, stop))
+            with self._state_lock:
+                if gen == self._generation:
+                    self._main_task = task
             try:
                 loop.run_until_complete(task)
             except asyncio.CancelledError:
@@ -839,7 +885,7 @@ class DanmakuSource:
         except Exception as exc:  # noqa: BLE001 - 线程顶层兜底
             self._log(f"[弹幕] 采集线程退出：{type(exc).__name__}: {str(exc)[:80]}")
         finally:
-            self._connected = False
+            self._set_connected(gen, stop, False)
             try:
                 pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
                 for t in pending:
@@ -850,51 +896,67 @@ class DanmakuSource:
             except Exception:  # noqa: BLE001
                 pass
             loop.close()
-            self._loop = None
-            self._main_task = None
+            with self._state_lock:
+                if gen == self._generation:
+                    self._loop = None
+                    self._main_task = None
 
-    async def _run_forever(self) -> None:
-        while not self._stop.is_set():
+    async def _run_forever(self, gen: int | None = None,
+                           stop: threading.Event | None = None) -> None:
+        if gen is None:
+            gen = self._generation
+        if stop is None:
+            stop = self._stop
+        while not stop.is_set():
             try:
-                await self._run_once()
+                await self._run_once(gen, stop)
                 # 正常返回也按断线处理
                 self._log("[弹幕] 连接结束")
             except asyncio.CancelledError:
-                if self._stop.is_set():
+                if stop.is_set():
                     raise
                 # 非 stop 的取消（少见）：走重连
             except Exception as exc:  # noqa: BLE001 - 断线重连
-                self._connected = False
+                self._set_connected(gen, stop, False)
                 self._log(f"[弹幕] 断开：{type(exc).__name__}: {str(exc)[:80]}")
             finally:
-                self._connected = False
-            if self._stop.is_set():
+                self._set_connected(gen, stop, False)
+            if stop.is_set():
                 break
             delay = self._backoff.next()
             self._log(f"[弹幕] {delay:.1f} 秒后重连")
             try:
                 await self._sleep(delay)
             except asyncio.CancelledError:
-                if self._stop.is_set():
+                if stop.is_set():
                     raise
 
-    async def _run_once(self) -> None:
+    async def _run_once(self, gen: int | None = None,
+                        stop: threading.Event | None = None) -> None:
+        if gen is None:
+            gen = self._generation
+        if stop is None:
+            stop = self._stop
         if self._cookie:
             conf = await self._fetch_conf(self._room_id, cookie=self._cookie)
         else:
             conf = await self._fetch_conf(self._room_id)
+        if stop.is_set() or gen != self._generation:
+            return
         if self._cookie:
             ws_cm = self._open_ws(conf, cookie=self._cookie)
         else:
             ws_cm = self._open_ws(conf)
         async with ws_cm as ws:
+            if stop.is_set() or gen != self._generation:
+                return
             auth = json.dumps(build_auth_payload(
                 conf.room_id, conf.token,
                 uid=self._auth_uid, buvid3=self._auth_buvid3)).encode("utf-8")
             await ws.send_bytes(pack_packet(OP_AUTH, auth, ver=1))
-            heartbeat = asyncio.create_task(self._heartbeat_loop(ws))
+            heartbeat = asyncio.create_task(self._heartbeat_loop(ws, stop))
             try:
-                await self._read_loop(ws)
+                await self._read_loop(ws, gen, stop)
             finally:
                 heartbeat.cancel()
                 try:
@@ -902,11 +964,14 @@ class DanmakuSource:
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
 
-    async def _heartbeat_loop(self, ws: Any) -> None:
+    async def _heartbeat_loop(self, ws: Any,
+                              stop: threading.Event | None = None) -> None:
+        if stop is None:
+            stop = self._stop
         try:
-            while not self._stop.is_set():
+            while not stop.is_set():
                 await asyncio.sleep(self._heartbeat_interval)
-                if self._stop.is_set():
+                if stop.is_set():
                     return
                 await ws.send_bytes(pack_packet(OP_HEARTBEAT, b"[object Object]", ver=1))
         except asyncio.CancelledError:
@@ -914,10 +979,15 @@ class DanmakuSource:
         except Exception as exc:  # noqa: BLE001 - 发送失败由读循环/关闭带走
             self._log(f"[弹幕] 心跳发送失败：{type(exc).__name__}")
 
-    async def _read_loop(self, ws: Any) -> None:
+    async def _read_loop(self, ws: Any, gen: int | None = None,
+                         stop: threading.Event | None = None) -> None:
+        if gen is None:
+            gen = self._generation
+        if stop is None:
+            stop = self._stop
         buffer = b""
         last_data = self._clock()
-        while not self._stop.is_set():
+        while not stop.is_set() and gen == self._generation:
             remaining = self._idle_timeout - (self._clock() - last_data)
             if remaining <= 0:
                 raise TimeoutError(f"{self._idle_timeout:.0f} 秒无数据，判定假活")
@@ -925,17 +995,33 @@ class DanmakuSource:
                 msg = await asyncio.wait_for(ws.receive(), timeout=remaining)
             except asyncio.TimeoutError:
                 raise TimeoutError(f"{self._idle_timeout:.0f} 秒无数据，判定假活")
+            if stop.is_set() or gen != self._generation:
+                return
             raw = _ws_message_bytes(msg)
             if raw is None:
                 raise ConnectionError("WS 已关闭")
             last_data = self._clock()
             packets, buffer = split_packets(buffer + raw)
             for ver, op, body in packets:
-                self._handle_packet(op, ver, body, ws)
+                if stop.is_set() or gen != self._generation:
+                    return
+                self._handle_packet(op, ver, body, ws, gen, stop)
 
-    def _handle_packet(self, op: int, ver: int, body: bytes, ws: Any) -> None:
+    def _handle_packet(self, op: int, ver: int, body: bytes, ws: Any,
+                       gen: int | None = None,
+                       stop: threading.Event | None = None) -> None:
+        if gen is None:
+            gen = self._generation
+        if stop is None:
+            stop = self._stop
+        if stop.is_set() or gen != self._generation:
+            return
         if op == OP_AUTH_REPLY:
-            self._connected = True
+            code = _auth_reply_code(body)
+            if code not in (None, 0):
+                self._set_connected(gen, stop, False)
+                raise ConnectionError(f"鉴权失败 code={code}")
+            self._set_connected(gen, stop, True)
             self._backoff.reset()
             self._log(f"[弹幕] 已鉴权连上房间 {self._room_id}")
             return
@@ -951,6 +1037,8 @@ class DanmakuSource:
         except zlib.error:
             return
         for msg in messages:
+            if stop.is_set() or gen != self._generation:
+                return
             for evt in extract_events(msg):
                 try:
                     self._on_event(evt)
@@ -1113,6 +1201,7 @@ class DouyinAdapter:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._main_task: asyncio.Task | None = None
         self._state_lock = threading.Lock()
+        self._generation = 0
         self._connected = False
         self._live_id = ""
         self._status: dict[str, Any] = {}
@@ -1133,10 +1222,21 @@ class DouyinAdapter:
     def status(self) -> dict[str, Any]:
         return dict(self._status)
 
+    def _set_connected(self, gen: int, stop: threading.Event,
+                       value: bool) -> None:
+        with self._state_lock:
+            if gen != self._generation:
+                return
+            if value and stop.is_set():
+                return
+            self._connected = value
+
     # ---- 生命周期 ----
     def start(self, cfg: Any = None) -> None:
         with self._state_lock:
-            if self._thread is not None and self._thread.is_alive():
+            thread = self._thread
+            if (thread is not None and thread.is_alive()
+                    and not self._stop.is_set()):
                 return
             live_id, base_url = self._cfg_values(cfg)
             if not live_id:
@@ -1144,26 +1244,37 @@ class DouyinAdapter:
             self._live_id = live_id
             if base_url:
                 self._base_url = base_url.rstrip("/")
-            self._stop.clear()
+            self._generation += 1
+            gen = self._generation
+            stop = threading.Event()
+            self._stop = stop
+            self._loop = None
+            self._main_task = None
             self._backoff.reset()
             self._connected = False
             self._thread = threading.Thread(
-                target=self._thread_main, name="voice-danmaku-douyin", daemon=True)
+                target=self._thread_main, args=(gen, stop),
+                name="voice-danmaku-douyin", daemon=True)
             self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
-        self._stop.set()
-        loop = self._loop
-        task = self._main_task
+        with self._state_lock:
+            gen = self._generation
+            stop = self._stop
+            stop.set()
+            loop = self._loop
+            task = self._main_task
+            thread = self._thread
         if loop is not None and task is not None and not loop.is_closed():
             try:
                 loop.call_soon_threadsafe(task.cancel)
             except RuntimeError:
                 pass
-        thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=timeout)
-        self._connected = False
+        with self._state_lock:
+            if gen == self._generation:
+                self._connected = False
 
     @staticmethod
     def _cfg_values(cfg: Any) -> tuple[str, str]:
@@ -1178,13 +1289,19 @@ class DouyinAdapter:
         return "", ""
 
     # ---- 线程入口 ----
-    def _thread_main(self) -> None:
+    def _thread_main(self, gen: int, stop: threading.Event) -> None:
         loop = asyncio.new_event_loop()
-        self._loop = loop
+        with self._state_lock:
+            if gen != self._generation:
+                loop.close()
+                return
+            self._loop = loop
         asyncio.set_event_loop(loop)
         try:
-            task = loop.create_task(self._run_forever())
-            self._main_task = task
+            task = loop.create_task(self._run_forever(gen, stop))
+            with self._state_lock:
+                if gen == self._generation:
+                    self._main_task = task
             try:
                 loop.run_until_complete(task)
             except asyncio.CancelledError:
@@ -1192,7 +1309,7 @@ class DouyinAdapter:
         except Exception as exc:  # noqa: BLE001 - 线程顶层兜底
             self._log(f"[抖音弹幕] 采集线程退出：{type(exc).__name__}: {str(exc)[:80]}")
         finally:
-            self._connected = False
+            self._set_connected(gen, stop, False)
             try:
                 pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
                 for t in pending:
@@ -1203,39 +1320,53 @@ class DouyinAdapter:
             except Exception:  # noqa: BLE001
                 pass
             loop.close()
-            self._loop = None
-            self._main_task = None
+            with self._state_lock:
+                if gen == self._generation:
+                    self._loop = None
+                    self._main_task = None
 
-    async def _run_forever(self) -> None:
-        while not self._stop.is_set():
+    async def _run_forever(self, gen: int | None = None,
+                           stop: threading.Event | None = None) -> None:
+        if gen is None:
+            gen = self._generation
+        if stop is None:
+            stop = self._stop
+        while not stop.is_set():
             try:
-                await self._run_once()
+                await self._run_once(gen, stop)
                 self._log("[抖音弹幕] 连接结束")
             except asyncio.CancelledError:
-                if self._stop.is_set():
+                if stop.is_set():
                     raise
             except Exception as exc:  # noqa: BLE001 - 断线重连
-                self._connected = False
+                self._set_connected(gen, stop, False)
                 self._log(f"[抖音弹幕] 断开：{type(exc).__name__}: {str(exc)[:80]}")
             finally:
-                self._connected = False
-            if self._stop.is_set():
+                self._set_connected(gen, stop, False)
+            if stop.is_set():
                 break
             delay = self._backoff.next()
             self._log(f"[抖音弹幕] {delay:.1f} 秒后重连")
             try:
                 await self._sleep(delay)
             except asyncio.CancelledError:
-                if self._stop.is_set():
+                if stop.is_set():
                     raise
 
-    async def _run_once(self) -> None:
+    async def _run_once(self, gen: int | None = None,
+                        stop: threading.Event | None = None) -> None:
+        if gen is None:
+            gen = self._generation
+        if stop is None:
+            stop = self._stop
         async with self._open_ws(self._base_url, self._live_id) as ws:
-            self._connected = True
+            if stop.is_set() or gen != self._generation:
+                return
+            self._set_connected(gen, stop, True)
             self._log(f"[抖音弹幕] 已连接房间 {self._live_id}")
-            ping = asyncio.create_task(self._ping_loop(ws))
+            ping = asyncio.create_task(self._ping_loop(ws, stop))
             try:
-                await self._read_loop(ws)
+                await self._read_loop(ws, gen, stop)
             finally:
                 ping.cancel()
                 try:
@@ -1243,11 +1374,14 @@ class DouyinAdapter:
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
 
-    async def _ping_loop(self, ws: Any) -> None:
+    async def _ping_loop(self, ws: Any,
+                         stop: threading.Event | None = None) -> None:
+        if stop is None:
+            stop = self._stop
         try:
-            while not self._stop.is_set():
+            while not stop.is_set():
                 await self._sleep(self._ping_interval)
-                if self._stop.is_set():
+                if stop.is_set():
                     return
                 await ws.send_str("ping")
         except asyncio.CancelledError:
@@ -1255,9 +1389,14 @@ class DouyinAdapter:
         except Exception as exc:  # noqa: BLE001 - 发送失败由读循环/关闭带走
             self._log(f"[抖音弹幕] 心跳发送失败：{type(exc).__name__}")
 
-    async def _read_loop(self, ws: Any) -> None:
+    async def _read_loop(self, ws: Any, gen: int | None = None,
+                         stop: threading.Event | None = None) -> None:
+        if gen is None:
+            gen = self._generation
+        if stop is None:
+            stop = self._stop
         last_data = self._clock()
-        while not self._stop.is_set():
+        while not stop.is_set() and gen == self._generation:
             remaining = self._idle_timeout - (self._clock() - last_data)
             if remaining <= 0:
                 raise TimeoutError(f"{self._idle_timeout:.0f} 秒无数据，判定假活")
@@ -1265,14 +1404,23 @@ class DouyinAdapter:
                 msg = await asyncio.wait_for(ws.receive(), timeout=remaining)
             except asyncio.TimeoutError:
                 raise TimeoutError(f"{self._idle_timeout:.0f} 秒无数据，判定假活")
+            if stop.is_set() or gen != self._generation:
+                return
             text = _ws_message_text(msg)
             if text is None:
                 raise ConnectionError("WS 已关闭")
             last_data = self._clock()
             self._backoff.reset()
-            self._handle_text(text)
+            self._handle_text(text, gen, stop)
 
-    def _handle_text(self, text: str) -> None:
+    def _handle_text(self, text: str, gen: int | None = None,
+                     stop: threading.Event | None = None) -> None:
+        if gen is None:
+            gen = self._generation
+        if stop is None:
+            stop = self._stop
+        if stop.is_set() or gen != self._generation:
+            return
         clean = text.strip()
         if not clean or clean == "pong":
             return
@@ -1287,6 +1435,8 @@ class DouyinAdapter:
                 self._handle_live_status(payload)
             return
         for evt in extract_douyin_events(payload):
+            if stop.is_set() or gen != self._generation:
+                return
             try:
                 self._on_event(evt)
             except Exception as exc:  # noqa: BLE001 - 回调异常不能打断采集

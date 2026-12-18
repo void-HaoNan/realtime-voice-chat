@@ -1340,3 +1340,48 @@ def test_the_decoded_pixmap_is_cached_and_never_decoded_twice(qapp, monkeypatch)
     assert first.isNull() is False
     assert second is first, "第二次调用没有走缓存"
     assert len(decoded) == 1, f"同一只素材被解码了 {len(decoded)} 次：{decoded}"
+
+
+# ------------------------------------------------- 重翻保留语言选择 / 空正文复制按钮
+
+def test_retranslate_keeps_the_selected_language_for_the_same_source(qapp):
+    panel = ScreenResultPanel()
+    translated = ScreenResult(title="截图翻译", primary="Hello world",
+                              secondary="你好，世界", language_selector=True,
+                              force_panel=True)
+    panel.show_result(translated, on_language_change=lambda _target: None)
+    combo = panel.language_combo()
+    combo.setCurrentIndex(3)            # 日本語
+    assert combo.currentData() == "日本語"
+
+    panel.show_result(ScreenResult(title="截图翻译", primary="Hello world",
+                                   primary_label="原文", force_panel=True, loading=True),
+                      on_language_change=lambda _target: None)
+    panel.show_result(ScreenResult(title="截图翻译", primary="Hello world",
+                                   secondary="こんにちは", language_selector=True,
+                                   force_panel=True),
+                      on_language_change=lambda _target: None)
+    assert combo.currentData() == "日本語", "重翻后语言选择器被重置成自动检测"
+
+    panel.show_result(ScreenResult(title="截图翻译", primary="Goodbye",
+                                   secondary="再见", language_selector=True,
+                                   force_panel=True),
+                      on_language_change=lambda _target: None)
+    assert combo.currentData() == "auto", "换了原文的新翻译应回到自动检测"
+    panel.close_panel()
+
+
+def test_empty_primary_hides_the_copy_button(qapp):
+    panel = ScreenResultPanel()
+    panel.show_result(ScreenResult(title="截图提取文字", status="本地文字识别引擎尚未接入",
+                                   force_panel=True))
+    assert panel.copy_button().isVisibleTo(panel) is False, "空正文仍显示无效复制按钮"
+
+    panel.show_result(ScreenResult(title="截图提取文字", primary="识别到的文字",
+                                   force_panel=True))
+    assert panel.copy_button().isVisibleTo(panel) is True
+
+    panel.show_result(ScreenResult(title="截图翻译", primary="Hello", force_panel=True,
+                                   loading=True))
+    assert panel.copy_button().isVisibleTo(panel) is False
+    panel.close_panel()

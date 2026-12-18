@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -132,6 +133,40 @@ def test_parse_ops_new_layer_and_keywords_format():
 def test_parse_ops_invalid_layer_and_empty_keywords_are_dropped():
     ops = parse_ops('[{"op":"ADD","text":"普通事实","layer":"bogus","keywords":[]}]')
     assert ops == [{"op": "ADD", "text": "普通事实"}]
+
+
+def test_parse_ops_parses_valid_json_longer_than_4000_chars():
+    long_op = {
+        "op": "ADD",
+        "text": "我不吃辣",
+        "layer": "fact",
+        "keywords": [f"关键字{index:02d}" + "x" * 120 for index in range(40)],
+    }
+    raw = json.dumps([long_op, {"op": "ADD", "text": "周三有课"}], ensure_ascii=False)
+    assert len(raw) > 4000
+    ops = parse_ops(raw)
+    assert [op["text"] for op in ops] == ["我不吃辣", "周三有课"]
+
+
+def test_parse_ops_salvages_complete_ops_from_truncated_json():
+    raw = '[{"op":"ADD","text":"第一条"},{"op":"ADD","text":"第二'
+    assert parse_ops(raw) == [{"op": "ADD", "text": "第一条"}]
+
+
+def test_complete_truncates_long_stream_with_warning_and_salvages(tmp_path, monkeypatch, caplog):
+    from pet.chat import memory_extract as me
+
+    monkeypatch.setattr(me, "_RESPONSE_CHAR_LIMIT", 80)
+
+    class _LongStreamProvider:
+        def stream(self, messages, config, cancel, **_kw):
+            yield '[{"op":"ADD","text":"第一条"},{"op":"ADD","text":"' + "长" * 200 + '"}]'
+
+    with caplog.at_level("WARNING"):
+        raw = me._complete(_LongStreamProvider(), [], _provider_config())
+    assert len(raw) <= 80
+    assert any("截断" in rec.message for rec in caplog.records)
+    assert [op["text"] for op in me.parse_ops(raw)] == ["第一条"]
 
 
 def test_apply_ops_persists_layer_and_keywords(tmp_path):

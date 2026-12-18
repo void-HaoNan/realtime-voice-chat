@@ -170,6 +170,7 @@ class GlobalHotkeyService(QObject, QAbstractNativeEventFilter):
         if not self._supported:
             return []
         failures: list[tuple[str, str, str]] = []
+        seen: dict[str, str] = {}
         for index, (action, key) in enumerate(ACTIONS.items()):
             text = str((bindings or {}).get(action) or "").strip()
             if not text:
@@ -178,6 +179,15 @@ class GlobalHotkeyService(QObject, QAbstractNativeEventFilter):
             if parsed is None:
                 failures.append((action, text, "无法识别这个组合键"))
                 continue
+            normalized = hotkey_spec.normalize(text)
+            if normalized in seen:
+                other = seen[normalized]
+                failures.append((
+                    action, text,
+                    f"与「{ACTION_LABELS.get(other, other)}」动作重复绑定同一个组合键",
+                ))
+                continue
+            seen[normalized] = action
             modifiers, vk = parsed
             hotkey_id = _BASE_ID + index
             ok = platform_win._register_windows_hotkey(  # noqa: SLF001 - 同包协作面
@@ -186,7 +196,7 @@ class GlobalHotkeyService(QObject, QAbstractNativeEventFilter):
                 failures.append((action, text, "注册失败：这个组合键可能已被其他程序占用"))
                 continue
             self._id_to_action[hotkey_id] = action
-            self._active[action] = hotkey_spec.normalize(text)
+            self._active[action] = normalized
         for action, text, reason in failures:
             logger.warning("全局快捷键：%s（%s）%s",
                            ACTION_LABELS.get(action, action), text, reason)

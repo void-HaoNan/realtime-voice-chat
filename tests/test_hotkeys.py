@@ -306,3 +306,32 @@ def test_legacy_num_plus_spelling_still_parses():
     """旧写法 ``Ctrl+num+``（与分隔符冲突）在入口归一化后仍能解析。"""
     assert spec.parse("Ctrl+num+") == (spec.MOD_CONTROL, 0x6B)
     assert spec.normalize("ctrl+NUM+") == "Ctrl+numplus"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Ctrl+Num+", "Ctrl+numplus"),
+    ("ctrl+nUm+", "Ctrl+numplus"),
+    ("ALT+NuM+", "Alt+numplus"),
+])
+def test_mixed_case_num_plus_is_normalized(text, expected):
+    """混合大小写的旧 num+ 写法不能把绑定静默清空。"""
+    parsed = spec.parse(text)
+    assert parsed is not None
+    assert parsed[1] == 0x6B
+    assert spec.normalize(text) == expected
+
+
+def test_apply_reports_duplicate_binding_between_actions():
+    """两个动作绑同一组合键：预检明确报重复，不让 OS 报成被其他程序占用。"""
+    user32 = _FakeUser32()
+    service = GlobalHotkeyService(app=None, user32=user32, install_native_filter=False,
+                                 supported=True)
+    failures = service.apply(
+        {"open_chat": "Ctrl+Alt+P", "look_screen": "control+alt+p"},
+        {"open_chat": lambda: None, "look_screen": lambda: None})
+
+    assert [item[0] for item in failures] == ["look_screen"]
+    assert "重复" in failures[0][2] and "AI 对话" in failures[0][2]
+    assert "可能已被其他程序占用" not in failures[0][2]
+    assert set(service.active_bindings()) == {"open_chat"}
+    assert len(user32.registered) == 1

@@ -295,3 +295,49 @@ def test_provider_cancel_closes_blocking_response(monkeypatch):
     if service._worker is not None:
         service._worker.wait(2000)
     service.shutdown()
+
+
+def test_send_extracts_current_multimodal_user_text_for_memory_extraction():
+    app = _get_qapp()
+    service = ChatService(provider=FastFakeProvider())
+    cfg = ProviderConfig(provider_id="test", name="test", base_url="http://invalid", model="test")
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "[2026-01-01] 旧问题"},
+        {"role": "assistant", "content": "旧回答"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "新问题"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            ],
+        },
+    ]
+    service.send(messages, cfg)
+    assert service._extract_user_text == "新问题"
+    if service._worker is not None:
+        service._worker.wait(2000)
+    service.shutdown()
+    app.processEvents()
+
+
+def test_send_image_only_user_message_does_not_fall_back_to_old_user_text():
+    app = _get_qapp()
+    service = ChatService(provider=FastFakeProvider())
+    cfg = ProviderConfig(provider_id="test", name="test", base_url="http://invalid", model="test")
+    messages = [
+        {"role": "user", "content": "旧问题"},
+        {"role": "assistant", "content": "旧回答"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            ],
+        },
+    ]
+    service.send(messages, cfg)
+    assert service._extract_user_text is None
+    if service._worker is not None:
+        service._worker.wait(2000)
+    service.shutdown()
+    app.processEvents()

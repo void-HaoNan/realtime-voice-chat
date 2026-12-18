@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+import re
+
 # ---------------------------------------------------------------- Win32 常量
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -134,10 +136,9 @@ def parse(text) -> tuple[int, int] | None:
     raw = str(text or "").strip()
     if not raw or len(raw) > _MAX_TEXT:
         return None
-    # 旧写法 "num+" 与分隔符 "+" 冲突：入口先归一化，老值仍能解析成 numplus。
-    raw = raw.replace("num+", "numplus").replace("NUM+", "numplus")
-    parts = [p.strip() for p in raw.replace(" ", "").split("+")]
-    parts = [p for p in parts if p]
+    # 旧写法 "num+" 与分隔符 "+" 冲突：入口先归一化（大小写不敏感），老值仍能解析成 numplus。
+    raw = re.sub(r"num\+", "numplus", raw.replace(" ", ""), flags=re.IGNORECASE)
+    parts = [p for p in raw.split("+") if p]
     if len(parts) < 2:
         return None
     mods = 0

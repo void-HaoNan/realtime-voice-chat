@@ -391,6 +391,7 @@ class ScreenResultPanel(QFrame):
         self._continue_image = None
         self._continue_below = None   # 这张卡片自己的选区（「继续提问」随卡片带走）
         self._on_language_change = None  # show_result 注入的语言行回调
+        self._lang_source = None         # 语言行当前对应的原文（重翻不重置选择）
         # 展示归属**不在这里**：共用面的归属由落点 ``ScreenCapturePresenter`` 一份
         # 水位判（见 ``actions._claims_display``）——面板只负责"照着摆"，不再自己
         # 记身份历史（旧的 ``_round_epoch`` 字典每个身份留一条 int、进程内永不清理）。
@@ -674,9 +675,14 @@ class ScreenResultPanel(QFrame):
             self._loading.start(round_key)
         else:
             self._loading.stop(round_key)
-        self._copy_btn.setVisible(not loading)
+        if loading and not result.primary.strip():
+            self._lang_source = None
+        elif not result.language_selector and not loading:
+            self._lang_source = None
         # 空正文（引擎缺席/没认到字）不占地方：面板只剩标题栏与状态说明
-        self._primary_view.setVisible(bool(result.primary.strip()))
+        has_primary = bool(result.primary.strip())
+        self._copy_btn.setVisible(not loading and has_primary)
+        self._primary_view.setVisible(has_primary)
         # 双语对照位只在真有译文时出现（翻译引擎接入前不占地方）；译文槽的
         # 标题可由调用方覆盖，缺省「译文」。
         bilingual = bool(result.secondary.strip())
@@ -703,11 +709,11 @@ class ScreenResultPanel(QFrame):
         )
         self._lang_row.setVisible(self._on_language_change is not None)
         if result.language_selector:
-            # 新一轮翻译复位到"自动检测"（面板是复用件：上一轮选了日本語，
-            # 这一轮走自动判定却显示日本語 = 控件和内容各说各话）
-            self._lang_combo.blockSignals(True)
-            self._lang_combo.setCurrentIndex(0)
-            self._lang_combo.blockSignals(False)
+            if self._lang_source != result.primary:
+                self._lang_combo.blockSignals(True)
+                self._lang_combo.setCurrentIndex(0)
+                self._lang_combo.blockSignals(False)
+            self._lang_source = result.primary
 
         self.show_near(anchor, below=below)
         self.show()

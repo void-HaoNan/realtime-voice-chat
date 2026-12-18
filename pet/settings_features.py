@@ -121,6 +121,7 @@ class FeaturesPage(QWidget):
         self._dialog = dialog
         self._pending: list[str] = list(pending_enabled(dialog.config))
         self._cards: dict[str, FeatureCard] = {}
+        self._syncing_toggles = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -194,6 +195,8 @@ class FeaturesPage(QWidget):
         """
         if feature_id not in FEATURES:
             return
+        if bool(enabled) == (feature_id in self._pending):
+            return
         pending = [fid for fid in self._pending if fid != feature_id]
         if enabled:
             pending.append(feature_id)
@@ -205,6 +208,8 @@ class FeaturesPage(QWidget):
         return card.toggle if card is not None else None
 
     def _on_card_toggled(self, feature_id: str, checked: bool) -> None:
+        if self._syncing_toggles:
+            return
         if checked and feature_id not in self._pending:
             self._pending.append(feature_id)
         elif not checked and feature_id in self._pending:
@@ -213,10 +218,14 @@ class FeaturesPage(QWidget):
 
     def _set_pending(self, enabled: list[str]) -> None:
         self._pending = [fid for fid in enabled if fid in FEATURES]
-        for fid, card in self._cards.items():
-            card.toggle.blockSignals(True)
-            card.toggle.setChecked(fid in self._pending)
-            card.toggle.blockSignals(False)
+        self._syncing_toggles = True
+        try:
+            for fid, card in self._cards.items():
+                checked = fid in self._pending
+                if card.toggle.isChecked() != checked:
+                    card.toggle.setChecked(checked)
+        finally:
+            self._syncing_toggles = False
         self._refresh_dep_hints()
 
     def _apply_recommended(self) -> None:
@@ -253,8 +262,12 @@ class FeaturesPage(QWidget):
         """
         if set(self._pending) == set(pending_enabled(config)):
             return
-        unknown: list[str] = []
         raw = config.data.get("feature_activation")
+        if isinstance(raw, dict) and raw.get("version") != CURRENT_VERSION:
+            log.warning("功能模块激活：配置版本 %r 不受当前版本 %r 支持，保留原数据不写入",
+                        raw.get("version"), CURRENT_VERSION)
+            return
+        unknown: list[str] = []
         if isinstance(raw, dict) and isinstance(raw.get("enabled"), list):
             try:
                 _known, unknown = normalize_enabled(raw["enabled"])
@@ -263,7 +276,12 @@ class FeaturesPage(QWidget):
                 log.info("功能模块激活：启用列表元素损坏，按功能页的明确选择重写")
                 unknown = []
         enabled = list(dict.fromkeys([*self._pending, *unknown]))
-        config.set("feature_activation", {"version": CURRENT_VERSION, "enabled": enabled})
+        payload = {"version": CURRENT_VERSION, "enabled": enabled}
+        if isinstance(raw, dict) and raw.get("version") == CURRENT_VERSION:
+            for key, value in raw.items():
+                if key not in ("version", "enabled"):
+                    payload[key] = value
+        config.set("feature_activation", payload)
 
 
 def build_content(dialog) -> QWidget:

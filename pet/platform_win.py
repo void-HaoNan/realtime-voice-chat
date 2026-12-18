@@ -56,9 +56,18 @@ class _WinMonitorInfo(ctypes.Structure):
                 ('rcWork', _WinRect), ('dwFlags', ctypes.c_ulong)]
 
 
+def _declare_window_long_api(user32) -> None:
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
+
+
 def _set_windows_click_through(hwnd: int, enabled: bool, user32=None) -> bool:
     """切换 layered HWND 的输入穿透扩展样式。"""
-    user32 = user32 or ctypes.windll.user32
+    if user32 is None:
+        user32 = ctypes.windll.user32
+        _declare_window_long_api(user32)
     style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
     updated = style | _WS_EX_TRANSPARENT if enabled else style & ~_WS_EX_TRANSPARENT
     if updated == style:
@@ -77,7 +86,9 @@ def _set_windows_no_activate(hwnd: int, user32=None) -> bool:
     与改 flags 不同，这里只改扩展样式位，不重建原生窗口。
     返回 True 表示本次真的改了样式。
     """
-    user32 = user32 or ctypes.windll.user32
+    if user32 is None:
+        user32 = ctypes.windll.user32
+        _declare_window_long_api(user32)
     style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
     updated = style | _WS_EX_NOACTIVATE
     if updated == style:
@@ -376,7 +387,11 @@ def _fg_fullscreen_probe() -> tuple[bool, str]:
     u32.MonitorFromWindow.restype = wintypes.HANDLE
     u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
     u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.GetWindowLongW.restype = ctypes.c_long
     u32.GetClassNameW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+    u32.GetClassNameW.restype = ctypes.c_int
+    u32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WinMonitorInfo)]
+    u32.GetMonitorInfoW.restype = wintypes.BOOL
     info = vision_mod.foreground_window_info()
     if not info:
         return False, "无可判定前台窗口(不可见/最小化/cloaked)"

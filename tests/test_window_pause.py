@@ -414,3 +414,50 @@ def test_native_hide_event_settles_physics_and_alert_bubble(app, tmp_path):
     finally:
         win.close()
         app.processEvents()
+
+
+def test_legacy_restore_timed_alert_keeps_remaining_duration(app, tmp_path):
+    """legacy 隐藏→恢复：存活的限时提醒按剩余 TTL 重挂，不重置整段时长。"""
+    lib = FakeLibrary()
+    win = PetWindow(lib, Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    clock = [1000.0]
+    win._alert_clock = lambda: clock[0]
+    try:
+        win.show_alert("任务完成", duration_ms=6000, sticky=False,
+                       alert_type="task_complete", alert_id="t1")
+        clock[0] += 4.0
+        win.hide()
+        app.processEvents()
+        win.show()
+        app.processEvents()
+
+        assert win._alert_current is not None
+        assert win._alert_current["id"] == "t1"
+        assert win._speech_bubble.isVisible()
+        remaining = win._speech_bubble._hide_timer.remainingTime()
+        assert 1500 <= remaining <= 2100, \
+            f"恢复必须按剩余 TTL 计时（约 2000ms），实得 {remaining}ms"
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_sticky_show_bubble_does_not_clobber_interactive_alert(app, tmp_path):
+    lib = FakeLibrary()
+    win = PetWindow(lib, Config(base=tmp_path))
+    win.show()
+    app.processEvents()
+    try:
+        win.show_alert("审批等待", buttons=[("同意", lambda: None)], sticky=True,
+                       alert_id="a1", alert_type="approval", priority=0)
+        before = win._sticky_text
+        assert win.show_bubble("另一条粘滞", sticky=True) is False
+        assert win._sticky_text == before
+        assert win._speech_bubble._raw_text == "审批等待"
+        assert win._speech_bubble._interactive_active is True
+        assert [b.text() for b in win._speech_bubble._interactive_buttons] == ["同意"]
+    finally:
+        win.close()
+        app.processEvents()

@@ -243,17 +243,24 @@ def _download_locked(part: Part, final: Path, partial: Path, *,
                 os.replace(partial, final)
                 return final
             except urllib.error.HTTPError as exc:
+                last_error = str(exc)
+                if exc.code == 416 and partial.exists():
+                    try:
+                        partial.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if attempt < _TRANSIENT_RETRIES:
+                        continue
                 # 永久 HTTP 错误（404/403/410…）：同址重试无意义，立即换下一个
                 # 地址（P2：原来按瞬断重试 10 次，白等 ~32s 才换源）
-                last_error = str(exc)
                 break
             except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
                 last_error = str(exc)
                 if attempt < _TRANSIENT_RETRIES:
                     time.sleep(min(1.5 * attempt, 4.0))
             except DownloadError as exc:
-                if "sha256 不符" in str(exc):
-                    # 内容不可信：删半成品，换下一个地址，不重试
+                if "sha256 不符" in str(exc) or "超过声明字节数" in str(exc):
+                    # 内容不可信/服务端超发：删半成品，换下一个地址，不重试
                     try:
                         partial.unlink(missing_ok=True)
                     except OSError:
@@ -672,7 +679,9 @@ def _roll_forward_journal(target_dir: Path) -> dict:
     merged = 0
     keep_journal = False
     if isinstance(doc, dict) and phase == "merge":
-        part_doc = doc.get("part_doc") or {}
+        part_doc = doc.get("part_doc")
+        if not isinstance(part_doc, dict):
+            part_doc = {}                    # 坏日志：按"无可前滚"处理
         declared = part_doc.get("clips") or []
         if not isinstance(declared, list):
             declared = []                    # 坏日志：按"无可前滚"处理
@@ -922,14 +931,19 @@ def _merge_index(target_dir: Path, part_doc: dict) -> Path:
     current: dict = {}
     if index_path.is_file():
         try:
-            current = json.loads(index_path.read_text(encoding="utf-8"))
+            loaded = json.loads(index_path.read_text(encoding="utf-8"))
         except ValueError:
-            current = {}
+            loaded = None
+        if isinstance(loaded, dict):
+            current = loaded
     if not current:
         current = {k: part_doc.get(k) for k in
                    ("schema", "id", "name", "canvas", "fps", "pipeline", "format")}
         current["clips"] = []
-    by_name = {c["name"]: c for c in current.get("clips", [])}
+    raw_clips = current.get("clips")
+    by_name = {c["name"]: c for c in raw_clips
+               if isinstance(c, dict) and isinstance(c.get("name"), str)} \
+        if isinstance(raw_clips, list) else {}
     for clip in part_doc.get("clips", []):
         by_name[clip["name"]] = clip
     current["clips"] = [by_name[k] for k in sorted(by_name)]

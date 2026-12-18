@@ -9,6 +9,8 @@ import http.server
 import json
 import threading
 import time
+import urllib.error
+import urllib.request
 
 import pytest
 
@@ -42,6 +44,71 @@ def test_sse_parser_surfaces_reasoning_and_finish_reason():
     assert [e["reasoning"] for e in events] == ["think", "more", ""]
     assert [e["content"] for e in events] == ["", "", "ans"]
     assert parser.finish_reason == "stop"
+
+
+def test_sse_parser_mixed_newlines_do_not_merge_or_drop_events():
+    parser = SSEParser()
+    payload = (
+        b'data: {"choices":[{"delta":{"content":"A"}}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":"B"}}]}\r\n\r\n'
+        b'data: {"choices":[{"delta":{"content":"C"}}]}\r\n\n'
+        b'data: {"choices":[{"delta":{"content":"D"}}]}\r\r'
+    )
+    assert parser.feed(payload) == ["A", "B", "C", "D"]
+
+
+def test_sse_parser_mixed_newlines_with_fragmented_boundary():
+    parser = SSEParser()
+    assert parser.feed(
+        b'data: {"choices":[{"delta":{"content":"A"}}]}\r'
+    ) == []
+    assert parser.feed(
+        b'\n\ndata: {"choices":[{"delta":{"content":"B"}}]}\r\n\r\n'
+    ) == ["A", "B"]
+
+
+def test_redirect_handler_rejects_cross_host_and_https_downgrade():
+    from pet.chat.providers import _SameOriginRedirectHandler
+
+    handler = _SameOriginRedirectHandler()
+    req = urllib.request.Request("https://api.example.com/v1/chat/completions", data=b"{}")
+    with pytest.raises(urllib.error.HTTPError):
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "http://api.example.com/v1/chat/completions")
+    with pytest.raises(urllib.error.HTTPError):
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "https://evil.example.com/v1/chat/completions")
+    same = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://api.example.com/other")
+    assert same is not None
+
+
+def test_connection_empty_or_invalid_url_returns_error():
+    from pet.chat.providers import test_connection
+
+    for base_url in ("", "not-a-url"):
+        ok, message = test_connection(ProviderConfig("t", base_url=base_url))
+        assert ok is False
+        assert "API 地址无效" in message or "失败" in message
+
+
+def test_complete_json_exposes_finish_reason(monkeypatch):
+    from pet.chat import providers
+
+    class FakeResponse:
+        def read(self, size=4096):
+            return json.dumps({
+                "choices": [{"message": {"content": "x"}, "finish_reason": "length"}]
+            }).encode("utf-8")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        providers.urllib.request, "urlopen", lambda req, *a, **k: FakeResponse()
+    )
+    message = OpenAICompatibleProvider()._complete_json({}, ProviderConfig("t"), None)
+    assert message["finish_reason"] == "length"
 
 
 # ---------------------------------------------------------------- thinking 参数
@@ -112,13 +179,18 @@ class _FakeEndpoint:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
+                raw_body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8")
+                body = json.loads(raw_body) if raw_body else {}
                 endpoint.requests.append(body)
                 kind, *rest = endpoint.responses.pop(0)
                 if kind == "http":
                     code, payload = rest
                     out = json.dumps(payload).encode()
                     self.send_response(code)
+                elif kind == "redirect":
+                    out = b""
+                    self.send_response(302)
+                    self.send_header("Location", rest[0])
                 elif kind == "json":
                     out = json.dumps({"choices": [{"message": rest[0]}]}).encode()
                     self.send_response(200)
@@ -128,6 +200,9 @@ class _FakeEndpoint:
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
+
+            def do_GET(self):
+                self.do_POST()
 
             def log_message(self, *args):
                 pass
@@ -150,6 +225,26 @@ class _FakeEndpoint:
 
 def _run(provider, messages, cfg):
     return list(provider.stream(messages, cfg, threading.Event()))
+
+
+def test_stream_rejects_cross_origin_redirect_without_leaking_authorization():
+    with _FakeEndpoint([]) as target:
+        with _FakeEndpoint([("redirect", target.url + "/v1/chat/completions")]) as source:
+            cfg = ProviderConfig(
+                "t", base_url=source.url, model="m", api_key="secret-key")
+            with pytest.raises(ProviderError):
+                _run(OpenAICompatibleProvider(), [{"role": "user", "content": "hi"}], cfg)
+        assert target.requests == []
+
+
+def test_stream_follows_same_origin_redirect():
+    with _FakeEndpoint([
+        ("redirect", "/v1/chat/completions"),
+        ("sse", [{"delta": {"content": "ok"}, "finish_reason": "stop"}]),
+    ]) as ep:
+        cfg = ProviderConfig("t", base_url=ep.url, model="m")
+        out = _run(OpenAICompatibleProvider(), [{"role": "user", "content": "hi"}], cfg)
+    assert "".join(o for o in out if isinstance(o, str)) == "ok"
 
 
 def test_stream_yields_reasoning_events_and_sends_thinking_param():

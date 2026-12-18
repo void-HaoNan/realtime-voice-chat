@@ -851,3 +851,105 @@ def test_closing_slot0_keeps_its_profile_and_can_be_restored(tmp_path):
     assert shell.sprite is not None, "关闭后可再生成 slot0"
     assert shell._sprite_config(shell.sprite).get("character") == "shenshen"
     assert instance.chat_syncs == [], "重生成不重打招呼（没有提升事件）"
+
+
+# ------------------------------------------------- 跨窗移交坐标域顺序（多窗）
+class _ClampSprite(_BodySprite):
+    """按当前 bounds / clamp_rects 钳制的假 sprite（复现 PetSprite.set_pos 语义）。"""
+
+    def __init__(self, lib, pos, scale):
+        super().__init__(lib, pos, scale)
+        self._bounds = None
+        self._clamp_rects = None
+
+    def set_bounds(self, bounds):
+        super().set_bounds(bounds)
+        self._bounds = QRect(bounds)
+        self.set_pos(self.pos)
+
+    def set_clamp_rects(self, rects):
+        super().set_clamp_rects(rects)
+        self._clamp_rects = None if rects is None else tuple(QRectF(r) for r in rects)
+
+    def set_pos(self, pos):
+        x, y = float(pos.x()), float(pos.y())
+        domain = None
+        if self._clamp_rects:
+            domain = self._clamp_rects[0]
+        elif self._bounds is not None:
+            domain = QRectF(self._bounds)
+        if domain is not None:
+            w, h = self.SIZE
+            max_x = domain.x() + domain.width() - w
+            max_y = domain.y() + domain.height() - h
+            x = min(max(x, domain.x()), max(domain.x(), max_x))
+            y = min(max(y, domain.y()), max(domain.y(), max_y))
+        super().set_pos(QPointF(x, y))
+
+
+def _make_multi_clamp_shell(monkeypatch):
+    left = FakeScreen((0, 0, 1920, 1080), (0, 0, 1920, 1040), name="left")
+    right = FakeScreen((1920, 0, 3840, 2160), (1920, 0, 3840, 2120),
+                       dpr=2.0, name="right")
+    monkeypatch.setattr(QGuiApplication, "screens",
+                        staticmethod(lambda: [left, right]))
+    monkeypatch.setattr(QGuiApplication, "primaryScreen",
+                        staticmethod(lambda: left))
+    instance = FakeInstance(FakeConfig({"allow_cross_screen": True}))
+    shell = OverlayShell(
+        app, instance, screen=left,
+        sprite_factory=lambda lib, pos, scale: _ClampSprite(lib, pos, scale))
+    shell._window_physical_origin = lambda overlay: overlay.geometry().topLeft()
+    for host in shell.hosts():
+        host.overlay.devicePixelRatioF = lambda: 1.0
+    return shell, left, right
+
+
+def test_hand_over_sprite_updates_domain_before_set_pos(monkeypatch):
+    """跨窗移交必须先把 bounds/活动区换到目标窗，再用目标窗局部坐标落位。"""
+    shell, _left, right = _make_multi_clamp_shell(monkeypatch)
+    try:
+        source = shell._host_of(shell.sprite)
+        target = shell.host_for_screen(right)
+        assert source is not None and target is not None and source is not target
+        assert shell._hand_over_sprite(
+            shell.sprite, target, global_pos=QPointF(1920 + 2300, 200))
+        assert shell.sprite.pos == QPointF(2300, 200), \
+            "目标窗局部 x=2300 不得被源窗 1920 宽的钳制域截回"
+    finally:
+        shell.stop()
+        shell._delete_runtime_marker()
+
+
+def test_place_sprite_in_physical_screen_updates_domain_before_set_pos(monkeypatch):
+    shell, _left, _right = _make_multi_clamp_shell(monkeypatch)
+    try:
+        source = shell._host_of(shell.sprite)
+        shell.sprite.pos = QPointF(4500, 500)
+        assert shell._place_sprite_in_physical_screen(shell.sprite, source)
+        assert shell.sprite.pos == QPointF(2580, 500), \
+            "目标窗局部 x=2580 不得被源窗 1920 宽的钳制域截回"
+    finally:
+        shell.stop()
+        shell._delete_runtime_marker()
+
+
+def test_deferred_menu_callbacks_wait_until_menu_destroyed():
+    """与 window.py 一致：菜单 destroyed 之后再用 0ms 定时器派发挂起命令。"""
+    from PySide6.QtCore import QCoreApplication, QEvent, QObject
+
+    shell, _, _ = _make_shell()
+    calls: list[str] = []
+    menu = QObject()
+    menu._deferred_callbacks = [lambda: calls.append("done")]
+    try:
+        shell.overlay._dispatch_deferred_menu_callbacks(menu)
+        assert calls == []
+        app.processEvents()
+        assert calls == [], "菜单尚存活时不得提前派发"
+        menu.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+        assert calls == ["done"]
+    finally:
+        shell._delete_runtime_marker()

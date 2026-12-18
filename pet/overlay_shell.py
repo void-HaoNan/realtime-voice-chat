@@ -896,6 +896,10 @@ class ShellOverlayWindow(OverlayWindow):
             return
         menu = builder(target)
         menu.exec(event.globalPos())
+        try:
+            menu._await_destroyed = True
+        except Exception:
+            pass
         self._dispatch_deferred_menu_callbacks(menu)
         release_menu_tree(menu)
         event.accept()
@@ -903,8 +907,10 @@ class ShellOverlayWindow(OverlayWindow):
     def _dispatch_deferred_menu_callbacks(self, menu) -> None:
         """菜单关闭后派发挂起命令（window.py ``_show_context_menu`` 尾部等价物）。
 
-        定时器 context 绑**本窗**（长寿命）而不是菜单：菜单在事件返回后即无
-        Python 引用，绑定菜单会让 0ms 定时器随对象一起消失、命令永远不执行。
+        Windows 上透明弹窗的原生 backing surface 在 ``exec()`` 返回后还会短暂
+        存活；与 window.py 一致，等 ``menu.destroyed`` 之后再用 0ms 定时器派发，
+        避免新开顶层窗口被抑制/失焦。定时器 context 绑**本窗**（长寿命）而不是
+        菜单：菜单销毁后绑定菜单的定时器会随对象消失、命令永远不执行。
         """
         from .context_menus.shared import take_deferred_menu_callbacks
 
@@ -916,6 +922,23 @@ class ShellOverlayWindow(OverlayWindow):
             for callback in callbacks:
                 callback()
 
+        def schedule_after_menu_destroyed(*_args) -> None:
+            try:
+                if not shiboken6.isValid(self):
+                    return
+                QTimer.singleShot(0, self, dispatch)
+            except RuntimeError:
+                return
+
+        destroyed = getattr(menu, "destroyed", None)
+        wait_destroyed = bool(getattr(menu, "_await_destroyed", False)) or (
+            destroyed is not None and not hasattr(menu, "_facade"))
+        if wait_destroyed and destroyed is not None:
+            try:
+                destroyed.connect(schedule_after_menu_destroyed)
+                return
+            except (AttributeError, RuntimeError, TypeError):
+                pass
         QTimer.singleShot(0, self, dispatch)
 
     def reopen_context_menu(self, menu) -> None:
@@ -940,6 +963,10 @@ class ShellOverlayWindow(OverlayWindow):
             return
         menu = builder(target)
         menu.exec(global_pos)
+        try:
+            menu._await_destroyed = True
+        except Exception:
+            pass
         self._dispatch_deferred_menu_callbacks(menu)
         release_menu_tree(menu)
 
@@ -1986,6 +2013,9 @@ class OverlayShell(QObject):
         """
         if sprite is None or sprite not in self._all_sprites():
             return False
+        if self._bubble_blocked(sprite) or self._passive_bubble_blocked(
+                sticky=bool(kwargs.get("sticky")), buttons=kwargs.get("buttons")):
+            return False
         follower = self._bubble_for(sprite)
         if follower is None:
             return False
@@ -1993,6 +2023,12 @@ class OverlayShell(QObject):
         # _apply_bubble_interactive 副作用，槽重建后的新跟随器同理。
         follower.set_interactive(self.quick_chat_available())
         return bool(follower.show(str(text), int(duration_ms), **kwargs))
+
+    def _passive_bubble_blocked(self, *, sticky=False, buttons=None) -> bool:
+        """普通气泡让路闸门：提醒在展示或粘滞气泡占位时直写路径一律让路。"""
+        if sticky or buttons:
+            return False
+        return self._alert_current is not None or self._sticky_bubble_active
 
     def _hide_bubble_for_sprite(self, sprite) -> None:
         """收起指定 sprite 的气泡（不影响其它 sprite 的气泡）。"""
@@ -2592,17 +2628,27 @@ class OverlayShell(QObject):
         ``window_alerts.set_bubble_suppressed`` True 分支的动作口径：就地
         hide）——被撞飞瞬间嘴边还挂着气泡是最显眼的穿帮。
 
-        出飞行：先从集合摘除，主 sprite 落地时再走 ``window_alerts`` 的恢复
-        分支（粘滞提醒重挂 / 限时提醒按原时长续上 → 超时后正常推进队列；该
-        分支自带门禁复判，设置页仍开着时不破门）。子 sprite 落地只摘集合：
-        提醒队列的呈现面是主 sprite 的气泡，子宠的飞行不该推动主宠的队列。
+        出飞行：先从集合摘除，再走 ``window_alerts`` 的恢复分支（粘滞提醒重挂 /
+        限时提醒按剩余 TTL 续上 → 超时后正常推进队列；该分支自带门禁复判，
+        设置页仍开着时不破门）。承载宠可能是子宠：落地恢复按实际承载宠走
+        ``_sync_alert_copy(force=True)``，不只服务主宠。
         """
         if flying:
             self._flying_sprites.add(sprite)
-            self._hide_bubble_for_sprite(sprite)
+            teardown = (
+                sprite is self._alert_presenter
+                or (self._alert_bubble is not None
+                    and self._sprite_for_bubble(self._alert_bubble) is sprite))
+            if teardown:
+                self._alert_copy_teardown = True
+            try:
+                self._hide_bubble_for_sprite(sprite)
+            finally:
+                if teardown:
+                    self._alert_copy_teardown = False
             return
         self._flying_sprites.discard(sprite)
-        if sprite is not self.sprite or self._speech_bubble is None:
+        if self._alert_current is None and not self._alert_queue:
             return
         window_alerts.restore_after_suppression(self)
 
@@ -2622,11 +2668,19 @@ class OverlayShell(QObject):
             return False
         if self._speech_bubble is None:
             return False
-        if not sticky and not buttons and self._alert_current is not None:
-            return False  # 有提醒在展示：普通气泡让路，绝不覆盖审批弹窗
+        if (not sticky and not buttons
+                and (self._alert_current is not None or self._sticky_bubble_active)):
+            return False  # 有提醒/粘滞气泡在展示：普通气泡让路
         # streaming=False 不传关键字：既有气泡替身/旧实现的 show 签名可能更窄
         stream_kw = {"streaming": True} if streaming else {}
         if sticky or buttons:
+            target = self.alert_target_sprite()
+            bubble = (getattr(self._bubble_for(target), "bubble", None)
+                      if target is not None else None)
+            if (bubble is not None
+                    and getattr(bubble, "_interactive_active", False)
+                    and not buttons):
+                return False
             self._sticky_bubble_active = True
             self._sticky_text = str(text)
             self._sticky_subtitle = str(subtitle or "")
@@ -2653,6 +2707,9 @@ class OverlayShell(QObject):
         return min(visible, key=lambda s: self._spawned_slots.get(s, 0), default=None)
 
     def _show_bubble_text(self, text: str, duration_ms: int, **kwargs) -> bool:
+        if self._passive_bubble_blocked(
+                sticky=bool(kwargs.get("sticky")), buttons=kwargs.get("buttons")):
+            return False
         target = self.alert_target_sprite()
         follower = self._bubble_for(target) if target is not None else None
         if follower is None:
@@ -2955,10 +3012,19 @@ class OverlayShell(QObject):
         """
         if self._alert_copy_teardown:
             return
+        sender = self.sender()
+        if sender is not None:
+            owner = self._sprite_for_bubble(sender)
+            if owner is not None and self._sprite_in_flight(owner):
+                return
         cur = self._alert_current
-        if cur is not None and self._alert_bubble is not None:
-            sender = self.sender()
+        if cur is not None:
+            if self._alert_bubble is None:
+                return
             if sender is not None and sender is not self._alert_bubble:
+                return
+            if (self._alert_presenter is not None
+                    and self._sprite_in_flight(self._alert_presenter)):
                 return
         stale, prev = self._alert_bubble, self._alert_current
         window_alerts.on_speech_bubble_hidden(self)
@@ -2989,7 +3055,7 @@ class OverlayShell(QObject):
         气泡每次置为「不可点」，快速对话入口静默失效。这里改用壳自己的可点态
         切换，文本交给跟随器，锚点由 follower 自算（气泡锚 sprite 身体框）。
         """
-        if self._bubble_blocked():
+        if self._bubble_blocked() or self._passive_bubble_blocked():
             return False
         self._apply_bubble_interactive()
         return self._show_bubble_text(
@@ -4967,8 +5033,8 @@ class OverlayShell(QObject):
             local = self._sprite_pos_in(sprite, own.overlay, other.overlay)
             own.overlay.remove_sprite(sprite, release_clip=False)
             other.overlay.add_sprite(sprite)
+            self._apply_host_domain(sprite, other)
             sprite.set_pos(local)
-            other.apply_activity(sprite)
             sprite.home_screen = other.screen
             # ``remove_sprite`` 会删掉该 sprite 的**全部**位置监听，跟随器又缓存着
             # 旧窗原点：不补这两步，气泡会停在旧位置、以后也不再跟宠走（实机表现
@@ -5046,6 +5112,18 @@ class OverlayShell(QObject):
         self._sync_drag_projection(sprite)
         return False
 
+    @staticmethod
+    def _apply_host_domain(sprite, host) -> None:
+        """换窗时先把 sprite 的 bounds / 活动区域换到目标宿主，再写落点。
+
+        ``set_pos`` 按当前钳制域钳制：旧窗的 ``_bounds`` / ``_clamp_rects`` 是旧窗
+        局部坐标系，先用它们钳目标窗局部坐标会把位置截回旧窗范围。
+        """
+        setter = getattr(sprite, "set_bounds", None)
+        if callable(setter):
+            setter(QRect(host.bounds))
+        host.apply_activity(sprite)
+
     def _hand_over_sprite(self, sprite, target_host, global_pos=None) -> bool:
         """把这只**连同当前身体位置**从源窗交给目标窗（多窗的唯一跨屏入口）。
 
@@ -5070,8 +5148,8 @@ class OverlayShell(QObject):
         if source is not target_host:
             source.overlay.remove_sprite(sprite, release_clip=False)
             target_host.overlay.add_sprite(sprite)
+        self._apply_host_domain(sprite, target_host)
         sprite.set_pos(local)
-        target_host.apply_activity(sprite)
         sprite.home_screen = target_host.screen
         if source is not target_host:
             # 换窗必然摘掉了位置监听（见 ``_place_sprite_in_physical_screen`` 同款
@@ -6854,7 +6932,7 @@ class OverlayShell(QObject):
                     rx, ry = self._body_ratio(sprite, host.bounds)
                     host.overlay.remove_sprite(sprite, release_clip=False)
                     survivor.overlay.add_sprite(sprite)
-                    survivor.apply_activity(sprite)
+                    self._apply_host_domain(sprite, survivor)
                     sprite.home_screen = survivor.screen
                     self._place_body_ratio(sprite, rx, ry, survivor.bounds)
                     self._bind_position_listener(sprite)
@@ -7162,7 +7240,7 @@ class OverlayShell(QObject):
             rx, ry = self._body_ratio(sprite, dead.bounds)
             dead.overlay.remove_sprite(sprite, release_clip=False)
             target.overlay.add_sprite(sprite)
-            target.apply_activity(sprite)
+            self._apply_host_domain(sprite, target)
             sprite.home_screen = target.screen
             self._place_body_ratio(sprite, rx, ry, target.bounds)
             # 换窗摘掉了位置监听（移除即 pop）：跟随面全部改挂到并进去的宿主。

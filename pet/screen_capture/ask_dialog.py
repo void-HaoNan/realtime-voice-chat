@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import threading
 
-from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -309,8 +309,10 @@ class ScreenAskDialog(QFrame):
             base += f"（附识别文字 {len(self._context_note)} 字）"
         self._chip_text.setText(base)
         self._clear_messages()
+        self._scroll.verticalScrollBar().setValue(0)
         self._set_status("")
         self._set_sending(False)
+        self._input.clear()
         self.show()
         self.raise_()
         self.activateWindow()
@@ -402,8 +404,18 @@ class ScreenAskDialog(QFrame):
             row.addWidget(bubble, 4)
             row.addStretch(1)
         self._messages.insertLayout(self._messages.count() - 1, row)
-        bar = self._scroll.verticalScrollBar()
-        bar.setValue(bar.maximum())   # 新消息滚到底
+        self._messages.activate()
+        self._scroll_to_bottom()
+        QTimer.singleShot(0, self._scroll_to_bottom)
+
+    def _scroll_to_bottom(self) -> None:
+        try:
+            self._messages.activate()
+            self._messages_host.adjustSize()
+            bar = self._scroll.verticalScrollBar()
+            bar.setValue(bar.maximum())
+        except RuntimeError:
+            return
 
     def _clear_messages(self) -> None:
         while self._messages.count() > 1:    # 留住底部 stretch

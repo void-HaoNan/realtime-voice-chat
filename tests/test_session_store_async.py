@@ -322,18 +322,197 @@ def test_concurrent_save_during_close_all_is_rejected(store, monkeypatch):
     t = threading.Thread(target=closer, name="test-close-all")
     t.start()
     assert entered.wait(timeout=5.0), "close_all 未进入旧 writer 关闭循环"
-    # 此刻 close_all 已清表并置 _closing，正在等旧 writer 关完：
-    # 并发 save 必须被拒绝，且不得新建同 root writer。
+    # 此刻 close_all 已置 _closing 并在排空旧 writer（writer 仍留在注册表供
+    # load/flush 看到 pending）：并发 save 必须被拒绝，且不得新建同 root writer。
     assert st.save(session) is False
-    assert ss._registry.get_writer(st.root) is None
+    assert ss._registry.get_writer(st.root) is w
+    assert st.load("s1", "shenshen") is not None
     release.set()
     t.join(timeout=5.0)
     assert not t.is_alive()
     assert results["close"] is True
+    assert ss._registry.get_writer(st.root) is None
     # 关闭完成后（标志复位）：重建新 writer 正常工作
     assert st.save(session) is True
     assert st.flush() is True
     assert (tmp / "sessions" / "shenshen" / "s1.json").is_file()
+
+
+def test_close_root_keeps_writer_visible_until_drained(tmp_path, monkeypatch):
+    """close_root 先排空再从注册表移除：关闭窗口期 load 读 pending、flush 如实失败。"""
+    entered = threading.Event()
+    release = threading.Event()
+    orig_write = ss._atomic_write
+
+    def stuck_write(path, payload):
+        entered.set()
+        assert release.wait(timeout=10.0), "测试释放信号未到达"
+        return orig_write(path, payload)
+
+    monkeypatch.setattr(
+        ss, "_registry",
+        ss._WriterRegistry(lambda root: ss._AsyncWriter(root, write=stuck_write)),
+    )
+    st = ss.SessionStore(tmp_path)
+    session = _make_session(st, sid="s-close-root")
+    assert st.save(session) is True
+    assert entered.wait(timeout=5.0)
+
+    results = {}
+    closer = threading.Thread(
+        target=lambda: results.__setitem__(
+            "ok", ss.close_writer_for_root(st.root, timeout=5.0)),
+        name="test-close-root",
+    )
+    closer.start()
+    deadline = time.monotonic() + 5.0
+    while st.root not in ss._registry._closing_roots and time.monotonic() < deadline:
+        time.sleep(0.005)
+    try:
+        assert st.root in ss._registry._closing_roots
+        assert ss._registry.get_writer(st.root) is not None
+        loaded = st.load("s-close-root", "shenshen")
+        assert loaded is not None, "关闭窗口期 load 不得退回旧盘数据/丢失 pending"
+        assert st.flush(timeout=0.05) is False, "未落盘时 flush 不得假成功"
+    finally:
+        release.set()
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    assert results["ok"] is True
+    assert ss._registry.get_writer(st.root) is None
+    assert (tmp_path / "sessions" / "shenshen" / "s-close-root.json").is_file()
+
+
+def test_close_all_keeps_writer_visible_until_drained(tmp_path, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    orig_write = ss._atomic_write
+
+    def stuck_write(path, payload):
+        entered.set()
+        assert release.wait(timeout=10.0), "测试释放信号未到达"
+        return orig_write(path, payload)
+
+    monkeypatch.setattr(
+        ss, "_registry",
+        ss._WriterRegistry(lambda root: ss._AsyncWriter(root, write=stuck_write)),
+    )
+    st = ss.SessionStore(tmp_path)
+    session = _make_session(st, sid="s-close-all")
+    assert st.save(session) is True
+    assert entered.wait(timeout=5.0)
+
+    results = {}
+    closer = threading.Thread(
+        target=lambda: results.__setitem__("ok", ss.close_all_writers()),
+        name="test-close-all-drain",
+    )
+    closer.start()
+    deadline = time.monotonic() + 5.0
+    while not ss._registry._closing and time.monotonic() < deadline:
+        time.sleep(0.005)
+    try:
+        assert ss._registry._closing is True
+        assert ss._registry.get_writer(st.root) is not None
+        assert st.load("s-close-all", "shenshen") is not None
+        assert st.flush(timeout=0.05) is False
+    finally:
+        release.set()
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    assert results["ok"] is True
+    assert ss._registry.get_writer(st.root) is None
+    assert (tmp_path / "sessions" / "shenshen" / "s-close-all.json").is_file()
+
+
+def test_concurrent_close_root_same_root_does_not_double_close(tmp_path, monkeypatch):
+    st = ss.SessionStore(tmp_path)
+    session = _make_session(st, sid="s-concurrent-close-root")
+    assert st.save(session) is True
+    writer = ss._registry.get_writer(st.root)
+    assert writer is not None
+
+    entered = threading.Event()
+    release = threading.Event()
+    close_calls = []
+    orig_close = ss._AsyncWriter.close
+
+    def slow_close(self, timeout=10.0):
+        close_calls.append(self)
+        entered.set()
+        assert release.wait(timeout=5.0), "测试释放信号未到达"
+        return orig_close(self, timeout=timeout)
+
+    monkeypatch.setattr(ss._AsyncWriter, "close", slow_close)
+    results = {}
+    t1 = threading.Thread(
+        target=lambda: results.__setitem__(
+            "r1", ss.close_writer_for_root(st.root, timeout=5.0)))
+    t2 = threading.Thread(
+        target=lambda: results.__setitem__(
+            "r2", ss.close_writer_for_root(st.root, timeout=5.0)))
+    t1.start()
+    assert entered.wait(timeout=5.0)
+    t2.start()
+    try:
+        assert st.save(session) is False
+        assert ss._registry.get_writer(st.root) is writer
+        assert st.root in ss._registry._closing_roots
+    finally:
+        release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert results == {"r1": True, "r2": True}
+    assert close_calls == [writer]
+    assert ss._registry.get_writer(st.root) is None
+    assert st.root not in ss._registry._closing_roots
+    assert st.save(session) is True
+    assert st.flush() is True
+    assert ss.close_all_writers() is True
+
+
+def test_flush_timeout_does_not_swallow_prior_failure(tmp_path):
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+    orig_write = ss._atomic_write
+
+    def flaky_write(path, payload):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk full")
+        entered.set()
+        assert release.wait(timeout=10.0), "测试释放信号未到达"
+        return orig_write(path, payload)
+
+    w = ss._AsyncWriter(tmp_path / "sessions", write=flaky_write)
+    try:
+        assert w.submit(tmp_path / "sessions" / "a.json", b"{}") is True
+        with w._cond:
+            deadline = time.monotonic() + 5.0
+            while w._processed < 1 and time.monotonic() < deadline:
+                w._cond.wait(timeout=0.1)
+        assert w._processed == 1
+        assert w.submit(tmp_path / "sessions" / "b.json", b"{}") is True
+        assert entered.wait(timeout=5.0)
+        assert w.flush(timeout=0.05) is False
+        release.set()
+        assert w.flush(timeout=5.0) is False, "超时不得清掉此前未上报的写失败"
+        assert w.flush(timeout=5.0) is True
+    finally:
+        release.set()
+        w.close(timeout=5.0)
+
+
+def test_flush_after_failed_close_does_not_report_success(tmp_path):
+    def failing_write(path, payload):
+        raise OSError("disk full")
+
+    w = ss._AsyncWriter(tmp_path / "sessions", write=failing_write)
+    assert w.submit(tmp_path / "sessions" / "x.json", b"{}") is True
+    assert w.close(timeout=5.0) is False
+    assert w.flush(timeout=1.0) is False
 
 
 def test_overlapping_close_all_keeps_barrier_until_last_closer_finishes(store, monkeypatch):
@@ -366,20 +545,21 @@ def test_overlapping_close_all_keeps_barrier_until_last_closer_finishes(store, m
     t1 = threading.Thread(target=closer, args=("c1",), name="test-close-all-1")
     t1.start()
     assert entered.wait(timeout=5.0), "第一个 close_all 未进入关闭循环"
-    # 第二个 close_all 重叠进入：注册表已被第一个清空，它很快返回；
+    # 第二个 close_all 重叠进入：该 root 已被第一个认领，它很快返回；
     # 但绝不能复位「关闭中」屏障（第一个仍在锁外关闭旧 writer）。
     t2 = threading.Thread(target=closer, args=("c2",), name="test-close-all-2")
     t2.start()
     t2.join(timeout=5.0)
     assert not t2.is_alive()
-    # 第一个 close_all 仍未完成：屏障必须依然生效
+    # 第一个 close_all 仍未完成：屏障必须依然生效（writer 仍留在注册表供读穿）
     assert st.save(session) is False
-    assert ss._registry.get_writer(st.root) is None
+    assert ss._registry.get_writer(st.root) is w
     assert ss._registry._closing is True
     release.set()
     t1.join(timeout=5.0)
     assert not t1.is_alive()
     assert results == {"c1": True, "c2": True}
+    assert ss._registry.get_writer(st.root) is None
     # 全部关闭完成后屏障复位：同 root 可正常重建新 writer
     assert st.save(session) is True
     assert st.flush() is True

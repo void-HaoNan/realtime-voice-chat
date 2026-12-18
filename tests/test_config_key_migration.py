@@ -120,3 +120,38 @@ def test_vision_api_key_migrated_with_default_ref(tmp_path):
     provider = config.data["chat"]["providers"]["openai-main"]
     assert not provider.get("vision_api_key")
     assert provider["vision_api_key_ref"] == "provider/openai-main/vision"
+
+
+def test_web_search_api_key_migrated_to_keyring_on_load(tmp_path):
+    """磁盘旧版明文 web_search.api_key 加载时迁进 keyring 并从内存移除。"""
+    config_dir = tmp_path / APP_DIR_NAME
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "config.json").write_text(
+        json.dumps({"version": 4, "chat": {"web_search": {"api_key": "ws-legacy"}}}),
+        encoding="utf-8",
+    )
+
+    config = Config(base=tmp_path)
+
+    assert FakeStore.shared["websearch/api"] == "ws-legacy"
+    web_search = config.data["chat"]["web_search"]
+    assert not web_search.get("api_key")
+    assert web_search.get("api_key_ref") == "websearch/api"
+
+
+def test_reload_preserves_memory_web_search_api_key_when_keyring_unavailable(tmp_path):
+    """keyring 不可用：写盘剔除 web_search.api_key，reload 不得把内存 key 清空。"""
+    FakeStore.set_ok = False
+    config = Config(base=tmp_path)
+    settings = config.chat_settings()
+    settings.web_search.api_key = "ws-memory"
+    config.set_chat_settings(settings)
+    assert config.save() is True
+
+    raw = json.loads(config.path.read_text(encoding="utf-8"))
+    assert "api_key" not in raw["chat"]["web_search"]
+
+    config.reload()
+    assert config.chat_settings().web_search.api_key == "ws-memory"
+    raw_after = json.loads(config.path.read_text(encoding="utf-8"))
+    assert "api_key" not in raw_after["chat"]["web_search"]

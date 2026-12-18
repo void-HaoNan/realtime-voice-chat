@@ -47,6 +47,34 @@ from .settings_widgets import (
 )
 
 
+def _sanitize_layout_nodes(nodes) -> list[dict]:
+    cleaned: list[dict] = []
+    if not isinstance(nodes, list):
+        return cleaned
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        copied = dict(node)
+        if str(copied.get("type") or "") == "submenu":
+            copied["children"] = _sanitize_layout_nodes(copied.get("children"))
+        else:
+            copied.pop("children", None)
+        cleaned.append(copied)
+    return cleaned
+
+
+def _sanitize_layout(layout) -> dict:
+    if not isinstance(layout, dict) or not isinstance(layout.get("nodes"), list):
+        return load_default_menu_layout()
+    raw_nodes = layout.get("nodes")
+    cleaned = _sanitize_layout_nodes(raw_nodes)
+    if raw_nodes and not cleaned:
+        return load_default_menu_layout()
+    normalized = dict(layout)
+    normalized["nodes"] = cleaned
+    return normalized
+
+
 class MenuLayoutEditor(QWidget):
     """Draft tree editor with a preview derived from the same nodes."""
 
@@ -57,7 +85,9 @@ class MenuLayoutEditor(QWidget):
         available_actions=None, enabled_actions=None,
     ):
         super().__init__(parent)
-        self.available_actions = frozenset(available_actions or MENU_ACTIONS.ids)
+        self.available_actions = frozenset(
+            MENU_ACTIONS.ids if available_actions is None else available_actions
+        )
         self.enabled_actions = frozenset(
             enabled_actions if enabled_actions is not None else self.available_actions
         )
@@ -220,7 +250,7 @@ class MenuLayoutEditor(QWidget):
         tree_model.rowsRemoved.connect(self._on_tree_rows_removed)
         tree_model.modelReset.connect(self._schedule_preview_refresh)
         self.tree.currentItemChanged.connect(self._sync_command_state)
-        self.set_layout(layout or load_default_menu_layout())
+        self.set_layout(layout)
         self._update_layout_mode()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -319,6 +349,7 @@ class MenuLayoutEditor(QWidget):
             )
 
     def set_layout(self, layout: dict) -> None:
+        layout = _sanitize_layout(layout)
         layout, _diagnostics = merge_default_menu_actions(
             layout, registered_actions=MENU_ACTIONS.ids
         )
@@ -360,6 +391,8 @@ class MenuLayoutEditor(QWidget):
         self._on_changed()
 
     def _append_node(self, parent: QTreeWidgetItem | None, node: dict) -> None:
+        if not isinstance(node, dict):
+            return
         node_type = str(node.get("type") or "")
         node_id = str(node.get("id") or "")
         alias = str(node.get("alias") or "").strip()
@@ -406,8 +439,11 @@ class MenuLayoutEditor(QWidget):
             self.tree.addTopLevelItem(item)
         else:
             parent.addChild(item)
-        for child in node.get("children", []):
-            self._append_node(item, child)
+        if node_type == "submenu":
+            children = node.get("children", [])
+            if isinstance(children, list):
+                for child in children:
+                    self._append_node(item, child)
 
     def item_for_action(self, action_id: str) -> QTreeWidgetItem | None:
         def find(parent):
@@ -439,7 +475,7 @@ class MenuLayoutEditor(QWidget):
                 icon = data["icon"]
                 node["icon"] = dict(icon) if isinstance(icon, dict) else str(icon)[:40]
             if node_type == "submenu":
-                node["label"] = str(data.get("label") or item.text(0)).strip()[:40]
+                node["label"] = str(data.get("label") or "").strip()[:40]
                 node["children"] = [encode(item.child(i)) for i in range(item.childCount())]
             return node
         root = self.tree.invisibleRootItem()
@@ -736,16 +772,21 @@ class MenuLayoutEditor(QWidget):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        parent = item.parent() or self.tree.invisibleRootItem()
+        parent_index = parent.indexOfChild(item)
+        if parent_index < 0:
+            return
         root = self.tree.invisibleRootItem()
-        index = root.indexOfChild(item)
+        root_index = root.indexOfChild(item)
         children = [item.takeChild(0) for _ in range(item.childCount())]
-        root.takeChild(index)
+        parent.takeChild(parent_index)
+        insert_at = root_index if root_index >= 0 else root.childCount()
         for offset, child in enumerate(children):
-            root.insertChild(index + offset, child)
+            root.insertChild(insert_at + offset, child)
         if children:
             self.tree.setCurrentItem(children[0])
         elif root.childCount():
-            self.tree.setCurrentItem(root.child(min(index, root.childCount() - 1)))
+            self.tree.setCurrentItem(root.child(min(insert_at, root.childCount() - 1)))
         self._on_changed()
 
     def _on_changed(self, *_args) -> None:

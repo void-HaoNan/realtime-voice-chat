@@ -109,8 +109,13 @@ def parse_index(data) -> CharacterIndex:
             or any(not isinstance(v, int) or isinstance(v, bool) or v <= 0 for v in canvas)):
         raise IndexError_(f"canvas 必须是两个正整数: {canvas!r}")
     fps = data.get("fps")
-    if (not isinstance(fps, (int, float)) or isinstance(fps, bool)
-            or not math.isfinite(float(fps)) or fps <= 0):
+    if not isinstance(fps, (int, float)) or isinstance(fps, bool):
+        raise IndexError_(f"fps 必须是有限正数: {fps!r}")
+    try:
+        fps_value = float(fps)
+    except OverflowError as exc:
+        raise IndexError_(f"fps 必须是有限正数: {fps!r}") from exc
+    if not math.isfinite(fps_value) or fps_value <= 0:
         # NaN 必须在这里挡住：`abs(NaN - x) > 0.01` 恒为 False，会一路穿透到采纳闸门。
         raise IndexError_(f"fps 必须是有限正数: {fps!r}")
     # 格式白名单：不认识的存储格式一律拒绝（终审 B2："错误格式必拒绝"要有实据）
@@ -161,7 +166,7 @@ def parse_index(data) -> CharacterIndex:
         id=_as_str(data.get("id"), "id"),
         name=_as_str(data.get("name", data.get("id")), "name"),
         canvas=(int(canvas[0]), int(canvas[1])),
-        fps=float(fps),
+        fps=fps_value,
         pipeline=_as_str(data.get("pipeline"), "pipeline"),
         format=_as_str(data.get("format"), "format"),
         parts=parts,
@@ -217,6 +222,7 @@ def core_gaps(root, index: CharacterIndex) -> list[str]:
     for category in CORE_REQUIRED_CATEGORIES:
         if category not in present_categories:
             gaps.append(f'（缺 {category} 类动作）')
+    from .frameseq_provision import ENCODER_DESC
     for clip in core_clips:
         clip_dir = Path(root) / clip.dir
         if not clip_dir.is_dir():
@@ -227,36 +233,16 @@ def core_gaps(root, index: CharacterIndex) -> list[str]:
         except (OSError, ValueError):
             gaps.append(clip.name)
             continue
-        if not isinstance(meta, dict):
-            gaps.append(clip.name)
-            continue
-        if clip.content_sha and meta.get('content_sha') != clip.content_sha:
-            gaps.append(clip.name)
-            continue
-        # 与运行时采纳闸门同方向的四条（终审第六轮：缺 encoder 的包能装能激活、
-        # 运行时却把全部 clip 拒掉——准入不许比采纳松）
-        from .frameseq_provision import ENCODER_DESC
-        if str(meta.get('encoder') or '') != ENCODER_DESC:
-            gaps.append(clip.name)
-            continue
-        meta_fps = meta.get('fps')
-        if (not isinstance(meta_fps, (int, float)) or isinstance(meta_fps, bool)
-                or not math.isfinite(float(meta_fps))
-                or abs(float(meta_fps) - float(index.fps)) > 0.01):
-            gaps.append(clip.name)
-            continue
-        declared = meta.get('frames')
-        if (isinstance(declared, bool) or not isinstance(declared, int)
-                or declared <= 0 or declared != clip.frames):
-            gaps.append(clip.name)
-            continue
         try:
-            names = sorted(p.name for p in clip_dir.iterdir()
-                           if p.name.startswith('f_') and p.suffix == '.webp')
+            names = [p.name for p in clip_dir.iterdir()
+                     if p.name.startswith('f_') and p.suffix == '.webp']
         except OSError:
             gaps.append(clip.name)
             continue
-        if names != [f"f_{i:04d}.webp" for i in range(1, declared + 1)]:
+        ok, _why = admissible(clip, meta, names,
+                              encoder=ENCODER_DESC, fps=float(index.fps),
+                              canvas=index.canvas)
+        if not ok:
             gaps.append(clip.name)
     return gaps
 
@@ -284,9 +270,17 @@ def set_active(version_dir) -> bool:
         return False
     pointer = version_dir.parent / ACTIVE_NAME
     tmp = pointer.with_name(pointer.name + '.tmp')
-    tmp.write_text(json.dumps({'use': version_dir.name}, ensure_ascii=False),
-                   encoding='utf-8')
-    os.replace(tmp, pointer)
+    try:
+        tmp.write_text(json.dumps({'use': version_dir.name}, ensure_ascii=False),
+                       encoding='utf-8')
+        os.replace(tmp, pointer)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        logging.getLogger(__name__).warning('写活动包指针失败: %s', pointer)
+        return False
     return True
 
 
@@ -324,9 +318,13 @@ def admissible(entry: ClipEntry, meta, frame_names, *,
     raw_fps = meta.get("fps")
     if not isinstance(raw_fps, (int, float)) or isinstance(raw_fps, bool):
         return False, f"meta.fps 非法: {raw_fps!r}"
-    if not math.isfinite(float(raw_fps)) or float(raw_fps) <= 0:
+    try:
+        meta_fps = float(raw_fps)
+    except OverflowError:
         return False, f"meta.fps 必须是有限正数: {raw_fps!r}"
-    if abs(float(raw_fps) - float(fps)) > 0.01:
+    if not math.isfinite(meta_fps) or meta_fps <= 0:
+        return False, f"meta.fps 必须是有限正数: {raw_fps!r}"
+    if abs(meta_fps - float(fps)) > 0.01:
         return False, f"帧率不符: {raw_fps} != {fps}"
     wh = meta.get("canvas") or meta.get("size")
     if wh is not None:

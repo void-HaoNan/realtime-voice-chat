@@ -2084,3 +2084,133 @@ def test_cancelling_the_second_screenshot_ends_its_round_and_the_stale_card_stay
     assert rig.panel.secondary_text() == "", "取消之后迟到的结果往面板上写了正文"
     assert rig.rolls == 3, "取消之后迟到的结果又抽了一轮"
     rig.close()
+
+
+# ------------------------------------------------- 聊天能力闸门（配置中途变化）
+
+class _ChatConfig(dict):
+    """带 ``chat_settings`` 的配置替身：可在用例中途切换 AI 服务开关/活动配置。"""
+
+    def __init__(self, *, enabled: bool = True, active: bool = True,
+                 theme: str = "light") -> None:
+        super().__init__({"context_menu_appearance": {"theme": theme}})
+        self.enabled = enabled
+        self.active = active
+
+    def chat_settings(self):
+        provider = types.SimpleNamespace(model="deepseek-v4-flash") if self.active else None
+        return types.SimpleNamespace(
+            enabled=self.enabled, active_config=provider, default_system_prompt="sys")
+
+    def resolve_api_key(self, _provider) -> str:
+        return "sk-test"
+
+
+class _OverlayScreen:
+    def __init__(self, width: int = 800, height: int = 600) -> None:
+        from PySide6.QtCore import QRect
+
+        self._rect = QRect(0, 0, width, height)
+
+    def geometry(self):  # noqa: D102
+        return self._rect
+
+    def devicePixelRatio(self) -> float:  # noqa: N802
+        return 1.0
+
+
+def _overlay_button_enabled(overlay, action_id: str) -> bool:
+    from PySide6.QtWidgets import QPushButton
+
+    button = overlay.action_bar().findChild(
+        QPushButton, f"screen-capture-action-{action_id}")
+    assert button is not None
+    return button.isEnabled()
+
+
+def test_overlay_capabilities_are_recomputed_for_each_open(qapp):
+    host = _FakeHost()
+    host.cfg = _ChatConfig(enabled=True)
+    action = ScreenCaptureActions(host, run_inline=True)
+
+    first = action._controller._overlay_factory(_image(), _OverlayScreen())
+    assert _overlay_button_enabled(first, "translate") is True
+    assert _overlay_button_enabled(first, "ask") is True
+    first.close()
+
+    host.cfg.enabled = False
+    second = action._controller._overlay_factory(_image(), _OverlayScreen())
+    assert _overlay_button_enabled(second, "translate") is False
+    assert _overlay_button_enabled(second, "ask") is False
+    second.close()
+
+    host.cfg.enabled = True
+    host.cfg.active = False
+    third = action._controller._overlay_factory(_image(), _OverlayScreen())
+    assert _overlay_button_enabled(third, "translate") is False
+    assert _overlay_button_enabled(third, "ask") is False
+    third.close()
+
+
+@pytest.mark.parametrize("enabled,active", [(False, True), (True, False)])
+def test_translate_does_not_call_a_disabled_chat_service(enabled, active):
+    calls: list = []
+    host = _FakeHost()
+    host.cfg = _ChatConfig(enabled=enabled, active=active)
+    presenter = _RecordingPresenter()
+    action = ScreenCaptureActions(
+        host, controller=_FakeController(action=ACTION_TRANSLATE),
+        ocr=lambda _img: "Hello world",
+        translator=lambda _img, source: calls.append(source) or "不该发生",
+        presenter=presenter, run_inline=True)
+
+    assert action.run() is True
+
+    assert calls == []
+    result = _final(presenter)
+    assert result.primary == "Hello world"
+    assert result.status == actions_mod.TRANSLATION_UNAVAILABLE_REASON
+    assert action.busy is False
+
+
+@pytest.mark.parametrize("enabled,active", [(False, True), (True, False)])
+def test_ask_entries_refuse_a_disabled_chat_service(enabled, active):
+    host = _FakeHost()
+    host.cfg = _ChatConfig(enabled=enabled, active=active)
+    dialog = _FakeAskDialog()
+    presenter = _RecordingPresenter()
+    action = ScreenCaptureActions(
+        host, controller=_FakeController(action=ACTION_ASK),
+        ask_dialog=dialog, presenter=presenter, run_inline=True)
+
+    assert action._build_translator() is None
+    assert action._get_ask_dialog() is None
+    assert action.run() is True
+    assert dialog.calls == []
+    result = _final(presenter)
+    assert result.title == "截图问答"
+    assert "不可用" in result.status
+
+    action._continue_ask(_image(), "识别到的文字", _SELECTION)
+    assert dialog.calls == []
+
+
+def test_retranslate_is_blocked_when_the_chat_service_is_turned_off():
+    calls: list = []
+    host = _FakeHost()
+    host.cfg = _ChatConfig(enabled=True)
+    presenter = _RecordingPresenter()
+    action = ScreenCaptureActions(
+        host, controller=_FakeController(action=ACTION_TRANSLATE),
+        ocr=lambda _img: "Hello world",
+        translator=lambda _img, source: calls.append(source) or "译文",
+        presenter=presenter, run_inline=True)
+    assert action.run() is True
+    assert len(calls) == 1
+
+    host.cfg.enabled = False
+    before = len(presenter.results)
+    action._retranslate("日本語")
+
+    assert len(calls) == 1, "服务已关闭仍发出了重翻请求"
+    assert len(presenter.results) == before, "被闸门挡住的重翻不该摆卡片"

@@ -167,7 +167,7 @@ def _clean_menu_appearance(value):
         "corner_radius": radius,
         "ui_font": str(value.get("ui_font") or "system")[:80],
         "ui_font_size": font_size,
-        "translucent": bool(value.get("translucent", True)),
+        "translucent": _bool_or_default(value.get("translucent"), True),
         "opacity": _float_or_default(value.get("opacity"), 0.94, 0.72, 1.0),
     }
     for key in (
@@ -209,7 +209,7 @@ def _clean_menu_easter_egg(value):
     avatar = _normalize_fun_asset_path(str(value.get("avatar") or defaults["avatar"]).strip()[:500], defaults["avatar"])
     image_dir = _normalize_fun_asset_path(str(value.get("image_dir") or defaults["image_dir"]).strip()[:500], defaults["image_dir"])
     return {
-        "enabled": bool(value.get("enabled", defaults["enabled"])),
+        "enabled": _bool_or_default(value.get("enabled"), defaults["enabled"]),
         "title": str(value.get("title") or defaults["title"]).strip()[:40],
         "hint": str(value.get("hint") or defaults["hint"]).strip()[:20],
         "avatar": avatar,
@@ -370,7 +370,7 @@ def _clean_agent_link_data(raw: Any) -> dict:
         "sound_error_enabled",
     ):
         if key in raw:
-            result[key] = bool(raw[key])
+            result[key] = _bool_or_default(raw[key], defaults[key])
     for key in ("sound_start_path", "sound_done_path", "sound_error_path"):
         if key in raw:
             val = str(raw[key] or "").strip()[:500]
@@ -386,11 +386,41 @@ def _clean_agent_link_data(raw: Any) -> dict:
     return result
 
 
-def _merge_proactive_screen_data(raw: Any) -> dict:
-    result = _default_proactive_screen_data()
-    if isinstance(raw, dict):
-        result.update(raw)
+def _clean_proactive_screen_data(raw: Any) -> dict:
+    defaults = _default_proactive_screen_data()
+    if not isinstance(raw, dict):
+        return dict(defaults)
+    result = dict(defaults)
+    result.update(raw)
+    for key in (
+        "enabled",
+        "dry_run",
+        "allow_when_mouse_through",
+        "require_idle",
+        "prefer_free_provider",
+        "pre_cue",
+    ):
+        result[key] = _bool_or_default(raw.get(key), defaults[key])
+    preset = str(raw.get("preset") or defaults["preset"]).strip().lower()
+    result["preset"] = preset if preset in {"quiet", "balanced", "active", "custom"} else defaults["preset"]
+    whitelist = raw.get("whitelist")
+    if isinstance(whitelist, list):
+        result["whitelist"] = [str(item).strip() for item in whitelist if str(item).strip()]
+    else:
+        result["whitelist"] = []
+    result["dwell_seconds"] = int(_float_or_default(raw.get("dwell_seconds"), 45.0, 15.0, 600.0))
+    cooldown = _float_or_default(raw.get("cooldown_minutes"), 5.0, 0.5, 120.0)
+    result["cooldown_minutes"] = int(cooldown) if float(cooldown).is_integer() else cooldown
+    result["daily_cap"] = int(_float_or_default(raw.get("daily_cap"), 15.0, 1.0, 9999.0))
+    result["min_request_interval_seconds"] = int(
+        _float_or_default(raw.get("min_request_interval_seconds"), 60.0, 30.0, 3600.0))
+    result["change_threshold"] = int(_float_or_default(raw.get("change_threshold"), 8.0, 0.0, 32.0))
+    result["min_idle_seconds"] = int(_float_or_default(raw.get("min_idle_seconds"), 30.0, 0.0, 3600.0))
     return result
+
+
+def _merge_proactive_screen_data(raw: Any) -> dict:
+    return _clean_proactive_screen_data(raw)
 
 
 def _merge_agent_link_data(raw: Any) -> dict:
@@ -682,7 +712,7 @@ def _clean_collision_data(value: dict) -> dict:
     result["collision_friction"] = _float_or_default(value.get("collision_friction"), 0.08, 0.0, 0.30)
     result["collision_mass_scale"] = _float_or_default(value.get("collision_mass_scale"), 1.0, 0.5, 2.0)
     result["collision_impulse_cap"] = _float_or_default(value.get("collision_impulse_cap"), 9000.0, 1000.0, 12000.0)
-    result["collision_sound_enabled"] = bool(value.get("collision_sound_enabled", True))
+    result["collision_sound_enabled"] = _bool_or_default(value.get("collision_sound_enabled"), True)
     result["collision_sound_volume"] = _float_or_default(value.get("collision_sound_volume"), 0.70, 0.0, 1.0)
     return result
 
@@ -826,12 +856,12 @@ def _normalize_pet_profile_values(data: dict) -> None:
     data["self_talk_image_scale"] = int(_float_or_default(data.get("self_talk_image_scale"), 100.0, 50.0, 300.0))
     data["self_talk_image_chance"] = int(_float_or_default(data.get("self_talk_image_chance"), float(DEFAULT_SELF_TALK_IMAGE_CHANCE), 0.0, 100.0))
     data["bubble_text_scale"] = int(_float_or_default(data.get("bubble_text_scale"), 100.0, 50.0, 300.0))
-    data["self_talk_enabled"] = bool(data.get("self_talk_enabled", False))
+    data["self_talk_enabled"] = _bool_or_default(data.get("self_talk_enabled"), False)
     data["self_talk_speak_enabled"] = _bool_or_default(data.get("self_talk_speak_enabled"), False)
     data["self_talk_texts"] = _clean_self_talk_texts(data.get("self_talk_texts"))
     bubble_style = str(data.get("self_talk_bubble_style") or "")
     data["self_talk_bubble_style"] = bubble_style if bubble_style in SELF_TALK_BUBBLE_STYLES else DEFAULT_SELF_TALK_BUBBLE_STYLE
-    data["click_sound_enabled"] = bool(data.get("click_sound_enabled", True))
+    data["click_sound_enabled"] = _bool_or_default(data.get("click_sound_enabled"), True)
     data["click_sound_pack"] = _clean_click_sound_pack(data.get("click_sound_pack"))
     data["click_sound_volume"] = _float_or_default(data.get("click_sound_volume"), 0.70, 0.0, 1.0)
     data["roleplay_enabled"] = _bool_or_default(data.get("roleplay_enabled"), False)
@@ -1195,6 +1225,30 @@ class Config:
         except OSError:
             pass
 
+    def _backup_corrupt_config_once(self) -> None:
+        """损坏配置备份去重：同一份内容已有备份就不再生成新时间戳副本。"""
+        try:
+            content = self.path.read_bytes()
+        except OSError:
+            content = None
+        if content is not None:
+            if getattr(self, "_corrupt_backup_content", None) == content:
+                return
+            try:
+                for existing in self.path.parent.glob(f"{self.path.name}.corrupt-*"):
+                    try:
+                        if existing.read_bytes() == content:
+                            self._corrupt_backup_content = content
+                            return
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+            self._corrupt_backup_content = content
+        from . import slot_manager as slot_manager_mod
+
+        slot_manager_mod.backup_corrupt_config(self.path)
+
     def reload(self) -> bool:
         """从磁盘重读一份可信快照进内存；返回**这次有没有真的拿到**（既有调用方一律忽略）。
 
@@ -1218,15 +1272,17 @@ class Config:
         except cwl.ConfigWriteError as exc:
             logging.warning("重读配置未取得可信快照: %s (%s)", self.path, exc)
             return False
-        except (OSError, ValueError):
-            from . import slot_manager as slot_manager_mod
-
-            slot_manager_mod.backup_corrupt_config(self.path)
+        except OSError as exc:
+            logging.warning("重读配置读取失败（文件暂不可用，不备份）: %s (%s)",
+                            self.path, exc)
+            return False
+        except ValueError as exc:
+            logging.warning("重读配置内容损坏（已备份）: %s (%s)", self.path, exc)
+            self._backup_corrupt_config_once()
             return False
         if not isinstance(raw, dict):
-            from . import slot_manager as slot_manager_mod
-
-            slot_manager_mod.backup_corrupt_config(self.path)
+            logging.warning("重读配置不是对象（已备份）: %s", self.path)
+            self._backup_corrupt_config_once()
             return False
         old_version = _pet_profile_version(raw)
         chat = raw.get("chat") if isinstance(raw.get("chat"), dict) else {}
@@ -1274,6 +1330,13 @@ class Config:
                         merged_provider["api_key"] = previous_provider["api_key"]
                     if "vision_api_key" not in raw_provider and previous_provider.get("vision_api_key"):
                         merged_provider["vision_api_key"] = previous_provider["vision_api_key"]
+        previous_web_search = previous_chat.get("web_search") if isinstance(previous_chat, dict) else None
+        if isinstance(previous_web_search, dict) and previous_web_search.get("api_key"):
+            raw_web_search = merged.get("web_search")
+            raw_web_search = raw_web_search if isinstance(raw_web_search, dict) else {}
+            merged_web_search = merged_chat.get("web_search")
+            if isinstance(merged_web_search, dict) and "api_key" not in raw_web_search:
+                merged_web_search["api_key"] = previous_web_search["api_key"]
         for key in (
             "rx",
             "ry",
@@ -1479,6 +1542,7 @@ class Config:
         self._migrate_decode_broker_config(raw)
         self._migrate_menu_template_config(raw)
         self.data["version"] = 4
+        self._normalize_pet_settings()
         self._migrate_plaintext_keys_to_keyring()
         self._save_baseline = copy.deepcopy(self.data)
         if legacy:
@@ -1607,6 +1671,17 @@ class Config:
                 return
             raise
         store = SecretStore()
+        chat = self.data.get("chat")
+        web_search = chat.get("web_search") if isinstance(chat, dict) else None
+        if isinstance(web_search, dict):
+            plaintext = str(web_search.get("api_key") or "")
+            if plaintext.strip():
+                ref = str(web_search.get("api_key_ref") or "").strip()
+                if not ref:
+                    ref = "websearch/api"
+                    web_search["api_key_ref"] = ref
+                if store.get(ref) or store.set(ref, plaintext):
+                    web_search.pop("api_key", None)
         for provider_id, provider in providers.items():
             if not isinstance(provider, dict):
                 continue
@@ -1769,7 +1844,7 @@ class Config:
         self.data["allow_cross_screen"] = _bool_or_default(self.data.get("allow_cross_screen"), False)
         self.data["spawn_inherit_size"] = _bool_or_default(self.data.get("spawn_inherit_size"), True)
         self.data["spawn_scale"] = _float_or_default(self.data.get("spawn_scale"), catalog.DEFAULT_SCALE, 0.1, 4.0)
-        self.data["show_dock_icon"] = bool(self.data.get("show_dock_icon", True))
+        self.data["show_dock_icon"] = _bool_or_default(self.data.get("show_dock_icon"), True)
         self.data["context_menu_layout"] = _clean_menu_layout_override(self.data.get("context_menu_layout"))
         self.data["context_menu_appearance"] = _clean_menu_appearance(self.data.get("context_menu_appearance"))
         self.data["menu_easter_egg"] = _clean_menu_easter_egg(self.data.get("menu_easter_egg"))
@@ -1789,7 +1864,7 @@ class Config:
         ui_style = str(self.data.get("chat_ui_style") or "")
         self.data["chat_ui_style"] = ui_style if ui_style in {"modern", "classic"} else "modern"
         self.data["character_profiles"] = _clean_character_profiles(self.data.get("character_profiles"))
-        self.data["chat_always_on_top"] = bool(self.data.get("chat_always_on_top", False))
+        self.data["chat_always_on_top"] = _bool_or_default(self.data.get("chat_always_on_top"), False)
         for prefix in ("chat_background", "modern_chat_background"):
             opacity_key = f"{prefix}_opacity"
             fill_key = f"{prefix}_fill"
@@ -1802,7 +1877,7 @@ class Config:
         self.data["modern_chat_card_opacity"] = int(_float_or_default(
             self.data.get("modern_chat_card_opacity"), 84.0, 10.0, 100.0))
 
-        self.data["slingshot_enabled"] = bool(self.data.get("slingshot_enabled", True))
+        self.data["slingshot_enabled"] = _bool_or_default(self.data.get("slingshot_enabled"), True)
         # 闲置降帧（性能调研 §4.3）：开关默认关（灰度）；阈值夹到 [1, 3600] 秒
         # 终审 P1-3：必须用 _bool_or_default——bool("false") is True，字符串
         # 布尔（外部手改配置/旧版导出）会被误开；与其它布尔键同规。
@@ -1980,6 +2055,41 @@ class Config:
             fi["progress_interval_seconds"] = _float_or_default(
                 fi.get("progress_interval_seconds"), 15.0, 5.0, 120.0
             )
+        self.data["proactive_screen"] = _clean_proactive_screen_data(
+            self.data.get("proactive_screen"))
+        for key, default in (
+            ("user_customized", False),
+            ("on_top", True),
+            ("no_move", False),
+            ("mouse_through", False),
+            ("drag_physics", False),
+            ("lock_position", False),
+            ("shift_drag", False),
+            ("auto_hide_fullscreen", True),
+            ("click_show_self_talk", False),
+            ("autostart_wanted", False),
+            ("harness_autostart", False),
+            ("stream_capture_mode", False),
+            ("chat_follow_pet", False),
+            ("voice_chime_enabled", False),
+            ("voice_chime_show_bubble", True),
+            ("voice_chime_show_quote", True),
+            ("voice_chime_tts_fallback", True),
+            ("chat_reply_voice_enabled", False),
+            ("chat_memory_enabled", True),
+            ("chat_memory_auto_extract", True),
+            ("festival_reminder_enabled", False),
+            ("festival_reminder_cn", True),
+            ("festival_reminder_solar_terms", True),
+            ("festival_reminder_west", True),
+            ("festival_reminder_show_quote", True),
+            ("festival_reminder_speak", False),
+            ("festival_reminder_animation", True),
+            ("divination_enabled", True),
+            ("divination_speak", False),
+            ("divination_hint", True),
+        ):
+            self.data[key] = _bool_or_default(self.data.get(key), default)
         self.data.update(_clean_collision_data(self.data))
 
     def get(self, key, default=None):
@@ -2126,6 +2236,20 @@ class Config:
             "voice_chat_danmaku_cooldown_ms",
             "voice_chat_danmaku_speak",
             "voice_chat_startup_dialog_seen",
+            "proactive_screen",
+            "hotkey_open_chat",
+            "hotkey_look_screen",
+            "hotkey_screen_capture",
+            "roleplay_enabled",
+            "roleplay_scene",
+            "roleplay_cast",
+            "dialogue_mode",
+            "dialogue_phrases",
+            "chat_ui_style",
+            "chat_follow_pet",
+            "voice_chime_enabled",
+            "festival_reminder_enabled",
+            "divination_enabled",
             "quiet_minutes_default",
             "quiet_also_on_fullscreen",
             "agent_cost_enabled",

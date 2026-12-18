@@ -606,6 +606,68 @@ def test_clear_context_button_clears_saved_history_and_is_ui_only(make_page, tmp
     assert settings_page.VOICE_CONTEXT_CLEAR_ROW_KEY not in [k for k, _ in cfg.writes]
 
 
+def test_clear_context_writes_cross_process_marker_without_live_shell(
+        make_page, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from pet import app as app_mod
+    from pet.voice_chat import settings_page
+    from realtime_voice_chat import context
+
+    history_path = tmp_path / context.CONTEXT_FILE_NAME
+    context.write_history(history_path, [{"role": "user", "content": "旧问"}])
+    monkeypatch.setattr(app_mod, "_notify_voice_chat_context_cleared", lambda: False)
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a, **k: QMessageBox.StandardButton.Yes)
+    page, cfg = make_page()
+    cfg.dir = tmp_path
+    try:
+        page.clear_context_btn.click()
+        assert not history_path.exists()
+        assert (tmp_path / settings_page.CONTEXT_CLEAR_MARKER_NAME).exists()
+        assert "已清空" in page.clear_context_status.text()
+    finally:
+        page.close()
+
+
+def test_clear_context_clears_live_shell_history(make_page, tmp_path, monkeypatch):
+    import weakref
+
+    from PySide6.QtWidgets import QMessageBox
+
+    from pet import app as app_mod
+    from pet.voice_chat import settings_page
+    from realtime_voice_chat import context
+
+    history_path = tmp_path / context.CONTEXT_FILE_NAME
+    context.write_history(history_path, [{"role": "user", "content": "旧问"}])
+
+    class _FakeService:
+        def __init__(self):
+            self.cleared = 0
+            self._history = [{"role": "user", "content": "旧问"}]
+
+        def clear_history(self):
+            self.cleared += 1
+            self._history = []
+
+    shell = app_mod.AppShell.__new__(app_mod.AppShell)
+    shell.voice_chat_service = _FakeService()
+    shell._voice_chat_started = True
+    monkeypatch.setattr(app_mod, "_LIVE_SHELLS", weakref.WeakSet([shell]))
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a, **k: QMessageBox.StandardButton.Yes)
+    page, cfg = make_page()
+    cfg.dir = tmp_path
+    try:
+        page.clear_context_btn.click()
+        assert shell.voice_chat_service.cleared == 1
+        assert shell.voice_chat_service._history == []
+        assert not (tmp_path / settings_page.CONTEXT_CLEAR_MARKER_NAME).exists()
+    finally:
+        page.close()
+
+
 # ---------------------------------------------------------------- 账号区 / 徽章 / 确认
 
 

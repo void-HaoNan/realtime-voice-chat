@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 # 注意：不在此处顶层 import PIL —— Image/ImageGrab 只在截屏路径
 # （capture_window_rect / capture_screen_bytes）用到，而本模块随 pet.window
@@ -216,9 +217,18 @@ def get_system_idle_seconds() -> float:
 
         info = LASTINPUTINFO()
         info.cbSize = ctypes.sizeof(LASTINPUTINFO)
-        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
-            uptime_ms = ctypes.windll.kernel32.GetTickCount()
-            idle_ms = uptime_ms - info.dwTime
+        user32 = ctypes.windll.user32
+        if user32.GetLastInputInfo(ctypes.byref(info)):
+            kernel32 = ctypes.windll.kernel32
+            get_tick64 = getattr(kernel32, 'GetTickCount64', None)
+            if callable(get_tick64):
+                get_tick64.restype = ctypes.c_ulonglong
+                uptime_ms = int(get_tick64())
+            else:
+                get_tick = kernel32.GetTickCount
+                get_tick.restype = ctypes.c_ulong
+                uptime_ms = int(get_tick())
+            idle_ms = (uptime_ms - int(info.dwTime)) & 0xFFFFFFFF
             return max(0.0, idle_ms / 1000.0)
     except Exception:
         pass

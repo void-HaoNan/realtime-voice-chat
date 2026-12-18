@@ -181,8 +181,10 @@ def test_deferred_callbacks_still_dispatch_after_release(tmp_path):
         _right_click_at_center(shell)
         assert calls == [], "挂起命令必须晚于 exec 返回（0ms 定时器）"
         app.processEvents()
-        assert calls == ["hidden"], "菜单树释放不得吃掉挂起命令"
+        assert calls == [], "菜单树未销毁前不得提前派发挂起命令"
         _flush_deferred_delete()
+        app.processEvents()
+        assert calls == ["hidden"], "菜单树释放不得吃掉挂起命令"
         assert made and not shiboken6.isValid(made[0])
     finally:
         shell._delete_runtime_marker()

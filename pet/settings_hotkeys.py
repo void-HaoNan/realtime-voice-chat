@@ -20,13 +20,50 @@
 
 from __future__ import annotations
 
+import logging
+
 from PySide6.QtCore import QKeyCombination, Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QHBoxLayout, QKeySequenceEdit, QPushButton, QWidget
 
-from . import hotkey_spec
+from . import feature_activation, hotkey_spec
 from .hotkeys import ACTIONS, ACTION_LABELS, is_supported
 from .settings_widgets import SettingRow
+
+log = logging.getLogger(__name__)
+
+#: 动作 → 所属功能模块（未激活时该动作在运行期不会被注册，设置页不挂死开关）
+_ACTION_FEATURES = {
+    "look_screen": "vision",
+    "screen_capture": "vision",
+    "voice_chat_toggle": "voice_chat",
+}
+
+
+def action_is_active(action: str) -> bool:
+    """该动作所属功能模块当前是否启用（未登记动作视为始终启用）。"""
+    feature_id = _ACTION_FEATURES.get(action)
+    if feature_id is None:
+        return True
+    return bool(feature_activation.is_active(feature_id))
+
+
+def duplicate_bindings(values) -> dict[str, list[str]]:
+    """重复绑定预检：返回 ``{动作: [与它重复的其它动作]}``（只算已激活动作）。"""
+    values = values or {}
+    groups: dict[str, list[str]] = {}
+    for action in ACTIONS:
+        if not action_is_active(action):
+            continue
+        text = hotkey_spec.normalize(values.get(action, ""))
+        if text:
+            groups.setdefault(text, []).append(action)
+    conflicts: dict[str, list[str]] = {}
+    for actions in groups.values():
+        if len(actions) > 1:
+            for action in actions:
+                conflicts[action] = [other for other in actions if other != action]
+    return conflicts
 
 #: 动作 → 给用户的一句说明（行 hint）
 _ACTION_HINTS = {
@@ -221,10 +258,12 @@ def _row_control(dialog, action: str) -> QWidget:
         else:
             edit.setToolTip("")
         dialog._hotkey_values[action] = text
+        _refresh_conflict_hints(dialog)
 
     def _clear() -> None:
         edit.setKeySequence(QKeySequence())
         dialog._hotkey_values[action] = ""
+        _refresh_conflict_hints(dialog)
 
     edit.keySequenceChanged.connect(_remember)
     clear.clicked.connect(_clear)
@@ -235,12 +274,30 @@ def _row_control(dialog, action: str) -> QWidget:
 _UNSUPPORTED_HINT = "（当前系统不支持系统级快捷键：这里可以保存，但不会生效。）"
 
 
+def _refresh_conflict_hints(dialog) -> None:
+    values = getattr(dialog, "_hotkey_values", None) or {}
+    edits = getattr(dialog, "_hotkey_edits", None) or {}
+    conflicts = duplicate_bindings(values)
+    for action, edit in edits.items():
+        if action in conflicts:
+            names = "、".join(
+                f"「{ACTION_LABELS.get(other, other)}」" for other in conflicts[action])
+            edit.setToolTip(f"与{names}重复绑定同一个组合键：系统热键是独占的，只有一个会生效。")
+        elif "重复绑定" in edit.toolTip():
+            edit.setToolTip("")
+
+
 def build_hotkey_rows(dialog) -> list[SettingRow]:
-    """「互动 · 快捷键」一节的行装配（三项）。"""
+    """「互动 · 快捷键」一节的行装配（已激活动作；未激活模块不挂死开关）。"""
     create_hotkey_controls(dialog)
     supported = is_supported()
     rows = []
     for action in ACTIONS:
+        edit = dialog._hotkey_edits[action]
+        if not action_is_active(action):
+            edit.setEnabled(False)
+            edit.setToolTip("所属功能未启用：启用并重启桌宠后才会生效。")
+            continue
         hint = _ACTION_HINTS[action] + (
             _OCCUPIED_HINT if supported else _UNSUPPORTED_HINT)
         row = SettingRow(ACTIONS[action], ACTION_LABELS[action], hint,
@@ -248,15 +305,23 @@ def build_hotkey_rows(dialog) -> list[SettingRow]:
         # 热键是进程级（全局键），与"影响所有桌宠"的其他全局项同一口径标注
         row.set_scope_note("影响所有桌宠")
         if not supported:
-            dialog._hotkey_edits[action].setEnabled(False)
+            edit.setEnabled(False)
+            edit.setToolTip("当前系统不支持系统级快捷键：这里可以保存，但不会生效。")
         rows.append(row)
+    _refresh_conflict_hints(dialog)
     return rows
 
 
 def save_hotkey_settings(dialog) -> None:
     """写回三个配置键（空串 = 不绑）。真正注册由主进程侧的热键服务负责。"""
     values = getattr(dialog, "_hotkey_values", None) or {}
+    conflicts = duplicate_bindings(values)
+    if conflicts:
+        log.warning("全局快捷键存在重复绑定（同一组合键只有一个会生效）：%s",
+                    sorted(conflicts))
     for action, key in ACTIONS.items():
+        if not action_is_active(action):
+            continue
         text = hotkey_spec.normalize(values.get(action, ""))
         if text != hotkey_spec.normalize(dialog.config.get(key)):
             dialog.config.set(key, text)
