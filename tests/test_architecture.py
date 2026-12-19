@@ -352,12 +352,12 @@ def test_decode_fanout_does_not_depend_on_window_or_player():
 
 # TTS provider 层（pet/tts/）的机器化守卫（2026-10-17 加入）：provider 是可被第三方
 # 照抄的模板（docs/ADDING-A-TTS-PROVIDER.md），两条红线写在 pet/tts/base.py 的模块
-# 文档里——① 顶层不得 import Qt；② 可选/重量级依赖（edge_tts、aiohttp…）只能延迟到
+# 文档里——① 顶层不得 import Qt；② 可选/重量级依赖（aiohttp、requests…）只能延迟到
 # synth() 里 import。违反的代价是「每个用户白付这笔 import」或「无 Qt 环境测不了」，
 # 所以这里把它守住：只扫模块顶层（不含函数体内的延迟 import）。
 _PET_TTS_TOP_LEVEL_BANNED = (
     "PySide6", "PyQt",            # provider 是纯逻辑 + 一层 IO，不许碰 Qt
-    "edge_tts", "aiohttp", "requests",  # 可选/重量级依赖：必须延迟到 synth() 内
+    "aiohttp", "requests",  # 可选/重量级依赖：必须延迟到 synth() 内
 )
 
 

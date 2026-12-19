@@ -93,6 +93,7 @@ from . import catalog
 from . import mem_debug
 from . import perfstats
 from . import win_job
+from .clip_interval import ClipIntervalMixin
 from .frame_cache import ByteBudgetLru
 
 logger = logging.getLogger(__name__)
@@ -1130,7 +1131,7 @@ else:
     _IMPORT_ERROR = None
 
 
-class WebMClip(QObject):
+class WebMClip(QObject, ClipIntervalMixin):
     """与窗口层期望的媒体播放器接口兼容的 webm 播放器。
 
     首帧预热可被**兄弟库取用**（``FIRST_FRAME_WARM_ADOPTABLE``）：同角色多宠时
@@ -1721,45 +1722,6 @@ class WebMClip(QObject):
         self._current_pixmap = None
 
     # ------------------------------------------------------------ lifecycle
-    def _apply_interval(self, interval: int) -> None:
-        """落地消费节拍间隔：同值不重设，运行中把新值排到下一次 timeout。
-
-        对运行中的 QTimer 重设 interval（``setInterval`` / ``start(ms)`` 同语义）
-        会**重开倒计时**：当拍已经走掉的时间被抹掉，下一帧被推迟最多一个整间隔。
-        飞行期 ``set_flight_anim_speed`` 每 ~4 个 tick（≈64ms）就写一次速率、每次
-        写入都跨过一个间隔档，于是帧交付被反复推迟（实机"上下飞帧数上不去"，
-        I1 真 QTimer 探针：每 64ms 写一次同值 → 2s 只交付 31 帧 vs 不写 47 帧）。
-
-        规则：目标间隔与当前一致 → 什么都不做（连 QTimer 都不碰）；真变了且帧表
-        正在运行 → 记在 ``_pending_interval``，由下一次 timeout（``_poll`` 入口）
-        落地——那一刻倒计时本来就要重开，零额外代价。帧表未运行时立即落地：
-        ``_switch()`` 在 ``movie.start()`` 之前设速率的老语义不变（否则新动画会
-        继续用默认 1x 间隔起播）。
-        """
-        interval = max(1, int(interval))
-        if interval == self._timer.interval():
-            self._pending_interval = None  # 目标已生效，撤掉排队的值
-            return
-        if self._timer.isActive():
-            self._pending_interval = interval
-            return
-        self._pending_interval = None
-        self._timer.setInterval(interval)
-
-    def _flush_pending_interval(self) -> None:
-        """把排队的间隔落地（由帧表 timeout 入口调用：倒计时刚重开，零代价）。"""
-        pending = self._pending_interval
-        if pending is None:
-            return
-        self._pending_interval = None
-        if pending != self._timer.interval():
-            self._timer.setInterval(pending)
-
-    def _set_interval_now(self, interval: int) -> None:
-        """立即落地间隔（帧表未运行 / 即将 start 的路径：没有倒计时要保）。"""
-        self._pending_interval = None
-        self._timer.setInterval(max(1, int(interval)))
-
     def set_playback_speed(self, speed: float) -> None:
         self.playback_speed = max(0.1, float(speed))
         # _switch() 在 movie.start() 之前设置速率 → 未运行时必须立即落地，

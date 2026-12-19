@@ -9,441 +9,346 @@ AIGC:
     ReservedCode2: 5WS8ZIlf31sY8kOZGi3OuLj7wtTR4orlRD+uQa4vpN/zbG9icu3IcPiWHfrwX3FNAnkDwfOlDoaC6pO5on6QU9u6BhQY8Zvk9FgkMQ7xBy5xT9qvgmVNFq1i/Rd205JLy3QoCQjQoilIbKr0n59e8Zxm5NeUzvEkLeDmjfwJRUMj8DxzCVnfPdOP0Hs=
 ---
 
-# onedir 打包流水线（绿色版 zip + Inno Setup 安装包）
+# 打包、分发与更新指南（onedir / 安装包 / 服务包 / 在线更新）
 
-Android 原生测试包使用独立 Gradle 工程，共用角色素材；其工具链、资源导出和
-验收见 [Android 悬浮桌宠](ANDROID.md)，不使用下述 PyInstaller 流程。
+> 本文件合并了原 `SERVICE-PACKS.md`、`ONLINE-UPDATE.md`、`AGENT-RELEASE-HANDOFF.md`、
+> `PACK-PUBLISHING.md`、`ASSET-PIPELINE.md`；五份原文档已归档到 `docs/history/archive/`（保留原文件名）。
+> 代码契约以 `packs/index.json`、`realtime_voice_chat/service_pack*.py`、`pet/service_pack_host.py`、
+> `pet/updater.py`、`scripts/verify_bundle_runtime.py` 为准；Android 原生包见 [ANDROID.md](ANDROID.md)。
 
-目标：**运行期零解压**——不再产生 `C:\...\Temp\_MEIxxxxxx` 缓存。
+## 1. 构建产物与平台
 
-- onefile：每次启动把全部素材解压到系统临时目录；崩溃/强杀/断电残留；启动慢（GIF 版 800MB 每次全解压）
-- onedir：直接从安装目录加载，任何盘都不产生 `_MEI`，启动快，卸载即净
+### 1.1 产物、脚本与变体
 
-## 一、构建 onedir + zip 绿色版
+目标：**运行期零解压**——onedir 直接从安装目录加载，不产生 `C:\...\Temp\_MEI*`。
 
-应用图标由待机封面帧生成（`python scripts/make_icon.py` → `assets/icon.ico`），
-exe、运行期窗口图标与安装包共用同一份；换形象后重新生成即可（见下面
-[运行期应用图标](#运行期应用图标assetsiconico三端都带)）。
+| 平台 | 脚本 | 产物与要点 |
+|---|---|---|
+| Windows | `scripts/build_onedir.ps1` | `dist-onedir\<name>\` + `-portable.zip` + Inno Setup `-setup.exe` |
+| macOS | `scripts/build_macos.sh` | `dist-onedir\<name>.app`；签名前写 `LSUIElement=true` |
+| Linux | `scripts/build_linux.sh` | `dist-onedir\<name>\`；PyInstaller 忽略 `--icon`，图标靠 `--add-data` |
 
-```powershell
-# 全部变体：
-#   webm-chat（默认）| webm | gif-chat | gif（GIF 变体加 -Gif 先生成 GIF 素材）
-powershell -ExecutionPolicy Bypass -File scripts\build_onedir.ps1 -Variant webm-chat
-```
+- 四变体：`webm-chat`（默认）、`webm`、`gif-chat`、`gif`（`-Gif` 先强制生成 GIF 素材）。chat 用
+  `packaging/pet_entry.py`；no-chat 用 `packaging/pet_entry_no_chat.py`，**只排除 `pet.chat`**
+  （配置迁移对缺失 `pet.chat` 跳过 keyring 迁移，其余导入错误仍抛出）。
+- 核心 onedir 由 PyInstaller 自带 CPython 运行时与依赖，不依赖系统 Python；语音服务包另带独立
+  Python 运行时（§2）。
+- 排除清单：打包机上的 ML/数据科学栈（`torch` / `transformers` / `datasets` / `langchain*` /
+  `pandas` / `numba` / `spacy` / `playwright` 等）、其它 Qt 绑定（`PyQt5` / `PyQt6` / `PySide2`）
+  与 matplotlib/jupyter 链、`django` / `hypothesis`。`numpy` / `cv2` 是本地 OCR 随包依赖，
+  核心 onedir **排除语音 ML 运行时**（`faster_whisper` / `ctranslate2` / `torch` / `transformers` /
+  `qwen_asr` 等），`requirements-voice-packs.txt` 仅用于开发/服务包构建；语音组件由向导外部一键下载。
+  OCR 的 `tokenizers` 仍需随包（记忆语义编码器使用）：
+  `tokenizers` 并 `--hidden-import realtime_voice_chat.asr_worker` / `qwen3_asr_worker`；
+  Qwen3 重模型与 GPT-SoVITS 走服务包，不随核心包。
+- 包体瘦身（默认开启，`-SkipSlim` 可关）：构建后自动跑 `scripts/slim_bundle.py`，移除 Qt Quick/QML、
+  VirtualKeyboard、Qt6OpenGL、Qt6Pdf、`opengl32sw.dll`、非中英翻译、PIL `_avif`、OpenCV 的
+  `opencv_videoio_ffmpeg*.dll`；移除前做 pefile 反向 import 闭包校验与必需清单校验，任一失败即中止。
 
-产物：
+### 1.2 图标、资源、OCR 与帧序列供给
 
-```
-dist-onedir\dsh-pet-standalone-webm-chat\          ← onedir 目录（绿色版 = 整个文件夹）
-dist-onedir\dsh-pet-standalone-webm-chat-portable.zip
-```
+- **运行期应用图标**：`scripts/make_icon.py` 生成 `assets/icon.ico`；`--icon` 只决定 exe / `.app`
+  文件图标，窗口标题栏由 `pet/application_icon.py::load_application_icon()` 从
+  `<_MEIPASS>/assets/icon.ico` 读取。三端脚本都带 `--add-data "assets/icon.ico;assets"`
+  （POSIX 为 `assets/icon.ico:assets`），目标路径唯一真相源是
+  `APPLICATION_ICON_RELATIVE_PATH = ("assets", "icon.ico")`；守卫 `tests/test_application_icon.py`。
+  缺这一行构建不报错，图标静默消失。
+- **角色素材**：非 GIF 变体 `--add-data` 整树打包 `assets/characters`（WebM 源），GIF 变体
+  打 `assets/characters_gif`。`assets/characters/<角色>/frameseq/` 是刻意不入库的派生产物：
+  CI 与干净克隆构建前跑 `python scripts/prepare_frameseq_bundle.py --character shenshen`
+  （先验→缺才转 `tools/convert_frameseq.py --include random,events`→转完再验；
+  `--print-cache-key` 供 `actions/cache`）；三端构建脚本在 PyInstaller 前硬门
+  `scripts/check_frameseq_bundle.py`，非零即中止（GIF 变体跳过）。
+- **本地 OCR 模型**：`resources/rapidocr_models/` 下三个 ONNX（`PP-OCRv6_det_small.onnx`、
+  `PP-OCRv6_rec_small.onnx`、`ch_ppocr_mobile_v2.0_cls_mobile.onnx`）与许可文本；三端脚本打包
+  该目录，并显式补 `rapidocr` 的 `config.yaml` / `default_models.yaml` 到 `rapidocr/`；
+  `--hidden-import pet.screen_capture.ocr` / `ocr_worker` 决定整条 OCR 依赖链是否进包。
+  门禁 `scripts/verify_rapidocr_models.py` 在 PyInstaller 前后各跑一次（产物侧 `--app-dir`
+  判引擎模块 + 模型 sha256 + 配置），判据来自 `pet/screen_capture/ocr.py`。
+- **PresentMon（仅 Windows）**：`resources/presentmon/PresentMon-2.6.0-x64.exe` + `LICENSE.txt`，
+  `scripts/verify_presentmon.py` 在构建前与产物里各验一次（名称 / sha256 / x86-64）；
+  非 Windows 不打包，`pet/game_fps.py` 按不支持降级。
+- **其它随包数据**：`assets/sounds`、`assets/chat`、`assets/big_blue_fat_fish`、
+  `pet/persona_presets`、`pet/menu_templates`、`integrations`、`packs`；chat 变体另带
+  `pet/chat/*.qss`。
+- **许可与声明**：三端都 `--add-data` 仓根 `LICENSE` 与 `THIRD_PARTY_NOTICES.md` 到 `.`
+  （Windows `LICENSE;.`，POSIX `LICENSE:.`），落在 `_internal/`。内置点击音的 MIT 正文
+  在 `THIRD_PARTY_NOTICES.md` 第 1 节；漏打不会报错，守卫
+  `tests/test_packaging_keyring_notices.py`。
 
-绿色版用法：解压 zip 到任意盘（E:\、D:\、U 盘均可），双击 exe 即用；无安装、无缓存。
+### 1.3 本轮新增模块打包门禁
 
-### 语音依赖门禁（4.3.1）
+- **三端一致 hidden-import**（`build_onedir.ps1` / `build_linux.sh` / `build_macos.sh`）：
+  `realtime_voice_chat.gpu_gate`、`asr_filter`、`service_pack_manifest`、`service_pack`、
+  `qwen3_asr_worker`、`asr_worker`；`pet.onboarding_wizard`、`voice_fallback`、
+  `voice_fallback_dialog`、`settings_environment`、`settings_draft`、`settings_memory_domain`、
+  `service_pack_host`、`service_pack_ui`、`screen_capture.ocr`、`screen_capture.ocr_worker`；
+  `pet.memory.service`、`store`、`migrate`、`policy`、`retrieval`、`embedding`、`extract`、
+  `consolidate`（记忆 P1 关键模块，函数内/动态导入静态分析收不全）。
+- **`--add-data packs`**：Windows `packs;packs`，POSIX `packs:packs`。`packs/index.json`
+  查找顺序：`DSH_PET_PACKS_INDEX` → `<_MEIPASS>/packs/index.json` → exe 同目录 → 仓库根。
+- **产物运行时门禁** `scripts/verify_bundle_runtime.py`：构建前 `--environment`，PyInstaller
+  后 `--app-dir <产物>`；缺模块退出码 4。清单常量：
+  - `MINIMUM_MODULES`：`keyring`、`keyring.backends`、`aiohttp`、`aiohttp.client`、`certifi`；
+  - `BUNDLED_APP_MODULES`：上述公共模块（含 8 个 `pet.memory.*` 关键模块；`gpu_gate`/`asr_filter`/
+    4 个 service_pack 模块/6 个 pet 设置向导回退模块等），所有变体必须存在；
+  - `CHAT_APP_MODULES`：`pet.chat.ai_context`、`pet.chat.http_pool`，仅产物含 `pet.chat` 时要求；
+  - `WINDOWS_ONLY_MODULES`：`win32ctypes.pywin32.win32cred`（仅 Windows 目标要求）。
+- **`keyring` 三端四变体都必须随包**：无条件 `--collect-all keyring`，任何排除清单都不得
+  含 `keyring`；Windows 另 `--collect-all win32ctypes`，`requirements.txt` 声明
+  `pywin32-ctypes`。原因：设置页在独立进程，豆包等收费 TTS 的 API Key 必须跨进程落系统
+  钥匙串；缺它时界面报「已保存」而主进程永远读不到。
+- 测试守卫：`tests/test_new_modules_packaging.py`（三端 hidden-import 与门禁清单）、
+  `tests/test_packaging_keyring_notices.py`（keyring/许可）、`tests/test_verify_bundle_runtime.py`、
+  `tests/test_verify_rapidocr_models.py`、`tests/test_application_icon.py`。
+- 新增懒加载/动态入口模块时：同步三端 `--hidden-import`、`verify_bundle_runtime.py` 清单与
+  本文档；新增第三方依赖须同步随包与 `THIRD_PARTY_NOTICES.md`。
 
-4.3.1 的语音依赖门禁在三端构建中均强制执行：构建前运行
-`python scripts/verify_bundle_tts.py --environment`，要求已安装的 edge-tts 满足
-`requirements.txt` 的 `>=7.3.1,<8`；冻结后运行同脚本的 `--app-dir` 检查，
-同时核对模块闭包、包内发行元数据和构建环境版本。旧版本、缺元数据或版本不一致
-均中止打包。环境依赖可用 `python -m pip install -r requirements.txt` 更新。
-不能只在系统 Python 升级：必须用实际运行 PyInstaller 的解释器安装和检查。
-协议变更的旧版 403 对照及真实试听证据见
-[4.3.1 交付报告](history/PR-REPORT-DESKTOP-431-2026-10-16.md)。
-**`--app-dir` 那一份清单从 2026-10-17 起还要求 `keyring`**（收费后端的凭据存储，
-四个变体都要有；理由见下方第四节「`keyring` 四个变体都带」）。
+### 1.3.1 记忆系统 P1（`pet.memory`）打包与评测
 
-### 包体瘦身（默认开启，`-SkipSlim` 可关闭）
+- **已登记模块**：`pet.memory.service`、`store`、`migrate`、`policy`、`retrieval`、`embedding`、
+  `extract`、`consolidate`、`scheduler`、`sinks`、`voice_adapter` 已进三端 `--hidden-import`、
+  `verify_bundle_runtime.BUNDLED_APP_MODULES` 与 `tests/test_new_modules_packaging.EXPECTED_BUNDLED`；
+  缺任一模块产物门禁退出码 4。除惰性可选的 `onnxruntime`/`tokenizers` 外仅标准库；
+  `requirements.txt` 已显式声明 `tokenizers>=0.19`。
+- **真实语义模型资源**：`resources/memory_models/` 已放置 `bge-small-zh-v1.5-int8.onnx`
+  （23,903,394 字节，SHA256 `b9837c19…7ebb5`，来源 `Xenova/bge-small-zh-v1.5` onnx int8 +
+  `BAAI/bge-small-zh-v1.5` tokenizer/config，MIT，详见 `NOTICE.md`/`LICENSE` 与
+  `THIRD_PARTY_NOTICES.md` 第 10 节）、`tokenizer.json`、`config.json`、`tokenizer_config.json`、
+  `special_tokens_map.json`、`manifest.json`。三端构建脚本增加
+  `--add-data resources/memory_models`；`verify_bundle_runtime.py` 增加模型目录/清单/大小/SHA256
+  门禁（失败退出码 6，`--environment` 校验源资源，`--app-dir/--exe` 校验产物载荷）。
+- **评测接入**：`tests/memory_eval/harness.py` 提供真实 `MemoryService` 后端
+  `RealMemoryServiceBackend` / `real_memory_backend_factory` 与迁移/BM25 回退探针；
+  `scripts/run_memory_eval.py` 默认 `--backend real`（100 例真实端到端，模型缺失自动 BM25），
+  可选 `--backend offline`；`tests/test_memory_eval_real_service.py` 验证真实端到端阈值。
+- **运行实现**：`ChatMemory` 已彻底 SQLite 化（旧 JSON 运行时实现/兼容分支删除，只保留旧
+  `memory.json` 一次性迁移到 `memory[-实例].db` 并 `.migrated`）；`memory_recall.py` 为
+  `pet.memory.text/retrieval` 薄 re-export；`memory_extract.py` 复用 `pet.memory.extract`；
+  文件解读/弹幕/屏幕/主动识屏经 `pet/memory/sinks.py` 写入；旧 `ProactiveMemory` JSON 实现与
+  `pet/proactive/memory.py`、`pet/narrow_lock_retry.py` 已删除；语音经 `voice_adapter` 可选接入；
+  sleep-time 调度 `pet/memory/scheduler.py` 已接 `pet/app.py`（空闲 10 分钟/每日单飞整理、退出
+  flush + WAL checkpoint）；设置「记忆」域管理对话框支持搜索/导出/导入/归档恢复/彻底删除。
 
-构建在 Qt runtime 复制之后、中文编码自检之前自动执行 `python scripts\slim_bundle.py`：
+### 1.4 Inno Setup 安装包（Windows 正式分发）
 
-- **移除白名单**：Qt Quick/QML 栈（`Qt6Quick` / `Qt6Qml*`）、`Qt6VirtualKeyboard` + 平台输入法插件、`Qt6OpenGL`、`Qt6Pdf` + `qpdf.dll` 图像插件、`opengl32sw.dll`、非中英 `*.qm` 翻译（保留 12 个中英）、PIL `_avif` 扩展、OpenCV 的 FFMPEG 视频后端（`_internal/cv2/opencv_videoio_ffmpeg*.dll`，本机实测 28 MB —— 本地 OCR 只用 cv2 的图像算子，不碰视频 I/O；删掉后冻结包 OCR 实测照常认出文字，见下文「随包的本地 OCR 模型」）—— 合计 125 文件 / 81 MB；
-- **安全校验**：移除前做依赖闭包校验（pefile 反向 import 检测，保留的二进制若仍引用待删文件即中止）与必需清单校验（核心运行文件齐全），任一失败即中止构建；
-- **效果**：onedir 目录 309 MB → 256 MB，portable zip 176.2 MB → 146.5 MB（−12.8%）；
-  **注意口径**：上表与这组数字都是 **2026-09 的实测**（当时的包体还没有本地 OCR 的
-  numpy / cv2 依赖）。本地 OCR 把它们带回包之后，产品变体**没有重测过**体积；
-  手边有实测数字的是 OCR 探针包（2026-10-13，`--console` 最小依赖，不是产品变体）：
-  `du -sm` 334 MB，删掉那一个 OpenCV 视频后端（28 MB）后 306 MB，移除清单命中
-  100 项、违例 0（证据：`.scratch/screen-capture/build_ocr_hidden.out`）。
-  产品变体下次出包时应该顺手量一遍并回填这里，而不是继续引用 2026-09 的数字；
-- 后续需要完整 Qt 栈（例如启用 QML 界面）时加 `-SkipSlim`；
-- 冒烟建议：把配置切到 `voice_chime_schedule=every_minute` 启动 exe，确认 `%APPDATA%\dsh-pet-standalone-<variant>\voice_chime_cache` 新增 mp3（edge-tts 合成落盘），验证完恢复配置。
-
-### 运行期应用图标：`assets/icon.ico`（三端都带）
-
-macOS 的正式构建在最终签名前写入 `LSUIElement=true`：独立设置进程从启动起
-作为 Accessory 运行，避免先登记成 Dock 最近应用再隐藏。主进程仍按
-`show_dock_icon` 显式切换 Regular / Accessory；这不是取消用户的 Dock 显示设置。
-实机记录见 [macOS 多屏与 Dock 修复报告](history/PR-REPORT-MACOS-DESKTOP-2026-10-21.md)。
-
-`--icon assets/icon.ico`（Windows）/ `--icon assets/icon.icns`（macOS）只决定
-**可执行文件 / `.app` 的图标资源**；窗口标题栏那一个图标是运行期由
-`pet/application_icon.py::load_application_icon()` 从 `<_MEIPASS>/assets/icon.ico`
-读出来的（源码运行时取仓库根的同一相对路径）。所以这一份本身**也必须进包**，
-三个构建脚本各有一行：
-
-| 脚本 | 那一行 |
-|---|---|
-| `scripts/build_onedir.ps1` | `--add-data "assets\icon.ico;assets"` |
-| `scripts/build_macos.sh` | `--add-data "assets/icon.ico:assets"` |
-| `scripts/build_linux.sh` | `--add-data "assets/icon.ico:assets"` |
-
-- **为什么 `--icon` 不算数**：它写的是**文件图标**，冻结进程里窗口图标读的是
-  `_MEIPASS` 布局；而**漏掉这一行不会有任何构建报错**——包照出、图标静默没有。
-  （反过来，源文件**不存在**时 PyInstaller 会直接报 `Unable to find '<源>'` 并中止
-  构建：本机实测 6.22.2，文件源与目录源都是这个行为。所以这里不需要再加一道存在性
-  门，要守的是"这一行在不在、指向对不对"。）
-- **真机实测的落点**：`--add-data "assets/icon.ico;assets"` 在冻结进程里就是
-  `<_MEIPASS>/assets/icon.ico`（onedir 的 `_MEIPASS` = 安装目录里的 `_internal`；
-  本机用只带这一行的最小 onedir 探针包实测：产物 `_internal/assets/icon.ico`
-  419 110 字节，冻结进程里 `is_file()` 为真）。
-- **macOS 上它同样在 `_MEIPASS` 里看得见（源码级推断，未在 Mac 上跑）**：
-  PyInstaller 6 把**数据**目录放 `Contents/Resources`，再把整个目录交叉链接（符号
-  链接）回 `Contents/Frameworks`，而 `sys._MEIPASS` 就是 `Contents/Frameworks`
-  ——两条规则写在同一段源码注释里（`PyInstaller/building/osx.py`，本机装的是
-  6.22.2）。`verify_rapidocr_models.py` 找产物时同时试
-  `Contents/Resources/<rel>` 与 `Contents/Frameworks/<rel>`，正是同一机制的既有证据。
-  Linux 无此层，`_MEIPASS` 就是产物根。
-- **Linux 上更要靠它**：PyInstaller 在 Linux 忽略 `--icon`（见 `build-linux.yml`
-  的说明），窗口/任务栏图标只能来自这条 `--add-data`。
-- **图标本体是构建期生成的**：`scripts/make_icon.py` 从待机封面帧出
-  `assets/icon.ico`（Windows 构建第 [0/3] 步；macOS 另跑 `--icns` 出 `.icns`；
-  Linux 不重生成，随包用的就是入库的那一份）。入库的是**多尺寸** ICO（实测 10 档：
-  256/128/96/64/48/40/32/24/20/16，419 110 字节），只为保证干净克隆与 CI 能构建
-  （`.gitignore` 里是白名单）。
-- **安装包不用额外条目**：`packaging/dsh-pet.iss` 的 `[Files]` 递归拷整个 onedir
-  目录，`SetupIconFile` 另用同一份 ICO 作安装包图标。
-- **契约测试**：`tests/test_application_icon.py` 钉住三件事——三端脚本里的
-  `--add-data` 真的挂在 PyInstaller 调用上、目标目录等于产品常量
-  `pet/application_icon.py::APPLICATION_ICON_RELATIVE_PATH`（`("assets", "icon.ico")`，
-  唯一真相源，脚本里不抄第二份路径）、多尺寸与生成器 `make_icon.ICON_SIZES` 一致；
-  顺带钉住"没有 Qt GUI 应用时不许构造 QIcon"（真实崩溃形态：无应用时
-  `QIcon(<文件>)` 让进程以退出码 127 死掉，空的 `QIcon()` 无碍）与
-  "缺件/坏件只回退成空图标、不抛异常"。
-
-### 随包分发的第三方二进制：`resources/presentmon/`
-
-游戏帧率段（灵动岛 `fps`）的读数是桌宠**起一个独立子进程**跑官方 PresentMon 拿到的，
-程序本体随 Windows 包分发：
-
-| 文件 | 说明 |
-|---|---|
-| `resources/presentmon/PresentMon-2.6.0-x64.exe` | 上游 v2.6.0 release 的独立控制台程序（x86-64），sha256 `b2a706bc…f1af`，980320 字节 |
-| `resources/presentmon/LICENSE.txt` | 同一 release 源码树里的 MIT 许可原文（逐字节相同），随二进制一起进包 |
-
-- **只 Windows**：`--add-data` 只写在 `scripts/build_onedir.ps1`，四个 Windows 变体
-  （webm / webm-chat / gif / gif-chat）都带；`scripts/build_linux.sh` 与
-  `scripts/build_macos.sh` 不加载也不捆它（`tests/test_presentmon_packaging.py` 钉住）。
-  非 Windows 平台上 `pet/game_fps.py` 整段按「不支持」呈现。
-- **架构只有 x86-64**：上游 release 里 x64 与 ARM64 是两个资产，产品只支持 x64，
-  构建门会校验 PE 头里的机器类型（ARM64 二进制混进来即中止）。没有也不要有 arm64 变体。
-  **运行期也判架构**（`game_fps.platform_problem`：读 `PROCESSOR_ARCHITECTURE` /
-  `PROCESSOR_ARCHITEW6432`，ARM64 与其它架构按 `unsupported` 降级并说明「ARM64 未验证」）
-  ——构建期那道门只管"包里是哪个二进制"，管不了"跑在什么机器上"。
-- **两道门**（都在 `scripts/build_onedir.ps1` 里，非零即中止构建）：
-  1. PyInstaller **之前**：`python scripts\verify_presentmon.py` 校验源目录里的文件；
-  2. **产物里**：`python scripts\verify_presentmon.py --path <app>\_internal\resources\presentmon\<exe>`
-     再验一次——`--add-data` 在源目录缺失时一个错都不报，产物会静默少一个后端，而
-     界面看不出来（那一段只按「缺少内置采集程序」呈现，功能永远不出数）。
-  判据只有一份，来自 `pet/game_fps.py` 的 `BACKEND_EXE_NAME` / `REQUIRED_SHA256`；
-  本目录、构建脚本与验证脚本都不再写第二份字面量。
-- **升级 PresentMon**：换 exe 后同时改 `pet/game_fps.py` 的 `BACKEND_EXE_NAME` /
-  `REQUIRED_SHA256` / `SOURCE_TEXT`、本节的表格与 `THIRD_PARTY_NOTICES.md` 第 6 节。
-  文件名自带版本号，就是为了不让「同名不同版」成为静默替换。
-- **手工取得（换机 / 升级时）**：`curl -L -o resources/presentmon/PresentMon-2.6.0-x64.exe <release 资产 URL>`，
-  然后 `python scripts/verify_presentmon.py` 自证；许可文本从同一 release 的源码树取
-  `LICENSE.txt`。构建过程本身**不联网**：仓库带二进制，CI 与干净克隆才能离线复现，
-  这也是本仓库对「构建必需二进制」的既有处置方式（同 `assets/icon.ico`）。
-
-### 随包的本地 OCR 模型：`resources/rapidocr_models/`
-
-「截图提取文字」（快速识屏）走**随包**的三个 ONNX 模型，加载路径上没有任何下载分支：
-
-| 文件 | 说明 |
-|---|---|
-| `resources/rapidocr_models/PP-OCRv6_det_small.onnx` | 文本检测（9.5 MiB），sha256 `090f04ab…f94f` |
-| `resources/rapidocr_models/PP-OCRv6_rec_small.onnx` | 文本识别（20.2 MiB），sha256 `6f327246…4884` |
-| `resources/rapidocr_models/ch_ppocr_mobile_v2.0_cls_mobile.onnx` | 方向分类（0.6 MiB），sha256 `e47acedf…215c` |
-| `resources/rapidocr_models/LICENSE.txt`、`MODEL_LICENSES.md` | 上游 Apache-2.0 全文与模型许可/出处声明（逐字节拷贝，随模型进包） |
-| `resources/rapidocr_models/NOTICE.md` | 本目录的出处与许可说明（本项目编写） |
-
-三个 ONNX 合计 **30.3 MiB / 31.7 MB**（31 749 509 字节，2026-10-13 实测；
-`du -sm` 报 31 MB），加上许可证与说明三份文本共 22 659 字节。
-
-- **三端都带**：`--add-data "resources/rapidocr_models;…"` 写在三个构建脚本里
-  （`build_onedir.ps1` / `build_linux.sh` / `build_macos.sh`），四个变体都有。
-- **引擎模块本身还要 hidden-import**（2026-10-13 交叉审查 B1）：截图的引擎走的是
-  **动态 seam**——`pet/screen_capture/actions.py::_resolve_engine` 用 `importlib` 按
-  字符串（`OCR_MODULE = "ocr"`）解析 `pet.screen_capture.ocr`，仓库 `pet/` 下没有一处
-  静态 import 指向它，PyInstaller 的静态分析从入口摸不到。少了这条参数，模型与配置
-  都在包里、**引擎模块不在**：冻结包里解析不出引擎，产品不崩，只是右键
-  「截图 → 提取文字」永远置灰（本机实测：不带那条参数的包 `ocr_engine_available()`
-  为假，带上的包认出字，见 `.scratch/screen-capture/build_ocr_hidden.out`）。
-  三个构建脚本因此都带 `--hidden-import pet.screen_capture.ocr`
-  （守卫：`tests/test_screen_capture_packaging.py`）。
-  **它还决定整条依赖链在不在包里**：`rapidocr` / `cv2` / `numpy` / `onnxruntime` 都是
-  靠 `ocr.py` 的静态 import 才进图的。OCR 探针包实测：不带的产物 200 MB（本地 OCR
-  整条链都不在，却还扛着 31 MB 用不上的模型），带上的 334 MB——**这条 hidden-import
-  是本地 OCR 在冻结包里是否存在的那一个开关**；本地 OCR 在包里的边际体积 ≈ 134 MB
-  （含 31 MB 模型；探针包口径，非产品变体）。
-- **还要带 rapidocr 的两份配置数据**：`config.yaml` / `default_models.yaml` 从已装的
-  `rapidocr` 包里显式取（构建脚本用 `python -c "import rapidocr; …"` 解析包目录），
-  落点 `_internal/rapidocr/`（macOS 的 `.app` 按 bundle 规范落在 `Contents/Resources/`
-  下同名路径——产物侧的门按"存在性"找这两处，不按平台猜）。不这么做的话冻结包里引擎
-  连构造都失败（2026-10-13 实测）；
-  而用 `--collect-data rapidocr` 会把它 wheel 自带的同一批 30.3 MiB 模型**再收一份**，
-  所以只补这两份 yaml。
-- **判据只有一份，来自 `pet/screen_capture/ocr.py`**（`MODEL_FILES` / `MODEL_SHA256` /
-  `MODEL_RELATIVE_DIR`）**与 `actions.py` 的 seam**（`OCR_MODULE`，脚本用
-  `required_bundle_modules()` 现算，不抄第二份字面量）。缺件或换版不会让程序崩，
-  只会让识别静默变差（错字/漏行）或直接报「请重新安装」，所以必须在打包阶段拦住。
-- **两道门 × 三端的实际接线**（`scripts/verify_rapidocr_models.py`）：
-  1. **构建前**：`python scripts/verify_rapidocr_models.py` 校验源目录里的三个模型
-     （三端都有，排在 PyInstaller 之前）；
-  2. **产物里**：`python scripts/verify_rapidocr_models.py --app-dir <产物根>` 从**产物**
-     里判三件事——引擎模块在不在产物的模块图里（读内嵌 PYZ 的 TOC，读不出来即判失败）、
-     模型在不在且 sha256 对不对、rapidocr 的两份配置在不在。三端脚本都调了它
-     （Windows 在 `build_onedir.ps1`，Linux/macOS 在各自 shell 脚本里）。
-  **真机跑过的只有 Windows**：`--app-dir` 在 Windows 上实测过（正例与反例都跑过，
-  见 `.scratch/screen-capture/build_ocr_hidden.out`）；Linux/macOS 那一行是按同一份
-  实现接的线，**从未在本机构建或运行过**（本机是 Windows），别把它当作已验证。
-- **`numpy` / `cv2` 不再是「构建机环境污染」**：本地 OCR 直接 import numpy、rapidocr
-  直接 import cv2，两者都是随包依赖（`requirements.txt` 已声明）。构建脚本的
-  `--exclude-module` 与 `slim_bundle.py` 的 `FORBIDDEN_GLOBS` 里的 numpy 条目都已删除
-  ——留着会让**每一次**构建红在一个完全正常的产物上；而排除它们曾让冻结包的 OCR
-  全线不可用（2026-10-13 实测，v3 变体）。
-- **升级模型**：换文件后同时改 `pet/screen_capture/ocr.py` 的 `MODEL_FILES` /
-  `MODEL_SHA256`、本节的表格与 `THIRD_PARTY_NOTICES.md` 第 7 节。文件名自带版本号
-  （`PP-OCRv6_*`）就是为了不让「同名不同版」成为静默替换。
-
-### 随包的许可与声明：`LICENSE` + `THIRD_PARTY_NOTICES.md`（2026-10-17）
-
-三个构建脚本各加两行 `--add-data`（`build_onedir.ps1` 是 `"LICENSE;."` 与
-`"THIRD_PARTY_NOTICES.md;."`，两个 shell 脚本用 `:` 分隔），落在**包的数据根**——
-onedir 里就是 `_internal/`，安装包整目录拷贝即随分发：
-
-| 文件 | 为什么必须随包 |
-|---|---|
-| `LICENSE` | 项目自身的 MIT 许可全文 |
-| `THIRD_PARTY_NOTICES.md` | 第 1 节是内置点击音（`assets/sounds/duck/Ya1.mp3` / `Ya2.mp3`，MeteorNOX）的**完整 MIT 正文**；其余各节是角色素材署名限制、PresentMon / OCR 模型 / lunar-python 等随包第三方组件的许可与来源 |
-
-- **为什么不能只靠源码仓库**：`assets/sounds` 一直在打（`--add-data "assets\sounds;assets\sounds"`），
-  而许可正文只在仓根那份文档里。产物是独立分发的复制件，MIT 要求许可正文随复制件一起走，
-  「见源码仓库的 THIRD_PARTY_NOTICES.md」对拿到 zip / 安装包 / APK 的用户不成立。
-- **漏了不报错**：`--add-data` 在源文件存在时静默拷贝，删掉这两行不会有任何构建错误，
-  只是产物里少两份声明（同 `assets/icon.ico` 那类失败模式）。守卫是
-  [`tests/test_packaging_keyring_notices.py`](../tests/test_packaging_keyring_notices.py)：
-  三端脚本里那两行必须真的挂在 `--add-data` 上、目标目录是本节的 `.`。
-- **本机实测的落点**：`_internal/LICENSE` 与 `_internal/THIRD_PARTY_NOTICES.md`
-  （`_MEIPASS` 指向 `_internal`，探针源码 `probe_frozen.py` 与原始输出见
-  `.scratch/packaging-final-20261017/evidence.txt`；最小探针，不是产品变体）。
-- **Android 侧同一件事**：`scripts/export_android_assets.py::copy_notices` 把
-  `android/NOTICE.txt`、`android/LICENSE-APACHE-2.0.txt` 与仓根
-  `THIRD_PARTY_NOTICES.md` 一起拷进 APK 资产根（见 [Android 文档](ANDROID.md)）。
-- **新增/替换随包素材或第三方二进制时**：同步维护 `THIRD_PARTY_NOTICES.md` 的对应小节
-  （换版本要同时改产品侧常量与本节表格，见各条目的「升级路径」）。
-
-### 游戏帧率的采集权限（不随包分发任何提权组件）
-
-PresentMon 的 ETW 会话只对管理员或 `Performance Log Users`（SID `S-1-5-32-559`）成员
-开放。**包里没有提权助手**：2026-10-11 的「按需 UAC 独立助手」（`resources/fps-helper/`、
-`native/fps_helper/`、`scripts/build_fps_helper.ps1`、`verify_fps_helper.py`）已整体归档到
-`.scratch/product-fps-uac-20261011/archived-uac-helper/`，`build_onedir.ps1` 不再编译、校验或
-打包它。
-
-- **权限怎么拿**：设置页灵动岛帧率段的「授予采集权限…」按钮（`pet/fps_permission.py`），
-  弹**一次**系统管理员授权窗口，把当前账户加入该组；桌宠本体始终普通权限运行。
-  组成员关系只进**新登录令牌**，所以需要注销并重新登录后生效。
-- **打包侧影响**：只用系统自带的 `powershell.exe` / `whoami.exe`，**不新增任何随包文件**，
-  构建管线不变。
-- **没验证的**：真实提权加组、重新登录后真实 ETW 会话、任何真实帧读数（本机从未执行）。
-  口径见 [`SETTINGS-CHANGE-GATES.md`](SETTINGS-CHANGE-GATES.md) 2026-10-12 条。
-
-## 二、Inno Setup 安装包（正式分发）
-
-本机已装：`E:\tools\InnoSetup6\ISCC.exe`（便携模式，免管理员）。
-通用脚本 `packaging\dsh-pet.iss` 用 `/D` 定义编译任意变体：
+本机 `E:\tools\InnoSetup6\ISCC.exe`（免管理员）。通用脚本 `packaging\dsh-pet.iss`：
 
 ```powershell
-# webm-chat（脚本默认值）
 E:\tools\InnoSetup6\ISCC.exe packaging\dsh-pet.iss
-
-# webm
 E:\tools\InnoSetup6\ISCC.exe /DMyAppShortName=dsh-pet-standalone-webm /DMyAppExeName=dsh-pet-standalone-webm.exe /DMyAppDir=..\dist-onedir\dsh-pet-standalone-webm "/DMyAppId={{ED2590E4-A968-4E8D-B7C4-75DFE012D0E9}}" "/DMyAppDisplay=dsh-pet-standalone (WebM)" packaging\dsh-pet.iss
-
-# gif-chat
 E:\tools\InnoSetup6\ISCC.exe /DMyAppShortName=dsh-pet-standalone-gif-chat /DMyAppExeName=dsh-pet-standalone-gif-chat.exe /DMyAppDir=..\dist-onedir\dsh-pet-standalone-gif-chat "/DMyAppId={{7FE1EEDD-91DB-4F4B-834D-894DFE782256}}" "/DMyAppDisplay=dsh-pet-standalone (GIF Chat)" packaging\dsh-pet.iss
-
-# gif
 E:\tools\InnoSetup6\ISCC.exe /DMyAppShortName=dsh-pet-standalone-gif /DMyAppExeName=dsh-pet-standalone-gif.exe /DMyAppDir=..\dist-onedir\dsh-pet-standalone-gif "/DMyAppId={{308454BF-3FD5-4A30-B0FF-1D23BF31DCF1}}" "/DMyAppDisplay=dsh-pet-standalone (GIF)" packaging\dsh-pet.iss
 ```
 
-产物：`dist-onedir\<shortname>-setup.exe`
+webm-chat 走脚本默认值；`webm` 的 AppId 是 `ED2590E4-A968-4E8D-B7C4-75DFE012D0E9`（与
+webm-chat 不同，避免互装覆盖卸载登记）。安装包：免管理员、默认
+`%LOCALAPPDATA%\Programs\...`、可改盘符、开始菜单/桌面快捷方式、卸载前调
+`--stop`（有界停止应用与自有外置服务）→ `--uninstall-cleanup`（自启项 / Claude hooks / DSH 桥接插件，日志写
+`uninstall-cleanup.log`）、简体中文 + English；安装目录递归拷 onedir 整棵树。
 
-安装包特性：
+### 1.5 冒烟、CI 与运行期注意
 
-- 免管理员（`PrivilegesRequired=lowest`），默认装 `%LOCALAPPDATA%\Programs\...`，向导中**用户可自行选择任意盘符**
-- 创建开始菜单/桌面快捷方式；装完可选立即运行
-- 控制面板可卸载；卸载时在删除 exe **之前**调用 `--uninstall-cleanup`（自启项 /
-  Claude hooks / DSH 桥接插件），退出码与失败记录见 `[Code]` 段与配置目录里的
-  `uninstall-cleanup.log`。安装目录里的 `_MEI*` **不再按名字通配删除**（见第五节）
-- 语言：简体中文 + English
+- 冒烟：启动 exe 8 秒存活；系统 Temp 与 exe 同目录无新增 `_MEI*`；退出后无残留进程；
+  `_internal` 下有 `resources/presentmon/`、`resources/rapidocr_models/`、`rapidocr/*.yaml`、
+  `assets/icon.ico`、`packs/index.json`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`keyring`；
+  「截图 → 提取文字」可用；无 `fps-helper/`（提权助手已归档，权限由
+  `pet/fps_permission.py` 一次 UAC 加组，不随包）。
+- CI：`build-windows.yml` / `build-macos.yml` / `build-linux.yml` 支持手动
+  `source_ref`（留空=触发 ref）与 `upload_artifacts`（默认 `false`；`v*` tag 推送始终上传）；
+  `Publish Release` 只在 `push` + `refs/tags/` 执行；`pr-test.yml` PR 事件检出合并提交。
+  三端构建前按 `--print-cache-key` → `actions/cache` → `prepare_frameseq_bundle.py` →
+  构建的顺序执行；CI 不含启动/退出冒烟；macOS/Linux 须在对应 runner 验证。
+- 运行期：`_MEI` 清理按归属标记（`_MEIPASS/.dsh-pet-runtime-owner`），无标记不动；
+  `--stop` / `--uninstall-cleanup` / `--uninstall-data`（卸载弹窗询问保留配置/记忆/服务包/模型）/ `--settings` 在 `import pet.app` 前分流；开机自启无需 `start /D`。
 
-## 三、冒烟验证清单
+## 2. 语音服务包
 
-1. 启动 `dist-onedir\<name>\<name>.exe`，8 秒后确认进程存活
-2. **系统临时目录无新增 `_MEI*`**（onedir 根本不解压）
-3. exe 同目录无 `_MEI*` 残留
-4. 退出后进程全部结束
-5. `_internal\resources\presentmon\` 下有采集后端与它的 `LICENSE.txt`（构建期已自动校验
-   名称 / sha256 / x86-64，见上面「随包分发的第三方二进制」）
-6. `_internal\resources\` 下**没有** `fps-helper\`（提权助手已归档，不随包）
-7. `_internal\resources\rapidocr_models\` 下有三个 `.onnx` 与 `LICENSE.txt` /
-   `MODEL_LICENSES.md`，`_internal\rapidocr\` 下有 `config.yaml` /
-   `default_models.yaml`（构建期已自动校验模型名称 / sha256，见上面「随包的本地 OCR 模型」）；
-   点一次「截图 → 提取文字」应能认出选区里的文字。
-   **注意**：上面那三样是**资源**，看得见；第二件致命的东西是**引擎模块本身**
-   （`pet.screen_capture.ocr`，动态 seam 的目标，只在产物内嵌的 PYZ 里，目录里看不到），
-   它由 `verify_rapidocr_models.py --app-dir` 从模块图里读出来判——手工冒烟时如果
-   「提取文字」是灰的，先跑这条门，别再去看模型目录（模型全在也照样会灰）
-8. **FPS 开关打开、当前账户不在 `Performance Log Users` 组时**：岛上那段不显示任何数字，
-   而是采集链路自己的权限原文；设置页帧率段出现「授予采集权限…」按钮
-   （本机没有验证过真实加组后的采集，见上面「游戏帧率的采集权限」）
-9. `_internal\assets\icon.ico` 在包里（419 110 字节、10 档尺寸），启动后窗口标题栏
-   是桌宠图标而不是系统通用图标。缺了这一件产品不崩、构建也不报错，只是图标静默
-   消失，所以接线由 `tests/test_application_icon.py` 的打包契约测试守住
-   （见上面「运行期应用图标」）。
-   **本机实测**（真实 `windows` 平台插件，非 offscreen）：`setWindowIcon(load_application_icon())`
-   之后 `WM_GETICON(ICON_BIG)` 拿到真实 HICON 句柄，不调那一行时 big/small 都返回 0
-   （= 系统通用图标）；标题栏截图见 `.scratch/appicon/titlebar.png`。
-10. `_internal\LICENSE` 与 `_internal\THIRD_PARTY_NOTICES.md` 在包里，后者含内置点击音的
-   完整 MIT 正文。同样是"缺了不报错"的一类，见上面「随包的许可与声明」。
-   **本机实测**（最小 onedir 探针，非产品变体）：`_MEIPASS/LICENSE` 与
-   `_MEIPASS/THIRD_PARTY_NOTICES.md` 都在，MIT 正文逐字命中；原始输出见
-   `.scratch/packaging-final-20261017/evidence.txt`。
-11. **no-chat 变体的收费 TTS 凭据能存住**：`_internal` 里有 `keyring` 包，冻结进程里
-   `keyring.get_keyring()` 解析出真实后端（Windows = WinVaultKeyring）。少了它，
-   MiMo / 豆包这类要 API Key 的后端在 no-chat 包里**永远**自报「没配 Key」，而设置页
-   还会报「已保存」。**本机实测**同上（同一次探针；消融对照：修复前参数的同类探针
-   `import keyring` 直接 `ModuleNotFoundError`，而**构建阶段不报任何错**）。现在这一条由
-   产物侧清单兜住：`verify_bundle_tts.py --app-dir` 的 `MINIMUM_MODULES` 含 `keyring`，
-   真产物实测"修复前参数判缺、修复后不缺"（同 `evidence.txt`）；构建期以退出码 4 中止。
+### 2.1 定位与目录
 
-## 四、无 Chat 变体兼容性
+- 服务包是**独立目录 + 独立 Python 运行时**的下载/安装单元，当前三包：`asr-qwen3`
+  （Qwen3-ASR-0.6B，需 NVIDIA 显卡）、`asr-whisper`（faster-whisper large-v3-turbo，CPU 可跑）、
+  `tts-gpt-sovits`（GPT-SoVITS v2，需 NVIDIA 显卡）。核心 onedir 不打包 torch / Qwen3 /
+  GPT-SoVITS；包内解释器 `runtime/python.exe`（POSIX `runtime/python`）始终优先，不回退系统 Python。
+- 安装目录 `<数据目录>/packs/<install_folder>`（`install.dir` 缺省为包 `id`；Windows 默认 `%APPDATA%\dsh-pet-standalone`）；
+  注册表 `<数据目录>/packs/registry.json`（不写 `config.json`，后者只存引擎选择与参考音频等偏好）；辅助目录
+  `packs/.downloads/`、`.staging/`、`.models_keep/`、`<dir>.backup-<old_version>`。外部已运行的 GPT-SoVITS 只作客户端目标，不接管、不终止。
+- 索引定位：`DSH_PET_PACKS_INDEX` > `<_MEIPASS>/packs/index.json` > exe 同目录 > 仓库根。
 
-无 Chat 入口使用 `packaging/pet_entry_no_chat.py`，构建规格明确排除 `pet.chat`
-（**只排它**）。配置仍可能来自曾经启用 Chat 的用户目录，因此运行时
-`Config._migrate_plaintext_keys_to_keyring()` 对缺失的 `pet.chat` 只跳过迁移，
-不能让配置加载失败；除该明确缺失模块外的导入错误仍应抛出。
+### 2.2 用户流程与状态
 
-### `keyring` 四个变体都带（2026-10-17 修正）
+- **首次向导**第 3 页「语音配置（二选一，可稍后）」：① 填豆包语音 Key（只存 keyring）；② 下载本地语音包
+  （展示显卡/推荐方案/大小/路径/许可，必须勾选确认框；未发布时只保存选择并提示稍后下载或离线导入）；③ 稍后配置。
+- **设置卡片**（`pet/service_pack_ui.py`）：下载并安装 / 更新到 vX / 重新安装 / 取消下载 / 卸载（保留模型并卸载 /
+  彻底删除）/ 离线导入。确认弹窗 `PackConsentDialog` 展示许可、大小、占用、路径、磁盘余量与预检结果，预检不过禁止
+  勾选。安装后需重启语音对话或桌宠生效；GPT-SoVITS 另需配置 3–10 秒参考音频与逐字文本。
+- 安装态：`not_installed`、`downloading`、`verifying`、`installing`、`installed`、`update_available`、
+  `error`（失败保留旧版本，可重试或离线导入）。
+- 本地服务**六态**（状态条）：`not_installed` 未安装 / `model_missing` 模型未下载 / `stopped` 未启动 /
+  `starting` 启动中 / `running` 运行中（区分桌宠管理 / 外部启动）/ `detection_failed` 检测失败
+  （`failed`/`probe_failed` 归入，显示原因）。
 
-2026-10-17 之前，三个构建脚本把 `keyring` 与 `pet.chat` 一起排除在 no-chat 变体之外
-（Windows 是 `--exclude-module keyring`，Linux/macOS 是 `excludes="pet.chat,keyring"`），
-收集参数 `--collect-all keyring` 只挂在 `*-chat` 分支里。这个组合是错的：
+### 2.3 安全与事务
 
-- 语音报时设置页（`pet/voice_chime_settings.py`）**刻意不依赖 `pet.chat`**（历史事故：
-  设置页在打包版整体打不开），它在 chat / no-chat 两条链路上都注册；MiMo 与豆包这两个
-  收费后端的 API Key 字段因此对所有变体都可见；
-- 凭据只走 `pet/tts_secrets`：钥匙串优先，写不进去就退化为**写它的那个进程**的内存；
-- 设置页默认跑在**独立进程**（`settings_process_isolation`，见 `pet/config.py`），
-  真正合成的 `VoiceChimeService` 在主宠进程。于是包外无 keyring 时：用户填了 Key、
-  界面报「已保存（仅本次运行）」，主进程读到的却是空串，收费后端永远自报「没配 Key」，
-  而界面上没有任何一处说得出原因。
+- **用户确认**：在线下载必须 UI 传 `consent=True` 且用户勾选；否则抛 `PackError(code="consent_required")`；
+  每次下载/更新/离线导入前都弹确认框。
+- **续传**：`packs/.downloads/<name>.part` + `.part.json`，`resume=true` 用 HTTP `Range` 续传；取消/断网保留
+  `.part`；按 `archive.urls` 顺序回退镜像。
+- **校验**：完成校验大小与 SHA256（64 位小写 hex），失败丢弃损坏部分，不进入解压。
+- **解压防护**：解压到 `.staging/<id>-<version>-<nonce>/`；拒绝绝对路径、盘符、`..` 越界、符号链接（zip-slip）；
+  总量上限 16 GB；校验入口文件与包内清单 `id`/`version`。
+- **原子切换与回滚**：停自有服务 → 旧目录改名 `.backup-<old_version>` → staging 原子改名 → 写 `registry.json`
+  （tmp + `os.replace`）→ 可选健康检查；失败删除新目录并恢复备份，状态记 `error`；`rollback.keep_previous` 控制保留备份。
+- **磁盘预检**：所需空间 = 压缩包大小 + `requires.disk_mb` + 1 GB 余量。
+- **卸载**：先停自有服务；保留模型时把 `models/` 移到 `.models_keep/<id>/models`，重装自动合并；彻底删除连同
+  目录、备份与注册表记录清理。
+- **离线导入**：`.rvcpack.zip` / `.zip`（根或单层子目录含 `manifest.json`，兼容 `pack.json`），与在线安装共用
+  预检/解压/原子切换/回滚，不联网、不要求 `published=true`、不校验自引用摘要。
+- **约束检查**：平台、Python 区间与 ABI、core 区间、GPU 厂商/总显存/空闲显存、内存、磁盘，不满足返回中文问题列表。
 
-所以现在：`--collect-all keyring` 在**四个变体 × 三端**都无条件生效，`keyring` 不再出现
-在任何排除清单里；no-chat 只排除 `pet.chat`。守卫是
-[`tests/test_packaging_keyring_notices.py`](../tests/test_packaging_keyring_notices.py)
-（构建参数清单）＋ [`tests/test_tts_secrets.py`](../tests/test_tts_secrets.py)（跨进程读不到
-的行为回归）。界面对这条链路的说法：写失败时行状态是「没能保存上（只在本进程内存，重启
-就没了）」并弹一次提示，**不再**出现「已保存」或「本次运行有效」这类承诺。
+### 2.4 manifest / index
 
-**产物侧还有一道门**：`scripts/verify_bundle_tts.py` 的兜底清单
-（`MINIMUM_MODULES`）里加了 `keyring`——三端构建在 PyInstaller **之后**都会跑它的
-`--app-dir`，少带 keyring 即以退出码 4 中止。只钉脚本里的 `--collect-all` 不够：
-`--collect-all` 在包收集不到时只打一行 WARNING 就继续（这正是那个脚本存在的理由）。
-真产物实测：修复后的参数 keyring 在包里、修复前的参数（`--exclude-module keyring`）判缺，
-原始输出见 `.scratch/packaging-final-20261017/evidence.txt`。
+`packs/index.json` 顶层 `schema=1`、`description`、`packs[]`（`id` 不重复）。单包字段：
+`schema`、`id`（`^[a-z0-9][a-z0-9._-]{0,63}$`）、`kind`（`asr`/`tts`）、`version`（`x.y.z`）、
+`title`、`description`、`core.min/max`、`python.min/max/abi`、`platform`、`channel`、
+`archive.name/size/sha256/urls/published`、`license.name/url/accept_required`、
+`install.dir/entry/args/health`（ASR 参数占位符 `{host}/{port}/{model_dir}/{device}/{language}`）、
+`models[]`、`requires.gpu/ram_mb/disk_mb`、`resume`、`rollback.keep_previous`。
+`published=false` 允许 `size=0`、`sha256=""`、`urls=[]`，UI 禁用一键下载并显示「下载源尚未
+发布」；`published=true` 要求单层安全文件名、`size>0`、64 位 hex、至少一个 http/https URL。
 
-打包验收至少包含：
+### 2.5 构建与发布
 
-```powershell
-$env:QT_QPA_PLATFORM = "offscreen"
-python -m pytest -q tests/test_chat_subsystem.py::test_no_chat_packaging_uses_isolated_entrypoint
-python -m pytest -q tests/test_config_key_migration.py
-python -m pytest -q tests/test_packaging_keyring_notices.py tests/test_tts_secrets.py
-```
+1. 准备源目录（如 `D:\packs\asr-qwen3-1.0.0`）：根含 `manifest.json`、`runtime/python.exe`、入口脚本与可选 `models/`。
+2. 运行 `scripts/build_service_packs.ps1 -SourceDir ... -IndexPath packs\index.json -OutDir dist-service-packs -BaseUrl https://github.com/<org>/<repo>/releases/download/<tag>`
+   （可选 `-PackId` 校验）：打根相对路径 zip（Optimal），计算大小与 SHA256，回填索引 `archive.name/size/sha256/urls`
+   并设 `published=true`，UTF-8 无 BOM 写回；输出 JSON 摘要。
+3. 上传 zip 到对应 GitHub Release，提交更新后的 `packs/index.json`。
+4. 多镜像：在 `archive.urls` 追加镜像链接（校验和不变，无需重打包），客户端按顺序回退。
+5. 发布后每次下载/更新仍弹确认框。**当前状态**：三包均 `published=false`（安装包尚未构建上传），核心构建不因此
+   失败，发布时按上述步骤回填即可。
 
-## 五、注意事项
+测试入口：`tests/test_service_pack_manifest.py`、`test_service_pack.py`、
+`test_service_pack_host.py`、`test_service_pack_ui.py`、`test_onboarding_voice.py`。
 
-- **开机自启**：onedir 不需要 `start /D` 切目录（无解压），`pet/autostart.py` 现有命令无害可保留
-- **`_MEI` 遗留清理按归属，不按名字**：`pet/app.py` 启动时仍调用
-  `_cleanup_stale_runtime_dirs`，但 `pet/runtime_cleanup.py` 现在的候选前提是本产品
-  自己的归属标记（`_MEIPASS` 里的 `.dsh-pet-runtime-owner`，两个冻结入口启动时写）：
-  名字（`_MEI数字`）+ 年龄只用于筛选，**没有标记的目录一个字节都不动**——系统 Temp
-  里的同名目录属于别的 PyInstaller 应用，按名字通配删除等于清别人的解包资源。
-  链接/junction/重解析点不跟随，删除前复核归属与身份（防扫描与删除之间的替换）。
-  因此**旧 onefile 版本留下的 `_MEI`（无标记）不会被自动清理**：这是刻意的安全降级，
-  要清就人工确认后删。卸载侧同理：ISS 已去掉 `{app}\_MEI*` 通配条目
-- **冻结入口的参数分流**：`--uninstall-cleanup` 与 `--settings` 都在 `import pet.app`
-  之前分流（否则会拉成一只完整桌宠）；卸载清理的退出码非 0 时，卸载日志记录退出码，
-  交互式卸载还会弹提示，结果同时追加到配置目录的 `uninstall-cleanup.log`
-- **本机遗留旧自启项**：注册表 `HKCU\...\Run` 里的 `DesktopPet = E:\software\AI\AI的有用工具\打字统计\dist\DesktopPet.exe` 是 7 月的旧 onefile 构建（无 `start /D`、解压在 C 盘 Temp），建议删除或替换，避免开机双桌宠 + 继续污染 C 盘
-- GIF 变体体积大（800MB+），zip/安装包较慢；WebM 变体约 124MB
+### 2.6 外部语音组件一键下载（2026-12-19 方向调整）
 
-## 六、CI 验证与三端手动构建（2026-10-11）
+用户决定：**对外只发布核心桌宠安装包**；ASR / TTS 语音组件全部外部下载安装，不随核心包分发、不要求上传服务包 zip。
+首次向导第 3 页本地选项改为外部组件一键安装（`pet/voice_components.py`，纯 stdlib、无 Qt）：
 
-### 手动运行三条构建工作流
+- `asr-whisper`：从 `hf-mirror.com`（`HF_ENDPOINT` 可覆盖，失败回退 huggingface）下载 `mobiuslabsmobiuslabsgmbh/faster-whisper-large-v3-turbo`
+  固定 revision 的 5 个模型文件（约 1.62GB）到 `<数据目录>/models/faster-whisper-large-v3-turbo`；运行时随核心包。
+- `asr-qwen3`：下载 `Qwen/Qwen3-ASR-0.6B` 固定 revision 的 8 个文件（约 1.88GB）到 `<数据目录>/models/qwen3-asr-0.6b`；
+  仅当当前环境具备 torch/transformers/qwen-asr 时启用，否则向导推荐自动回退 faster-whisper。
+- `tts-gpt-sovits`：已有服务目录（设置里填过且含 `api_v2.py` + `runtime/python.exe`）直接识别就绪；否则一键下载
+  GPT-SoVITS v5 整合包（约 10.6GB，hf-mirror 主源/huggingface 回退）到 `<数据目录>/cache/voice_components/`，
+  用系统 `tar.exe`（bsdtar，支持 7z）解压到 `<数据目录>/packs/tts-gpt-sovits`，校验入口并回填 `voice_chat_tts_service_dir`。
+- 下载均要求用户勾选许可确认；`.part` 原子落盘 + Range 续传、大小校验、磁盘预检、进度条/取消/重试/稍后继续；安装目录/配置写入与
+  `settings_model_api` 现有服务目录/参考音频设置共享同一配置键。
+- 旧服务包体系（`packs/index.json` + `service_pack*.py`）保留给离线导入/高级用户；当前三包仍 `published=false`，不再作为对外发布前置。
 
-`build-windows.yml` / `build-macos.yml` / `build-linux.yml` 都支持
-Actions → *Run workflow* 手动运行，两个输入：
+## 3. 更新与分发
 
-| 输入 | 默认 | 作用 |
+### 3.1 三通道（互不覆盖）
+
+| 通道 | 内容 | 校验/回滚 |
 |---|---|---|
-| `source_ref` | 空 | 要构建的 ref/SHA。留空 = 触发本 workflow 的 ref（事件默认检出）。三端对齐同一棵树时三端填**同一个提交** |
-| `upload_artifacts` | `false` | 是否把产物上传为 Actions artifact。手动默认**不上传**（不往公共仓库堆大产物）；`v*` tag 推送始终上传 |
+| 应用更新 | 核心 onedir + Inno Setup 安装包 + 便携包；`update.json` / GitHub Release | 每次运行检查一次新版本，有新版弹窗提示；自动更新默认关闭，开启后才自动下载/安装（仅空闲且非服务运行中）；HTTPS 可信域 + 大小 + SHA256；保留上一版安装包 |
+| 服务包更新 | `packs/index.json` 独立版本；停自有服务 → staging → 原子换目录 → 健康检查 | 核心/Python/显存约束；SHA256 强制；失败恢复 `.backup`；下载前确认 |
+| 私有插件更新 | 私有 `dsh-pet-live` 插件包，装到 `plugins/<id>/<version>`，仅已装/启用时更新 | 独立许可/最低 core/兼容范围/签名；公开核心不校验商业授权、不 import 私有包 |
 
-手动运行**不会**创建或改写 Release：`Publish Release` 只在 `push` + `refs/tags/` 时执行，
-tag 推送的既有发布行为不变。每个工作流会把「这次构建的是哪棵树 + 装了什么」写进 run
-summary（`git rev-parse HEAD`、`github.sha`、`python --version`、`node --version`、
-`pip freeze`）——三端 artifact 对不对得上，看这一步的 SHA。
+### 3.2 应用更新协议（`pet/updater.py`）
 
-`pr-test.yml` 同样是 PR/push/手动三种触发：手动运行也有 `source_ref`，用于三端跨平台
-对齐同一棵树。**PR 事件仍检出合并提交**（`refs/pull/N/merge`，见 run summary 里同时
-记录的 head sha 与 merge sha）——"集成后才有红绿判定"的语义不为对齐需求让步。
+- 入口：右键「检查更新」、更新气泡、设置页「更新」统一走 `pet.updater`；启动时检查一次
+  新版本并弹窗提示；自动更新默认关闭。
+- 查询：GitHub Releases API 与 jsDelivr 三个边缘节点（`cdn`/`fastly`/`gcore`）按序回退；
+  全部 404 视为「暂无可用更新」，不报错、不误推上游包。本仓 `void-HaoNan/realtime-voice-chat`。
+- manifest 支持旧版 `assets: {"文件名": URL}` 与新结构化资产（`fileName`、`urls[]`、`size`、
+  `sha256`、`platform`、`kind`、`variant`）；`size`/`sha256` 是自动安装必要项。客户端只下载
+  HTTPS 且位于可信域名（GitHub Release 资产、jsDelivr/Fastly/Gcore、`gh-proxy.com` /
+  `mirror.ghproxy.com`）的地址，逐跳校验重定向；未知镜像只展示不执行。
+- 下载到用户配置目录 `updates/`：先写 `.part`，校验大小与 SHA256 后原子改名；通过独立进程
+  启动 Inno Setup 安装器（`CloseApplications=yes`，静默结束后重启）；失败/校验不符删除文件
+  且不启动安装器，当前版本保留。
+- GitHub 不可达：manifest 可走 jsDelivr；二进制镜像 URL 必须由发布者写入 `urls` 并把域名
+  加入可信列表；Quark 网盘（`pan.quark.cn/s/68fc681ae486`）仅人工兜底，不参与自动安装；
+  代理/VPN 排查见 [NETWORK-PROXY-AND-VPN-2026-09-22.md](NETWORK-PROXY-AND-VPN-2026-09-22.md)。
 
-### 帧序列素材在 CI 里怎么来
+### 3.3 下载源最低成本方案与 Agent 维护交接
 
-`assets/characters/<角色>/frameseq/` 是刻意不入库的派生产物（`.gitignore`），干净检出里
-必然没有；而构建对素材整树拷贝 `assets/characters`（缺了不报错）。因此三条 build
-工作流在构建前都会跑一次：
+| 内容 | 主通道 | 备用/镜像 |
+|---|---|---|
+| 核心安装包/便携包 | GitHub Releases（免费） | 个人网站静态下载页链接 GitHub；网盘人工上传 |
+| 应用更新清单 `update.json` | GitHub / jsDelivr | 同左（可信域 + 大小 + SHA256 不降级） |
+| 服务包 | GitHub Releases / 固定静态清单 | jsDelivr / 网盘链接 |
+| 私有插件包 `dsh-pet-live-<version>.zip` | 私仓 Release / 网站授权下载 | 微信/QQ 人工发送 |
+| 授权/试用 | 本地状态 + 可选签名 license 文件 | 人工发放 |
 
-```bash
-python scripts/prepare_frameseq_bundle.py --character shenshen
-```
+- 网站已对 Agent 开放操作权限，Agent 可维护：下载页/版本号/更新说明/网盘与 GitHub 链接、
+  上传 Release 与 `update.json`、生成并发放插件包、按三证据纪律记录每次发布、跑发布前门禁。
+  **未经用户明确确认不执行不可逆操作**（删旧版本、改价格/许可、大规模群发等）。
+- 标准发布流程：① 代码冻结与验证（ruff + 聚焦 + 全量分片 + 时序族×3，用户实机确认）；
+  ② 更新 `pet/__init__.py` 版本、`update.json`、插件 manifest/许可、服务包索引并写 notes；
+  ③ 构建三端产物并过 `verify_bundle_runtime.py` / `verify_bundle_qt.py` / OCR / 编码门禁，
+  插件包单独构建校验；④ 上传 Release、更新网站与 `update.json`、发放插件包；⑤ 保留上一版
+  安装包供回滚并记录发布日志（版本、资产、SHA256、兼容插件范围）。
+- 发布前核对：manifest `version` 不低于 `pet.__version__`，chat/no-chat 文件名与产物一致，
+  SHA256 按最终文件计算，URL 指向直接文件。
 
-顺序是「先验证 → 缺才转 → 转完再验」：素材已完整（缓存命中）直接跳过转换；不完整才跑
-`tools/convert_frameseq.py --character shenshen --include random,events`（`--include`
-不可省：该 CLI 默认只转热集 11 段，而构建门要**全树 106 段**），全量冷转约 28 min。
-两个变体共用这一次素材准备，不重复转。
+### 3.4 试用、买断与商业化边界
 
-- **缓存**：`actions/cache` 缓存 `assets/characters/*/frameseq`，key 由
-  `python scripts/prepare_frameseq_bundle.py --print-cache-key` 算出 = 源 webm 摘要 +
-  转换器/供给实现摘要 + 当前编码档 + 平台/Python/Pillow/imageio-ffmpeg 版本。命中即近零
-  成本；**坏缓存不会被盲跳过**（唯一放行依据是验证器的真实退出码，陈旧档 / 半成品世代
-  目录 / 源身份不符都会被判红并触发重转）。
-- 缓存内容是**本仓库公开源素材的派生物**，不含任何 secret，也不是发布产物。
-- **硬门在脚本里，不在 workflow 里**：`scripts/build_onedir.ps1`（非 GIF 变体）、
-  `scripts/build_macos.sh`、`scripts/build_linux.sh` 都在 PyInstaller 起跑前调用
-  `scripts/check_frameseq_bundle.py`，非零即中止构建。GIF 变体跳过本门：它打包
-  `assets/characters_gif`（`convert_to_gif.py` 直出），没有 frameseq 这一层。
-  本地构建与 CI 因此是同一口径。
+- **7 天全功能试用**：首次打开付费功能前提示；开启试用记录本地开始时间；到期关闭全部付费
+  功能并在设置页展示购买链接/联系方式。
+- **买断**：一次性购买包含所有版本更新；通过网站或微信/QQ 发送插件包/激活文件，用户导入
+  后一键更新。当前不做强在线心跳，本地状态/签名 license 控制交付与到期；后续加强保护只放
+  私有插件侧（离线签名/在线激活），公开核心不含业务逻辑或私钥。
+- **核心与插件同步兼容**：插件 manifest 必填 `id`、`version`、`api_version`、`core_requires`、
+  `schema_version`、`license`（含 `trial_days`/`edition`/`includes_updates`）、`integrity`
+  （SHA256/签名）；主程序发布清单同时记录核心版本、插件 API 版本、已验证兼容的插件版本范围
+  与服务包清单版本；保留至少一个向后兼容窗口；插件不兼容时核心不 import、不崩溃，插件页提示
+  从网站/群获取新版；发布前跑兼容矩阵（旧 core+新 plugin / 新 core+旧 plugin），数据结构升级
+  遵循 `schema_version` 迁移与备份回滚。
+- **商业化边界**：公开仓 `realtime-voice-chat`（MIT）不含直播功能；私有 `dsh-pet-live` 插件单独许可、单独分发。
+  插件数据只存本地，凭据走 keyring 插件命名空间；默认零遥测。
 
-### 本批未覆盖（如实）
+### 3.5 角色素材包发布与素材流水线
 
-CI 这一层只做了 test/build 门与元数据记录：**没有**新增启动/退出冒烟
-（`--uninstall-cleanup` 会动 hooks 与注册表，不当冒烟用），启动与退出验证仍是实机欠项。
-macOS / Linux 的真实构建必须在对应 runner 上跑过才算通过——本机（Windows）只验证了
-工作流的静态结构、shell 脚本语法与素材供给入口的真实命令行为。
+- **素材流水线**：AI 视频生成 10 秒绿幕（`#00FF00`、16:9、固定站位、首尾帧闭环）→ 抠像/
+  归一化/转码为 640×360、24fps、VP9 alpha 透明 WebM（脚底对齐 y=330）→ 按
+  `assets/characters/<id>/videos/{idle,turn,move,click,drag,random}/` 入库并维护
+  `manifest.json`（可选 `body_box`）；GIF 变体跑 `python scripts/convert_to_gif.py --force --clean`。
+  素材源自 `PC2005-cloud/dsh-pet`，新增/替换素材必须同步 `THIRD_PARTY_NOTICES.md`。
+- **帧序列**：`python tools/convert_frameseq.py --character <id> --include random,events`
+  产出到 `assets/characters/<id>/frameseq/`；编码档必须为当前档
+  `libwebp lossless (bgra straight, unblend-white-v6)`，不一致须删目录重转，不得手改 meta。
+- **打包与发布门**：`python scripts/build_character_pack.py --character shenshen --version 2.0.0 --url-base "https://github.com/void-HaoNan/realtime-voice-chat/releases/download/assets-v1"`
+  （可选 `--variant`、`--app-min`，默认 `base` / `4.4.0`）。流程：收集 clip → core 闭包校验 →
+  按 core/extraN 打 zip 到 `dist-packs/` → 发布门（真装进临时目录，校验解包预算/结构/身份/
+  逐段摘要/首尾帧解码与画布/运行时采纳闸门）→ 更新仓库根 `packs-index.json`。
+- **上架两步**：`gh release upload assets-v1 dist-packs/*.zip --clobber`（需先有 Release）；
+  提交并 push `packs-index.json`（jsDelivr 有小时级缓存，急用可访问
+  `https://purge.jsdelivr.net/gh/void-HaoNan/realtime-voice-chat@main/packs-index.json`）。
+  需要仓库写权限；素材制作者本地完成产出/打包/过门后交给有权限者执行。
+- `app_min` 只在用到新机制时抬高；纯数据新增（新动作、新角色、720p 高清包、`--variant winter`
+  变体）不改。720p 素材须带按 1280×720 写的 `manifest.json`（body_box/head_box）。
+- 常见发布门失败：`缺世代目录` → 跑 convert；`档位不符` → 删 frameseq 重转；`帧数不符` →
+  重转该段；`帧率不一致` → 统一帧率；`core 分件缺必需动作类` → 补 idle/move/turn/click/drag；
+  `运行时采纳闸门不过` → 重转；`同路径不同内容` → 抬版本号重发。
+- 发完自验：确认 jsDelivr 上 `packs-index.json` 有新条目 → 设置「角色与素材」出现可下载 → 下载分件显示
+  「已安装，重启后生效」→ core 全装后「使用这套」并重启，日志出现 `素材加载完成：<角色> N 段动画`。
+  禁止手改 `packs-index.json` 的 sha256/bytes、复用旧版本号、改 zip 目录结构或绕过发布门（`--skip-verify` 仅调试）。
+
+## 4. 归档说明
+
+原文档已移动到 `docs/history/archive/`（保留原文件名）：`SERVICE-PACKS.md`、`ONLINE-UPDATE.md`、
+`AGENT-RELEASE-HANDOFF.md`、`PACK-PUBLISHING.md`、`ASSET-PIPELINE.md`。本文为后续维护入口，引用旧路径处逐步改指向本文。
 
 *（内容由AI生成，仅供参考）*
+
+
+## 5. Phase 3/4 收尾（2026-12-19）
+
+- **私有直播插件**：公开核心新增 `pet/plugin_api.py`、`pet/plugin_host.py`、`pet/plugin_license.py`（manifest 校验/兼容窗口/SHA256/可选 Ed25519/目录逃逸拒绝/未启用不 import/手动启用 `plugins.json`/能力门控/keyring 命名空间/许可 7 天试用与买断本地状态）；`realtime_voice_chat/arbiter.py`+`service.py` 改为通用 `TurnArbiter`/`submit_external(TurnProposal)`，删除公开仓全部 `danmaku_source/danmaku_login/douyinlive_service/relevance/cli_install.py` 与桌宠弹幕登录/设置 UI；`pet/app.py` 接入 PluginHost 生命周期与外部回合转发，`modern_settings_dialog.py` 追加已启用插件设置域页。私有仓位于 `D:\Users\21903\Documents\dsh-pet-live`（`manifest.json`/`LICENSE`/`dsh_pet_live/{sources,policy,orchestrator,settings,license,dashboard}`/`scripts/build_plugin_package.py`），含 P1–P4 分层/去重/限流/批窗/有界队列/TTL/注入隔离/指标与试用/买断测试。
+- **设置页模型列表**：`pet/chat/providers.py` 新增 OpenAI 兼容 `/models` 拉取与中文错误（401/404/429/超时/网络/证书/重定向/过大/无效 JSON、Key 脱敏），`ModelListDialog` 按能力过滤（对话/视觉），测试连接/获取列表使用草稿不落盘、不清「已修改」。
+- **三通道更新**：`pet/updater.py` / `pet/update_settings.py` 实现应用（仅 stable、每次运行检查一次、自动更新默认关、空闲且无服务运行才执行、保留上一版/失败恢复/回滚）、服务包（index 独立版本、停服务→staging→原子切换→健康→.backup 恢复）、插件（仅已装启用、manifest/license/兼容/可选签名、不 import 私有包）三通道 `UpdateManager`/缓存/退避；`UpdatePage` 展示三通道状态与更新按钮；配置键 `update_auto_update`/`update_channel` 已登记；`pet/app.py` 启动检查/恢复/自动更新 tick 已接线。
+- **打包/安装器/合规**：`packaging/dsh-pet.iss` `AppPublisher=realtime-voice-chat contributors`、`LicenseFile`/`InfoBeforeFile(PRIVACY.md)`/`InfoAfterFile(THIRD_PARTY_BUNDLE.md)`、卸载顺序 `--stop`→`--uninstall-cleanup`→`--uninstall-data`（中文弹窗询问保留数据）；`pet_entry*.py` 增加早分流 `--stop`/`--uninstall-data`；`scripts/verify_bundle_runtime.py` 增加核心禁 ML 模块/目录门禁（退出码 4/6/7）；新增 `scripts/audit_dist.py`、`scripts/release_gate.py`；新增 `PRIVACY.md`、`TRADEMARK.md`、`THIRD_PARTY_BUNDLE.md`；依赖拆分 `requirements-voice-packs.txt`。

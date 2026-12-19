@@ -624,3 +624,32 @@ def test_mirror_uses_flipped_horizontal():
     sprite._rebuild_pixmap()
     assert img.calls == ["convert", "scaled"]                # 无 flipped
     assert sprite._pixmap.toImage().pixelColor(8, 8) == QColor(0, 255, 0, 255)
+
+
+def test_feed_dpr_reuses_resolved_screen_map():
+    """壳层传入 id(sprite)->screen 映射时，DPR 喂入与屏 watch 不再回调解析。"""
+    scr_a = FakeScreen(dpr=1.0)
+    scr_b = FakeScreen(dpr=2.0)
+    overlay = OverlayWindow(screen=scr_a)
+    s1 = _make_sprite(dpr=1.0)
+    s2 = _make_sprite(dpr=1.0)
+    overlay.add_sprite(s1)
+    overlay.add_sprite(s2)
+    overlay._wire_screen_dpi_signals(scr_a)
+    calls = []
+    overlay._screen_of_sprite = lambda sprite: calls.append(sprite) or scr_a
+
+    overlay._feed_dpr({id(s1): scr_b, id(s2): scr_a})
+    assert calls == []
+    assert s1.dpr == 2.0 and s2.dpr == 1.0
+    assert scr_a in overlay._dpr_watch_screens
+    assert scr_b in overlay._dpr_watch_screens
+
+    # 映射值为 None 与 _sprite_screen 同口径回退本窗屏，不触发回调
+    overlay._feed_dpr({id(s1): None, id(s2): None})
+    assert calls == []
+    assert s1.dpr == 1.0 and s2.dpr == 1.0
+
+    # 未传映射的直接调用（showEvent/屏事件路径）仍回退逐只解析
+    overlay._feed_dpr()
+    assert set(calls) == {s1, s2}

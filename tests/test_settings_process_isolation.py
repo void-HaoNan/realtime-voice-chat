@@ -88,7 +88,9 @@ class _AutoCloseDialog(QDialog):
         super().show()
         app = QApplication.instance()
         if app is not None:
-            QTimer.singleShot(0, app.quit)
+            # 关窗（走 finished→app.quit）而不是只 quit 事件循环：否则对话框
+            # 留在可见态，后续测试销毁它时触发「最后窗口关闭」退出态污染。
+            QTimer.singleShot(0, self.close)
 
 
 def test_exec_settings_builds_standalone_dialog(tmp_path, monkeypatch):
@@ -610,7 +612,7 @@ def test_standalone_preview_uses_local_channel(tmp_path, monkeypatch):
 
 
 def test_frozen_standalone_preview_stays_enabled_with_new_tts(tmp_path, monkeypatch):
-    """旧 edge-tts 前置禁用已移除：试听按钮保持可点，缺引擎时由语音通道给出可见原因。"""
+    """旧引擎前置禁用已移除：试听按钮保持可点，缺引擎时由语音通道给出可见原因。"""
     import pet.settings_standalone as standalone_mod
     from pet.modern_settings_dialog import ModernSettingsDialog
 
@@ -723,7 +725,7 @@ def test_settings_standalone_module_does_not_import_heavy_modules():
     """pet.settings_standalone 顶层不得 import voice chime service / pet.app。
 
     试听/节日服务必须留给点击时惰性 import，否则独立设置进程启动就白付
-    edge-tts/QtMultimedia 的导入成本（违反"standalone 启动只许懒加载"）。
+    QtMultimedia 的导入成本（违反"standalone 启动只许懒加载"）。
     """
     path = Path(__file__).resolve().parents[1] / "pet" / "settings_standalone.py"
     for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):

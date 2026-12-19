@@ -43,8 +43,9 @@ def test_no_playback_never_fires():
 
 def test_sustained_loud_fires_once_and_latches():
     det = BargeInDetector(trigger_ms=200)
-    assert det.feed(VOICE, playback_active=True) is False  # 100ms 不够
-    assert det.feed(VOICE, playback_active=True) is True   # 连续 200ms 触发
+    assert det.feed(VOICE, playback_active=True) is False  # 100ms：先暂停（候选 60ms）
+    assert det.feed(VOICE, playback_active=True) is False  # 暂停后确认窗 100ms 不够
+    assert det.feed(VOICE, playback_active=True) is True   # 连续 200ms 确认触发
     assert det.feed(VOICE, playback_active=True) is False  # 锁存不重复
     assert det.guarding is True
 
@@ -73,6 +74,7 @@ def test_silence_breaks_continuity():
 def test_tail_guard_blocks_then_rearms():
     det = BargeInDetector(trigger_ms=200, tail_guard_ms=300)
     det.feed(VOICE, playback_active=True)
+    det.feed(VOICE, playback_active=True)
     assert det.feed(VOICE, playback_active=True) is True
     # 播放结束：尾 guard 期内 loud 也不触发，且屏蔽常规输入路径
     assert det.feed(VOICE, playback_active=False) is False
@@ -82,6 +84,7 @@ def test_tail_guard_blocks_then_rearms():
     assert det.guarding is False
     # 重新武装：下一播放回合可再触发
     det.feed(VOICE, playback_active=True)
+    det.feed(VOICE, playback_active=True)
     assert det.feed(VOICE, playback_active=True) is True
 
 
@@ -89,10 +92,56 @@ def test_reset_clears_latch_and_guard():
     det = BargeInDetector(trigger_ms=200)
     det.feed(VOICE, playback_active=True)
     det.feed(VOICE, playback_active=True)
+    det.feed(VOICE, playback_active=True)
     det.reset()
     assert det.guarding is False
     assert det.feed(VOICE, playback_active=True) is False
+    assert det.feed(VOICE, playback_active=True) is False
     assert det.feed(VOICE, playback_active=True) is True
+
+
+def test_feed_event_pause_then_resume_then_real_speech_confirms():
+    det = BargeInDetector(candidate_ms=60, confirm_ms=180)
+    assert det.feed_event(VOICE, playback_active=True) == "pause"   # 100ms >= 60ms
+    assert det.paused is True and det.guarding is True
+    assert det.feed_event(VOICE, playback_active=True) == "none"    # 确认窗 100ms < 180ms
+    assert det.feed_event(SILENCE, playback_active=True) == "resume"  # 假打断恢复
+    assert det.paused is False and det.guarding is True
+    # 后续真语音重新累计并确认
+    assert det.feed_event(VOICE, playback_active=True) == "pause"
+    assert det.feed_event(VOICE, playback_active=True) == "none"
+    assert det.feed_event(VOICE, playback_active=True) == "confirm"
+    assert det.feed(VOICE, playback_active=True) is False  # 锁存
+
+
+def test_feed_event_sustained_emits_pause_confirm_once():
+    det = BargeInDetector(candidate_ms=60, confirm_ms=180)
+    events = [det.feed_event(VOICE, playback_active=True) for _ in range(4)]
+    assert events == ["pause", "none", "confirm", "none"]
+
+
+def test_feed_event_non_playback_frames_unaffected():
+    det = BargeInDetector()
+    assert det.feed_event(VOICE, playback_active=False) == "none"
+    assert det.feed_event(SILENCE, playback_active=False) == "none"
+    assert det.guarding is False
+
+
+def test_feed_event_playback_end_while_paused_resets_without_resume():
+    det = BargeInDetector(candidate_ms=60, confirm_ms=180, tail_guard_ms=300)
+    assert det.feed_event(VOICE, playback_active=True) == "pause"
+    assert det.feed_event(VOICE, playback_active=False) == "none"  # 自然结束，不 resume
+    assert det.paused is False
+    assert det.guarding is True  # 尾 guard 仍在
+    assert det.feed_event(VOICE, playback_active=True) == "pause"  # 新回合可再暂停
+
+
+def test_feed_event_reset_clears_paused_state():
+    det = BargeInDetector(candidate_ms=60, confirm_ms=180)
+    assert det.feed_event(VOICE, playback_active=True) == "pause"
+    det.reset()
+    assert det.paused is False and det.guarding is False
+    assert det.feed_event(VOICE, playback_active=True) == "pause"
 
 
 # ---- EndpointDetector.reset ----
@@ -156,6 +205,9 @@ class RecPlayer:
         self.writes = []
         self.opens = []
         self.resets = 0
+        self.pauses = 0
+        self.restarts = 0
+        self.paused = False
         self.sample_rate = 0
 
     def open(self, rate, channels=1, bits=16):
@@ -167,6 +219,19 @@ class RecPlayer:
 
     def reset(self):
         self.resets += 1
+        self.paused = False
+
+    def pause(self):
+        self.pauses += 1
+        self.paused = True
+
+    def restart(self):
+        self.restarts += 1
+        self.paused = False
+
+    @property
+    def is_paused(self):
+        return self.paused
 
 
 def make_service():
@@ -228,13 +293,52 @@ def test_pump_gates_endpoint_during_playback_and_barge_in(qapp):
     svc._pump()
     assert svc._det._speaking is False
     assert chat.sent == []
-    # 连续 200ms 超阈 → 打断
+    assert player.pauses == 1          # 候选阈值先暂停，不打断
+    assert player.resets == 0
+    # 暂停后确认窗继续超阈（默认确认窗 200ms）→ 打断
+    svc._mic._queue.put(VOICE)
+    svc._pump()
+    assert player.resets == 0
     svc._mic._queue.put(VOICE)
     svc._pump()
     assert chat.stops >= 1
     assert player.resets >= 1
     assert svc.state == "listening"
     assert svc._playing.is_set() is False
+
+
+def test_backchannel_during_playback_pauses_then_resumes(qapp):
+    svc, chat, _, player = make_service()
+    svc._playing.set()
+    svc._mic._queue.put(VOICE)    # 100ms 附和：先暂停
+    svc._pump()
+    assert player.pauses == 1
+    assert player.paused is True
+    svc._mic._queue.put(SILENCE)  # 能量回落：假打断恢复
+    svc._pump()
+    assert player.restarts == 1
+    assert player.paused is False
+    assert chat.stops == 0
+    assert player.resets == 0
+    assert svc._playing.is_set() is True
+
+
+def test_barge_disabled_ignores_pause_and_resume(qapp):
+    svc, chat, _, player = make_service()
+    svc._barge_enabled = False
+    svc._playing.set()
+    svc._mic._queue.put(VOICE)
+    svc._mic._queue.put(VOICE)
+    svc._mic._queue.put(VOICE)
+    svc._pump()
+    assert player.pauses == 0
+    assert player.restarts == 0
+    assert player.resets == 0
+    assert chat.stops == 0
+    assert svc._playing.is_set() is True
+    svc._mic._queue.put(SILENCE)
+    svc._pump()
+    assert player.restarts == 0
 
 
 def test_backchannel_during_playback_no_interrupt(qapp):

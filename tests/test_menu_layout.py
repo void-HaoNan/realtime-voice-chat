@@ -446,6 +446,56 @@ def test_saved_layout_drops_removed_mouse_through_action(tmp_path):
     assert [child["id"] for child in nodes[1]["children"]] == ["no_move"]
 
 
+def test_saved_layout_drops_retired_music_and_info_actions(tmp_path):
+    """已退役的音乐/余额/网络信息菜单项在旧布局载入时就地清掉。
+
+    这些动作早已不在 MENU_ACTIONS 里，但旧 config 仍保留节点，设置页菜单编辑器
+    会把它们按「此平台不可用」永久显示。清掉动作后，空音乐子菜单与相邻分隔线也
+    一并收整，不残留空壳。
+    """
+    from pet.config import Config
+
+    config = Config(tmp_path)
+    config.set("context_menu_layout", {
+        "schema_version": 1,
+        "layout_id": "user",
+        "nodes": [
+            {"type": "action", "id": "chat", "visible": True},
+            {"type": "separator", "id": "sep-1", "visible": True},
+            {
+                "type": "submenu", "id": "music", "label": "音乐", "visible": True,
+                "children": [
+                    {"type": "action", "id": "music_pause", "visible": True},
+                    {"type": "action", "id": "music_next", "visible": True},
+                    {"type": "action", "id": "music_prev", "visible": True},
+                    {"type": "action", "id": "music_quit", "visible": True},
+                    {"type": "action", "id": "music_lyric_align", "visible": True},
+                    {"type": "separator", "id": "music.separator-launch", "visible": True},
+                    {"type": "action", "id": "music_open_netease", "visible": True},
+                    {"type": "action", "id": "music_open_qqmusic", "visible": True},
+                    {"type": "action", "id": "music_open_kugou", "visible": True},
+                    {"type": "action", "id": "music_open_soda", "visible": True},
+                ],
+            },
+            {"type": "separator", "id": "sep-2", "visible": True},
+            {
+                "type": "submenu", "id": "tools_help", "label": "工具与帮助", "visible": True,
+                "children": [
+                    {"type": "action", "id": "balance", "visible": True},
+                    {"type": "action", "id": "harness", "visible": True},
+                    {"type": "action", "id": "network_info", "visible": True},
+                ],
+            },
+            {"type": "action", "id": "quit", "visible": True},
+        ],
+    })
+    config.save()
+
+    nodes = Config(tmp_path).get("context_menu_layout")["nodes"]
+    assert [node["id"] for node in nodes] == ["chat", "sep-1", "tools_help", "quit"]
+    assert [child["id"] for child in nodes[2]["children"]] == ["harness"]
+
+
 def test_menu_registry_no_longer_registers_mouse_through():
     """入口收敛：右键菜单注册表里不再有「鼠标穿透」，开关只留在设置页与托盘菜单。"""
     from pet.context_menus.registry import MENU_ACTIONS, ACTION_ICONS, ACTION_LABELS
@@ -1519,13 +1569,18 @@ def test_setting_row_stacks_a_wide_control_before_copy_becomes_unreadable():
     row.show()
     app.processEvents()
 
-    assert control.y() > row.label.y() + row.label.height()
+    from PySide6.QtCore import QPoint
+
+    def pos_in_row(widget):
+        return widget.mapTo(row, QPoint(0, 0))
+
+    assert pos_in_row(control).y() > pos_in_row(row.label).y() + row.label.height()
     assert row.property("responsiveStacked") is True
 
     row.resize(900, 180)
     app.processEvents()
 
-    assert control.x() > row.label.x()
+    assert pos_in_row(control).x() > pos_in_row(row.label).x()
     assert row.property("responsiveStacked") is False
     row.close()
     app.processEvents()

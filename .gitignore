@@ -33,16 +33,13 @@ assets/characters/*/frameseq/
 # Windows 安装包图标（本地生成，入库保证克隆后可构建）
 !assets/icon.ico
 
-# 随包分发的第三方二进制（刻意入库，不是误入的构建产物）：
-# resources/presentmon/ 里的独立控制台程序是游戏帧率段的数据源，上游没有 PyPI 包，
-# 不入库则干净克隆与 CI 构建拿不到它（打包门会因此中止，见
-# scripts/verify_presentmon.py）。来源、版本、sha256 与 MIT 许可文本见
-# THIRD_PARTY_NOTICES.md 第 6 节；这里的目录本身不被任何规则忽略，此段是说明而非白名单。
-#
-# resources/rapidocr_models/ 同理：三个 ONNX 模型（共 31.6 MB）是「截图提取文字」
-# 的本地 OCR 权重，pip 依赖（rapidocr）虽然自带同一批文件，但产品只从随包目录加载，
-# 不入库则干净克隆/CI 构建的包没有模型（打包门 scripts/verify_rapidocr_models.py
-# 会中止）。来源、sha256 与 Apache-2.0 许可文本见 THIRD_PARTY_NOTICES.md 第 7 节。
+# 随包分发的第三方二进制说明：
+# resources/rapidocr_models/ 的三个 ONNX 模型（共 31.6 MB）是「截图提取文字」的本地
+# OCR 权重，pip 依赖（rapidocr）虽然自带同一批文件，但产品只从随包目录加载，不入库
+# 则干净克隆/CI 构建的包没有模型（打包门 scripts/verify_rapidocr_models.py 会中止）。
+# 来源、sha256 与 Apache-2.0 许可文本见 THIRD_PARTY_NOTICES.md 第 7 节。
+# 注：上游另有 resources/presentmon/（见 THIRD_PARTY_NOTICES.md 第 6 节），本仓检出
+# 未包含该目录与 scripts/verify_presentmon.py，目录本身也不被任何规则忽略。
 
 # PyInstaller 构建产物
 build/

@@ -51,14 +51,14 @@ def test_round_trip_through_keyring(monkeypatch):
     _patch(monkeypatch, fake)
     tts_secrets.reset_memory()
 
-    assert tts_secrets.set("tts/mimo", "k-1") is True
-    assert tts_secrets.get("tts/mimo") == "k-1"
-    assert tts_secrets.persisted("tts/mimo") is True, "钥匙串里真的该有这一条"
-    assert fake.store == {("dsh-pet-standalone", "tts/mimo"): "k-1"}
+    assert tts_secrets.set("tts/doubao_api_key", "k-1") is True
+    assert tts_secrets.get("tts/doubao_api_key") == "k-1"
+    assert tts_secrets.persisted("tts/doubao_api_key") is True, "钥匙串里真的该有这一条"
+    assert fake.store == {("dsh-pet-standalone", "tts/doubao_api_key"): "k-1"}
 
-    tts_secrets.clear("tts/mimo")
-    assert tts_secrets.get("tts/mimo") == ""
-    assert tts_secrets.persisted("tts/mimo") is False
+    tts_secrets.clear("tts/doubao_api_key")
+    assert tts_secrets.get("tts/doubao_api_key") == ""
+    assert tts_secrets.persisted("tts/doubao_api_key") is False
     assert fake.store == {}
 
 
@@ -67,11 +67,11 @@ def test_without_keyring_falls_back_to_process_memory(monkeypatch):
     _patch(monkeypatch, None)
     tts_secrets.reset_memory()
 
-    assert tts_secrets.set("tts/mimo", "k-2") is False
-    assert tts_secrets.get("tts/mimo") == "k-2", "进程内存兜底必须能读回来"
-    assert tts_secrets.persisted("tts/mimo") is False, "内存值不是持久化值"
-    tts_secrets.clear("tts/mimo")
-    assert tts_secrets.get("tts/mimo") == ""
+    assert tts_secrets.set("tts/doubao_api_key", "k-2") is False
+    assert tts_secrets.get("tts/doubao_api_key") == "k-2", "进程内存兜底必须能读回来"
+    assert tts_secrets.persisted("tts/doubao_api_key") is False, "内存值不是持久化值"
+    tts_secrets.clear("tts/doubao_api_key")
+    assert tts_secrets.get("tts/doubao_api_key") == ""
 
 
 def test_keyring_write_failure_keeps_memory_copy(monkeypatch):
@@ -79,9 +79,9 @@ def test_keyring_write_failure_keeps_memory_copy(monkeypatch):
     _patch(monkeypatch, _FakeKeyring(fail_set=True))
     tts_secrets.reset_memory()
 
-    assert tts_secrets.set("tts/mimo", "k-3") is False
-    assert tts_secrets.get("tts/mimo") == "k-3"
-    assert tts_secrets.persisted("tts/mimo") is False, (
+    assert tts_secrets.set("tts/doubao_api_key", "k-3") is False
+    assert tts_secrets.get("tts/doubao_api_key") == "k-3"
+    assert tts_secrets.persisted("tts/doubao_api_key") is False, (
         "写失败的 Key 只是躺在当前进程内存里——「已保存」是假话的根源就在这里"
     )
 
@@ -96,13 +96,13 @@ def test_persisted_ignores_the_memory_fallback(monkeypatch):
     _patch(monkeypatch, fake)
     tts_secrets.reset_memory()
 
-    tts_secrets.set("tts/mimo", "k-6")
-    assert tts_secrets.get("tts/mimo") == "k-6"
-    assert tts_secrets.persisted("tts/mimo") is False
+    tts_secrets.set("tts/doubao_api_key", "k-6")
+    assert tts_secrets.get("tts/doubao_api_key") == "k-6"
+    assert tts_secrets.persisted("tts/doubao_api_key") is False
 
     fake.fail_set = False
-    assert tts_secrets.set("tts/mimo", "k-7") is True
-    assert tts_secrets.persisted("tts/mimo") is True
+    assert tts_secrets.set("tts/doubao_api_key", "k-7") is True
+    assert tts_secrets.persisted("tts/doubao_api_key") is True
 
 
 def test_empty_value_clears_both_stores(monkeypatch):
@@ -110,10 +110,10 @@ def test_empty_value_clears_both_stores(monkeypatch):
     fake = _FakeKeyring()
     _patch(monkeypatch, fake)
     tts_secrets.reset_memory()
-    assert tts_secrets.set("tts/mimo", "k-4") is True
+    assert tts_secrets.set("tts/doubao_api_key", "k-4") is True
 
-    assert tts_secrets.set("tts/mimo", "") is False
-    assert tts_secrets.get("tts/mimo") == ""
+    assert tts_secrets.set("tts/doubao_api_key", "") is False
+    assert tts_secrets.get("tts/doubao_api_key") == ""
     assert fake.store == {}
 
 
@@ -125,9 +125,9 @@ def test_keyring_read_error_degrades_to_memory(monkeypatch):
 
     _patch(monkeypatch, _Broken())
     tts_secrets.reset_memory()
-    tts_secrets.set("tts/mimo", "k-5")
+    tts_secrets.set("tts/doubao_api_key", "k-5")
 
-    assert tts_secrets.get("tts/mimo") == "k-5"
+    assert tts_secrets.get("tts/doubao_api_key") == "k-5"
 
 
 def test_memory_fallback_does_not_cross_the_process_boundary(monkeypatch):
@@ -153,7 +153,7 @@ def test_memory_fallback_does_not_cross_the_process_boundary(monkeypatch):
     # 主进程：内存里没有（写它的不是这个进程），keyring 又不在包里 → 读不到
     _patch(monkeypatch, None)
     tts_secrets.reset_memory()
-    assert tts_secrets.get("tts/mimo") == "", (
+    assert tts_secrets.get("tts/doubao_api_key") == "", (
         "跨进程读不到就必须读到空——收费后端会因此永远自报「没配 Key」"
     )
 
@@ -167,12 +167,11 @@ class _NoKeyring:
             raise ModuleNotFoundError(fullname)
 sys.meta_path.insert(0, _NoKeyring())
 from pet import tts_secrets
-assert tts_secrets.set("tts/mimo", "value-in-settings-process") is False
-print(repr(tts_secrets.get("tts/mimo")))
+assert tts_secrets.set("tts/doubao_api_key", "value-in-settings-process") is False
+print(repr(tts_secrets.get("tts/doubao_api_key")))
 """
 
 
-def test_mimo_ref_is_namespaced():
-    """ref 取名规则：tts/<backend>，与 chat 的 provider/<id> 同构、天然不冲突。"""
-    assert tts_secrets.MIMO_API_KEY_REF == "tts/mimo"
+def test_secret_ref_is_namespaced():
+    """ref 取名规则：tts/<name>，与 chat 的 provider/<id> 同构、天然不冲突。"""
     assert tts_secrets.SERVICE_NAME == "dsh-pet-standalone"

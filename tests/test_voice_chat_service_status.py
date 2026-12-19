@@ -392,8 +392,6 @@ def _patched_page(monkeypatch, config):
     monkeypatch.setattr(settings_page_mod, "output_devices", lambda: [])
     monkeypatch.setattr(settings_page_mod.tts_secrets, "get", lambda ref: "")
     monkeypatch.setattr(settings_page_mod.tts_secrets, "persisted", lambda ref: False)
-    monkeypatch.setattr(settings_page_mod, "_query_bili_status", lambda: {})
-    monkeypatch.setattr(settings_page_mod, "_query_douyin_status", lambda: {})
     return settings_page_mod.VoiceChatSettingsPage(config)
 
 

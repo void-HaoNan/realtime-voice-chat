@@ -86,7 +86,7 @@ class _FakeProvider(tts.TtsProvider):
         return self.unavailable
 
     def preflight(self, values):
-        """配置里的音色"已下架"时换默认音色（与 edge 的 preflight 同语义）。"""
+        """配置里的音色"已下架"时换默认音色（preflight 同语义）。"""
         if values.get("voice") in self.dead:
             return {**values, "voice": self.resolved}, "音色已下架，改用默认音色"
         return values, ""
@@ -155,7 +155,7 @@ def test_cache_path_ignores_surrounding_whitespace(tmp_path):
 
 
 def test_cache_path_extension_follows_the_backend(tmp_path):
-    """扩展名由产出它的后端决定（edge/doubao 给 mp3），键本体不变。"""
+    """扩展名由产出它的后端决定（豆包云给 mp3），键本体不变。"""
     assert stv.cache_path(tmp_path, "好女孩……", "mp3").suffix == ".mp3"
     assert stv.cache_path(tmp_path, "好女孩……", "mp3").stem == (
         stv.cache_path(tmp_path, "好女孩……").stem)
@@ -174,7 +174,7 @@ def test_cached_audio_finds_the_wav_left_by_the_build_script(tmp_path):
 
 
 def test_cached_audio_finds_mp3_produced_by_an_online_backend(tmp_path):
-    """非 wav 产物（edge/doubao）只判非空——没有可校验的长度字段。"""
+    """非 wav 产物（豆包云 mp3）只判非空——没有可校验的长度字段。"""
     path = stv.cache_path(tmp_path, "好女孩……", "mp3")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")
@@ -268,7 +268,7 @@ def test_cached_line_still_plays_after_the_backend_became_unavailable(tmp_path, 
     """后端此后不可用（依赖被卸 / Key 被清）时，已合出来的台词照样能播。
 
     "断网可用"是这条产品承诺的核心：查找只按当前配置算键（preflight 同源），不判
-    运行期可用性——否则 edge-tts 一坏，几十个已经下好的音频文件全部变成"没声音"。
+    运行期可用性——否则后端一坏，几十个已经下好的音频文件全部变成"没声音"。
     """
     provider = fake_tts()
     cfg = _cfg(tmp_path, backend=provider.id)

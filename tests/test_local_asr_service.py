@@ -15,10 +15,13 @@ import pytest
 from realtime_voice_chat import asr_service as svc
 from realtime_voice_chat.asr_service import (
     DEFAULT_URL,
+    QWEN3_DEFAULT_URL,
+    QWEN3_STATE_FILE_NAME,
     STATE_FILE_NAME,
     VALID_STATES,
     LocalAsrServiceManager,
     find_local_asr_model,
+    find_qwen3_asr_model,
     probe_local_asr,
 )
 
@@ -449,6 +452,21 @@ def test_ensure_running_spawn_args_and_stop_owned(tmp_path):
     manager.stop_owned()
 
 
+def test_ensure_running_adopts_child_process(tmp_path):
+    model = make_model(tmp_path)
+    proc = FakeProc(pid=4400)
+    adopted = []
+    manager = build_manager(
+        tmp_path, model_dir=model, status_path=tmp_path / STATE_FILE_NAME,
+        popen=lambda cmd, **kw: proc, poll_interval_s=10.0,
+        adopt=lambda child: adopted.append(child))
+    try:
+        manager.ensure_running()
+        assert adopted == [proc]
+    finally:
+        manager.stop_owned()
+
+
 def test_ensure_running_frozen_command(tmp_path, monkeypatch):
     model = make_model(tmp_path)
     monkeypatch.setattr(svc.sys, "frozen", True, raising=False)
@@ -657,3 +675,131 @@ def test_probe_local_asr_reads_config(monkeypatch, tmp_path):
     assert captured["device"] == "cuda"
     assert captured["language"] == "en"
     assert captured["config_dir"] == str(tmp_path)
+
+
+# ------------------------------------------------------------------ Qwen3-ASR 第二本地引擎
+
+
+def make_qwen3_model(root, name="qwen3-asr-0.6b"):
+    directory = root / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_asr",
+                    "architectures": ["Qwen3ASRForConditionalGeneration"]}),
+        encoding="utf-8")
+    (directory / "model.safetensors").write_bytes(b"weights")
+    return directory
+
+
+def test_find_qwen3_asr_model_discovers_versions_and_snapshots(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOCAL_QWEN3_ASR_MODEL_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "no-local-app-data"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "no-app-data"))
+    models_root = tmp_path / "models"
+    model = make_qwen3_model(models_root)
+    assert find_qwen3_asr_model(str(model)) == str(model)
+    assert find_qwen3_asr_model(str(models_root)) == str(model)
+    config_root = tmp_path / "cfg"
+    config_model = make_qwen3_model(config_root / "models")
+    assert find_qwen3_asr_model("", config_dir=str(config_root)) == str(config_model)
+
+    hub = tmp_path / "hub"
+    snapshot = hub / "models--Qwen--Qwen3-ASR-0.6B" / "snapshots" / "rev1"
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_asr"}), encoding="utf-8")
+    (snapshot / "model.safetensors").write_bytes(b"weights")
+    assert find_qwen3_asr_model(str(hub)) == str(snapshot)
+
+    monkeypatch.setenv("LOCAL_QWEN3_ASR_MODEL_DIR", str(model))
+    assert find_qwen3_asr_model("", config_dir=str(tmp_path / "empty")) == str(model)
+
+    monkeypatch.delenv("LOCAL_QWEN3_ASR_MODEL_DIR", raising=False)
+    whisper_only = tmp_path / "whisper"
+    whisper_only.mkdir()
+    (whisper_only / "model.bin").write_bytes(b"model")
+    assert find_qwen3_asr_model(str(whisper_only)) == ""
+    assert find_local_asr_model(str(whisper_only)) == str(whisper_only)
+    assert find_local_asr_model(
+        "", config_dir=str(config_root), backend="qwen3") == str(config_model)
+    assert find_local_asr_model(
+        str(whisper_only), config_dir=str(config_root), backend="qwen3") == str(config_model)
+
+
+def test_qwen3_manager_defaults_and_reasons(tmp_path, monkeypatch):
+    monkeypatch.setattr(svc, "find_local_asr_model", lambda *a, **k: "")
+    manager = LocalAsrServiceManager(
+        config_dir=str(tmp_path), backend="qwen3", dependency_check=lambda: False,
+        health_probe=refused_probe, log=lambda *_a, **_k: None)
+    assert manager._url == QWEN3_DEFAULT_URL
+    assert manager.status_path.replace("\\", "/").endswith(QWEN3_STATE_FILE_NAME)
+    status = manager.status()
+    assert status["backend"] == "qwen3"
+    assert status["state"] == "not_installed"
+    assert "Qwen3-ASR" in status["reason"]
+
+    missing = LocalAsrServiceManager(
+        config_dir=str(tmp_path), backend="qwen3", dependency_check=lambda: True,
+        health_probe=refused_probe, log=lambda *_a, **_k: None).status()
+    assert missing["state"] == "model_missing"
+    assert "Qwen3-ASR" in missing["reason"]
+
+
+def test_qwen3_manager_spawn_uses_engine_flag_and_port(tmp_path):
+    model_dir = make_qwen3_model(tmp_path / "models")
+    calls = []
+    manager = build_manager(
+        tmp_path, backend="qwen3", model_dir=str(model_dir),
+        status_path=tmp_path / QWEN3_STATE_FILE_NAME,
+        popen=lambda cmd, **kw: calls.append(list(cmd)) or FakeProc(pid=5001))
+    try:
+        manager.ensure_running()
+        cmd = calls[0]
+        assert cmd[:4] == [sys.executable, "-m", "pet", "--local-asr-service"]
+        assert cmd[cmd.index("--engine") + 1] == "qwen3"
+        assert cmd[cmd.index("--port") + 1] == "8002"
+        assert cmd[cmd.index("--model-dir") + 1] == str(model_dir)
+    finally:
+        manager.stop_owned()
+
+
+def test_qwen3_dependency_uses_spec_probe(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_spec(name):
+        seen.append(name)
+        return object()
+
+    monkeypatch.setattr(svc.importlib.util, "find_spec", fake_spec)
+    manager = LocalAsrServiceManager(
+        config_dir=str(tmp_path), backend="qwen3", health_probe=refused_probe,
+        log=lambda *_a, **_k: None)
+    assert manager._dependency_available() is True
+    assert seen == ["torch", "transformers", "qwen_asr"]
+    monkeypatch.setattr(
+        svc.importlib.util, "find_spec",
+        lambda name: None if name == "torch" else object())
+    assert manager._dependency_available() is False
+
+
+def test_probe_local_asr_reads_qwen3_backend(monkeypatch, tmp_path):
+    captured = {}
+
+    class FakeManager:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def status(self):
+            return {"state": "stopped"}
+
+    monkeypatch.setattr(svc, "LocalAsrServiceManager", FakeManager)
+
+    class Cfg:
+        dir = tmp_path
+
+        def get(self, key, default=None):
+            return {"voice_chat_asr_backend": "qwen3"}.get(key, default)
+
+    probe_local_asr(Cfg())
+    assert captured["backend"] == "qwen3"
+    assert captured["url"] == ""

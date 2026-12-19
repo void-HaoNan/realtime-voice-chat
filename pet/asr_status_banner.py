@@ -24,21 +24,30 @@ from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from .settings_widgets import lock_label_height
+
 logger = logging.getLogger("dsh-pet-standalone")
 
 #: 与主进程状态文件同名（``pet/startup_orchestrator.py`` 的 ``_asr_manager_for`` 同口径）。
 STATUS_FILE_NAME = "voice-asr-service.json"
+QWEN3_STATUS_FILE_NAME = "voice-qwen3-asr-service.json"
 #: 本地识别服务默认地址（与 ``voice_factory.DEFAULT_LOCAL_ASR_URL`` 同值）。
 DEFAULT_ASR_URL = "http://127.0.0.1:8001"
+QWEN3_DEFAULT_ASR_URL = "http://127.0.0.1:8002"
 #: 刷新间隔（只在可见期间跑）。
 REFRESH_INTERVAL_MS = 2000
 #: 探测在飞时的结果轮询间隔（仅可见且线程存活时跑，结果回来即停）。
 POLL_INTERVAL_MS = 100
 
+ASR_BACKEND_KEY = "voice_chat_asr_backend"
 ASR_URL_KEY = "voice_chat_asr_url"
 ASR_SERVICE_DIR_KEY = "voice_chat_asr_service_dir"
 ASR_MODEL_DIR_KEY = "voice_chat_asr_model_dir"
 ASR_DEVICE_KEY = "voice_chat_asr_device"
+ASR_LANGUAGE_KEY = "voice_chat_asr_language"
+
+QWEN3_BACKEND = "qwen3"
+WHISPER_BACKEND = "whisper"
 
 STATUS_PREFIX = "本地识别服务："
 STATE_RUNNING = "运行中"
@@ -48,6 +57,27 @@ STATE_STOPPED = "未启动（已安装）"
 #: 本地识别安装指引（仓库根目录）与模型下载页。
 GUIDE_FILE_NAME = "LOCAL-ASR-安装指引.md"
 MODEL_DOWNLOAD_URL = "https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+QWEN3_MODEL_DOWNLOAD_URL = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B"
+MODEL_DOWNLOAD_URLS = {
+    WHISPER_BACKEND: MODEL_DOWNLOAD_URL,
+    QWEN3_BACKEND: QWEN3_MODEL_DOWNLOAD_URL,
+}
+MODEL_LABELS = {
+    WHISPER_BACKEND: "faster-whisper large-v3-turbo",
+    QWEN3_BACKEND: "Qwen3-ASR-0.6B",
+}
+
+
+def normalize_backend(value) -> str:
+    return QWEN3_BACKEND if str(value or "").strip().lower() == QWEN3_BACKEND else WHISPER_BACKEND
+
+
+def model_download_url(backend) -> str:
+    return MODEL_DOWNLOAD_URLS.get(normalize_backend(backend), MODEL_DOWNLOAD_URL)
+
+
+def model_label(backend) -> str:
+    return MODEL_LABELS.get(normalize_backend(backend), MODEL_LABELS[WHISPER_BACKEND])
 
 _CONFIG_KEY_RE = re.compile(r"voice_chat_[a-z0-9_]+")
 
@@ -101,8 +131,9 @@ def format_status(status) -> tuple[str, str]:
                 "点「打开安装指引」按步骤装好本地识别组件，再点「重新检测」。")
     if state == "model_missing":
         reason = _reason_of(data, "未找到模型文件")
+        backend = normalize_backend(data.get("backend"))
         return (STATUS_PREFIX + f"模型未下载（{reason}）",
-                "点「下载模型」下载 faster-whisper large-v3-turbo，放好后重新检测。")
+                f"点「下载模型」下载 {model_label(backend)}，放好后重新检测。")
     if state == "failed":
         reason = _reason_of(data, "未知原因")
         return (STATUS_PREFIX + f"启动失败（{reason}）",
@@ -140,10 +171,10 @@ def open_install_guide(parent=None) -> bool:
         return False
 
 
-def open_model_download(parent=None) -> bool:
-    """在系统浏览器打开本地识别模型下载页。"""
+def open_model_download(parent=None, backend="whisper") -> bool:
+    """在系统浏览器打开本地识别模型下载页（按后端区分 whisper / qwen3）。"""
     try:
-        return bool(QDesktopServices.openUrl(QUrl(MODEL_DOWNLOAD_URL)))
+        return bool(QDesktopServices.openUrl(QUrl(model_download_url(backend))))
     except Exception:  # noqa: BLE001 - 打开失败由调用方提示
         return False
 
@@ -182,6 +213,8 @@ class LocalAsrStatusBanner(QWidget):
         self.hint_label = QLabel(self)
         self.hint_label.setObjectName("settingHint")
         self.hint_label.setWordWrap(True)
+        lock_label_height(self.status_label, lines=2)
+        lock_label_height(self.hint_label, lines=2)
 
         self.recheck_btn = QPushButton("重新检测", self)
         self.recheck_btn.setObjectName("localAsrRecheck")
@@ -227,16 +260,28 @@ class LocalAsrStatusBanner(QWidget):
             raw = default
         return str(raw or "").strip()
 
+    def _backend(self) -> str:
+        return normalize_backend(self._config_value(ASR_BACKEND_KEY, WHISPER_BACKEND))
+
     def _manager_kwargs(self) -> dict:
         base_dir = str(getattr(self._config, "dir", "") or "")
+        backend = self._backend()
+        if backend == QWEN3_BACKEND:
+            default_url = QWEN3_DEFAULT_ASR_URL
+            status_name = QWEN3_STATUS_FILE_NAME
+        else:
+            default_url = DEFAULT_ASR_URL
+            status_name = STATUS_FILE_NAME
         return {
             "service_dir": self._config_value(ASR_SERVICE_DIR_KEY),
-            "url": self._config_value(ASR_URL_KEY) or DEFAULT_ASR_URL,
-            "status_path": str(Path(base_dir) / STATUS_FILE_NAME) if base_dir else "",
+            "url": self._config_value(ASR_URL_KEY) or default_url,
+            "status_path": str(Path(base_dir) / status_name) if base_dir else "",
             "model_dir": self._config_value(ASR_MODEL_DIR_KEY),
             "model": "",
             "device": self._config_value(ASR_DEVICE_KEY, "auto") or "auto",
             "config_dir": base_dir,
+            "language": self._config_value(ASR_LANGUAGE_KEY, "zh") or "zh",
+            "backend": backend,
             "log": lambda *_args: None,
         }
 
@@ -275,9 +320,12 @@ class LocalAsrStatusBanner(QWidget):
             text, hint = format_status(self._last_status)
         self.status_label.setText(text)
         self.hint_label.setText(hint)
+        self.status_label.setToolTip(text)
+        self.hint_label.setToolTip(hint)
+        kwargs = self._manager_kwargs()
         self.setToolTip(
-            f"服务地址：{self._config_value(ASR_URL_KEY) or DEFAULT_ASR_URL}\n"
-            f"状态文件：{self._manager_kwargs().get('status_path') or '（未指定配置目录）'}"
+            f"服务地址：{kwargs.get('url') or DEFAULT_ASR_URL}\n"
+            f"状态文件：{kwargs.get('status_path') or '（未指定配置目录）'}"
         )
 
     def _start_probe(self) -> None:
@@ -318,8 +366,10 @@ class LocalAsrStatusBanner(QWidget):
                 f"没找到安装指引：{GUIDE_FILE_NAME}（请确认文件在程序目录里）")
 
     def _on_download_model(self) -> None:
-        if not open_model_download(self):
-            self.hint_label.setText(f"没能打开下载页，请手动访问：{MODEL_DOWNLOAD_URL}")
+        backend = self._backend()
+        if not open_model_download(self, backend):
+            self.hint_label.setText(
+                f"没能打开下载页，请手动访问：{model_download_url(backend)}")
 
     # ------------------------------------------------------------ 可见性
     def showEvent(self, event) -> None:  # noqa: N802 - Qt API

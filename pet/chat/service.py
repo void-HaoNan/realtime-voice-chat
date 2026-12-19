@@ -29,6 +29,8 @@ class _Worker(QThread):
     delta_received=Signal(str); completed=Signal(str); failed=Signal(str); stopped_by_user=Signal()
     # 非正文事件：(kind, text)，kind 为 'reasoning'（思考过程）或 'status'（联网进度）
     activity_received=Signal(str,str)
+    # 归一后的 token usage dict（来自 provider 的 usage_holder）
+    usage_received=Signal(object)
     def __init__(self,provider,messages,config,cancel):
         super().__init__()
         self.provider=provider; self.messages=messages; self.config=config; self.cancel=cancel; self.parts=[]
@@ -45,12 +47,19 @@ class _Worker(QThread):
             sig = inspect.signature(self.provider.stream)
             if 'response_holder' in sig.parameters:
                 stream_kwargs['response_holder'] = self._responses
+            usage_holder = None
+            if 'usage_holder' in sig.parameters:
+                usage_holder = []
+                stream_kwargs['usage_holder'] = usage_holder
             for text in self.provider.stream(self.messages,self.config,self.cancel,**stream_kwargs):
                 if self.cancel.is_set(): self.stopped_by_user.emit(); return
                 if isinstance(text,StreamEvent):
                     if text.text: self.activity_received.emit(text.kind,text.text)
                     continue
                 self.parts.append(text); self.delta_received.emit(text)
+            if usage_holder:
+                for usage in usage_holder:
+                    if usage: self.usage_received.emit(usage)
             if self.cancel.is_set(): self.stopped_by_user.emit()
             else:
                 result = ''.join(self.parts)
@@ -64,6 +73,8 @@ class ChatService(QObject):
     started=Signal(str); delta=Signal(str,str); finished=Signal(str,str); error=Signal(str,str); stopped=Signal(str)
     # (request_id, kind, text)：kind='reasoning' 思考过程增量 / 'status' 联网检索进度
     activity=Signal(str,str,str)
+    # (request_id, usage dict)：归一后的 token usage（含 cached_tokens）
+    usage=Signal(str,object)
     # 进程级「回复完成」订阅（灵动岛事件动效等）：AppShell 注册一次，
     # 回调总在 GUI 线程执行（worker→本对象的链路全是 QueuedConnection）。
     _global_finished_listeners: list = []
@@ -80,6 +91,7 @@ class ChatService(QObject):
 
     def __init__(self,provider=None,parent=None):
         super().__init__(parent); self.provider=provider or OpenAICompatibleProvider(); self._request_id=None; self._cancel=None; self._worker=None; self._workers=set()
+        self.last_usage=None
         self._detached=False
         # C2 二次出声抑制：False 时 _finished 不再广播给进程级全局完成订阅者
         # （助手回复朗读监听这里）。语音对话专用 ChatService 由宿主关掉它——
@@ -130,6 +142,7 @@ class ChatService(QObject):
         self._detached = True
         self.stop()
     def send(self,messages:list[dict[str,Any]],config:ProviderConfig,request_id=None):
+        self.last_usage=None
         self.stop(); rid=request_id or uuid.uuid4().hex; cancel=threading.Event(); worker=_Worker(self.provider,messages,config,cancel); self._request_id=rid; self._cancel=cancel; self._worker=worker
         # 档 B 提炼上下文：本轮最后一条用户消息（多模态 list 取其中的 text 段）
         self._extract_user_text=_extract_user_text(messages) or None; self._extract_config=config
@@ -139,6 +152,7 @@ class ChatService(QObject):
         # _request_id 读写构成数据竞态。队列投递保证回调只在 GUI 线程跑。
         worker.delta_received.connect(lambda text,rid=rid:self._delta(rid,text), Qt.QueuedConnection)
         worker.activity_received.connect(lambda kind,text,rid=rid:self._activity(rid,kind,text), Qt.QueuedConnection)
+        worker.usage_received.connect(lambda usage,rid=rid:self._usage(rid,usage), Qt.QueuedConnection)
         worker.completed.connect(lambda text,rid=rid:self._finished(rid,text), Qt.QueuedConnection)
         worker.failed.connect(lambda text,rid=rid:self._error(rid,text), Qt.QueuedConnection)
         worker.stopped_by_user.connect(lambda rid=rid:self._stopped(rid), Qt.QueuedConnection)
@@ -159,6 +173,11 @@ class ChatService(QObject):
         if self._current(rid): self.delta.emit(rid,text)
     def _activity(self,rid,kind,text):
         if self._current(rid): self.activity.emit(rid,kind,text)
+    def _usage(self,rid,usage):
+        if not self._current(rid) or not isinstance(usage, dict): return
+        data=dict(usage)
+        self.last_usage=data
+        self.usage.emit(rid,dict(data))
     def _finished(self,rid,text):
         if self._current(rid):
             self.finished.emit(rid,text)

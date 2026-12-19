@@ -170,9 +170,9 @@ def test_app_disables_global_broadcast_on_voice_chat_chat_service(monkeypatch):
     shell = AppShell.__new__(AppShell)
     shell.config = {"voice_chat_bubble_enabled": True}
     shell._voice_chat_failure_text = None
-    shell._voice_chat_danmaku_signature = None
+    shell._voice_chat_config_sig = None
     shell._voice_chat_log = lambda message: None
-    shell._danmaku_config_signature = lambda: ()
+    shell._voice_chat_config_signature = lambda: ()
     shell._voice_chat_bubble_text = None
     shell._voice_chat_bubble_fallback_notified = False
     shell._overlay_shell = None
@@ -329,12 +329,32 @@ def _bubble_shell(tmp_path, *, show_returns: bool, interactive: bool, notify_ena
 
     target = _Target()
     shell._overlay_shell = target
-    shell.system_notify = lambda title, message, **kw: notices.append((title, message))
+
+    class _FakeToast:
+        def __init__(self):
+            self.messages: list[str] = []
+            self.touches: list[int | None] = []
+            self.closed = False
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        def set_message(self, text: str) -> None:
+            self.messages.append(text)
+
+        def touch(self, duration_ms=None) -> None:
+            self.touches.append(duration_ms)
+
+    toast = _FakeToast()
+    shell._test_toast = toast
+    shell.system_notify = (
+        lambda title, message, **kw: (notices.append((title, message)), toast)[1]
+    )
     return shell, target, notices
 
 
-def test_bubble_fallback_notifies_once_per_turn(tmp_path):
-    """未上屏时逐句都失败：整回合只发一条系统通知（防刷屏）。"""
+def test_bubble_fallback_updates_same_notification_for_each_sentence(tmp_path):
+    """未上屏时逐句都失败：复用同一只右下角通知原地更新，后续句子不再丢失。"""
     shell, target, notices = _bubble_shell(tmp_path, show_returns=False, interactive=False)
 
     assert shell._voice_chat_show_bubble("第一句。") is False
@@ -342,8 +362,10 @@ def test_bubble_fallback_notifies_once_per_turn(tmp_path):
     assert shell._voice_chat_show_bubble("第三句。") is False
 
     assert target.shown == ["第一句。", "第二句。", "第三句。"]
-    assert len(notices) == 1, "同一回合只降级一次系统通知"
+    assert len(notices) == 1, "同一回合复用同一只通知，不重复堆叠"
     assert notices[0] == ("语音对话", "第一句。")
+    assert shell._test_toast.messages == ["第二句。", "第三句。"], "后续句子必须更新到同一通知"
+    assert len(shell._test_toast.touches) == 2, "每次更新重置显示计时"
 
 
 def test_bubble_fallback_resets_on_turn_end(tmp_path):

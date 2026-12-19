@@ -41,8 +41,6 @@ TECHNICAL_MARKERS = (
     "http",
     ".com",
     "www.",
-    "edge-tts",
-    "edge_tts",
     "ffmpeg",
     "keyring",
     "config.json",

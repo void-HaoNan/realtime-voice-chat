@@ -1,9 +1,75 @@
 from __future__ import annotations
 import json
+import threading
+from collections import OrderedDict
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
-from .models import ChatMessage, ChatSettings
-from .memory_recall import augment_for_turn
+from .models import ChatMessage
+from ..memory.retrieval import append_to_user_text, build_injection
+from ..memory.text import entry_key, layer_of
+
+#: 已见去重状态（按 session_key + 首条历史消息命名空间；检索规则在 pet.memory.retrieval）。
+_SEEN_LOCK = threading.Lock()
+_SEEN: OrderedDict[tuple[str, str], frozenset[str]] = OrderedDict()
+_SEEN_MAX_SESSIONS = 128
+
+
+def _history_key(history) -> str:
+    if not history:
+        return ""
+    first = history[0]
+    return str(
+        getattr(first, "message_id", "")
+        or getattr(first, "created_at", "")
+        or ""
+    )
+
+
+def _turn_injection(
+    entries,
+    session_key: str,
+    history,
+    user_text: str,
+    *,
+    now,
+    time_text: str,
+    note_hits=None,
+):
+    """用新 retrieval.build_injection 生成本轮动态注入；首轮只出 user 快照。"""
+    query = str(user_text or "").strip()
+    session = (str(session_key or ""), _history_key(history))
+    if not history:
+        prefix = str(session_key or "")
+        with _SEEN_LOCK:
+            for key in [key for key in _SEEN if key[0] == prefix]:
+                _SEEN.pop(key, None)
+        seen = frozenset()
+        query = ""
+    else:
+        with _SEEN_LOCK:
+            seen = _SEEN.get(session, frozenset())
+    result = build_injection(
+        entries,
+        query,
+        now=now,
+        seen=seen,
+        time_text=time_text,
+    )
+    if history and result.seen:
+        with _SEEN_LOCK:
+            _SEEN[session] = result.seen
+            _SEEN.move_to_end(session)
+            while len(_SEEN) > _SEEN_MAX_SESSIONS:
+                _SEEN.popitem(last=False)
+    if note_hits is not None and history and query:
+        hit_ids = [entry_key(entry) for entry in result.entries]
+        try:
+            note_hits(hit_ids)
+        except Exception:  # noqa: BLE001 - 命中记录失败绝不打断对话
+            pass
+    return result
+
 
 def load_character_manifest(root:Path,character_id:str):
     try: raw=json.loads((Path(root)/character_id/'manifest.json').read_text(encoding='utf-8'))
@@ -13,6 +79,24 @@ def load_character_manifest(root:Path,character_id:str):
 def load_character_prompt(root:Path,character_id:str):
     chat=load_character_manifest(root,character_id).get('chat',{})
     return str(chat.get('system_prompt','')) if isinstance(chat,dict) else ''
+
+@lru_cache(maxsize=128)
+def load_installed_character_prompt(character_id:str):
+    """用户安装的角色包（catalog 发现链，含版本目录）里 manifest 的 chat.system_prompt。
+
+    catalog 的角色包发现/复核含目录扫描与索引解析（实测 9–14ms/次），而
+    ``PromptBuilder.build_messages`` 每轮都会调用；角色包激活按设计“重启后生效”，
+    因此按 character_id 在进程内缓存，避免每条消息重复付磁盘扫描成本。
+    """
+    try:
+        from .. import catalog
+        manifest = catalog.load_character_manifest(character_id)
+        if not isinstance(manifest, dict):
+            return ''
+        chat = manifest.get('chat', {})
+        return str(chat.get('system_prompt', '')) if isinstance(chat, dict) else ''
+    except Exception:
+        return ''
 
 _WEEKDAYS='一二三四五六日'
 _TIME_NOTE=('【时间信息】当前时间：{now}。{elapsed}对话记录中用户消息开头的「[日期 时间]」是系统自动附加的发送时间，'
@@ -93,18 +177,33 @@ class PromptBuilder:
         if self.characters_root:
             prompt=load_character_prompt(self.characters_root,character_id)
             if prompt.strip(): return prompt.strip()
-        return settings.default_system_prompt.strip()
+        installed = load_installed_character_prompt(character_id)
+        if installed.strip():
+            return installed.strip()
+        return str(getattr(settings, 'default_system_prompt', '') or '').strip()
     def build_messages(self,settings,character_id,history,user_text,role_prompt=None,now=None,memory_text=None,
                        roleplay_enabled=None,roleplay_scene=None,roleplay_cast=None,memory_payload=None):
-        """时间感知：历史用户消息前加发送时间标记，system 末尾附当前时间与距上条消息的间隔。
-        时间取自已落盘的 ChatMessage.created_at，只在发给模型时附加，不改动会话文件。
-        memory_text（user 层快照，pet/chat/memory.injection_text 渲染）追加在
-        system 最末、与 time_context 同级；fact/lesson/topic 的按需命中由
-        augment_for_turn 用本次真实用户消息补第二段（首轮不命中）。
+        """构建发给模型的消息列表（前缀缓存友好布局）。
+
+        静态 / 动态分离：
+        - ``system`` 只含会话内稳定内容：有效人设（role_prompt → 角色 manifest →
+          全局默认）+ roleplay 引导/场景卡（开启且有效人设非空时）。不含时间、
+          记忆快照、按需召回或任何随轮次/查询变化的内容，同一角色与设置跨轮
+          逐字节一致，便于 provider 命中 prompt prefix cache。
+        - 动态内容（当前时间与距上条消息间隔、user 层记忆快照、按需召回）合并在
+          本轮最后一条 user 消息末尾的 ``<memory_context>`` 块内，外部资料
+          （``memory_payload.external_text``）以 ``<external_memory>`` 不可信块
+          追加其后；原文用户消息保持在最前；全为空时最后一条消息与
+          ``user_text.strip()`` 逐字节一致。
+        - 历史消息仍由 ``stamp_message`` 给用户消息加发送时间标记（仅历史，
+          前缀在会话内稳定）；时间取自已落盘的 ChatMessage.created_at，不改会话文件。
+        memory_text（user 层快照，pet/chat/memory.injection_text 渲染）与
+        fact/lesson/topic 的按需命中（pet.memory.retrieval.build_injection，首轮不命中）
+        都进入动态块。
         v2b：优先使用显式 memory_payload（pet/chat/memory.memory_payload）——
         它的 text 作 user 快照、entries 作命中候选、session_key 作已见命名空间，
         并负责调用 note_hits；与 memory_text 同时给时以 payload 为准（不重复注入）。
-        None/空 = 不注入，输出与无记忆逐字节一致。
+        None/空 = 不注入。
         roleplay_*：每宠场景卡；未显式传入时从 settings 上读同名属性（测试/旧调用方
         直接构造 ChatSettings() 时为默认关）。引导的注入门槛是**有效 system prompt
         非空**（role_prompt → 角色 manifest 的 persona → 全局默认人设），不是
@@ -121,22 +220,54 @@ class PromptBuilder:
         system=self.effective_system_prompt(settings,character_id,role_prompt)
         if roleplay_enabled and system.strip():
             system=(system+'\n\n'+roleplay_context(roleplay_scene,roleplay_cast)).strip()
-        system=(system+'\n\n'+time_context(history,now)).strip()
-        if memory_payload is not None:
-            memory_text=memory_payload.text
         memory_text=str(memory_text or '').strip()
-        if memory_text: system=(system+'\n\n'+memory_text).strip()
-        recall_text=augment_for_turn(
-            memory_payload.entries if memory_payload is not None else [],
-            memory_payload.session_key if memory_payload is not None else '',
-            history,
-            user_text,
-            now=now,
-            note_hits=memory_payload.note_hits if memory_payload is not None else None,
-        )
-        if recall_text: system=(system+'\n\n'+recall_text).strip()
+        time_text=time_context(history,now)
+        context_text=''
+        external_text=''
+        if memory_payload is not None:
+            payload_text=str(memory_payload.text or '').strip()
+            entries=list(memory_payload.entries or [])
+            has_user=any(
+                isinstance(entry, dict) and layer_of(entry)=='user'
+                for entry in entries
+            )
+            build_time=time_text
+            if payload_text and not has_user:
+                build_time='\n\n'.join(part for part in (time_text,payload_text) if part)
+            result=_turn_injection(
+                entries,
+                memory_payload.session_key,
+                history,
+                user_text,
+                now=now,
+                time_text=build_time,
+                note_hits=memory_payload.note_hits,
+            )
+            context_text=result.context
+            if payload_text and not result.user_section and payload_text not in context_text:
+                fallback=build_injection(
+                    [], '', now=now,
+                    time_text='\n\n'.join(part for part in (time_text,payload_text) if part),
+                )
+                context_text=fallback.context
+            external_text=(
+                str(getattr(memory_payload, 'external_text', '') or '').strip()
+                or result.external
+            )
+        else:
+            fixed='\n\n'.join(part for part in (time_text,memory_text) if part)
+            result=build_injection([], '', now=now, time_text=fixed)
+            context_text=result.context
+        user_content=user_text.strip()
+        blocks=[]
+        if context_text:
+            blocks.append(context_text)
+        if external_text:
+            blocks.append(external_text)
+        if blocks:
+            user_content=append_to_user_text(user_content, *blocks)
         trimmed=self.trim_history(history,settings.history_message_limit,settings.history_char_limit)
-        return [{'role':'system','content':system},*({'role':m.role,'content':stamp_message(m)} for m in trimmed),{'role':'user','content':user_text.strip()}]
+        return [{'role':'system','content':system},*({'role':m.role,'content':stamp_message(m)} for m in trimmed),{'role':'user','content':user_content}]
     @staticmethod
     def trim_history(history,message_limit,char_limit):
         result=[]; used=0; limit=max(100,char_limit)

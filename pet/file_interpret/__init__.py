@@ -9,15 +9,15 @@ ChatService 的信号链本身是 QueuedConnection（worker→service 已跨线�
 """
 from __future__ import annotations
 
-import copy
+import hashlib
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer
 
-from ..catalog import DEFAULT_CHARACTER
 from ..config import _bool_or_default, _float_or_default
 from .eater import _ScanBudget
 
@@ -193,6 +193,48 @@ def build_interpret_user_text(content: str, names: list[str], skipped: list[str]
     return "\n".join(lines)
 
 
+def _sha256_file(path: Path) -> str | None:
+    """流式计算文件 SHA256（用于文件卡；读失败返回 None，不影响解读）。"""
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _extract_key_points(
+    reply: str, *, max_points: int = 8, max_chars: int = 120
+) -> list[str]:
+    """从解读回复里提取要点列表（供文件卡 context，不保留文件全文）。"""
+    raw = str(reply or "").strip()
+    if not raw:
+        return []
+    points: list[str] = []
+    for line in raw.splitlines():
+        item = line.strip()
+        item = re.sub(
+            r"^(?:[-*•·]+|\d+[.、)]|[①②③④⑤⑥⑦⑧⑨⑩])\s*", "", item
+        ).strip()
+        if not item:
+            continue
+        item = item[:max_chars]
+        if item not in points:
+            points.append(item)
+        if len(points) >= max_points:
+            break
+    if not points:
+        for chunk in re.split(r"[。！？!?；;]+", raw):
+            item = chunk.strip()[:max_chars]
+            if item and item not in points:
+                points.append(item)
+            if len(points) >= max_points:
+                break
+    return points
+
+
 # ---------------------------------------------------------------------------
 # 控制器
 # ---------------------------------------------------------------------------
@@ -205,12 +247,18 @@ class FileInterpretController(QObject):
     不触碰 PetWindow 私有成员（架构红线）。
     """
 
-    def __init__(self, win, *, service_factory=None, store_factory=None, prompt_builder=None):
+    def __init__(
+        self, win, *, service_factory=None, store_factory=None, prompt_builder=None,
+        memory_service=None, memory_sink=None,
+    ):
         super().__init__(win)
         self._win = win
         self._service_factory = service_factory
         self._store_factory = store_factory
         self._prompt_builder = prompt_builder
+        self._memory_service = memory_service
+        self._memory_sink = memory_sink
+        self._file_meta: list[tuple[str, str]] = []
         self._service: Any = None
         self._store: Any = None
         self._state = "idle"  # idle / awaiting（确认气泡挂起）/ running（请求中）
@@ -285,11 +333,18 @@ class FileInterpretController(QObject):
             self._bubble("这个版本没有 AI 对话模块，解读不可用")
             return
 
-        settings = self._win.cfg.chat_settings()
-        provider = copy.copy(settings.active_config)
+        from ..chat.ai_context import resolve_ai_context
+
+        try:
+            ctx = resolve_ai_context(self._win.cfg)
+        except Exception as exc:  # noqa: BLE001 - 服务关闭/缺配置走可见提示
+            self._state = "idle"
+            self._bubble(f"AI 服务不可用：{exc}")
+            return
+        settings = ctx.settings
+        provider = ctx.provider
         # 文件内容已随消息给出，不走联网检索（省一次检索请求和等待）
         provider.web_search = None
-        provider.api_key = self._win.cfg.resolve_api_key(provider)
         if not str(provider.api_key or "").strip():
             self._state = "idle"
             self._bubble("还没配置 AI 模型的 API Key，先到设置里配好吧")
@@ -318,8 +373,8 @@ class FileInterpretController(QObject):
                 Path(__file__).resolve().parent.parent.parent / "assets" / "characters"
             )
 
-        character_id = str(self._win.cfg.get("character", DEFAULT_CHARACTER))
-        system_prompt = self._prompt_builder.effective_system_prompt(settings, character_id)
+        character_id = ctx.character_id
+        system_prompt = ctx.persona
         session = self._store.create(character_id, settings.active_provider, system_prompt)
         session.custom_title = (
             f"文件解读：{paths[0].name}" if len(paths) == 1 else f"文件解读：{len(paths)} 个文件"
@@ -327,6 +382,21 @@ class FileInterpretController(QObject):
         self._store.save(session)
 
         content, skipped = extract_text(paths)
+        skipped_names = set(skipped)
+        self._file_meta = []
+        try:
+            from ..memory.sinks import memory_external_write_enabled
+
+            if memory_external_write_enabled(self._win.cfg):
+                for path in paths:
+                    if path.name in skipped_names:
+                        continue
+                    digest = _sha256_file(path)
+                    if digest:
+                        self._file_meta.append((path.name, digest))
+        except Exception:  # noqa: BLE001 - 记忆元数据准备失败不影响解读
+            logger.warning("文件解读：准备记忆文件卡元数据失败", exc_info=True)
+            self._file_meta = []
         user_text = build_interpret_user_text(content, [p.name for p in paths], skipped)
         synced, _absorbed = self._store.append_message(session, ChatMessage("user", user_text))
         if synced is None:
@@ -375,16 +445,47 @@ class FileInterpretController(QObject):
                 self._session = synced
             duration = int(max(6000, min(20000, 4000 + len(reply) * 150)))
             self._win.show_bubble(f"解读完成：{reply}", duration_ms=duration)
+            self._remember_file_cards(reply)
         except Exception:
             logger.exception("文件解读完成回调失败")
         finally:
             self._state = "idle"
+
+    def _remember_file_cards(self, reply: str) -> None:
+        """解读完成写文件卡（external/fact/private，TTL 90 天，不存文件全文）。"""
+        meta = list(self._file_meta)
+        if not meta or not str(reply or "").strip():
+            return
+        try:
+            sink = self._memory_sink
+            if sink is None:
+                from ..memory.sinks import FileMemorySink
+
+                sink = self._memory_sink = FileMemorySink(
+                    config=self._win.cfg,
+                    memory_service=self._memory_service,
+                )
+            points = _extract_key_points(reply)
+            for name, digest in meta:
+                try:
+                    sink.record(
+                        name,
+                        digest,
+                        reply,
+                        points,
+                        source_id=digest,
+                    )
+                except Exception:  # noqa: BLE001 - 单文件卡失败不影响其它
+                    logger.warning("文件解读：写入文件卡失败", exc_info=True)
+        except Exception:  # noqa: BLE001 - 记忆接线失败不阻塞主流程
+            logger.warning("文件解读：记忆写入失败", exc_info=True)
 
     def _on_error(self, request_id: str, message: str) -> None:
         if request_id != self._request_id:
             return
         self._request_id = None
         self._heartbeat.stop()
+        self._file_meta = []
         try:
             self._win.show_bubble(f"解读失败了：{message}", duration_ms=6000)
         except Exception:
@@ -397,6 +498,7 @@ class FileInterpretController(QObject):
             return
         self._request_id = None
         self._heartbeat.stop()
+        self._file_meta = []
         try:
             self._bubble("解读已停止")
         except Exception:

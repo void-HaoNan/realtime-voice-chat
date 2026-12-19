@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """主动识屏与关怀机制 — 纯函数区 + ProactiveScreenWatcher。
 
-批6-1 拆分（纯搬移，逻辑/默认值/时序零改动）：
-- pet/proactive_memory.py  — ProactiveMemory（短期陪伴记忆）；
-- pet/proactive_limiter.py — ProactiveLimiter + effective_proactive_config 及其依赖。
+拆分布局：
+- ``pet/memory/sinks.py`` — 屏幕/主动识屏元数据记忆（ScreenMemorySink，写 SQLite）；
+- ``pet/proactive_limiter.py`` — ProactiveLimiter + effective_proactive_config 及其依赖。
 
 本文件保留：纯逻辑算法（白名单匹配、dHash、停留/闲置/观察判定）与
-ProactiveScreenWatcher（Qt 观察器 / 截图 worker / provider 解析 / 请求管线），
-并对拆分组件做 re-export 以维持既有 `from pet.proactive import ...` 兼容。
+ProactiveScreenWatcher（Qt 观察器 / 截图 worker / provider 解析 / 请求管线）。
 """
 
 from __future__ import annotations
@@ -20,14 +19,13 @@ import time
 from collections import deque
 from typing import Any
 
-# 拆分后组件 re-export（维持既有 import 兼容；外部调用点本批不改）
 from ..proactive_limiter import (
     DEFAULT_PROACTIVE_CONFIG,
     PRESET_DEFAULTS,
     ProactiveLimiter,
     effective_proactive_config,
 )
-from .memory import ProactiveMemory
+from ..memory.sinks import ScreenMemorySink
 
 __all__ = [
     "DEFAULT_PROACTIVE_CONFIG",
@@ -42,7 +40,6 @@ __all__ = [
     "idle_satisfied",
     "should_watch",
     "effective_proactive_config",
-    "ProactiveMemory",
     "ProactiveLimiter",
     "ProactiveScreenWatcher",
 ]
@@ -303,10 +300,23 @@ class ProactiveScreenWatcher:
             state_path, self.cfg.get("proactive_screen", {})
         )
 
-        memory_path = self.cfg.dir / "proactive_screen_memory.json"
-        self.memory = ProactiveMemory(memory_path)
+        self.memory = ScreenMemorySink(
+            self.cfg,
+            source_type="proactive",
+            character_id_provider=self._memory_character_id,
+        )
 
         self.apply_config()
+
+    def _memory_character_id(self) -> str:
+        """主动识屏记忆按角色隔离：取当前身份视图的角色 ID。"""
+        try:
+            source = self.cfg if self._identity_provider is None else self._identity_provider()
+            from ..memory.sinks import resolve_character_id
+
+            return resolve_character_id(source)
+        except Exception:  # noqa: BLE001 - 身份解析失败回退默认角色
+            return "shenshen"
 
     def is_running(self) -> bool:
         """检查内部定时器是否处于运行状态。"""
@@ -686,19 +696,19 @@ class ProactiveScreenWatcher:
     def _resolve_vision_provider(self, eff: dict) -> tuple[Any, str]:
         """解析视觉请求的 provider 与 system_prompt（手册 §6）。
 
-        provider 做浅拷贝再注入 key，避免与聊天共享的可变对象产生竞态。
+        与聊天窗/快速对话/看看屏幕共用 ``pet.chat.ai_context`` 的同一套解析：
+        provider 副本 + 统一解析的 Key（含同端点共用回退）+ 有效人设（角色
+        manifest 优先，其次「AI 与对话 → 人设」）。
         prefer_free_provider=False 时强制跟随聊天模型（vision_same_as_chat=True），
         让该开关有真实语义：True=配置了独立视觉端点（如免费 GLM）就用它，False=始终用聊天 provider。
         """
-        import copy
+        from ..chat.ai_context import resolve_ai_context
 
-        chat_settings = self.cfg.chat_settings()
-        provider = copy.copy(chat_settings.active_config)
-        provider.api_key = self.cfg.resolve_api_key(provider)
+        ctx = resolve_ai_context(self.cfg)
+        provider = ctx.provider
         if not eff.get("prefer_free_provider", True):
             provider.vision_same_as_chat = True
-        system_prompt = chat_settings.default_system_prompt
-        return provider, system_prompt
+        return provider, ctx.persona
 
     def _worker_request_vision(
         self,
@@ -744,7 +754,10 @@ class ProactiveScreenWatcher:
                     return
                 # 陪伴记忆只存 进程名+活动分类，不落窗口标题（可能含文档/网页敏感信息）
                 if proc_name or current_act:
-                    self.memory.record(proc_name, "", current_act)
+                    try:
+                        self.memory.record(proc_name, "", current_act)
+                    except Exception:  # noqa: BLE001 - 记忆失败不得打断识屏
+                        logging.warning("主动识屏：写入陪伴记忆失败", exc_info=True)
                 if gen >= 0 and gen != self._generation:
                     return
                 # 回复全文落日志 + 同步进 AI 对话会话（issue #24：被气泡省略/分页的

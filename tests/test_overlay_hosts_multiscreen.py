@@ -2362,3 +2362,34 @@ def test_deferred_drag_save_is_kept_when_the_topology_is_still_broken(
         assert shell._geometry_save_after_txn is None, "存上了才消费记录"
     finally:
         _cleanup(shell)
+
+
+def test_sync_sprite_screens_resolves_each_sprite_once_per_tick(
+        tmp_path, monkeypatch):
+    """每 tick 屏归属只解析一次：DPR 归一化与屏信号接线复用同一映射。"""
+    a, b = _two_screens()
+    _install_screens(monkeypatch, a, b)
+    shell = _make_shell(tmp_path, a)
+    try:
+        original = shell._screen_of_sprite
+        resolved = []
+
+        def counting(sprite):
+            resolved.append(sprite)
+            return original(sprite)
+
+        monkeypatch.setattr(shell, "_screen_of_sprite", counting)
+        for host in shell.hosts():
+            monkeypatch.setattr(host.overlay, "_screen_of_sprite", counting)
+
+        sprites = [s for host in shell.hosts() for s in host.overlay.sprites]
+        assert sprites
+        resolved.clear()
+        shell._sync_sprite_screens()
+
+        assert len(resolved) == len(sprites), "每只 sprite 每拍只解析一次屏"
+        assert set(resolved) == set(sprites)
+        for sprite in sprites:
+            assert sprite.home_screen is original(sprite)
+    finally:
+        _cleanup(shell)

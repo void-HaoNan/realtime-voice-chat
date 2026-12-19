@@ -5,7 +5,7 @@
 
 1. **keyring 被 no-chat 变体排除**（``build_onedir.ps1`` 与两个 shell 脚本原本把
    ``keyring`` 和 ``pet.chat`` 一起排除）。可语音报时设置页在 chat / no-chat 两条链路上
-   都注册（它刻意不依赖 ``pet.chat``），MiMo / 豆包这两个收费后端照旧出现、照旧收
+   都注册（它刻意不依赖 ``pet.chat``），豆包这个收费后端照旧出现、照旧收
    API Key——只是那个 Key 永远只能落进**写它的进程**的内存里。设置页默认跑在独立
    进程（``settings_process_isolation``），真正合成的 ``VoiceChimeService`` 在主宠
    进程，于是用户填完 Key、界面报「已保存」，而收费后端永远自报「没配 Key」。
@@ -112,16 +112,16 @@ def test_windows_build_excludes_only_the_chat_subsystem():
 def _load_tts_gate():
     """按文件路径加载产物侧自检脚本（``scripts/`` 不是包，import 不进来）。"""
     spec = importlib.util.spec_from_file_location(
-        "verify_bundle_tts", REPO / "scripts" / "verify_bundle_tts.py")
+        "verify_bundle_runtime", REPO / "scripts" / "verify_bundle_runtime.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules["verify_bundle_tts"] = module
+    sys.modules["verify_bundle_runtime"] = module
     spec.loader.exec_module(module)
     return module
 
 
 def test_the_product_gate_demands_keyring_in_every_bundle():
-    """产物侧清单（`verify_bundle_tts.MINIMUM_MODULES`）必须要求 keyring。
+    """产物侧清单（`verify_bundle_runtime.MINIMUM_MODULES`）必须要求 keyring。
 
     只钉构建脚本「写了 --collect-all keyring」不够：`--collect-all` 在包装不上的时候
     只打一行 WARNING 就继续（这正是这个脚本存在的理由）。清单里有了它，任何变体少带
@@ -135,8 +135,8 @@ def test_the_product_gate_demands_keyring_in_every_bundle():
     for script in BUILD_SCRIPTS:
         text = script.read_text(encoding="utf-8")
         anchor = text.index("python -m PyInstaller") if script == PS1 else text.index("-m PyInstaller")
-        call = "verify_bundle_tts.py --app-dir"
-        assert call in text, f"{script.name} 没跑产物侧 TTS 清单自检"
+        call = "verify_bundle_runtime.py --app-dir"
+        assert call in text, f"{script.name} 没跑产物侧运行时依赖清单自检"
         assert text.index(call) > anchor, f"{script.name} 的清单自检必须在产物出来之后跑"
 
 
@@ -284,7 +284,7 @@ def test_build_scripts_collect_keyring_windows_backend_dependency():
     assert "--collect-all', 'win32ctypes'" in script, (
         "要以 --collect-all 收集（它自己的子模块也要带）")
 
-    verifier = (repo / "scripts" / "verify_bundle_tts.py").read_text(encoding="utf-8")
+    verifier = (repo / "scripts" / "verify_bundle_runtime.py").read_text(encoding="utf-8")
     assert "WINDOWS_ONLY_MODULES" in verifier and "win32ctypes.pywin32.win32cred" in verifier, (
         "构建期兜底清单要钉住它（按目标平台生效）：Windows 包缺了就以退出码 4 中止")
 

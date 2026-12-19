@@ -18,41 +18,37 @@ pywin32-ctypes>=0.2.0; platform_system == "Windows"
 certifi>=2024.0.0
 pycaw>=0.0.13; platform_system == "Windows"
 tzdata>=2024.1
-# 节日提醒（pet/festival_calendar.py）的农历与 24 节气换算。
+# 节日提醒（pet/festival/calendar.py）的农历与 24 节气换算。
 #
 # 许可证是硬约束：**不要换成流传更广的 lunardate / zhdate**。那两个都是
 # GPL-3.0-or-later（同源于 1988 年 Fung F. Lee / Ricky Yeung 的 GPLv2
 # lunar 项目），而本项目是 MIT，引入即造成 copyleft 传染。lunar-python
 # (6tail) 为 MIT，纯 Python，无数据文件、无传递依赖，PyInstaller 静态
 # 分析可完整收集（无需 --collect-all）。其农历与节气日已实测校验。
-# 钉住 1.4.8：1.5.0 起内嵌 2027 节假日安排，tests/test_balance.py 的「2027 起无内嵌数据、
-# 表外降级」前提失效（2026-12-17 基线实测 2 例红）。升级前须先同步该测试的数据边界假设。
+# 钉住 1.4.8：1.5.0 起内嵌 2027 节假日安排，会改变节假日数据边界与降级行为
+# （历史记录见 docs/history/PR-REPORT-BASELINE-REPAIR-2026-12-17.md）。
+# 升级前须先复核相关测试与产品逻辑。
 lunar-python==1.4.8
 
-# 语音报时（pet/voice_chime_service.py）的在线 TTS：edge-tts 走微软免费在线
-# 语音服务合成 mp3 后缓存播放。缺失时服务降级为仅气泡提示（不崩溃），但
-# 打包版用户无法自行 pip 安装——所以在此声明为运行时依赖，并在三个构建
-# 脚本里配 --collect-all edge_tts（它用 importlib.metadata 取版本、子模块
-# 存在动态导入，PyInstaller 静态分析收不全）。
-edge-tts>=7.3.1,<8
-
 # —— 实时语音（pet/voice_chat/，阶段 2 起）——
-# 豆包云流式 ASR 的 WS 客户端（协议参照用户 douyin-live 实测实现）。本是 edge-tts 的
-# 传递依赖，voice_chat 直接 import，按 tests/test_runtime_dependencies.py 口径显式声明。
+# 豆包云流式 ASR 的 WS 客户端（协议参照用户 douyin-live 实测实现）。
+# voice_chat 直接 import，按 tests/test_runtime_dependencies.py 口径显式声明。
 aiohttp>=3.9
-# 本地语音转写（realtime_voice_chat/asr_worker.py 的 faster-whisper HTTP 工作进程）：
-# 实时语音对话的本地 ASR 后端。模型文件不随包（体积数百 MB），由
-# realtime_voice_chat/asr_service.py 自动发现缓存目录或在设置中指定模型目录；
-# 缺失时依赖探测报 not_installed，不影响豆包云后端。三个构建脚本配
-# --collect-all faster_whisper / ctranslate2 / tokenizers 保证打包版带齐。
-faster-whisper>=1.1
+# pet/memory/embedding.py 直接 import tokenizers（bge-small-zh 编码器惰性加载）；
+# 按仓库「直接 import 必须显式声明」口径单独声明。
+# 本地语音 ML 运行时（faster-whisper / ctranslate2 / qwen-asr / torch）已移到
+# requirements-voice-packs.txt：核心安装包不再携带语音 ML 运行时，语音组件由向导
+# 一键从外部源下载或开发环境按该文件安装。核心构建脚本显式 --exclude-module
+# faster_whisper / ctranslate2 / torch / transformers / qwen_asr，产物门禁校验。
+tokenizers>=0.19
 
-# —— 歌词显示（可选）——
-# 「显示歌词」功能靠 Windows 系统媒体控制（SMTC）读取当前播放的曲目。
-# 不装不影响桌宠本体：歌词能力探测返回不可用，
-# 设置页的歌词开关置灰并说明原因，其余功能一切照旧。
-# 打包侧无需登记 hiddenimports：winrt 子模块由静态 import 连带收集（旧注释
-# 「必须登记，否则漏收」与实测矛盾，已删；复验证据见下面 winrt-Windows.Media 条）。
+# —— 歌词显示（可选，历史保留）——
+# 原「显示歌词」功能靠 Windows 系统媒体控制（SMTC）读取当前播放的曲目；当前检出
+# 已无歌词/SMTC 模块（无 winrt import），以下 winrt-* 声明按历史依赖保留，移除前
+# 需确认无下游消费者。若该能力缺失时：歌词能力探测返回不可用，设置页开关置灰并
+# 说明原因，其余功能照旧。打包侧无需登记 hiddenimports：winrt 子模块由静态 import
+# 连带收集（旧注释「必须登记，否则漏收」与实测矛盾，已删；复验证据见下面
+# winrt-Windows.Media 条）。
 winrt-Windows.Media.Control>=3.0; platform_system == "Windows"
 winrt-Windows.Foundation>=3.0; platform_system == "Windows"
 winrt-Windows.Foundation.Collections>=3.0; platform_system == "Windows"
@@ -68,11 +64,10 @@ winrt-Windows.Storage.Streams>=3.0; platform_system == "Windows"
 # <MediaPlaybackType.MUSIC: 1>；本包此前也从未在任何构建脚本里登记过。
 winrt-Windows.Media>=3.0; platform_system == "Windows"
 
-# 歌词显示用它的「播放器进程在不在」判断来**避开 SMTC 的永久阻塞**
-# （见 pet/now_playing.py::player_process_running：进程不在就直接启动播放器、
-# 不碰 WinRT）。缺失时该判断按设计放行（宁可多试一次也不误伤），但这恰恰
-# 意味着 SMTC 卡住的那条路照旧会走——所以它是**运行时依赖**，必须在这里声明、
-# 并在三个构建脚本里 collect，否则打包版拿不到它，「避开阻塞」等于没生效。
+# 歌词显示曾用它的「播放器进程在不在」判断来**避开 SMTC 的永久阻塞**；
+# 当前仓库已无 pet/now_playing.py（歌词/SMTC 模块未随本仓迁入），但
+# tools/ext_ws_probe.py 仍直接 import psutil，且三个构建脚本保留
+# --collect-all psutil，故继续在此声明为运行时依赖。
 # 纯 Python、静态 import，PyInstaller 静态分析即可收集。
 psutil>=5.9
 
@@ -82,7 +77,8 @@ psutil>=5.9
 # 的模块说明里有现成的重新取出命令）。
 #
 # **为什么不是 rapidocr-onnxruntime**：那个包（这个项目的上一代发行名）在 PyPI 上
-# 钉死了 `Requires-Python: <3.13,>=3.6`，本机是 3.13.7，pip 只会回退到 2023 年的
+# 钉死了 `Requires-Python: <3.13,>=3.6`，开发机实测为 Python 3.13（README 环境
+# 要求 3.11+），pip 只会回退到 2023 年的
 # 1.2.3；`rapidocr` 是同一个项目改的名（RapidAI），仍是 onnxruntime 推理同一批
 # PP-OCR 模型，且支持 3.8~3.x 全段。两个包不能同时装（会争 rapidocr 顶层模块名）。
 rapidocr>=3.10,<4
@@ -108,9 +104,9 @@ omegaconf>=2.3
 opencv-python-headless>=4.5.1.48
 
 # —— 开发依赖（测试 + 静态检查）——
-# pytest：测试套件入口（README「测试与验证」与本仓库 CI 都依赖它）。
+# pytest：测试套件入口（README「测试与验证」）。
 # ruff：`ruff check pet/ tests/` 用的静态检查器（规则基线见 pyproject.toml
 # 的 [tool.ruff]，仅 F 级）。不参与运行时；声明在此使 fresh environment
-# 能按 requirements 复现静态检查（FINAL_REVIEW_GPT.md 提交卫生项，批10 补）。
+# 能按 requirements 复现静态检查。
 pytest>=8
 ruff>=0.5

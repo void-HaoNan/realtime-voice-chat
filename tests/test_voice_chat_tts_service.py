@@ -304,6 +304,36 @@ def test_stop_owned_terminates_and_marks_stopped(tmp_path):
     assert saved["pid"] is None
 
 
+def test_spawn_adopts_child_process_and_adopt_failure_is_nonfatal(tmp_path):
+    """子进程必须交给宿主收养钩子（Job Object）以便父进程被强杀时一并回收。"""
+    service_dir = make_service_dir(tmp_path)
+    started = {"value": False}
+    popen = FakePopen(on_start=lambda: started.update(value=True))
+    adopted = []
+    manager = make_manager(tmp_path, service_dir, probe=lambda: started["value"],
+                           popen=popen, adopt=lambda proc: adopted.append(proc))
+    manager.ensure_running()
+    wait_state(manager, "running")
+    try:
+        assert adopted == [popen.proc]
+
+        def boom(_proc):
+            raise RuntimeError("adopt failed")
+
+        second = tmp_path / "second"
+        second.mkdir()
+        started2 = {"value": False}
+        popen2 = FakePopen(on_start=lambda: started2.update(value=True))
+        manager2 = make_manager(second, service_dir, probe=lambda: started2["value"],
+                                popen=popen2, adopt=boom)
+        manager2.ensure_running()
+        wait_state(manager2, "running")
+        assert popen2.calls, "收养钩子抛异常不得阻断服务启动"
+        manager2.stop_owned()
+    finally:
+        manager.stop_owned()
+
+
 def test_stop_owned_is_noop_before_any_start(tmp_path):
     popen = FakePopen()
     manager = make_manager(tmp_path, make_service_dir(tmp_path), probe=lambda: False, popen=popen)

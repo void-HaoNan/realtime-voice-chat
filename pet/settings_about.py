@@ -15,7 +15,7 @@ AUTHOR_ACCOUNTS = (
     ("BiliBili", "@張墨林"),
     ("BiliBili", "@快乐小咸鱼a"),
     ("抖音", "@Eager"),
-    ("GitHub", "@MerZlin"),
+    ("GitHub", "@void-HaoNan"),
 )
 # 项目主页指本仓（2026-12-18）；上游作者保留署名（MIT  attribution），
 # 下载/更新一律走本仓，不再指上游 release。

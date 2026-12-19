@@ -11,6 +11,72 @@ from typing import Collection, Mapping
 DEFAULT_LAYOUT_ID = "modern-default-v1"
 
 
+def prune_menu_nodes(
+    nodes,
+    *,
+    dropped_actions: Collection[str] = (),
+    registered_actions: Collection[str] | None = None,
+):
+    """Remove retired/unregistered actions and tidy what they leave behind.
+
+    Drops action nodes whose id is in ``dropped_actions`` or absent from
+    ``registered_actions`` (when given), then removes empty submenus and
+    leading/trailing/consecutive separators at every level. Operates on
+    ``nodes`` in place (callers pass a copy).
+    """
+    dropped = set(dropped_actions)
+    registered = None if registered_actions is None else set(registered_actions)
+
+    def keep_action(action_id: str) -> bool:
+        if action_id in dropped:
+            return False
+        if registered is not None and action_id not in registered:
+            return False
+        return True
+
+    def clean(items) -> list:
+        kept = []
+        for node in items if isinstance(items, list) else ():
+            if not isinstance(node, dict):
+                kept.append(node)
+                continue
+            node_type = node.get("type")
+            if node_type == "action":
+                if keep_action(str(node.get("id") or "")):
+                    kept.append(node)
+                continue
+            if node_type == "submenu":
+                children = node.get("children")
+                if isinstance(children, list):
+                    node["children"] = clean(children)
+                    if not any(
+                        isinstance(child, dict)
+                        and child.get("type") in {"action", "submenu"}
+                        for child in node["children"]
+                    ):
+                        continue
+                kept.append(node)
+                continue
+            kept.append(node)
+        normalized = []
+        for node in kept:
+            if isinstance(node, dict) and node.get("type") == "separator":
+                if not normalized or (
+                    isinstance(normalized[-1], dict)
+                    and normalized[-1].get("type") == "separator"
+                ):
+                    continue
+            normalized.append(node)
+        while normalized and (
+            isinstance(normalized[-1], dict)
+            and normalized[-1].get("type") == "separator"
+        ):
+            normalized.pop()
+        return normalized
+
+    return clean(nodes)
+
+
 @dataclass(frozen=True)
 class ResolvedMenuLayout:
     nodes: tuple[dict, ...]

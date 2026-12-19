@@ -370,8 +370,9 @@ def test_confirm_creates_session_sends_and_writes_back(tmp_path):
     assert len(service.sent) == 1
     messages, config = service.sent[0]
     assert messages[0]["role"] == "system"
-    assert messages[0]["content"].startswith("sys-prompt\n\n【时间信息】")
+    assert messages[0]["content"] == "sys-prompt"
     assert "文件正文ABC" in messages[-1]["content"]
+    assert "【时间信息】" in messages[-1]["content"]
     assert config.api_key == "sk-x"
 
     # 模型回复到达 → 摘要气泡 + assistant 落库

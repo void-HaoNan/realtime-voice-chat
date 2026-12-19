@@ -14,13 +14,18 @@ import pytest
 
 from realtime_voice_chat import hwprobe
 from realtime_voice_chat.hwprobe import (
+    GPU_MEMORY_CACHE_TTL,
+    NVIDIA_MEMORY_QUERY,
     NVIDIA_QUERY,
     empty_result,
     is_nvidia50,
+    parse_gpu_memory,
     parse_nvidia_smi,
     parse_wmi_json,
     probe_gpu,
+    probe_gpu_memory,
     recommend_local,
+    reset_gpu_memory_cache,
 )
 
 KEYS = {"gpu_name", "vram_mb", "local_recommended", "nvidia50", "driver"}
@@ -262,6 +267,138 @@ def test_parse_wmi_json_picks_largest_nvidia_adapter():
         {"Name": "NVIDIA GeForce RTX 4090", "AdapterRAM": 25757220864, "DriverVersion": "552.22"},
     ])
     assert parse_wmi_json(wmi)["gpu_name"] == "NVIDIA GeForce RTX 4090"
+
+
+# ---- 空闲显存探测（probe_gpu_memory：独立函数，不改变 probe_gpu 键集） ----
+
+@pytest.fixture(autouse=True)
+def _clear_gpu_memory_cache():
+    reset_gpu_memory_cache()
+    yield
+    reset_gpu_memory_cache()
+
+
+def test_parse_gpu_memory_plain_nounits():
+    assert parse_gpu_memory("6144, 8188\n") == {"free_mb": 6144, "total_mb": 8188}
+
+
+def test_parse_gpu_memory_takes_first_valid_row():
+    text = "N/A, N/A\n4096, 8192\n2048, 8192\n"
+    assert parse_gpu_memory(text) == {"free_mb": 4096, "total_mb": 8192}
+
+
+@pytest.mark.parametrize("text", ["", "\n", "N/A, 8188", "6144", "garbage"])
+def test_parse_gpu_memory_garbage_returns_none(text):
+    assert parse_gpu_memory(text) is None
+
+
+def test_probe_gpu_memory_uses_runner_and_memory_query(monkeypatch):
+    calls = []
+
+    def which(name):
+        return "C:/fake/nvidia-smi.exe" if name == "nvidia-smi" else None
+
+    def runner(argv):
+        calls.append(argv)
+        return "5120, 8188"
+
+    monkeypatch.setattr(hwprobe.shutil, "which", which)
+    result = probe_gpu_memory(runner=runner)
+    assert result == {"free_mb": 5120, "total_mb": 8188}
+    assert calls == [[
+        "C:/fake/nvidia-smi.exe", f"--query-gpu={NVIDIA_MEMORY_QUERY}",
+        "--format=csv,noheader,nounits"]]
+
+
+def test_probe_gpu_memory_default_path_via_subprocess(monkeypatch):
+    _install(monkeypatch, smi="5120, 8188")
+    assert probe_gpu_memory() == {"free_mb": 5120, "total_mb": 8188}
+
+
+def test_probe_gpu_memory_missing_nvidia_smi_returns_none(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        hwprobe.shutil, "which",
+        lambda name: calls.append(name) or None)
+    assert probe_gpu_memory(runner=lambda argv: "1, 2") is None
+    assert calls == ["nvidia-smi"]
+
+
+def test_probe_gpu_memory_runner_failure_returns_none(monkeypatch):
+    monkeypatch.setattr(
+        hwprobe.shutil, "which",
+        lambda name: "C:/fake/nvidia-smi.exe" if name == "nvidia-smi" else None)
+    assert probe_gpu_memory(runner=lambda argv: None) is None
+    assert probe_gpu_memory(runner=lambda argv: "") is None
+
+    def boom(argv):
+        raise OSError("boom")
+
+    assert probe_gpu_memory(runner=boom) is None
+
+
+def test_probe_gpu_memory_cache_ttl_and_refresh(monkeypatch):
+    now = [100.0]
+    calls = []
+
+    def which(name):
+        return "C:/fake/nvidia-smi.exe" if name == "nvidia-smi" else None
+
+    def runner(argv):
+        calls.append(argv)
+        return f"{5120 + len(calls)}, 8188"
+
+    monkeypatch.setattr(hwprobe.shutil, "which", which)
+    clock = lambda: now[0]  # noqa: E731
+
+    first = probe_gpu_memory(runner=runner, clock=clock)
+    assert first == {"free_mb": 5121, "total_mb": 8188}
+    assert len(calls) == 1
+
+    # TTL 内命中缓存
+    now[0] += GPU_MEMORY_CACHE_TTL - 0.5
+    assert probe_gpu_memory(runner=runner, clock=clock) == first
+    assert len(calls) == 1
+
+    # TTL 过期重新探测
+    now[0] += 1.0
+    second = probe_gpu_memory(runner=runner, clock=clock)
+    assert second == {"free_mb": 5122, "total_mb": 8188}
+    assert len(calls) == 2
+
+    # use_cache=False 强制探测
+    third = probe_gpu_memory(runner=runner, clock=clock, use_cache=False)
+    assert third == {"free_mb": 5123, "total_mb": 8188}
+    assert len(calls) == 3
+
+
+def test_probe_gpu_memory_caches_failure_within_ttl(monkeypatch):
+    now = [50.0]
+    calls = []
+
+    def which(name):
+        return "C:/fake/nvidia-smi.exe" if name == "nvidia-smi" else None
+
+    def runner(argv):
+        calls.append(argv)
+        return None
+
+    monkeypatch.setattr(hwprobe.shutil, "which", which)
+    clock = lambda: now[0]  # noqa: E731
+    assert probe_gpu_memory(runner=runner, clock=clock) is None
+    assert probe_gpu_memory(runner=runner, clock=clock) is None
+    assert len(calls) == 1
+    now[0] += GPU_MEMORY_CACHE_TTL + 0.1
+    assert probe_gpu_memory(runner=runner, clock=clock) is None
+    assert len(calls) == 2
+
+
+def test_probe_gpu_unchanged_does_not_run_memory_query(monkeypatch):
+    calls = _install(monkeypatch)
+    result = probe_gpu()
+    assert set(result) == KEYS
+    runs = [payload for kind, payload in calls if kind == "run"]
+    assert all(NVIDIA_MEMORY_QUERY not in " ".join(argv) for argv in runs)
 
 
 # 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）

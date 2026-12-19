@@ -449,7 +449,9 @@ def test_save_and_exit_button_asks_for_the_save_icon(tmp_path, monkeypatch):
 #: 并指定这是未来新模块的范式。它激活后是一整张 20 行的卡（「语音报时」同款压平装配），
 #: 组数 1 是装配形态，不是"单薄域"——未激活态更只有「启用语音对话」一行（按设计）。
 #: 依据：IMPLEMENTATION-BLUEPRINT.md §5.2（2026-12-17 改版定稿）。
-DOMAINS_WITH_ONE_GROUP = {"文件识别", "更新", "语音对话"}
+#: 「记忆」（2026-12-19，Q6 A）：用户指令把它从「AI 与对话」域末尾迁出成独立侧栏域；
+#: 它承接原「记忆」单组四行，组数 1 是原样搬家，不是新增单薄域。
+DOMAINS_WITH_ONE_GROUP = {"文件识别", "更新", "语音对话", "记忆"}
 
 
 def test_new_top_level_domain_must_own_at_least_two_setting_groups(tmp_path, monkeypatch):
@@ -484,3 +486,84 @@ def test_new_top_level_domain_must_own_at_least_two_setting_groups(tmp_path, mon
         assert not stale, f"快照里的 {sorted(stale)} 已不在侧栏：请更新 DOMAINS_WITH_ONE_GROUP"
     finally:
         dialog.close()
+
+
+# ------------------------------------------------------------------ 5. 插件侧栏域
+class _FakePluginHost:
+    def __init__(self, domains=None):
+        self.domains = list(domains or [])
+
+    def settings_domains(self):
+        return list(self.domains)
+
+
+def _fake_plugin_domain(**overrides):
+    from pet.plugin_api import SettingsDomain
+
+    payload = {
+        "id": "live",
+        "title": "直播",
+        "order": 50,
+        "feature_id": "live_danmaku",
+        "build_page": lambda _dialog: QLabel("插件直播设置页"),
+        "plugin_id": "dsh-pet-live",
+    }
+    payload.update(overrides)
+    return SettingsDomain(**payload)
+
+
+def _labels(dialog):
+    return [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())]
+
+
+def test_plugin_settings_domains_append_and_hide_without_touching_standard_domains(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    baseline = settings_mod.ModernSettingsDialog(Config(tmp_path / "base"), include_ai=False)
+    expected = _labels(baseline)
+    baseline.close()
+
+    host = _FakePluginHost([_fake_plugin_domain()])
+    dialog = settings_mod.ModernSettingsDialog(
+        Config(tmp_path / "with-plugin"), include_ai=False, plugin_host=host)
+    try:
+        labels = _labels(dialog)
+        assert labels == expected + ["直播"]
+        assert dialog.pages.count() == len(expected) + 1
+        assert dialog.select_page("直播") is True
+        page = dialog.pages.currentWidget()
+        assert page.findChild(QLabel, None) is not None
+        assert any(label.text() == "插件直播设置页" for label in page.findChildren(QLabel))
+        assert dialog.update_page.plugin_host is host
+
+        # 停用/卸载后刷新：插件域消失，标准域顺序不变
+        host.domains = []
+        dialog.refresh_plugin_domains()
+        assert _labels(dialog) == expected
+        assert dialog.pages.count() == len(expected)
+        assert dialog.pages.currentIndex() == dialog.sidebar.currentRow()
+    finally:
+        dialog.close()
+
+
+def test_plugin_settings_domain_close_cleans_pages_and_placeholder_on_build_error(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+
+    def boom(_dialog):
+        raise RuntimeError("builder boom")
+
+    host = _FakePluginHost([
+        _fake_plugin_domain(id="broken", title="故障插件域", build_page=boom),
+    ])
+    dialog = settings_mod.ModernSettingsDialog(
+        Config(tmp_path), include_ai=False, plugin_host=host)
+    try:
+        assert "故障插件域" in _labels(dialog)
+        assert dialog._plugin_domain_pages, "插件域页应被登记以便清理"
+        assert dialog.select_page("故障插件域") is True
+    finally:
+        dialog.close()
+    assert dialog._plugin_domain_pages == []
+    assert "故障插件域" not in _labels(dialog)
+    assert dialog.plugin_host is None

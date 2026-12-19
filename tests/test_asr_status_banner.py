@@ -162,7 +162,7 @@ def test_banner_buttons_call_actions(tmp_path, monkeypatch):
     monkeypatch.setattr(banner_mod, "open_install_guide",
                         lambda parent=None: calls.append("guide") or True)
     monkeypatch.setattr(banner_mod, "open_model_download",
-                        lambda parent=None: calls.append("download") or True)
+                        lambda parent=None, backend="whisper": calls.append("download") or True)
     banner = banner_mod.LocalAsrStatusBanner(
         cfg, manager_factory=lambda kwargs: FakeManager({"state": "stopped"}))
     try:
@@ -173,5 +173,31 @@ def test_banner_buttons_call_actions(tmp_path, monkeypatch):
         assert banner.recheck_btn.text() == "重新检测"
         assert banner.guide_btn.text() == "打开安装指引"
         assert banner.download_model_btn.text() == "下载模型"
+    finally:
+        banner.close()
+
+
+def test_format_status_model_missing_uses_backend_model_label():
+    _text, hint_whisper = banner_mod.format_status(
+        {"state": "model_missing", "backend": "whisper", "reason": "缺失"})
+    assert "faster-whisper large-v3-turbo" in hint_whisper
+    _text, hint_qwen = banner_mod.format_status(
+        {"state": "model_missing", "backend": "qwen3", "reason": "缺失"})
+    assert "Qwen3-ASR-0.6B" in hint_qwen
+
+
+def test_qwen3_banner_probes_qwen3_defaults(tmp_path):
+    seen = []
+    cfg = StubConfig({"voice_chat_asr_backend": "qwen3"})
+    cfg.dir = tmp_path
+    banner = banner_mod.LocalAsrStatusBanner(
+        cfg, manager_factory=lambda kwargs: seen.append(dict(kwargs)) or FakeManager({"state": "stopped"}))
+    try:
+        banner.show()
+        assert _wait_until(lambda: bool(seen))
+        assert seen[-1]["backend"] == "qwen3"
+        assert seen[-1]["url"] == banner_mod.QWEN3_DEFAULT_ASR_URL
+        assert seen[-1]["status_path"].replace("\\", "/").endswith(
+            "voice-qwen3-asr-service.json")
     finally:
         banner.close()

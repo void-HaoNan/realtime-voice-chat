@@ -259,7 +259,7 @@ BODY = QRect(0, 0, 100, 100)
 
 
 class FakeClip(QObject):
-    """与 WebMClip 形状一致的假 clip（tests/test_collision_window.py 同款模式）。"""
+    """与 WebMClip 形状一致的假 clip（假件不依赖真实素材）。"""
 
     frameChanged = Signal(int)
     finished = Signal()

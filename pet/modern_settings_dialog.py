@@ -186,6 +186,8 @@ from . import settings_reset_defaults
 from . import settings_search
 from . import settings_model_api
 from . import settings_voice_chat_domain
+from . import settings_memory_domain
+from . import settings_draft
 
 
 # 语言配置页只展示用户能理解的事件名称；内部 key 仍用于保存和渲染。
@@ -261,6 +263,8 @@ _PAGE_ALIASES: dict[str, str] = {
     "models": "模型与 API",
     "model_api": "模型与 API",
     "models_api": "模型与 API",
+    "memory": "记忆",
+    "memories": "记忆",
     "voice": "语音",
     "feature": "功能",
     "features": "功能",
@@ -284,8 +288,10 @@ class ModernSettingsDialog(QDialog):
 
     def __init__(self, config, parent=None, *, include_ai: bool = True,
                  standalone: bool = False, initial_page: str | None = None,
-                 chat_build_capable: bool | None = None):
+                 chat_build_capable: bool | None = None, plugin_host=None):
         super().__init__(parent)
+        self.plugin_host = plugin_host
+        self._plugin_domain_pages: list[QWidget] = []
         # slot 设置页（含 #271 起的主宠页 = slot0 页）：非 per-slot 键直读**主**配置
         #（而不是 slot 文件里的无效快照），保存时按同一分流写回。
         # 见 pet/settings_slot_config.py 的模块 docstring。
@@ -857,7 +863,8 @@ class ModernSettingsDialog(QDialog):
         # 更新页是命令/状态面板，不写入 Config；它与常规域同级，便于从菜单
         # 和设置窗口进入同一套检查、下载、校验、安装流程。
         self.update_page = UpdatePage(
-            self.config, include_chat=self.chat_build_capable, parent=self
+            self.config, include_chat=self.chat_build_capable, parent=self,
+            plugin_host=plugin_host,
         )
         self._rebuild_domain_navigation()
         self.sidebar.currentRowChanged.connect(self.pages.setCurrentIndex)
@@ -921,6 +928,8 @@ class ModernSettingsDialog(QDialog):
             install_standalone_hooks(self)
         # 全部行（含域导航重建时才造出来的文件识别行）就位后再装「已修改」标记
         settings_default_marks.install(self)
+        # 草稿基线 + 侧栏「有未保存修改」指示（逻辑在 settings_draft，本文件只接线）
+        settings_draft.install(self)
 
     def _quick_launch_has_apps(self) -> bool:
         editor = getattr(self, "quick_launch_editor", None)
@@ -1103,17 +1112,18 @@ class ModernSettingsDialog(QDialog):
         self.pro_whitelist_edit.setPlainText("\n".join(lines))
 
     def _on_pro_clear_memory(self) -> None:
-        from .proactive import ProactiveMemory
+        try:
+            from .memory.sinks import clear_proactive_memory
 
-        # clear() 返回本次是否真的清空：设置页是独立进程，主进程可能正在写同一
-        # 份记忆文件（拿不到跨进程锁 = 这次没清）。失败必须如实提示，不能无条件
-        # 报"已清空"——那正是用户看到的"清了还在"。
-        cleared = ProactiveMemory(self.config.dir / "proactive_screen_memory.json").clear()
+            cleared = clear_proactive_memory(self.config)
+        except Exception:  # noqa: BLE001 - 清理失败走可见失败提示
+            logging.warning("清空主动识屏陪伴记忆失败", exc_info=True)
+            cleared = False
         if cleared is False:
             QMessageBox.warning(
                 self,
                 "陪伴记忆清空失败",
-                "未能清空陪伴记忆：可能主程序正在写入它，或文件被安全软件占用。\n请稍后重试。",
+                "未能清空陪伴记忆：记忆库可能正被主程序写入或被占用。\n请稍后重试。",
             )
             return
         QMessageBox.information(self, "陪伴记忆", "已清空主动识屏的短期陪伴记忆。")
@@ -1574,6 +1584,11 @@ class ModernSettingsDialog(QDialog):
         if not getattr(self, "_initial_focus_assigned", False):
             self._initial_focus_assigned = True
             self.sidebar.setFocus(Qt.FocusReason.OtherFocusReason)
+        settings_draft.start_monitor(self)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt 命名)
+        settings_draft.stop_monitor(self)
+        super().hideEvent(event)
 
     def _move_away_from(self, pet_geo: QRect) -> None:
         """首次显示时把窗口移到不与桌宠相交的位置（右侧优先，再左侧/下方/上方）"""
@@ -1635,6 +1650,99 @@ class ModernSettingsDialog(QDialog):
     def _add_page(self, label: str, icon_name: str, page: QWidget) -> None:
         self.sidebar.addItem(settings_sidebar_item(self, label, icon_name))
         self.pages.addWidget(page)
+
+    def _plugin_domains(self) -> list[tuple[object, str]]:
+        host = getattr(self, "plugin_host", None)
+        getter = getattr(host, "settings_domains", None)
+        if not callable(getter):
+            return []
+        try:
+            domains = list(getter() or [])
+        except Exception:  # noqa: BLE001 - 插件域读取失败不拖垮设置窗
+            logging.exception("读取插件设置域失败")
+            return []
+        result: list[tuple[object, str]] = []
+        for domain in domains:
+            title = str(getattr(domain, "title", "") or getattr(domain, "id", "") or "").strip()
+            if title:
+                result.append((domain, title))
+        return result
+
+    def _build_plugin_domain_page(self, domain, title: str) -> QWidget:
+        builder = getattr(domain, "build_page", None)
+        content = None
+        if callable(builder):
+            try:
+                content = builder(self)
+            except TypeError:
+                try:
+                    content = builder()
+                except Exception:  # noqa: BLE001 - 插件页面构建失败给兜底页
+                    logging.exception("构建插件设置页失败：%s", title)
+                    content = None
+            except Exception:  # noqa: BLE001
+                logging.exception("构建插件设置页失败：%s", title)
+                content = None
+        if not isinstance(content, QWidget):
+            content = QWidget(self)
+            layout = QVBoxLayout(content)
+            layout.setContentsMargins(0, 0, 0, 0)
+            placeholder = QLabel(title, content)
+            placeholder.setWordWrap(True)
+            layout.addWidget(placeholder)
+            layout.addStretch(1)
+        return self._page_shell(title, content)
+
+    def _clear_plugin_domains(self) -> None:
+        pages = list(getattr(self, "_plugin_domain_pages", ()) or ())
+        if not pages:
+            self._plugin_domain_pages = []
+            return
+        self.sidebar.blockSignals(True)
+        try:
+            for page in pages:
+                index = self.pages.indexOf(page)
+                if index >= 0:
+                    self.pages.removeWidget(page)
+                    item = self.sidebar.takeItem(index)
+                    if item is not None:
+                        item = None
+                try:
+                    page.deleteLater()
+                except RuntimeError:
+                    pass
+            self._plugin_domain_pages = []
+            if self.sidebar.count() > 0:
+                row = min(max(0, self.sidebar.currentRow()), self.sidebar.count() - 1)
+                self.sidebar.setCurrentRow(row)
+                self.pages.setCurrentIndex(row)
+        finally:
+            self.sidebar.blockSignals(False)
+
+    def _sync_plugin_domains(self) -> None:
+        domains = self._plugin_domains()
+        if not domains and not getattr(self, "_plugin_domain_pages", None):
+            return
+        current = self.sidebar.currentItem()
+        current_label = current.text() if current is not None else ""
+        self._clear_plugin_domains()
+        for domain, title in domains:
+            try:
+                page = self._build_plugin_domain_page(domain, title)
+            except Exception:  # noqa: BLE001 - 单个插件域失败不影响其它域
+                logging.exception("装配插件设置域失败：%s", title)
+                continue
+            self._add_page(title, "template", page)
+            self._plugin_domain_pages.append(page)
+        if self.sidebar.count() > 0:
+            if not current_label or not self.select_page(current_label):
+                row = min(max(0, self.sidebar.currentRow()), self.sidebar.count() - 1)
+                self.sidebar.setCurrentRow(row)
+                self.pages.setCurrentIndex(row)
+
+    def refresh_plugin_domains(self) -> None:
+        """按当前 PluginHost 状态重新装配插件侧栏域（停用/卸载后隐藏）。"""
+        self._sync_plugin_domains()
 
     def _rebuild_domain_navigation(self) -> None:
         """Move existing rows into stable capability domains without cloning state."""
@@ -1808,9 +1916,6 @@ class ModernSettingsDialog(QDialog):
                     *([("助手回复朗读", chat_reply_voice_rows)]
                       if _fa.is_active("voice") else []),
                     ("对话窗口", appearance_rows),
-                    # 「记忆」组（档 A 手动钉）：随 chat 模块挂出（域本身已按 chat 门控，
-                    # include_ai=False 时 ai_page 不存在、这里整段不构造）。
-                    ("记忆", claim("chat_memory_enabled", "chat_memory_auto_extract", "chat_memory_extract_interval", "chat_memory_manage")),
                 ]
             )
             ai_sections.setObjectName("settingsDomain_ai")
@@ -1839,6 +1944,9 @@ class ModernSettingsDialog(QDialog):
         # 「模型与 API」域：认领 AI 页的模型/思考/视觉/生成参数行 + 语音对话页的识别/合成
         # 服务行，集中装配成六节；必须赶在下面把语音对话页剩余行整表登记之前跑。
         model_api = settings_model_api.build_domain(self, claim)
+        # 「记忆」独立域（2026-12-19 Q6 A）：四行仍由 _AiSettingsPage 构造，本域认领装配；
+        # include_ai=False 时 ai_page 不存在、行也缺席，build_domain 返回 None（侧栏隐藏）。
+        memory_domain = settings_memory_domain.build_domain(self, claim)
         # 语音对话的行同样在这里登记：搬进独立「语音对话」域之前它们属于本页，
         # 不登记就会掉进「待分类（开发期）」；被「模型与 API」域认领走的行已不在页内。
         voice_chat_rows = (
@@ -1973,6 +2081,7 @@ class ModernSettingsDialog(QDialog):
             "功能": self._features_page,
             "AI 与对话": ai_sections,
             "模型与 API": model_api,
+            "记忆": memory_domain,
             "自动化与联动": automation,
             "语音": voice,
             "语音对话": self.voice_chat_domain,
@@ -1984,6 +2093,7 @@ class ModernSettingsDialog(QDialog):
             if content is None:
                 continue
             self._add_page(label, icon, self._page_shell(label, content))
+        self._sync_plugin_domains()
         for page in old_pages.values():
             page.deleteLater()
         # 搜索索引随重建刷新：初装时收集的行可能已随旧页销毁（外部改配置触发
@@ -1992,9 +2102,11 @@ class ModernSettingsDialog(QDialog):
         from .settings_about import AuthorRow
 
         live_pages = [self.pages.widget(i) for i in range(self.pages.count())]
+        plugin_pages = set(self._plugin_domain_pages)
+        search_pages = [page for page in live_pages if page not in plugin_pages]
         self._search_rows = [
             row for row in self.findChildren(SettingRow) + self.findChildren(AuthorRow)
-            if any(page.isAncestorOf(row) for page in live_pages)
+            if any(page.isAncestorOf(row) for page in search_pages)
         ]
         # 未挂载的散落控件全部隐藏：模块停用时没进任何域页布局的控件会以
         # (0,0) 浮窗形式出现在对话框左上角（用户实测「左上角莫名 Agent 按钮」
@@ -2405,6 +2517,8 @@ class ModernSettingsDialog(QDialog):
             self._write_failure = settings_close_flow.failure_of(self)
         # 写回之后再对齐一次标记：落盘后的配置值才是「已改过没」的现行答案
         settings_default_marks.refresh(self)
+        if ok:
+            settings_draft.reset_baseline(self)
         return ok
 
     def _on_voice_chime_preview(self, text: str) -> None:
@@ -2415,7 +2529,7 @@ class ModernSettingsDialog(QDialog):
         """
         if self.standalone:
             # 独立进程没有父级 AppShell：改走本地合成+播放通道（懒 import，
-            # 启动路径不加载 voice_chime_service/edge-tts）。
+            # 启动路径不加载 voice_chime_service / TTS provider）。
             from .settings_standalone import preview_voice_chime
 
             preview_voice_chime(self, text)
@@ -2452,4 +2566,13 @@ class ModernSettingsDialog(QDialog):
         if not self._save_before_close():
             event.ignore()
             return
+        self._clear_plugin_domains()
+        self.plugin_host = None
+        update_page = getattr(self, "update_page", None)
+        if update_page is not None:
+            try:
+                update_page.plugin_host = None
+            except Exception:
+                pass
+        settings_draft.stop_monitor(self)
         super().closeEvent(event)

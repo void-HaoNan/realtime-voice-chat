@@ -404,7 +404,7 @@ class TickDriver(QObject):
         """sprite 逐只可见性；无该字段的鸭式 sprite 按旧语义视为可见。"""
         return bool(getattr(sprite, "visible", True))
 
-    def _visible_for_tier(self) -> bool:
+    def _visible_for_tier(self, sprites=None) -> bool:
         """"有东西需要上屏吗"（档位判定的可见性输入，O3）。
 
         口径 = 存在一个可见 overlay 且它上面有可见 sprite。逐只藏光与整窗
@@ -413,9 +413,10 @@ class TickDriver(QObject):
 
         两个兼容口：一只 sprite 都没有的 overlay（空窗，M12c 已停表）无从谈
         "sprite 可见"，退回窗口可见性；无 ``visible`` 字段的鸭式 sprite
-        （灰假件/旧装配）沿用窗口可见性。
+        （灰假件/旧装配）沿用窗口可见性。``sprites`` 可由调用方传入同一 tick
+        的快照，避免重复遍历 overlay。
         """
-        if not self._all_sprites():
+        if not (self._all_sprites() if sprites is None else sprites):
             return any(o.isVisible() for o in self._overlays)
         return any(
             o.isVisible() and any(self._sprite_visible(s) for s in o.sprites)
@@ -434,8 +435,9 @@ class TickDriver(QObject):
             self._last_frame_notify is not None
             and time.monotonic() - self._last_frame_notify < ANIMATING_WINDOW_S
         )
-        any_motion = any(self._sprite_in_motion(s) for s in self._all_sprites())
-        visible = self._visible_for_tier()
+        sprites = self._all_sprites()
+        any_motion = any(self._sprite_in_motion(s) for s in sprites)
+        visible = self._visible_for_tier(sprites)
         tier = self._governor.evaluate(
             any_motion=any_motion, animating=animating, visible=visible)
         if tier != self._applied_tier:

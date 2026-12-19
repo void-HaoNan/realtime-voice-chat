@@ -199,3 +199,90 @@ def test_trim_leading_silence_odd_chunks_voiced_passthrough():
     chunks = [raw[i:i + 5] for i in range(0, len(raw), 5)]
     out = b"".join(trim_leading_silence(chunks, rate))
     assert out == raw, "有声起点直通也必须逐字节保留"
+
+
+class PauseApi(FakeApi):
+    def __init__(self):
+        super().__init__()
+        self.position = 0
+
+    def pause(self, handle):
+        self.calls.append(("pause", handle))
+
+    def restart(self, handle):
+        self.calls.append(("restart", handle))
+
+    def position_ms(self, handle, sample_rate=0):
+        self.calls.append(("position_ms", handle, sample_rate))
+        return self.position
+
+
+def test_pause_restart_position_ms_contract():
+    api = PauseApi()
+    api.position = 1234
+    p = StreamPlayer(api=api)
+    p.open(32000)
+    assert p.position_ms() == 1234
+    assert api.calls[-1] == ("position_ms", 7, 32000)
+    assert p.pause() is True
+    assert p.is_paused is True
+    assert p.pause() is False          # 已暂停不重复
+    assert p.restart() is True
+    assert p.is_paused is False
+    assert p.restart() is False       # 未暂停不重复
+    kinds = [c[0] for c in api.calls]
+    assert kinds == ["open", "position_ms", "pause", "restart"]
+
+
+def test_pause_restart_require_open_handle():
+    api = PauseApi()
+    p = StreamPlayer(api=api)
+    assert p.pause() is False
+    assert p.restart() is False
+    assert p.position_ms() == 0
+    assert p.is_paused is False
+    assert api.calls == []
+
+
+def test_reset_and_close_clear_paused_state():
+    api = PauseApi()
+    p = StreamPlayer(api=api)
+    p.open(32000)
+    p.pause()
+    p.reset()
+    assert p.is_paused is False
+    p.pause()
+    p.close()
+    assert p.is_paused is False
+    p.open(24000)
+    assert p.is_paused is False
+
+
+def test_player_degrades_when_api_lacks_pause_restart_position():
+    api = FakeApi()  # 旧替身/旧后端：没有 pause/restart/position_ms
+    p = StreamPlayer(api=api)
+    p.open(32000)
+    assert p.pause() is False
+    assert p.is_paused is False
+    assert p.restart() is False
+    assert p.position_ms() == 0
+
+
+def test_player_pause_failure_degrades_safely():
+    class BadPauseApi(PauseApi):
+        def pause(self, handle):
+            raise RuntimeError("driver busy")
+    api = BadPauseApi()
+    p = StreamPlayer(api=api)
+    p.open(32000)
+    assert p.pause() is False
+    assert p.is_paused is False
+
+
+def test_position_ms_accepts_one_arg_api():
+    class OneArgApi(FakeApi):
+        def position_ms(self, handle):
+            return 777
+    p = StreamPlayer(api=OneArgApi())
+    p.open(32000)
+    assert p.position_ms() == 777

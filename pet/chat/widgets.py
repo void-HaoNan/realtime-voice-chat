@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import json
 import logging
 import mimetypes
 import re
@@ -12,7 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QImage, QImageReader, QMouseEvent, QPainter, QPainterPath, QPalette, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QImageReader, QMouseEvent, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -28,8 +27,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
-    QSizeGrip,
-    QStyle,
     QSizePolicy,
     QSpacerItem,
     QStackedLayout,
@@ -2404,8 +2401,10 @@ class ChatWindow(QDialog):
         # （append_message 返回 None 时消息只在内存）。与并发 append 的
         # 覆盖窗口是同调用栈内的微秒级，可接受（R3 复审结论：保留）。
         self.store.save(self.session)
-        config = self.settings.active_config
-        config.api_key = self.config.resolve_api_key(config)
+        from .ai_context import resolve_provider
+
+        self.settings, provider = resolve_provider(self.config, self.settings)
+        config = provider
         history = self.session.messages[:-1]
         if user_message_id:
             for index, message in enumerate(self.session.messages):

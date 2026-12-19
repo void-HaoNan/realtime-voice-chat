@@ -5,7 +5,7 @@
 - 读 pet.config 与 pet.tts_secrets（密钥注入核心）；
 - 构造 pet.chat 的两个 ChatService 实例，并注入 Qt QueuedConnection 信号接线；
 - 注入 QTimer 调度器（泵回调落 GUI 主线程，气泡上屏安全）；
-- 组装核心的 player/tts/arbiter/danmaku 组件并调用核心 VoiceChatService。
+- 组装核心的 player/tts/arbiter 组件并调用核心 VoiceChatService（外部回合由插件提交）。
 
 密钥走 keyring（tts_secrets）：豆包云 ASR/TTS 共用 voice_chat/doubao_key；
 LLM 统一复用「模型与 API → 对话模型」当前 active provider 的密钥（空则回退
@@ -16,11 +16,11 @@ chat 重 import 放函数内（核心包顶层轻 import 红线）。
 """
 from __future__ import annotations
 
-import queue
 import threading
 
 from pet import tts_secrets
 
+from realtime_voice_chat.arbiter import TurnArbiter
 from realtime_voice_chat.context import context_file_path
 from realtime_voice_chat.hwprobe import empty_result, probe_gpu
 from realtime_voice_chat.player import StreamPlayer
@@ -40,6 +40,11 @@ DEFAULT_TTS_BACKEND = "doubao_cloud"
 DEFAULT_ASR_BACKEND = "doubao_cloud"
 LOCAL_ASR_BACKENDS = ("whisper", "qwen3")
 DEFAULT_LOCAL_ASR_URL = "http://127.0.0.1:8001"
+QWEN3_LOCAL_ASR_URL = "http://127.0.0.1:8002"
+LOCAL_ASR_URLS = {
+    "whisper": DEFAULT_LOCAL_ASR_URL,
+    "qwen3": QWEN3_LOCAL_ASR_URL,
+}
 #: 兼容老用户的遗留 LLM 密钥（模型与 API 未配置时的回退）
 LEGACY_LLM_SECRET = "voice_chat/llm_key"
 DEFAULT_LLM_BASE_URL = "https://api.deepseek.com"
@@ -74,12 +79,18 @@ def is_local_asr_backend(backend: str) -> bool:
     return str(backend or "").strip().lower() in LOCAL_ASR_BACKENDS
 
 
-def resolve_asr_url(config) -> str:
+def default_local_asr_url(backend: str) -> str:
+    """本地识别后端的默认服务地址（whisper 8001 / qwen3 8002）。"""
+    key = str(backend or "").strip().lower()
+    return LOCAL_ASR_URLS.get(key, DEFAULT_LOCAL_ASR_URL)
+
+
+def resolve_asr_url(config, backend: str = "whisper") -> str:
     try:
         raw = config.get("voice_chat_asr_url")
     except Exception:
         raw = ""
-    return str(raw or "").strip() or DEFAULT_LOCAL_ASR_URL
+    return str(raw or "").strip() or default_local_asr_url(backend)
 
 
 def resolve_asr_language(config) -> str:
@@ -119,6 +130,16 @@ def _provider_api_key(config, provider, secrets=None) -> str:
                 key = ""
     if not key:
         key = str(getattr(provider, "api_key", "") or "").strip()
+    if not key:
+        # 统一凭据解析：同端点其它 Provider 共用密钥 / 遗留 voice_chat/llm_key，
+        # 与聊天窗、快速对话、看看屏幕、截图问答同一口径。
+        try:
+            from pet.chat.ai_context import resolve_api_key
+
+            key = str(resolve_api_key(
+                config, config.chat_settings(), provider, secrets=secrets) or "").strip()
+        except Exception:
+            key = ""
     return key
 
 
@@ -154,9 +175,14 @@ def _safe_int(value, default: int) -> int:
         return int(default)
 
 
+def _choice_setting(value, allowed, default):
+    text = str(value or "").strip().lower()
+    return text if text in allowed else default
+
+
 def resolve_llm_provider(config, *, secrets=None, log=print):
     """构建语音对话用 ProviderConfig：当前 chat active provider 优先，遗留 DeepSeek 兜底。"""
-    from pet.chat.models import ProviderConfig
+    from pet.chat.models import REASONING_EFFORTS, THINKING_MODES, ProviderConfig
 
     provider = _chat_active_provider(config)
     if provider is not None:
@@ -177,6 +203,11 @@ def resolve_llm_provider(config, *, secrets=None, log=print):
                 temperature=_safe_float(getattr(provider, "temperature", 0.7), 0.7),
                 max_tokens=_safe_int(getattr(provider, "max_tokens", 512), 512),
                 verify_ssl=bool(getattr(provider, "verify_ssl", True)),
+                thinking=_choice_setting(
+                    getattr(provider, "thinking", "auto"), THINKING_MODES, "auto"),
+                reasoning_effort=_choice_setting(
+                    getattr(provider, "reasoning_effort", "high"),
+                    REASONING_EFFORTS, "high"),
             )
     legacy_key = ""
     try:
@@ -192,12 +223,62 @@ def resolve_llm_provider(config, *, secrets=None, log=print):
         chat_path=DEFAULT_LLM_CHAT_PATH, model=DEFAULT_LLM_MODEL,
         api_key_ref=LEGACY_LLM_SECRET, api_key=legacy_key,
         temperature=0.7, max_tokens=512,
+        thinking="auto", reasoning_effort="high",
     )
 
 
-def _default_relevance(text, meta) -> float:
-    """相关性钩子默认放行（=1.0）：相关性打分纯函数留后续接入缝（WP2）。"""
-    return 1.0
+def configured_gpu_gate(config, *, memory_probe=None, explicit_asr: bool = True,
+                        explicit_tts: bool = True, whisper_installed: bool = False):
+    """非侵入式 GPU 门评估：读已缓存显卡信息 + 当前配置后端，只返回决策/原因。
+
+    不写配置、不改变本次后端解析；默认按「显式选择」评估，因此只对当前选中的
+    本地后端给出警告，不会静默切换。``memory_probe`` 可注入（默认
+    ``hwprobe.probe_gpu_memory``，带 8s 缓存）；探测失败按无空闲显存保守降级。
+    """
+    from realtime_voice_chat.gpu_gate import evaluate_gpu_gate
+
+    try:
+        gpu_name = str(config.get("voice_chat_hw_gpu_name", "") or "").strip()
+        vram_raw = int(config.get("voice_chat_hw_vram_mb", -1))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        gpu_name, vram_raw = "", -1
+    gpu_info = None
+    if vram_raw >= 0:
+        gpu_info = {"gpu_name": gpu_name, "vram_mb": vram_raw}
+        probe = memory_probe
+        if probe is None:
+            from realtime_voice_chat.hwprobe import probe_gpu_memory
+
+            probe = probe_gpu_memory
+        try:
+            memory = probe() if callable(probe) else None
+        except Exception:
+            memory = None
+        if isinstance(memory, dict) and memory.get("free_mb") is not None:
+            gpu_info["free_mb"] = memory.get("free_mb")
+    asr_backend = resolve_asr_backend(config, log=None)
+    try:
+        raw_tts = config.get("voice_chat_tts_backend", DEFAULT_TTS_BACKEND)
+    except Exception:
+        raw_tts = DEFAULT_TTS_BACKEND
+    tts_backend = str(raw_tts or DEFAULT_TTS_BACKEND).strip().lower() or DEFAULT_TTS_BACKEND
+    return evaluate_gpu_gate(
+        gpu_info,
+        asr_backend=asr_backend,
+        tts_backend=tts_backend,
+        explicit_asr=explicit_asr,
+        explicit_tts=explicit_tts,
+        whisper_installed=whisper_installed,
+    )
+
+
+def gpu_gate_notice(config, *, memory_probe=None, explicit_asr: bool = True,
+                    explicit_tts: bool = True, whisper_installed: bool = False) -> str:
+    """返回 GPU 门给用户可见的原因/警告文案（无则 ""）；非侵入式，不改后端。"""
+    decision = configured_gpu_gate(
+        config, memory_probe=memory_probe, explicit_asr=explicit_asr,
+        explicit_tts=explicit_tts, whisper_installed=whisper_installed)
+    return decision.user_message
 
 
 def _number_setting(config, key, default, *, minimum=None, maximum=None) -> float:
@@ -390,7 +471,75 @@ def qt_connect_chat(chat, on_delta, on_finished, on_error):
     chat.error.connect(on_error, Qt.QueuedConnection)
 
 
-def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
+def start_http_warmup(chat, provider_config, *, log=print):
+    """后台预热 HTTP 连接（daemon 线程，不阻塞构建/启动）。
+
+    对 ChatService 的 provider 调用可选的 ``warmup(config)``；provider 没有
+    warmup 或调用抛错都只记日志，不影响服务构建。
+    """
+    provider = getattr(chat, "provider", None)
+    warmup = getattr(provider, "warmup", None)
+    if not callable(warmup):
+        return None
+
+    def worker() -> None:
+        try:
+            warmup(provider_config)
+        except Exception as exc:
+            try:
+                log(f"[voice] HTTP 预热失败：{exc}")
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=worker, name="voice-http-warmup", daemon=True)
+    try:
+        thread.start()
+    except Exception as exc:
+        try:
+            log(f"[voice] HTTP 预热线程启动失败：{exc}")
+        except Exception:
+            pass
+        return None
+    return thread
+
+
+def _resolve_voice_memory_provider(config, *, log=print,
+                                   memory_service=None, memory_provider=None):
+    """语音记忆回调解析：显式注入优先；否则按开关懒构建 MemoryService 适配器。"""
+    if memory_provider is not None:
+        return memory_provider
+    try:
+        from pet.memory.voice_adapter import (
+            VoiceMemoryAdapter,
+            build_voice_memory_adapter,
+        )
+    except Exception as exc:
+        try:
+            log(f"[voice] 语音记忆模块不可用（{type(exc).__name__}）")
+        except Exception:
+            pass
+        return None
+    if memory_service is not None:
+        try:
+            return VoiceMemoryAdapter(memory_service, channel="mic", log=log)
+        except Exception as exc:
+            try:
+                log(f"[voice] 语音记忆适配器包装失败（{type(exc).__name__}）")
+            except Exception:
+                pass
+            return None
+    try:
+        return build_voice_memory_adapter(config, log=log)
+    except Exception as exc:
+        try:
+            log(f"[voice] 语音记忆适配器初始化失败（{type(exc).__name__}）")
+        except Exception:
+            pass
+        return None
+
+
+def build_voice_chat_service(config, *, log=print, memory_service=None,
+                             memory_provider=None) -> VoiceChatService:
     from pet.chat.providers import OpenAICompatibleProvider
     from pet.chat.service import ChatService
 
@@ -398,7 +547,7 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
 
     asr_backend = resolve_asr_backend(config, log=log)
     is_local_asr = is_local_asr_backend(asr_backend)
-    asr_url = resolve_asr_url(config)
+    asr_url = resolve_asr_url(config, asr_backend)
     asr_language = resolve_asr_language(config)
 
     backend = resolve_tts_backend(config, log=log)
@@ -409,12 +558,9 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
     provider = resolve_llm_provider(config, log=log)
     asr_key = "" if is_local_asr else str(doubao_key or "")
     chat = ChatService(provider=OpenAICompatibleProvider())
-    # C7 会话隔离：弹幕回合用独立 ChatService 实例（同 provider 配置），
-    # 麦/弹幕的 rid 与信号回调互不串话。
-    danmaku_chat = ChatService(provider=OpenAICompatibleProvider())
-    # C2 二次出声抑制：两条回复都已由语音 TTS 念过，关闭进程级完成广播。
+    # C2 二次出声抑制：语音回复已由语音 TTS 念过，关闭进程级完成广播。
     chat.broadcast_finished = False
-    danmaku_chat.broadcast_finished = False
+    start_http_warmup(chat, provider, log=log)
 
     if backend == "gpt_sovits":
         ref_audio = config.get("voice_chat_tts_ref_audio") or ""
@@ -432,11 +578,12 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
             asr_key, voice_id=config.get("voice_chat_tts_voice") or _DEFAULT_CLOUD_VOICE,
             language=config.get("voice_chat_tts_language") or "zh")
 
-    # 人设入口：设置页人设提示词，真源在 config 的 chat 嵌套段（与 AI 对话页同源，
-    # 2026-12-17 实测顶层键会被 reload 白名单丢弃——曾读错位）。
-    # 自定义人设 + 恒定语音风格约束；未自定义（空/出厂通用）用通用默认包。
-    chat_section = config.get("chat") or {}
-    persona = str(chat_section.get("default_system_prompt") or "").strip()
+    # 人设入口：与聊天窗/快速对话/看看屏幕共用同一个有效人设（角色 manifest
+    # 人设优先，其次「AI 与对话 → 人设」全局提示词）。自定义人设 + 恒定语音
+    # 风格约束；空/出厂通用时用通用默认包。
+    from .chat.ai_context import effective_persona
+
+    persona = str(effective_persona(config) or "").strip()
     if persona and persona != GENERIC_DEFAULT_PERSONA:
         system_prompt = persona + "\n" + VOICE_STYLE_SUFFIX
     else:
@@ -458,63 +605,17 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
         volume_setter(int(_number_setting(
             config, "pet_volume", 100.0, minimum=0.0, maximum=100.0)))
 
-    # 弹幕采集 + 输入仲裁（方向 §6 定稿）：开关/平台/房间号三门齐开才构建；
-    # 默认配置关着（老用户不自动连播），新建的采集/仲裁只随服务 start/stop。
-    arbiter = None
-    danmaku_source = None
-    danmaku_queue = None
-    danmaku_cfg = None
-    danmaku_service_manager = None
-    platform = str(config.get("voice_chat_danmaku_platform") or "off").strip().lower()
-    room_id = str(config.get("voice_chat_danmaku_room_id") or "").strip()
-    if (_bool_setting(config, "voice_chat_danmaku_enabled", False)
-            and platform != "off" and room_id):
-        from realtime_voice_chat.arbiter import InputArbiter
-        from realtime_voice_chat.danmaku_source import create_danmaku_source
-
-        batch_ms = _number_setting(
-            config, "voice_chat_danmaku_batch_window_ms", 2000.0,
-            minimum=0.0, maximum=60000.0)
-        cooldown_ms = _number_setting(
-            config, "voice_chat_danmaku_cooldown_ms", 3000.0,
-            minimum=0.0, maximum=600000.0)
-        # cookie 属敏感信息走 keyring；B 站匿名连接可空（采集器暂不消费 cookie，留 cfg 缝）
-        cookie = tts_secrets.get("voice_chat/danmaku_cookie") or ""
-        danmaku_queue = queue.Queue()
-
-        def _on_danmaku_event(evt, _q=danmaku_queue):
-            _q.put(evt)  # 采集线程只投队列，重活留给主线程泵
-
-        if platform == "douyin":
-            from realtime_voice_chat.douyinlive_service import (
-                DEFAULT_URL as DOUYINLIVE_URL,
-                DouyinLiveServiceManager,
-                status_file_path,
-            )
-
-            douyinlive_dir = str(config.get("voice_chat_danmaku_douyinlive_dir") or "")
-            danmaku_service_manager = DouyinLiveServiceManager(
-                service_dir=douyinlive_dir,
-                url=DOUYINLIVE_URL,
-                status_path=status_file_path(config),
-                log=log,
-            )
-        danmaku_source = create_danmaku_source(
-            platform, on_event=_on_danmaku_event, log=log)
-        arbiter = InputArbiter(
-            batch_window_ms=batch_ms,
-            cooldown_ms=cooldown_ms,
-            relevance=_default_relevance,  # 默认放行；相关性纯函数接入缝
-        )
-        danmaku_cfg = {"room_id": room_id, "platform": platform, "cookie": cookie}
-        if platform == "douyin":
-            danmaku_cfg["live_id"] = room_id
-
-    danmaku_speak = _bool_setting(config, "voice_chat_danmaku_speak", True)
+    # 通用输入仲裁器：麦克风绝对优先 + 外部回合取消/pending/混合；具体外部输入
+    # 采集/策略由插件经 ``svc.submit_external(proposal)`` 提交，公开核心不构造
+    # 任何外部输入源或外部记忆 sink。
+    arbiter = TurnArbiter()
     base_dir = getattr(config, "dir", None)
     history_path = (context_file_path(config) if base_dir else None)
+    voice_memory_provider = _resolve_voice_memory_provider(
+        config, log=log, memory_service=memory_service,
+        memory_provider=memory_provider)
     svc = VoiceChatService(
-        chat_service=chat, danmaku_chat=danmaku_chat,
+        chat_service=chat,
         provider_config=provider, tts=tts, player=player,
         asr_key=asr_key, mic_device=mic_device, system_prompt=system_prompt,
         asr_backend=asr_backend, asr_url=asr_url, asr_language=asr_language,
@@ -525,15 +626,11 @@ def build_voice_chat_service(config, *, log=print) -> VoiceChatService:
         long_ms=int(_number_setting(
             config, "voice_chat_endpoint_long_ms", 450.0, minimum=0.0, maximum=10000.0)),
         barge_in_enabled=_bool_setting(config, "voice_chat_interrupt_enabled", True),
-        arbiter=arbiter, danmaku_source=danmaku_source, danmaku_cfg=danmaku_cfg,
-        danmaku_service_manager=danmaku_service_manager,
+        arbiter=arbiter,
         history_path=history_path,
-        danmaku_speak=danmaku_speak,
         log=log,
         scheduler=QtScheduler(),
         connect_chat=qt_connect_chat,
+        memory_provider=voice_memory_provider,
     )
-    if danmaku_queue is not None:
-        # on_event 闭包与主线程泵共用同一队列对象（service 默认队列被替换）
-        svc._danmaku_queue = danmaku_queue
     return svc

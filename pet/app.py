@@ -519,9 +519,9 @@ class PetInstance:
         win.on_user_interaction = self._slot_wrap(self.shell.divination_hint_on_interaction)
         win.on_restore_fun_windows = restore_ojingjing_windows
         win.on_hidden = self._slot_wrap(self._notify_pet_hidden)
-        # 4.4b：窗级「退出这只」恒注入（多窗常开化；最后一窗退出即全进程退出，
-        # 与旧 flag 关时的 app.quit 分支语义等价）。
-        win.on_exit_window = self._slot_wrap(self._request_exit_window)
+        # 右键「退出」= 退出应用（含设置页未保存关闭闸门），与托盘顶层「退出」、
+        # overlay 右键「退出」同义；「关闭这只」（保留托盘与进程）走托盘逐只子菜单。
+        win.on_exit_window = self._slot_wrap(self.shell.request_app_quit)
 
     def _build_window(self, character_id: str, lib: MovieLibrary | None = None,
                       build_tray: bool = True) -> PetWindow:
@@ -786,7 +786,11 @@ class PetInstance:
             self.quick_chat.open_chat_callback = self.open_chat
         else:
             self.quick_chat.pet_window = self.win
-            self.quick_chat.settings = self.config.chat_settings()
+            refresh_shared = getattr(self.quick_chat, "refresh_shared_settings", None)
+            if callable(refresh_shared):
+                refresh_shared()
+            else:
+                self.quick_chat.settings = self.config.chat_settings()
             self.quick_chat.refresh_session()
         if hasattr(self.win, "set_quick_chat_capture_widget"):
             self.win.set_quick_chat_capture_widget(self.quick_chat)
@@ -921,7 +925,6 @@ class PetInstance:
         self.open_modern_settings(initial_page="models")
 
     def _chat_settings_finished(self, result: int) -> None:
-        dialog = self.chat_settings_dialog
         self.chat_settings_dialog = None
         self._update_bubble_suppression_for_settings()
         if result:
@@ -979,11 +982,26 @@ class PetInstance:
                 logging.debug("设置页切换失败：%s", candidate, exc_info=True)
         return False
 
+    def _plugin_settings_domains_available(self) -> bool:
+        """已启用插件注册了设置域时走进程内设置页（带 PluginHost，避免重复起插件）。"""
+        shell = getattr(self, "shell", None)
+        host = getattr(shell, "plugin_host", None) if shell is not None else None
+        domains = getattr(host, "settings_domains", None) if host is not None else None
+        if not callable(domains):
+            return False
+        try:
+            return bool(domains())
+        except Exception:
+            logging.exception("查询插件设置域失败")
+            return False
+
     def open_modern_settings(self, initial_page: str | None = None) -> None:
         # 默认路径：设置页拉到独立进程（关窗即进程退出，OS 回收首开留下的
-        # 字体/样式/模块高水位）。只有开关关闭或 startDetached 失败时才回退
-        # 下面的进程内路径——功能绝不丢。
-        if self._try_open_settings_process(initial_page):
+        # 字体/样式/模块高水位）。只有开关关闭、startDetached 失败或已启用插件
+        # 注册了设置域（需带 PluginHost 进程内渲染，避免独立进程重复启动插件源）时
+        # 才回退下面的进程内路径——功能绝不丢。
+        if (not self._plugin_settings_domains_available()
+                and self._try_open_settings_process(initial_page)):
             return
         from .modern_settings_dialog import ModernSettingsDialog
         if self.modern_settings_dialog is None:
@@ -994,6 +1012,7 @@ class PetInstance:
                 include_ai=self.enable_chat,
                 initial_page=initial_page,
                 chat_build_capable=self.chat_build_capable,
+                plugin_host=getattr(self.shell, "plugin_host", None),
             )
             dialog.finished.connect(self._modern_settings_finished)
             self.modern_settings_dialog = dialog
@@ -1145,11 +1164,13 @@ class PetInstance:
             if sessions:
                 session = sessions[0]
             else:
+                from .chat.ai_context import effective_persona
+
                 settings = self.config.chat_settings()
                 session = store.create(
                     character_id,
                     settings.active_provider,
-                    settings.default_system_prompt,
+                    effective_persona(self.config, settings, character_id),
                 )
             msgs = [ChatMessage("user", str(user_text)), ChatMessage("assistant", str(reply))]
             synced, _absorbed = store.append_messages(session, msgs)
@@ -1278,8 +1299,8 @@ class AppShell:
             self._ensure_todo_service()
         # 语音报时：进程级单例（多窗共用调度器）。默认关闭（2026-09-19 起，
         # 主动打扰型功能改由用户显式开启）→ 启动不创建；开启后跑 20s tick，
-        # 设置关闭后 stop 并释放。edge-tts 合成在后台线程，
-        # 播放与气泡走 GUI 线程（QtMultimedia + win.show_bubble）。
+        # 设置关闭后 stop 并释放。合成（pet/tts 注册表：豆包云 / 本地 GPT-SoVITS）
+        # 在后台线程，播放与气泡走 GUI 线程（QtMultimedia + win.show_bubble）。
         self.voice_chime_service = None
         if self._chime_wanted():
             self._ensure_chime_service()
@@ -1293,25 +1314,46 @@ class AppShell:
         # TTS/播放器/几条线程，模块未激活或开关关着时一个都不该存在。
         self.voice_chat_service = None
         self._voice_chat_started = False
-        # 语音服务配置签名（live 生效判据）：弹幕/合成/识别/端点/设备任一变化就停旧建新。
-        self._voice_chat_danmaku_signature = None
+        # 插件宿主占位（私有插件由插件宿主加载；公开核心只暴露外部回合钩子）。
+        self.plugin_host = None
+        self._plugin_host_failed = False
+        # 启动更新检查/恢复与自动更新（默认关）运行期状态。
+        self._startup_update_scheduled = False
+        self._startup_update_bridge = None
+        self._last_startup_update = None
+        self._update_recovery_done = False
+        self._last_update_recovery = None
+        self._auto_update_timer = None
+        self._auto_update_scheduled = False
+        self._last_auto_update_result = None
+        # 语音服务配置签名（live 生效判据）：合成/识别/端点/设备/人设任一变化就停旧建新。
+        self._voice_chat_config_sig = None
         # 建不起来的原因（同一原因只提示一次：每次外部保存都会回到同步点）。
         self._voice_chat_failure_text = None
+        # sleep-time 记忆整理调度（懒创建；QTimer 只在启动/设置开启时跑，退出收口）。
+        self._memory_scheduler = None
+        self._memory_scheduler_timer = None
         # 启动服务编排器与右下角持久进度通知（退出/测试收口一并停止并清理）。
         self._startup_orchestrator = None
         self._startup_toast = None
         self._startup_t0 = 0.0
         # 语音对话缺项主动提示弹窗（modeless；每壳至多一个实例）。
         self._voice_setup_dialog = None
+        # 本地语音服务回退弹窗（modeless；每壳至多一个实例）与状态：
+        # 切云后下次启动自动重试本地；重试本地当轮抑制重复弹窗（start 重置）。
+        self._voice_fallback_dialog = None
+        self._voice_fallback_prompt = None
+        self._voice_fallback_retry_ack = False
         # 本地 ASR 服务管理器（懒构建；仅本地后端需要时创建）。
         self._asr_service_manager = None
         self._asr_manager_key = None
         # 最近一次真正上屏的气泡文本：收气泡时凭它确认那只气泡还归语音对话，
         # 不会把随后冒出来的提醒/审批气泡一起关掉。
         self._voice_chat_bubble_text = None
-        # C3 气泡降级：本回合是否已因未上屏发过系统通知（每回合至多一次，防逐句刷屏；
-        # on_done/on_interrupt 收尾时清）。
+        # C3 气泡降级：本回合是否已因未上屏发过系统通知（on_done/on_interrupt 收尾时清）。
+        # 同回合后续句子复用同一只右下角通知并原地更新文案，避免只剩第一句可见。
         self._voice_chat_bubble_fallback_notified = False
+        self._voice_chat_fallback_toast = None
         # 节日提醒：进程级单例（多窗共用调度器）。**默认关闭** → 不创建服务；
         # 由用户在设置里开启后 _sync_festival_service 才创建并跑 30s tick。
         self.festival_service = None
@@ -1671,7 +1713,7 @@ class AppShell:
         与节日语音同族：通道随报时开关一起被释放时，待办提醒就变成"有气泡没声音"
         （开关能存、点了没声的死开关）。总开关关掉时待办服务自己也不跑，故两者都要。
         模块未激活同样算"不要"——否则模块停用后光凭一个 speak 键就能把
-        VoiceChimeService（20s tick + edge-tts 线程）拉起来（`_todo_wanted` 已含模块闸）。
+        VoiceChimeService（20s tick + pet/tts 后台合成线程）拉起来（`_todo_wanted` 已含模块闸）。
         """
         return bool(
             self._todo_wanted()
@@ -1803,7 +1845,7 @@ class AppShell:
         通道可能是**为本次调用才懒创建**的（报时、节日语音、点击朗读都关着，只有
         抽签语音一路要用它），此时服务里的 ``_cfg`` 还是模块默认值——合成后端、
         回退开关、音量都按默认走，用户选的本地后端与音量被无视（真事故：只开抽签
-        语音 + 选 SAPI + 关回退 + 音量 0，抽签语音照旧联网 edge 合成、按默认音量出声）。
+        语音 + 关回退 + 音量 0，抽签语音照旧走默认后端合成、按默认音量出声）。
 
         未在运行就先补读一次用户配置（与 ``speak_self_talk`` 同一条做法），收在这一
         处是为了不必让每个调用方各自补读。运行中的通道由 ``_sync_chime_service`` 在
@@ -1994,22 +2036,484 @@ class AppShell:
         # C2 二次出声抑制：语音对话的回复已由它自己的 TTS 念过，关掉专用 chat 的
         # 全局完成广播，免得「助手回复朗读」订阅者把同一段再念一遍（双声）。
         # 构建后、start() 前设置，覆盖该实例的整个生命周期。
-        for attr in ("_chat", "_danmaku_chat"):
-            voice_chat = getattr(service, attr, None)
-            if voice_chat is None:
-                continue
+        voice_chat = getattr(service, "_chat", None)
+        if voice_chat is not None:
             try:
                 voice_chat.broadcast_finished = False
             except Exception:
-                logging.exception("关闭语音对话专用 ChatService（%s）的全局完成广播失败", attr)
-        self._voice_chat_danmaku_signature = self._danmaku_config_signature()
+                logging.exception("关闭语音对话专用 ChatService 的全局完成广播失败")
+        self._voice_chat_config_sig = self._voice_chat_config_signature()
         self._wire_voice_chat_callbacks(service)
         self._voice_chat_failure_text = None
         return service
 
+    def _voice_chat_submit_external(self, proposal) -> bool:
+        """插件宿主外部回合钩子：转发到当前语音服务的通用外部回合入口。"""
+        service = getattr(self, "voice_chat_service", None)
+        submit = getattr(service, "submit_external", None)
+        if not callable(submit):
+            return False
+        try:
+            return bool(submit(proposal))
+        except Exception:
+            logging.exception("提交外部语音回合失败")
+            return False
+
     def _voice_chat_log(self, message: str) -> None:
         """服务日志缝（服务默认 ``print``；宿主统一落 logging）。"""
         logging.getLogger("dsh-pet-standalone").info("%s", message)
+
+    # ------------------------------------------------------------ 插件宿主
+    _LEGACY_DANMAKU_KEYS = (
+        "voice_chat_danmaku_enabled",
+        "voice_chat_danmaku_platform",
+        "voice_chat_danmaku_room_id",
+        "voice_chat_danmaku_bili_room_id",
+        "voice_chat_danmaku_douyin_live_id",
+        "voice_chat_danmaku_cli_path",
+        "voice_chat_danmaku_douyinlive_dir",
+        "voice_chat_danmaku_batch_window_ms",
+        "voice_chat_danmaku_cooldown_ms",
+        "voice_chat_danmaku_speak",
+    )
+
+    def _plugin_legacy_config(self, key=None, default=None):
+        """旧 ``voice_chat_danmaku_*`` 配置只读入口（供插件首次启用一次性迁移）。"""
+        config = getattr(self, "config", None)
+        if key is None:
+            data = {}
+            if config is None:
+                return data
+            for name in self._LEGACY_DANMAKU_KEYS:
+                try:
+                    value = config.get(name, None)
+                except Exception:
+                    continue
+                if value is not None:
+                    data[name] = value
+            return data
+        if not isinstance(key, str) or not key.startswith("voice_chat_danmaku_"):
+            return default
+        if config is None:
+            return default
+        try:
+            return config.get(key, default)
+        except Exception:
+            return default
+
+    def ensure_plugin_host(self):
+        """懒创建 PluginHost；任何异常隔离并返回 None（不拖垮启动）。"""
+        host = getattr(self, "plugin_host", None)
+        if host is not None:
+            return host
+        if getattr(self, "_plugin_host_failed", False):
+            return None
+        try:
+            from . import __version__ as core_version
+            from . import tts_secrets
+            from .plugin_host import PluginHost, default_plugins_dir, default_state_path
+
+            config = getattr(self, "config", None)
+            config_dir = getattr(config, "dir", None) if config is not None else None
+            state_path = (Path(config_dir) / "plugins.json") if config_dir else default_state_path()
+            provider = self._plugin_legacy_config
+            kwargs = dict(
+                plugins_dir=default_plugins_dir(),
+                state_path=state_path,
+                core_version=str(core_version),
+                keyring_backend=tts_secrets,
+                on_proposal=self._on_plugin_proposal,
+                on_event=self._on_plugin_event,
+                on_source_status=self._on_plugin_source_status,
+            )
+            kwargs["legacy_config"] = provider
+            host = PluginHost(**kwargs)
+            try:
+                host.legacy_config_provider = provider
+            except Exception:
+                pass
+            self.plugin_host = host
+            return host
+        except Exception:
+            logging.exception("创建插件宿主失败")
+            self._plugin_host_failed = True
+            return None
+
+    def _on_plugin_proposal(self, plugin_id, proposal) -> bool:
+        """插件外部回合提案：转发到当前语音服务；服务未启动/无窗口返回 False。"""
+        service = getattr(self, "voice_chat_service", None)
+        if service is None:
+            return False
+        if getattr(self, "_voice_chat_started", None) is False:
+            return False
+        return self._voice_chat_submit_external(proposal)
+
+    def _on_plugin_event(self, plugin_id, event) -> None:
+        try:
+            logging.debug("插件事件（%s）：%s", plugin_id, event)
+        except Exception:
+            pass
+
+    def _on_plugin_source_status(self, plugin_id, state, detail=None) -> None:
+        try:
+            logging.info("插件事件源状态（%s）：%s %s", plugin_id, state, detail or "")
+        except Exception:
+            pass
+
+    def _start_plugins(self) -> list:
+        host = self.ensure_plugin_host()
+        if host is None:
+            return []
+        try:
+            loader = getattr(host, "load_plugins", None)
+            if callable(loader):
+                return list(loader() or [])
+            discover = getattr(host, "discover", None)
+            if callable(discover):
+                discover()
+            start_all = getattr(host, "start_all", None)
+            return list(start_all() or []) if callable(start_all) else []
+        except Exception:
+            logging.exception("加载插件失败")
+            return []
+
+    def _stop_plugins_for_exit(self) -> None:
+        host = getattr(self, "plugin_host", None)
+        if host is None:
+            return
+        stop_all = getattr(host, "stop_all", None)
+        if not callable(stop_all):
+            return
+        try:
+            stop_all()
+        except Exception:
+            logging.exception("停止插件失败")
+
+    def plugin_host_status(self) -> dict:
+        host = getattr(self, "plugin_host", None)
+        getter = getattr(host, "status", None) if host is not None else None
+        if not callable(getter):
+            return {}
+        try:
+            return dict(getter() or {})
+        except Exception:
+            logging.exception("读取插件宿主状态失败")
+            return {}
+
+    def get_plugin_host(self):
+        """查询（必要时懒创建）插件宿主；创建失败返回 None。"""
+        return self.ensure_plugin_host()
+
+    def plugin_settings_domains(self) -> list:
+        host = getattr(self, "plugin_host", None)
+        getter = getattr(host, "settings_domains", None) if host is not None else None
+        if not callable(getter):
+            return []
+        try:
+            return list(getter() or [])
+        except Exception:
+            logging.exception("读取插件设置域失败")
+            return []
+
+    def enable_plugin(self, plugin_id: str, *, start: bool = True) -> bool:
+        host = self.ensure_plugin_host()
+        if host is None:
+            return False
+        try:
+            return bool(host.enable(plugin_id, start=start))
+        except Exception:
+            logging.exception("启用插件失败：%s", plugin_id)
+            return False
+
+    def enable_plugin_feature(self, plugin_id: str, feature_id: str,
+                             enabled: bool = True) -> bool:
+        host = self.ensure_plugin_host()
+        if host is None:
+            return False
+        try:
+            setter = getattr(host, "set_feature_enabled", None) or getattr(host, "enable_feature", None)
+            if not callable(setter):
+                return False
+            return bool(setter(plugin_id, feature_id, bool(enabled)))
+        except Exception:
+            logging.exception("设置插件功能开关失败：%s/%s", plugin_id, feature_id)
+            return False
+
+    def set_plugin_feature_enabled(self, plugin_id: str, feature_id: str,
+                                   enabled: bool = True) -> bool:
+        return self.enable_plugin_feature(plugin_id, feature_id, enabled)
+
+    def is_plugin_feature_enabled(self, plugin_id: str, feature_id: str) -> bool:
+        host = getattr(self, "plugin_host", None)
+        getter = getattr(host, "is_feature_enabled", None) if host is not None else None
+        if not callable(getter):
+            return False
+        try:
+            return bool(getter(plugin_id, feature_id))
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------ 启动更新检查/恢复/自动更新
+    _STARTUP_UPDATE_DELAY_MS = 4000
+    _AUTO_UPDATE_INITIAL_DELAY_MS = 15000
+    _AUTO_UPDATE_INTERVAL_MS = 30 * 60 * 1000
+    _AUTO_UPDATE_IDLE_SECONDS = 60.0
+
+    def _update_cache_dir(self):
+        config = getattr(self, "config", None)
+        return updater.update_cache_dir(getattr(config, "dir", None) if config is not None else None)
+
+    def _recover_interrupted_update(self, *, cache_dir=None) -> dict:
+        cache = Path(cache_dir) if cache_dir is not None else self._update_cache_dir()
+        try:
+            result = updater.recover_interrupted_update(
+                cache_dir=cache, current_version=updater.APP_VERSION)
+        except Exception:
+            logging.exception("恢复中断的应用更新失败")
+            result = {
+                "recovered": False, "completed": False, "rollback_available": False,
+                "message": "恢复中断更新失败", "state": {},
+            }
+        self._last_update_recovery = result
+        try:
+            if result.get("recovered"):
+                if result.get("completed"):
+                    logging.info("应用更新恢复：%s", result.get("message"))
+                else:
+                    logging.warning("应用更新未完成：%s", result.get("message"))
+        except Exception:
+            pass
+        return result
+
+    def _apply_startup_update_result(self, result, *, parent=None) -> bool:
+        if not isinstance(result, dict):
+            return False
+        self._last_startup_update = result
+        if not result.get("should_prompt"):
+            return False
+        tag = str(result.get("version") or "").strip()
+        current = str(result.get("current") or updater.APP_VERSION)
+        text = f"发现新版本 v{tag}（当前 {current}）。可在「设置 → 更新」下载安装。"
+        target = parent
+        if target is None:
+            try:
+                target = self.win
+            except Exception:
+                target = None
+        shower = getattr(target, "show_bubble", None) if target is not None else None
+        if callable(shower):
+            try:
+                shower(text, duration_ms=9000)
+                return True
+            except Exception:
+                logging.exception("启动更新提示气泡失败")
+        notify = getattr(self, "system_notify", None)
+        if callable(notify):
+            try:
+                notify("发现新版本", text, duration_ms=9000)
+                return True
+            except Exception:
+                logging.exception("启动更新提示通知失败")
+        return False
+
+    def run_startup_update_check(self, *, fetcher=None, timeout: float = 5.0,
+                                 force: bool = False) -> dict:
+        """同步执行启动更新检查（进程内仅一次）并提示；测试可注入 fetcher。"""
+        from . import update_settings
+
+        try:
+            result = update_settings.run_startup_update_check(
+                config=self.config, timeout=timeout, fetcher=fetcher, force=force)
+        except Exception as exc:
+            logging.exception("启动更新检查失败")
+            result = {
+                "available": False, "version": "", "current": updater.APP_VERSION,
+                "message": f"检查更新失败：{exc}", "release": None,
+                "error": str(exc), "should_prompt": False, "skipped_once": False,
+            }
+        try:
+            self._apply_startup_update_result(result)
+        except Exception:
+            logging.exception("展示启动更新提示失败")
+        return result
+
+    def _on_startup_update_bridge(self, ok: bool, payload) -> None:
+        self._startup_update_bridge = None
+        if not ok:
+            return
+        try:
+            self._apply_startup_update_result(payload)
+        except Exception:
+            logging.exception("展示启动更新提示失败")
+
+    def _startup_update_check_async(self, *, fetcher=None) -> None:
+        from . import update_settings
+
+        bridge = _BackgroundResult()
+        bridge.done.connect(self._on_startup_update_bridge)
+        self._startup_update_bridge = bridge
+        config = self.config
+
+        def worker() -> None:
+            try:
+                result = update_settings.run_startup_update_check(
+                    config=config, fetcher=fetcher)
+            except Exception as exc:
+                logging.exception("启动更新检查失败")
+                result = {
+                    "available": False, "version": "", "current": updater.APP_VERSION,
+                    "message": f"检查更新失败：{exc}", "release": None,
+                    "error": str(exc), "should_prompt": False, "skipped_once": False,
+                }
+            try:
+                if shiboken6.isValid(bridge):
+                    bridge.done.emit(True, result)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="pet-startup-update-check").start()
+
+    def _schedule_startup_update_check(self) -> None:
+        if getattr(self, "_startup_update_scheduled", False):
+            return
+        self._startup_update_scheduled = True
+        try:
+            QTimer.singleShot(self._STARTUP_UPDATE_DELAY_MS, self._startup_update_check_async)
+        except Exception:
+            logging.exception("调度启动更新检查失败")
+
+    def _auto_update_service_running(self) -> bool:
+        if getattr(self, "voice_chat_service", None) is not None:
+            return True
+        if getattr(self, "_voice_chat_started", False):
+            return True
+        try:
+            if self._voice_chat_playing():
+                return True
+        except Exception:
+            pass
+        for name in ("_tts_service_manager", "_asr_service_manager"):
+            mgr = getattr(self, name, None)
+            if mgr is None:
+                continue
+            status_fn = getattr(mgr, "status", None)
+            if callable(status_fn):
+                try:
+                    status = status_fn()
+                except Exception:
+                    status = None
+                if isinstance(status, dict) and status.get("owned") and status.get("state") in (
+                        "running", "starting"):
+                    return True
+            for attr in ("is_owned_running", "owned_running", "is_running"):
+                fn = getattr(mgr, attr, None)
+                if callable(fn):
+                    try:
+                        if fn():
+                            return True
+                    except Exception:
+                        pass
+                    break
+        return False
+
+    def _auto_update_idle(self) -> bool:
+        seconds = self._system_idle_seconds()
+        if seconds is None:
+            try:
+                return not self._voice_chat_playing()
+            except Exception:
+                return True
+        try:
+            return float(seconds) >= self._AUTO_UPDATE_IDLE_SECONDS
+        except (TypeError, ValueError):
+            return False
+
+    def auto_update_tick(self, *, idle=None, service_running=None, fetcher=None,
+                         downloader=None, launcher=None, cache_dir=None,
+                         timeout: float = 5.0) -> dict:
+        """自动更新检查入口（默认关；测试直接调用可注入 idle/fetcher/downloader/launcher）。"""
+        from . import update_settings
+
+        if idle is None:
+            idle = self._auto_update_idle()
+        if service_running is None:
+            service_running = self._auto_update_service_running()
+        if cache_dir is None:
+            cache_dir = self._update_cache_dir()
+        try:
+            result = update_settings.auto_update_tick(
+                self.config,
+                idle=bool(idle),
+                service_running=bool(service_running),
+                cache_dir=cache_dir,
+                timeout=timeout,
+                fetcher=fetcher,
+                downloader=downloader,
+                launcher=launcher,
+            )
+        except Exception as exc:
+            logging.exception("自动更新检查失败")
+            result = {
+                "started": False, "status": "error",
+                "reason": f"{type(exc).__name__}: {exc}",
+                "message": f"自动更新失败：{exc}",
+            }
+        self._last_auto_update_result = result
+        return result
+
+    def _auto_update_tick_async(self) -> None:
+        def worker() -> None:
+            try:
+                result = self.auto_update_tick()
+            except Exception:
+                logging.exception("自动更新 tick 失败")
+                return
+            try:
+                status = str(result.get("status") or "")
+                if status == "started":
+                    logging.info("自动更新：%s", result.get("message"))
+                elif status == "error":
+                    logging.warning("自动更新：%s", result.get("message"))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="pet-auto-update").start()
+
+    def _schedule_auto_update_tick(self) -> None:
+        if getattr(self, "_auto_update_scheduled", False):
+            return
+        try:
+            from . import update_settings
+
+            if not update_settings.read_auto_update(self.config):
+                return
+        except Exception:
+            logging.exception("读取自动更新开关失败")
+            return
+        self._auto_update_scheduled = True
+        try:
+            timer = QTimer()
+            timer.setInterval(self._AUTO_UPDATE_INTERVAL_MS)
+            timer.timeout.connect(self._auto_update_tick_async)
+            timer.start()
+            self._auto_update_timer = timer
+            QTimer.singleShot(self._AUTO_UPDATE_INITIAL_DELAY_MS, self._auto_update_tick_async)
+        except Exception:
+            logging.exception("调度自动更新失败")
+
+    def _stop_auto_update_timer(self) -> None:
+        timer = getattr(self, "_auto_update_timer", None)
+        self._auto_update_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except RuntimeError:
+            pass
+        try:
+            timer.timeout.disconnect(self._auto_update_tick_async)
+        except (RuntimeError, TypeError):
+            pass
 
     def _wire_voice_chat_callbacks(self, service) -> None:
         """接气泡缝：逐句刷新回复、打断/收尾时收起。
@@ -2032,7 +2536,8 @@ class AppShell:
 
     def _voice_chat_error_notify(self, source: str, message: str) -> None:
         """服务错误友好通知：来源标签 + 主句 + 「去设置」点击出路（复用 on_click）。"""
-        labels = {"asr": "语音识别", "llm": "语音回复", "tts": "语音合成", "danmaku": "弹幕接入"}
+        labels = {"asr": "语音识别", "llm": "语音回复", "tts": "语音合成",
+                  "external": "外部输入"}
         label = labels.get(source, "语音对话")
         notify = getattr(self, "system_notify", None)
         if callable(notify) and bool(self.config.get("system_notifications_enabled", True)):
@@ -2043,6 +2548,11 @@ class AppShell:
                 logging.exception("语音服务错误通知失败")
         logging.warning("[voice-error/%s] %s", source, message)
         text = str(message or "")
+        if source in ("asr", "tts"):
+            try:
+                self._maybe_schedule_voice_fallback_dialog(error_text=text)
+            except Exception:
+                logging.exception("收集本地语音回退候选失败")
         if any(key in text for key in (
                 "缺少", "密钥", "API Key", "未启动", "未安装", "不可用", "模型未")):
             self._schedule_voice_setup_dialog()
@@ -2199,6 +2709,358 @@ class AppShell:
             except Exception:
                 logging.debug("关闭语音配置弹窗失败", exc_info=True)
 
+    # ------------------------------------------------------------ 本地语音回退（Q10 B / Q12 A）
+    def _apply_voice_config_updates(self, updates) -> bool:
+        """把纯逻辑层生成的更新写入 config 并落盘；缺接口/失败只记日志。"""
+        if not isinstance(updates, dict) or not updates:
+            return False
+        config = getattr(self, "config", None)
+        if config is None:
+            return False
+        setter = getattr(config, "set", None)
+        data = getattr(config, "data", None)
+        try:
+            for key, value in updates.items():
+                if callable(setter):
+                    setter(key, value)
+                elif isinstance(data, dict):
+                    data[key] = value
+                else:
+                    logging.warning("语音回退配置缺少写入接口，无法写回 %s", key)
+                    return False
+            saver = getattr(config, "save", None)
+            if callable(saver):
+                saver()
+            return True
+        except Exception:
+            logging.exception("写回本地语音回退配置失败")
+            return False
+
+    def _restore_pending_local_retries_startup(self) -> dict:
+        """启动时恢复切云前的本地后端（仅当前仍为云/空时），并清空 pending 键。"""
+        try:
+            from . import voice_fallback
+            updates = voice_fallback.restore_pending_local_retries(self.config)
+        except Exception:
+            logging.exception("计算本地语音待重试恢复失败")
+            return {}
+        if not updates:
+            return {}
+        if self._apply_voice_config_updates(updates):
+            logging.info("[voice] 已恢复待重试的本地语音后端：%s", updates)
+        return updates
+
+    def _config_flag(self, key: str, default: bool = True) -> bool:
+        config = getattr(self, "config", None)
+        if config is None:
+            return bool(default)
+        try:
+            raw = config.get(key, default)
+        except Exception:
+            return bool(default)
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            text = raw.strip().lower()
+            if text in {"true", "1", "yes", "on"}:
+                return True
+            if text in {"false", "0", "no", "off"}:
+                return False
+        return bool(default if raw is None else raw)
+
+    def _collect_voice_fallback_prompt(self, *, error_text: str = "",
+                                       include_status: bool = True,
+                                       include_gate: bool = True):
+        """收集本地语音回退候选（纯逻辑，不启动进程、不构造新 manager）。"""
+        config = getattr(self, "config", None)
+        if config is None:
+            return None
+        try:
+            from . import voice_factory, voice_fallback
+        except Exception:
+            logging.exception("加载本地语音回退组件失败")
+            return None
+
+        def _get(key, default=None):
+            try:
+                return config.get(key, default)
+            except Exception:
+                return default
+
+        asr_backend = str(_get("voice_chat_asr_backend", "doubao_cloud")
+                          or "doubao_cloud").strip().lower() or "doubao_cloud"
+        tts_backend = str(_get("voice_chat_tts_backend", "doubao_cloud")
+                          or "doubao_cloud").strip().lower() or "doubao_cloud"
+        has_local_gpu = asr_backend == "qwen3" or tts_backend == "gpt_sovits"
+
+        gate_decision = None
+        if include_gate and has_local_gpu:
+            try:
+                vram = int(_get("voice_chat_hw_vram_mb", -1))
+            except (TypeError, ValueError, OverflowError):
+                vram = -1
+            if vram >= 0:
+                try:
+                    gate_decision = voice_factory.configured_gpu_gate(
+                        config, explicit_asr=True, explicit_tts=True,
+                        whisper_installed=False)
+                except Exception:
+                    logging.debug("GPU 门评估失败（忽略）", exc_info=True)
+                    gate_decision = None
+
+        asr_status = None
+        tts_status = None
+        if include_status:
+            asr_mgr = getattr(self, "_asr_service_manager", None)
+            if asr_mgr is not None:
+                try:
+                    raw = asr_mgr.status()
+                    if isinstance(raw, dict):
+                        asr_status = raw
+                except Exception as exc:
+                    asr_status = {
+                        "state": "probe_failed",
+                        "reason": f"状态查询失败：{type(exc).__name__}: {exc}",
+                    }
+            tts_mgr = getattr(self, "_tts_service_manager", None)
+            if tts_mgr is not None:
+                try:
+                    raw = tts_mgr.status()
+                    if isinstance(raw, dict):
+                        tts_status = raw
+                except Exception as exc:
+                    tts_status = {
+                        "state": "probe_failed",
+                        "reason": f"状态查询失败：{type(exc).__name__}: {exc}",
+                    }
+
+        return voice_fallback.collect_local_fallback_candidates(
+            config,
+            gate_decision=gate_decision,
+            asr_status=asr_status,
+            tts_status=tts_status,
+            error_text=str(error_text or ""),
+            asr_autostart=self._config_flag("voice_chat_asr_autostart", True),
+            tts_autostart=self._config_flag("voice_chat_tts_autostart", True),
+        )
+
+    def _maybe_schedule_voice_fallback_dialog(self, *, error_text=None,
+                                              delay_ms: int = 250,
+                                              include_gate: bool = False,
+                                              include_status: bool = True):
+        """收集候选并延迟展示回退弹窗；无候选/重试确认中/未启用时不弹。
+
+        GPU 门默认不参与：本地服务启动后空闲显存会被本服务自身占用，事后重算
+        必然偏低；门禁只在启动本地服务前做一次（``include_gate=True``）。
+        """
+        try:
+            if not self._voice_chat_wanted():
+                return None
+        except Exception:
+            return None
+        if getattr(self, "_voice_fallback_retry_ack", False):
+            return None
+        text = error_text
+        if text is None:
+            text = getattr(self, "_voice_chat_failure_text", "") or ""
+        prompt = self._collect_voice_fallback_prompt(
+            error_text=text, include_gate=include_gate,
+            include_status=include_status)
+        if prompt is None:
+            return None
+        self._schedule_voice_fallback_dialog(prompt, delay_ms=delay_ms)
+        return prompt
+
+    def _schedule_voice_fallback_dialog(self, prompt, delay_ms: int = 250) -> None:
+        if prompt is None:
+            return
+        try:
+            if not self._voice_chat_wanted():
+                return
+        except Exception:
+            return
+        if getattr(self, "_voice_fallback_retry_ack", False):
+            return
+        if getattr(self, "app", None) is None:
+            self._notify_voice_fallback_unavailable(prompt)
+            return
+        try:
+            from PySide6.QtWidgets import QApplication
+            if QApplication.instance() is None:
+                self._notify_voice_fallback_unavailable(prompt)
+                return
+            from PySide6.QtCore import QTimer
+            self._voice_fallback_prompt = prompt
+            QTimer.singleShot(
+                max(0, int(delay_ms)), self._show_voice_fallback_dialog)
+        except Exception:
+            logging.debug("调度本地语音回退弹窗失败", exc_info=True)
+            self._notify_voice_fallback_unavailable(prompt)
+
+    def _notify_voice_fallback_unavailable(self, prompt) -> None:
+        message = str(getattr(prompt, "user_message", "") or prompt or "").strip()
+        if not message:
+            return
+        notify = getattr(self, "system_notify", None)
+        if callable(notify) and self._config_flag(
+                "system_notifications_enabled", True):
+            try:
+                notify("本地语音服务不可用", message,
+                       on_click=self._open_voice_chat_settings)
+                return
+            except Exception:
+                logging.exception("本地语音不可用系统通知失败")
+        logging.warning("本地语音服务不可用：%s", message)
+
+    def _show_voice_fallback_dialog(self) -> None:
+        try:
+            if not self._voice_chat_wanted():
+                return
+        except Exception:
+            return
+        if getattr(self, "_voice_fallback_retry_ack", False):
+            return
+        prompt = getattr(self, "_voice_fallback_prompt", None)
+        if prompt is None:
+            return
+        if getattr(self, "app", None) is None:
+            return
+        try:
+            from PySide6.QtWidgets import QApplication
+            if QApplication.instance() is None:
+                return
+            from .voice_fallback_dialog import VoiceFallbackDialog
+        except Exception:
+            logging.exception("加载本地语音回退弹窗失败")
+            return
+        dialog = getattr(self, "_voice_fallback_dialog", None)
+        valid = False
+        if dialog is not None:
+            try:
+                import shiboken6
+                valid = shiboken6.isValid(dialog)
+            except Exception:
+                valid = True
+        if valid and hasattr(dialog, "update_prompt"):
+            dialog.update_prompt(prompt)
+        elif valid:
+            self._close_voice_fallback_dialog()
+            dialog = None
+            valid = False
+        if not valid:
+            inst = getattr(self, "instance", None)
+            parent = getattr(inst, "win", None) if inst is not None else None
+            dialog = VoiceFallbackDialog(
+                prompt,
+                parent=parent,
+                on_switch_cloud=self._voice_fallback_switch_to_cloud,
+                on_retry_local=self._voice_fallback_retry_local,
+                on_later=self._voice_fallback_later,
+            )
+            dialog.setModal(False)
+            dialog.setWindowModality(Qt.WindowModality.NonModal)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dialog.finished.connect(self._voice_fallback_dialog_finished)
+            self._voice_fallback_dialog = dialog
+        try:
+            if dialog.isMinimized():
+                dialog.showNormal()
+            else:
+                dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+        except Exception:
+            logging.exception("展示本地语音回退弹窗失败")
+
+    def _voice_fallback_dialog_finished(self, *_args) -> None:
+        self._voice_fallback_dialog = None
+
+    def _close_voice_fallback_dialog(self) -> None:
+        dialog = getattr(self, "_voice_fallback_dialog", None)
+        self._voice_fallback_dialog = None
+        self._voice_fallback_prompt = None
+        if dialog is not None:
+            try:
+                dialog.close()
+            except Exception:
+                logging.debug("关闭本地语音回退弹窗失败", exc_info=True)
+
+    def _notify_voice_fallback_user(self, text: str) -> None:
+        text = str(text or "").strip()
+        if not text:
+            return
+        targets = getattr(self, "_voice_chat_bubble_targets", None)
+        if callable(targets):
+            try:
+                for target in targets():
+                    shower = getattr(target, "show_bubble", None)
+                    if not callable(shower):
+                        continue
+                    try:
+                        if shower(text, 9000):
+                            return
+                    except Exception:
+                        logging.exception("本地语音回退提示冒泡失败")
+            except Exception:
+                logging.debug("枚举语音回退气泡落点失败", exc_info=True)
+        notify = getattr(self, "system_notify", None)
+        if callable(notify) and self._config_flag(
+                "system_notifications_enabled", True):
+            try:
+                notify("语音对话", text)
+                return
+            except Exception:
+                logging.exception("本地语音回退提示系统通知失败")
+        logging.warning("本地语音回退提示：%s", text)
+
+    def _voice_fallback_switch_to_cloud(self) -> None:
+        prompt = getattr(self, "_voice_fallback_prompt", None)
+        try:
+            if prompt is not None:
+                from . import voice_fallback
+                updates, _saved = voice_fallback.switch_to_cloud_updates(
+                    self.config, prompt)
+                if updates:
+                    self._apply_voice_config_updates(updates)
+        except Exception:
+            logging.exception("切换豆包云写配置失败")
+        self._close_voice_fallback_dialog()
+        self._voice_chat_failure_text = None
+        try:
+            self._sync_voice_chat_service()
+        except Exception:
+            logging.exception("切换到豆包云后重建语音服务失败")
+        self._notify_voice_fallback_user(
+            "已切换到豆包云，下次启动会自动重试本地语音服务")
+
+    def _voice_fallback_retry_local(self) -> None:
+        self._close_voice_fallback_dialog()
+        self._voice_fallback_retry_ack = True
+        service = getattr(self, "voice_chat_service", None)
+        if service is not None:
+            try:
+                service.stop()
+            except Exception:
+                logging.exception("重试本地语音服务前停止旧服务失败")
+        self.voice_chat_service = None
+        self._voice_chat_started = False
+        self._voice_chat_config_sig = None
+        self._voice_chat_failure_text = None
+        hider = getattr(self, "_voice_chat_hide_bubble", None)
+        if callable(hider):
+            try:
+                hider()
+            except Exception:
+                logging.debug("重试本地语音服务前收起气泡失败", exc_info=True)
+        try:
+            self._sync_voice_chat_service()
+        except Exception:
+            logging.exception("重试本地语音服务失败")
+        self._notify_voice_fallback_user("正在重试本地语音服务…")
+
+    def _voice_fallback_later(self) -> None:
+        self._close_voice_fallback_dialog()
+
     def _start_voice_startup_orchestrator(self) -> None:
         """启动服务编排器：首启/有缺项时右下角逐项进度，全就绪自动消失（S1）。
 
@@ -2219,7 +3081,6 @@ class AppShell:
                 self.config,
                 tts_manager=getattr(self, "_tts_service_manager", None),
                 asr_manager=getattr(self, "_asr_service_manager", None),
-                douyinlive_manager=getattr(svc, "_danmaku_service_manager", None),
                 voice_service=svc,
                 voice_error=getattr(self, "_voice_chat_failure_text", "") or "",
                 notify=self._startup_notify,
@@ -2245,34 +3106,72 @@ class AppShell:
             logging.exception("启动服务编排器初始化失败（不阻断启动）")
 
     def _startup_notify(self, label: str, state: str, detail: str = ""):
-        """编排器进度回调：复用一条持久通知，逐步刷新进度文本（返回供编排器接管关闭）。"""
+        """编排器进度回调：用一只持久气泡列出正在启动/检查的服务清单并原地刷新。
+
+        每次启动（语音模块激活且语音对话开启）都会展示；全就绪后由
+        ``_startup_dismiss`` 短暂显示「全部服务已就绪」再收起；失败则保留可点击去设置。
+        """
         orch = getattr(self, "_startup_orchestrator", None)
         should_show = getattr(orch, "should_show", None)
         if callable(should_show) and not should_show():
             return None
         from .desktop_notify import DesktopNotification, position_stack
+        from .startup_orchestrator import (
+            format_progress_lines,
+            format_progress_summary,
+        )
+        steps = []
+        snapshot = getattr(orch, "snapshot", None)
+        if callable(snapshot):
+            try:
+                steps = list((snapshot() or {}).get("steps") or ())
+            except Exception:
+                steps = []
+        if steps:
+            lines = format_progress_lines(steps)
+            message = "\n".join(lines) if lines else "正在启动语音服务…"
+            progress = format_progress_summary(steps)
+        else:
+            marks = {"ok": "✓", "warn": "⚠", "fail": "✗", "pending": "…", "skip": "·"}
+            message = f"{marks.get(state, '')} {label}：{detail or state}"
+            progress = ""
+        if state in ("fail", "warn") and label in ("语音识别服务", "语音合成服务"):
+            # 本地服务异步启动失败：编排器先发现状态，顺带触发回退弹窗（显存/服务原因由纯逻辑判定）
+            try:
+                self._maybe_schedule_voice_fallback_dialog()
+            except Exception:
+                logging.debug("语音服务失败后调度回退弹窗失败", exc_info=True)
         if not isinstance(getattr(self, "_toast_windows", None), list):
             self._toast_windows = []
         toast = getattr(self, "_startup_toast", None)
         if toast is None or getattr(toast, "_closed", True):
             self._prune_toasts()
             toast = DesktopNotification(
-                "语音服务启动", "正在检查语音服务…",
+                "语音服务启动", message,
                 on_click=getattr(getattr(self, "_startup_orchestrator", None), "on_click", None),
                 persistent=True,
+                max_message_lines=10,
             )
             self._startup_toast = toast
             self._toast_windows.append(toast)
             toast.destroyed.connect(lambda _obj=None: self._prune_toasts())
             toast.show()
-        marks = {"ok": "✓", "warn": "⚠", "fail": "✗", "pending": "…", "skip": "·"}
-        toast.set_progress(f"{marks.get(state, '')} {label}：{detail or state}")
+        else:
+            setter = getattr(toast, "set_message", None)
+            if callable(setter):
+                try:
+                    setter(message)
+                except Exception:
+                    logging.debug("更新启动服务气泡清单失败", exc_info=True)
+        try:
+            toast.set_progress(progress)
+        except Exception:
+            logging.debug("更新启动服务气泡进度失败", exc_info=True)
         position_stack(self._toast_windows)
         return toast
 
     def _startup_dismiss(self) -> None:
-        """编排器收尾：保证最小显示时长（全就绪可能 0.06s 完成，一闪即逝用户看不到），
-        到时显示「全部就绪」再关；全 skip/无通知时直接收口，不显示就绪文案。"""
+        """编排器收尾：全就绪时短暂显示「全部服务已就绪」后收起气泡；全 skip 直接收口。"""
         from PySide6.QtCore import QTimer
         toast = getattr(self, "_startup_toast", None)
         if toast is None or getattr(toast, "_closed", True):
@@ -2283,16 +3182,15 @@ class AppShell:
         if callable(all_skipped) and all_skipped():
             self._startup_dismiss_now()
             return
-        elapsed_ms = (time.monotonic() - getattr(self, "_startup_t0", 0)) * 1000
-        min_ms = 3000
         try:
-            toast.set_progress("✓ 语音服务全部就绪")
+            set_title = getattr(toast, "set_title", None)
+            if callable(set_title):
+                set_title("语音服务已就绪")
+            toast.set_progress("✓ 全部服务已就绪")
         except Exception:
             pass
-        if elapsed_ms < min_ms:
-            QTimer.singleShot(int(min_ms - elapsed_ms), self._startup_dismiss_now)
-        else:
-            self._startup_dismiss_now()
+        # 全部就绪后短暂停留让用户看到勾选清单，再收起（不再长时间滞留）
+        QTimer.singleShot(1500, self._startup_dismiss_now)
 
     def _startup_dismiss_now(self) -> None:
         toast = getattr(self, "_startup_toast", None)
@@ -2300,6 +3198,14 @@ class AppShell:
         if toast is not None:
             try:
                 toast.dismiss()
+            except Exception:
+                pass
+        orch = getattr(self, "_startup_orchestrator", None)
+        is_finished = getattr(orch, "is_finished", None)
+        if callable(is_finished):
+            try:
+                if is_finished():
+                    self._startup_orchestrator = None
             except Exception:
                 pass
         if hasattr(self, "_toast_windows"):
@@ -2348,16 +3254,12 @@ class AppShell:
         提醒拦截（不覆盖提醒）。审批/问题气泡占位或飞行期跳过（蓝图 §12 坑 6）。
         """
         # 来源区分（S2）：载荷可能是 {"text","source"} dict 或纯字符串（旧契约）。
-        # 弹幕回复加「【弹幕】」前缀，麦克风回复原样——用户一眼分清谁在说。
-        source = ""
+        # 外部回合的气泡前缀由服务按 TurnProposal.display_prefix 生成，宿主原样上屏。
         if isinstance(text, dict):
-            source = str(text.get("source") or "")
             text = text.get("text", "")
         text = str(text or "").strip()
         if not text:
             return False
-        if source == "danmaku":
-            text = "【弹幕】" + text
         if not bool(self.config.get("voice_chat_bubble_enabled", True)):
             return False
         ttl_ms = min(12000, max(3000, len(text) * 180 + 1200))
@@ -2379,31 +3281,54 @@ class AppShell:
         return False
 
     def _voice_chat_bubble_fallback(self, text: str) -> None:
-        """气泡未上屏（不可见/飞行期）时的可见降级：每回合至多一次系统通知。
+        """气泡未上屏（不可见/设置页打开/飞行期）时的可见降级。
 
-        照 chime_service._bubble 范式走 ``system_notify``，但语音对话是逐句刷新，
-        不做每回合限一次会逐句刷屏：回合标志在 on_done/on_interrupt（都落
-        ``_voice_chat_hide_bubble``）清掉。审批态在调用方已提前跳过，不走这里。
+        语音对话按句刷新：首句创建右下角通知，后续句子**复用同一只通知原地更新
+        文案**并重置显示计时（此前每回合只发首句、后句全部丢弃，用户只看到第一句）。
+        通知被关闭/不可复用时再新建；on_done/on_interrupt（``_voice_chat_hide_bubble``）
+        清回合标志。审批态在调用方已提前跳过，不走这里。
         """
-        if getattr(self, "_voice_chat_bubble_fallback_notified", False):
-            return
-        self._voice_chat_bubble_fallback_notified = True
         notify = getattr(self, "system_notify", None)
-        if callable(notify) and bool(self.config.get("system_notifications_enabled", True)):
+        if not (callable(notify) and bool(self.config.get("system_notifications_enabled", True))):
+            logging.warning("语音对话气泡未上屏，且无法发系统通知：%s", text)
+            return
+        ttl_ms = min(12000, max(3000, len(text) * 180 + 1200))
+        toast = getattr(self, "_voice_chat_fallback_toast", None)
+        alive = toast is not None and not (
+            callable(getattr(toast, "is_closed", None)) and toast.is_closed())
+        setter = getattr(toast, "set_message", None) if alive else None
+        if callable(setter):
             try:
-                notify("语音对话", text)
+                setter(text)
+                touch = getattr(toast, "touch", None)
+                if callable(touch):
+                    touch(ttl_ms)
+                self._voice_chat_bubble_fallback_notified = True
                 return
             except Exception:
-                logging.exception("语音对话气泡降级通知失败")
-        logging.warning("语音对话气泡未上屏，且无法发系统通知：%s", text)
+                logging.exception("更新语音对话气泡降级通知失败")
+        try:
+            try:
+                toast = notify("语音对话", text, duration_ms=ttl_ms)
+            except TypeError:
+                toast = notify("语音对话", text)
+        except Exception:
+            logging.exception("语音对话气泡降级通知失败")
+            logging.warning("语音对话气泡未上屏，且无法发系统通知：%s", text)
+            return
+        self._voice_chat_bubble_fallback_notified = True
+        if toast is not None and callable(getattr(toast, "set_message", None)):
+            self._voice_chat_fallback_toast = toast
 
     def _voice_chat_hide_bubble(self) -> None:
         """收起语音对话气泡（打断/说完）：走宿主 owned-sticky 收口 API。
 
         hide_voice_bubble 自带守卫（文本所有权 + 无提醒占位 + 清 sticky 再 hide），
         修「只 hide 不清 sticky → 恢复链弹回」缺口；绝不代关他人气泡。
+        右下角降级通知保留到自身计时结束（最后一句仍可读），仅清回合与复用引用。
         """
         self._voice_chat_bubble_fallback_notified = False
+        self._voice_chat_fallback_toast = None
         owned = getattr(self, "_voice_chat_bubble_text", None)
         self._voice_chat_bubble_text = None
         if not owned:
@@ -2452,15 +3377,14 @@ class AppShell:
                 logging.exception("提示语音对话不可用时发通知失败")
         logging.warning("语音对话不可用：%s", text)
 
-    def _danmaku_config_signature(self) -> tuple:
-        """语音服务配置签名（原弹幕签名扩展）：任一服务相关键或 cookie **值**
-        变了就换签名（live 生效判据；只看存在性会漏掉重扫换号——2026-12-18 补）。
+    def _voice_chat_config_signature(self) -> tuple:
+        """语音服务配置签名：任一服务相关键变化就换签名（live 生效判据）。
 
-        纳入：弹幕键（含平台房间键/镜像、登录工具、douyinLive 目录、朗读开关）+
-        tts 后端/地址/参考音频/参考文本/语言/音色/自动拉起/服务目录 + asr 后端 +
-        端点三键 + 输入/输出设备 + 打断开关 + 人设提示词。``pet_volume`` 不在此列：
-        音量走 live ``VoiceChatService.set_volume``，改音量不重建服务。
-        cookie 只取哈希，不落日志。"""
+        纳入：tts 后端/地址/参考音频/参考文本/语言/音色/自动拉起/服务目录 +
+        asr 后端 + 端点三键 + 输入/输出设备 + 打断开关 + 人设提示词。
+        ``pet_volume`` 不在此列：音量走 live ``VoiceChatService.set_volume``，
+        改音量不重建服务。外部回合/插件配置不在此列（插件自己管理生命周期）。
+        """
         def _int(key, default):
             try:
                 return int(self.config.get(key, default))
@@ -2471,30 +3395,23 @@ class AppShell:
             rms = float(self.config.get("voice_chat_endpoint_rms", 300))
         except (TypeError, ValueError):
             rms = 300.0
-        import hashlib
-
-        from . import tts_secrets
-
-        cookie = tts_secrets.get("voice_chat/danmaku_cookie") or ""
-        cookie_sig = hashlib.sha256(cookie.encode("utf-8")).hexdigest()[:16] if cookie else ""
         chat_section = self.config.get("chat") or {}
         if isinstance(chat_section, dict):
             persona = str(chat_section.get("default_system_prompt") or "").strip()
         else:
             persona = ""
+        # 统一 AI 上下文指纹：模型 API（provider/端点/模型/Key 哈希/深度思考/联网）
+        # 与有效人设（角色 manifest 优先）任一变化都要重建语音对话服务，保证语音
+        # 对话与聊天窗/快速对话共用同一套 API 与人设。
+        try:
+            from .chat.ai_context import persona_fingerprint, provider_fingerprint
+
+            provider_sig = provider_fingerprint(self.config)
+            persona_sig = persona_fingerprint(self.config)
+        except Exception:  # noqa: BLE001 - 无聊天变体/测试替身保持基础签名
+            provider_sig = None
+            persona_sig = None
         return (
-            # 弹幕（既有维度 + 平台房间键/镜像 + 登录工具/服务目录）
-            bool(self.config.get("voice_chat_danmaku_enabled", False)),
-            str(self.config.get("voice_chat_danmaku_platform") or "off").strip().lower(),
-            str(self.config.get("voice_chat_danmaku_room_id") or "").strip(),
-            str(self.config.get("voice_chat_danmaku_bili_room_id") or "").strip(),
-            str(self.config.get("voice_chat_danmaku_douyin_live_id") or "").strip(),
-            str(self.config.get("voice_chat_danmaku_cli_path") or "").strip(),
-            str(self.config.get("voice_chat_danmaku_douyinlive_dir") or "").strip(),
-            bool(self.config.get("voice_chat_danmaku_speak", True)),
-            _int("voice_chat_danmaku_batch_window_ms", 2000),
-            _int("voice_chat_danmaku_cooldown_ms", 3000),
-            cookie_sig,
             # 语音合成 / 识别 / 端点 / 设备 / 人设（构建期消费键）
             str(self.config.get("voice_chat_tts_backend") or "doubao_cloud").strip().lower(),
             str(self.config.get("voice_chat_tts_url") or "http://127.0.0.1:9880").strip(),
@@ -2519,6 +3436,8 @@ class AppShell:
             _int("voice_chat_input_device", -1),
             _int("voice_chat_output_device", -1),
             persona,
+            provider_sig,
+            persona_sig,
         )
 
     def _sync_voice_chat_service(self) -> None:
@@ -2527,13 +3446,14 @@ class AppShell:
         ``start()`` 与 ``_apply_external_config_change()`` 都挂这里：独立设置进程
         保存出来的开关**只在后者的路径上**才能生效（蓝图 §12 坑 1 死开关）。
         """
+        started_now = False
         if self._voice_chat_wanted():
             service = getattr(self, "voice_chat_service", None)
-            signature = self._danmaku_config_signature()
-            tracked = getattr(self, "_voice_chat_danmaku_signature", None)
+            signature = self._voice_chat_config_signature()
+            tracked = getattr(self, "_voice_chat_config_sig", None)
             if service is not None and tracked is not None and tracked != signature:
-                # 服务配置改配（弹幕/合成/识别/端点/输入输出设备）：停旧服务后按
-                # 新配置重建。改配是低频操作，重建代价（重连采集、重新起泵/麦）
+                # 服务配置改配（合成/识别/端点/输入输出设备）：停旧服务后按
+                # 新配置重建。改配是低频操作，重建代价（重新起泵/麦）
                 # 可以接受；新旧对象的 stop/start 都走既有启停缝。主音量
                 # pet_volume 不在签名里，走 live set_volume 不重建。
                 try:
@@ -2543,7 +3463,7 @@ class AppShell:
                 finally:
                     self.voice_chat_service = None
                     self._voice_chat_started = False
-                    self._voice_chat_danmaku_signature = None
+                    self._voice_chat_config_sig = None
                 self._voice_chat_hide_bubble()
                 service = None
             service = self._ensure_voice_chat_service()
@@ -2551,15 +3471,25 @@ class AppShell:
                 # 构建失败（缺密钥/构建入口异常）：收口可能已拉起的本地服务。
                 self._sync_tts_service_lifecycle(wanted=False)
                 self._sync_asr_service_lifecycle(wanted=False)
+                try:
+                    self._maybe_schedule_voice_fallback_dialog()
+                except Exception:
+                    logging.exception("收集本地语音回退候选失败")
                 return
             if getattr(self, "voice_chat_service", None) is not service:
                 self.voice_chat_service = service
-            if getattr(self, "_voice_chat_danmaku_signature", None) is None:
-                self._voice_chat_danmaku_signature = signature
+            if getattr(self, "_voice_chat_config_sig", None) is None:
+                self._voice_chat_config_sig = signature
             if not getattr(self, "_voice_chat_started", False):
                 # 本地 TTS / ASR 服务必须先于 VoiceChatService.start() 拉起，否则
                 # start() 内的 warmup 线程连不上服务必失败；warmup 另由
                 # _gate_local_tts_warmup 等到服务真正 running 再执行。
+                # GPU 门只在拉起本地服务之前评估一次（此时空闲显存不含本服务占用）。
+                try:
+                    self._maybe_schedule_voice_fallback_dialog(
+                        error_text="", include_gate=True, include_status=False)
+                except Exception:
+                    logging.exception("启动前 GPU 门评估失败")
                 self._sync_tts_service_lifecycle(wanted=True)
                 self._sync_asr_service_lifecycle(wanted=True)
                 self._gate_local_tts_warmup(service)
@@ -2574,14 +3504,19 @@ class AppShell:
                         logging.exception("清理半启动语音对话服务失败")
                     self.voice_chat_service = None
                     self._voice_chat_started = False
-                    self._voice_chat_danmaku_signature = None
+                    self._voice_chat_config_sig = None
                     self._sync_tts_service_lifecycle(wanted=False)
                     self._sync_asr_service_lifecycle(wanted=False)
                     self._voice_chat_hide_bubble()
                     self._notify_voice_chat_unavailable(
                         f"语音对话启动失败：{reason}（请检查语音设置中的密钥、音频设备与本地服务）")
+                    try:
+                        self._maybe_schedule_voice_fallback_dialog()
+                    except Exception:
+                        logging.exception("收集本地语音回退候选失败")
                     return
                 self._voice_chat_started = True
+                started_now = True
         elif getattr(self, "voice_chat_service", None) is not None:
             try:
                 self.voice_chat_service.stop()
@@ -2590,7 +3525,7 @@ class AppShell:
             finally:
                 self.voice_chat_service = None
                 self._voice_chat_started = False
-                self._voice_chat_danmaku_signature = None
+                self._voice_chat_config_sig = None
             # sticky 气泡不会被自动收起：停服时显式收一次，免得停在屏幕上
             self._voice_chat_hide_bubble()
             self._sync_tts_service_lifecycle(wanted=False)
@@ -2600,6 +3535,21 @@ class AppShell:
             self._sync_asr_service_lifecycle(wanted=False)
         if not self._voice_chat_wanted():
             self._close_voice_setup_dialog()
+            self._close_voice_fallback_dialog()
+        else:
+            try:
+                self._maybe_schedule_voice_fallback_dialog()
+            except Exception:
+                logging.exception("收集本地语音回退候选失败")
+        # 运行期切换识别/合成引擎或重新启用语音对话：重启后拉起启动进度气泡，
+        # 逐项显示「语音识别服务：正在启动…」并在就绪后收起（首次启动由 start()
+        # 末尾的显式调用负责，这里只在 _started_once 之后触发，避免重复）。
+        if started_now and getattr(self, "_started_once", False):
+            logging.info("[voice] 运行期语音服务重启/启动，重新拉起启动进度气泡")
+            try:
+                self._start_voice_startup_orchestrator()
+            except Exception:
+                logging.exception("运行期语音服务启动后拉起进度气泡失败")
 
     # ------------------------------------------------------------ 主音量（pet_volume）
     def set_pet_volume(self, value) -> None:
@@ -2650,7 +3600,14 @@ class AppShell:
 
     def _ensure_tts_service_manager(self):
         """懒构建本地 TTS 服务管理器（蓝图 §3.85）；目录/地址改了即重建。"""
-        service_dir = str(self.config.get("voice_chat_tts_service_dir") or "")
+        service_dir = str(self.config.get("voice_chat_tts_service_dir") or "").strip()
+        if not service_dir:
+            try:
+                from .service_pack_host import resolve_tts_service_dir
+
+                service_dir = resolve_tts_service_dir(self.config)
+            except Exception:
+                logging.exception("解析本地 TTS 服务包目录失败")
         url = str(self.config.get("voice_chat_tts_url") or "http://127.0.0.1:9880")
         mgr = getattr(self, "_tts_service_manager", None)
         if mgr is not None and getattr(self, "_tts_manager_key", None) == (service_dir, url):
@@ -2661,10 +3618,13 @@ class AppShell:
             except Exception:
                 logging.exception("重建前停止本地 TTS 服务失败")
         from realtime_voice_chat.tts_service import GptSovitsServiceManager
+
+        from . import win_job
         mgr = GptSovitsServiceManager(
             service_dir=service_dir, url=url,
             status_path=str(self.config.dir / "voice-tts-service.json"),
             log=lambda msg: logging.info("[voice-tts] %s", msg),
+            adopt=win_job.adopt,
         )
         self._tts_service_manager = mgr
         self._tts_manager_key = (service_dir, url)
@@ -2746,18 +3706,28 @@ class AppShell:
                     logging.exception("停止本地 TTS 服务失败")
 
     def _ensure_asr_service_manager(self):
-        """懒构建本地 ASR 服务管理器；目录/地址/模型/设备改了即重建。"""
+        """懒构建本地 ASR 服务管理器；后端/目录/地址/模型/设备改了即重建。"""
+        from realtime_voice_chat.asr_service import (
+            LocalAsrServiceManager,
+            state_file_name_for_backend,
+        )
+        from . import voice_factory as _voice_factory
+
+        backend = self._resolved_asr_backend()
         service_dir = str(self.config.get("voice_chat_asr_service_dir") or "")
         url = (
             str(self.config.get("voice_chat_asr_url") or "").strip()
-            or "http://127.0.0.1:8001"
+            or _voice_factory.default_local_asr_url(backend)
         )
         model_dir = str(self.config.get("voice_chat_asr_model_dir") or "")
         device = (
             str(self.config.get("voice_chat_asr_device") or "auto").strip()
             or "auto"
         )
-        key = (service_dir, url, model_dir, device)
+        language = (
+            str(self.config.get("voice_chat_asr_language") or "zh").strip() or "zh"
+        )
+        key = (backend, service_dir, url, model_dir, device, language)
         mgr = getattr(self, "_asr_service_manager", None)
         if mgr is not None and getattr(self, "_asr_manager_key", None) == key:
             return mgr
@@ -2766,20 +3736,23 @@ class AppShell:
                 mgr.stop_owned()
             except Exception:
                 logging.exception("重建前停止本地 ASR 服务失败")
-        from realtime_voice_chat.asr_service import LocalAsrServiceManager
-
         base_dir = getattr(self.config, "dir", None)
+        from . import win_job
         mgr = LocalAsrServiceManager(
             service_dir=service_dir,
             url=url,
             status_path=(
-                str(base_dir / "voice-asr-service.json") if base_dir else ""
+                str(base_dir / state_file_name_for_backend(backend))
+                if base_dir else ""
             ),
             model_dir=model_dir,
             model="",
             device=device,
             config_dir=str(base_dir) if base_dir else "",
+            language=language,
+            backend=backend,
             log=lambda msg: logging.info("[voice-asr] %s", msg),
+            adopt=win_job.adopt,
         )
         self._asr_service_manager = mgr
         self._asr_manager_key = key
@@ -2924,6 +3897,8 @@ class AppShell:
         self._apply_pet_volume()
         # 抽签的预合成也随配置收敛：音色/语速一变，缓存键就变了，必须重合。
         self._sync_divination_service()
+        # 记忆整理调度：总开关/自动提取开关变化时启停 QTimer。
+        self._sync_memory_scheduler()
         # 台词语音预缓存同样在这里收敛：设置页默认跑在独立进程
         # （settings_process_isolation），进程内对话框那条保存链根本不会执行——
         # 少了这一行，用户打开开关并保存后本次运行一个文件都不生成（issue #305）。
@@ -3481,6 +4456,13 @@ class AppShell:
         if not self._on_about_to_quit_connected:
             self.app.aboutToQuit.connect(self._on_about_to_quit)
             self._on_about_to_quit_connected = True
+        # 启动时恢复上次未完成/失败的更新状态（保留上一版回滚信息；只读盘+状态写回）。
+        if not getattr(self, "_update_recovery_done", False):
+            self._update_recovery_done = True
+            try:
+                self._recover_interrupted_update()
+            except Exception:
+                logging.exception("启动时恢复中断更新失败")
         character_id = str(self.config.get('character', catalog.DEFAULT_CHARACTER))
         logging.info('当前形象: %s', character_id)
         # 拓扑分流（T5/4.1a + T4 Phase A）：唯一读取点是
@@ -3537,11 +4519,23 @@ class AppShell:
         # "本分钟是否让位"。顺序反了会出现"报时先响、节日后响"从而两者都出声。
         self._sync_festival_service()
         self._sync_chime_service()
+        # 本地语音回退：先恢复上次切云前待重试的本地后端（仅当前仍为云/空时），
+        # 再按新配置同步语音服务；重试本地确认标记每次启动重置。
+        self._voice_fallback_retry_ack = False
+        try:
+            self._restore_pending_local_retries_startup()
+        except Exception:
+            logging.exception("恢复本地语音待重试配置失败")
         # 实时语音对话：默认关，关着时是 no-op；开启后要在事件循环里起泵起麦，
         # 故放在壳/窗就绪之后、与其它进程级服务同批同步。
         self._sync_voice_chat_service()
         # 主音量：在语音服务就绪之后下发（点音设备的池此前已由 _build_window 预热）。
         self._apply_pet_volume()
+        # 插件宿主：窗口/配置/语音服务就绪后懒建并加载已启用插件（异常隔离）。
+        self._start_plugins()
+        # 启动时检查一次新版本（每次运行一次，后台线程+气泡提示）；自动更新默认关。
+        self._schedule_startup_update_check()
+        self._schedule_auto_update_tick()
         # 启动服务状态弹窗：逐项进度（右下角），全就绪自动消失，仅首启/有缺项时显示。
         self._start_voice_startup_orchestrator()
         # 每日一签：**启动就同步**，让「抽签中...」与今天那段签文在后台先合好。
@@ -3552,6 +4546,8 @@ class AppShell:
         # 设置页进程隔离：启动即装 config 目录 watcher，独立设置进程落盘后由它
         # 合并进运行期（开关关闭时不装，完全走旧路径）。
         self._install_config_watcher()
+        # sleep-time 记忆整理：启动触发一次每日整理，之后由 QTimer 按空闲触发。
+        self._sync_memory_scheduler()
         QTimer.singleShot(3500, self.instance._check_autostart_wanted)
         QTimer.singleShot(4000, self._maybe_autostart_harness)
         # 启动时补一次：点击动画绑定对话框不走设置页保存信号，改动要等下次启动才被
@@ -3563,6 +4559,8 @@ class AppShell:
         self._install_session_watcher()
         # 全局快捷键：壳已就绪才装（分发目标是壳的三个既有入口），默认全不绑。
         self._install_global_hotkeys()
+        # 首次启动阶段结束：此后运行期语音服务（重）启动时才触发启动进度气泡。
+        self._started_once = True
         self._announce_slot0_profile_problem()
 
     def _announce_slot0_profile_problem(self) -> None:
@@ -3961,37 +4959,36 @@ class AppShell:
             return []
 
     # ------------------------------------------------------------ 退出收口
-    def _on_about_to_quit(self) -> None:
-        """退出前保存各窗位置并释放资源（全进程「全部退出」语义，R5 切分）。
+    def _run_exit_step(self, label: str, step, *, slow_ms: float = 100.0) -> None:
+        """执行一个退出收口步骤：异常隔离 + 慢步骤耗时日志。"""
+        started = time.perf_counter()
+        try:
+            step()
+        except Exception:
+            logging.exception("退出收口步骤失败（%s）", label)
+        finally:
+            elapsed = (time.perf_counter() - started) * 1000.0
+            if elapsed >= slow_ms:
+                logging.info("退出收口：%s %.0f ms", label, elapsed)
 
-        aboutToQuit 只绑定一次自本控制器；切换角色会重建桌宠窗口，信号
-        触发时读取当前窗口（经 ``self.instance.win``），避免调用已延迟销毁
-        的旧窗口。
+    def _stop_voice_chat_for_exit(self) -> None:
+        """退出时以短等待停掉实时语音对话服务，避免外部队列/播放/写盘等待叠加。"""
+        service = getattr(self, "voice_chat_service", None)
+        if service is None:
+            return
+        stop = getattr(service, "stop", None)
+        if callable(stop):
+            try:
+                stop(join_timeout=0.8)
+            except TypeError:
+                stop()
+        self.voice_chat_service = None
+        self._voice_chat_started = False
+        self._voice_chat_config_sig = None
 
-        R5 切分：**窗级**项（位置/预热/Agent/各窗会话保存/slot 锁/每窗自持的
-        碰撞会话）逐窗收口；批5.3 起共享解码 hub 为进程级（shutdown 为 no-op），
-        **进程级**收口仅剩 hub ``stop_all()`` 与 ``close_all_writers(permanent=True)``
-        各停一次——多窗下任一窗退出不许停进程级资源，只有「全部退出」才收口
-        （这也是「退出这只」与「全部退出」的核心差异）。
-        """
-        # 纯桌宠版（打包排除 ``pet.chat``）里这个模块根本不存在：模块级无条件 import
-        # 会让正常退出在**第一步**就 ModuleNotFoundError，而它发生在 ``_mark_session_ending``
-        # / ``_quitting`` 等收口之前——位置回写、共享子系统停表、ffmpeg reader 收尾全部
-        # 被跳过（2026-10-10 终审「no-chat 变体 normal quit 提前异常」）。改成能力守卫内
-        # 的按需 import：没有 chat 就没有会话写盘 worker 要收，跳过是正确答案。
-        # issue #111：先关 ffmpeg spawn 闸门，再走正常退出收口——正常退出路径
-        # （托盘退出/最后窗口关闭）同样落在关机前后，绝不能在里面再派生 reader。
-        # 「正常退出兜底」标记（ops5.5 终审 C2）：本槽先于 SessionWatcher 的
-        # aboutToQuit→arm 执行（Qt 按连接序调槽），``_on_session_end`` 凭它区分
-        # 「真会话结束」与「正常退出兜底」，只有前者才置 ``_session_end_done``。
-        self._plain_about_to_quit = True
-        self._mark_session_ending()
-        # 退出标记（R2 第五缺口）：在途自动拉起 worker 凭它中止或补偿收口——
-        # 否则「退出时登记表为空 → worker 随后 spawn 登记」会留下永远无人收的进程。
-        self._quitting = True
-        self._flush_chat_memory_hits()
-        # 窗级收口：逐窗保存位置、停本窗预热与 Agent、提交本窗会话
-        for inst in self._instances:
+    def _cleanup_windows_for_exit(self) -> None:
+        """逐窗保存位置、暂停预热、取消供给线程、保存会话与关闭 broker。"""
+        for inst in list(getattr(self, "_instances", ()) or ()):
             win = inst.win
             if win is not None:
                 try:
@@ -4031,76 +5028,114 @@ class AppShell:
                 inst.broker_facade.shutdown()
             except Exception:
                 logging.exception("退出时关闭 broker facade 失败")
-        # 会话异步写盘（B8）：全部会话已保存，再永久关闭写盘 worker
-        #（关掉后迟到的 queued 回调提交会被明确拒绝）。
-        if self.todo_service is not None:
-            self.todo_service.stop()
-        # 语音报时同为进程级懒服务，退出必须一并停：其无主 QTimer 的 timeout
-        # 连接从 Qt C++ 侧强引用住整个对象图（理由同 todo_service，见
-        # _shutdown_live_for_tests 注释）；不停则退出期仍在跑 20s tick，且
-        # 飞行中的合成线程会经信号桥回 GUI 线程回放、触碰正在析构的窗口。
-        # 回复朗读先摘订阅再随通道一起收（它自己还挂着 ChatService 的类级订阅表，
-        # 不摘就是退出期往已析构对象上回调）。
-        self._release_chat_reply_reader()
-        if self.voice_chime_service is not None:
-            self.voice_chime_service.stop()
-        # 节日提醒同为进程级懒服务，退出必须一并停（理由同 voice_chime_service）。
-        if self.festival_service is not None:
-            self.festival_service.stop()
-        # 实时语音对话：停麦/停泵/停播放线程（服务无主 QTimer 时同样强引用对象图）。
-        self._teardown_voice_startup_orchestrator()
-        self._close_voice_setup_dialog()
-        if getattr(self, "voice_chat_service", None) is not None:
-            try:
-                self.voice_chat_service.stop()
-            except Exception:
-                logging.exception("退出时停止语音对话服务失败")
-            self.voice_chat_service = None
-            self._voice_chat_started = False
-            self._voice_chat_danmaku_signature = None
+
+    def _close_chat_writers_for_exit(self) -> None:
+        """永久关闭会话写盘 worker（纯桌宠构建无 chat 模块时跳过）。"""
+        try:
+            from .chat import session_store as _session_store
+        except ImportError:
+            logging.info("退出收口：本构建没有 chat 模块，跳过会话写盘收口")
+            return
+        try:
+            if not _session_store.close_all_writers(timeout=2.0, permanent=True):
+                logging.warning("退出时会话写盘 worker 未干净关闭")
+        except Exception:
+            logging.exception("退出时关闭会话写盘 worker 失败")
+
+    def _on_about_to_quit(self) -> None:
+        """退出前保存各窗位置并释放资源（全进程「全部退出」语义，R5 切分）。
+
+        aboutToQuit 只绑定一次自本控制器；切换角色会重建桌宠窗口，信号
+        触发时读取当前窗口（经 ``self.instance.win``），避免调用已延迟销毁
+        的旧窗口。
+
+        R5 切分：**窗级**项（位置/预热/Agent/各窗会话保存/slot 锁/每窗自持的
+        碰撞会话）逐窗收口；批5.3 起共享解码 hub 为进程级（shutdown 为 no-op），
+        **进程级**收口仅剩 hub ``stop_all()`` 与 ``close_all_writers(permanent=True)``
+        各停一次——多窗下任一窗退出不许停进程级资源，只有「全部退出」才收口
+        （这也是「退出这只」与「全部退出」的核心差异）。
+
+        退出体验：每个阶段独立容错并记录慢步骤耗时；语音链路按 ``join_timeout``
+        快停、本地 TTS/ASR 外部服务紧随其后停止（含显存释放），其余清理再做。
+        """
+        # 纯桌宠版（打包排除 ``pet.chat``）里这个模块根本不存在：模块级无条件 import
+        # 会让正常退出在**第一步**就 ModuleNotFoundError，而它发生在 ``_mark_session_ending``
+        # / ``_quitting`` 等收口之前——位置回写、共享子系统停表、ffmpeg reader 收尾全部
+        # 被跳过（2026-10-10 终审「no-chat 变体 normal quit 提前异常」）。改成能力守卫内
+        # 的按需 import：没有 chat 就没有会话写盘 worker 要收，跳过是正确答案。
+        # issue #111：先关 ffmpeg spawn 闸门，再走正常退出收口——正常退出路径
+        # （托盘退出/最后窗口关闭）同样落在关机前后，绝不能在里面再派生 reader。
+        # 「正常退出兜底」标记（ops5.5 终审 C2）：本槽先于 SessionWatcher 的
+        # aboutToQuit→arm 执行（Qt 按连接序调槽），``_on_session_end`` 凭它区分
+        # 「真会话结束」与「正常退出兜底」，只有前者才置 ``_session_end_done``。
+        self._plain_about_to_quit = True
+        self._mark_session_ending()
+        # 退出标记（R2 第五缺口）：在途自动拉起 worker 凭它中止或补偿收口——
+        # 否则「退出时登记表为空 → worker 随后 spawn 登记」会留下永远无人收的进程。
+        self._quitting = True
+        exit_started = time.perf_counter()
+        logging.info("退出收口开始")
+
+        # 1) 语音链路与外部本机服务优先收口：先停麦克风/播放/外部回合与本地 TTS/ASR，
+        # 即使后面的窗口或共享子系统清理耗时，外部服务进程与显存也已释放。
+        self._run_exit_step("停止插件", self._stop_plugins_for_exit)
+        self._run_exit_step("停止自动更新定时器", self._stop_auto_update_timer)
+        self._run_exit_step("停止语音对话服务", self._stop_voice_chat_for_exit)
+        self._run_exit_step("释放回复朗读订阅", self._release_chat_reply_reader)
+        chime = getattr(self, "voice_chime_service", None)
+        if chime is not None:
+            self._run_exit_step("停止语音报时", chime.stop)
+        festival = getattr(self, "festival_service", None)
+        if festival is not None:
+            self._run_exit_step("停止节日提醒", festival.stop)
+        self._run_exit_step("收口启动编排器", self._teardown_voice_startup_orchestrator)
+        self._run_exit_step("关闭语音配置弹窗", self._close_voice_setup_dialog)
+        self._run_exit_step("关闭语音回退弹窗", self._close_voice_fallback_dialog)
         # 本地合成/识别服务随桌宠退出（仅本进程自拉起的；用户自启的不接管不杀）。
-        self._sync_tts_service_lifecycle(wanted=False)
-        self._sync_asr_service_lifecycle(wanted=False)
+        self._run_exit_step(
+            "停止本地 TTS 服务",
+            lambda: self._sync_tts_service_lifecycle(wanted=False))
+        self._run_exit_step(
+            "停止本地 ASR 服务",
+            lambda: self._sync_asr_service_lifecycle(wanted=False))
+
+        # 2) 待办/记忆与窗口资源
+        self._run_exit_step("收口记忆整理调度", self._stop_memory_scheduler_for_exit)
+        self._run_exit_step("冲刷对话记忆命中", self._flush_chat_memory_hits)
+        todo = getattr(self, "todo_service", None)
+        if todo is not None:
+            self._run_exit_step("停止待办提醒", todo.stop)
+        self._run_exit_step("收口窗口资源", self._cleanup_windows_for_exit)
+
+        # 3) 进程级收口：自拉起服务、会话写盘、快捷键、共享子系统与设置监听
         # 退出收口：停掉本进程自拉起的 dsh web（父进程退出不带走 CREATE_NO_WINDOW
         # 的子进程，实机确认桌宠退出后 node 仍活着——只能由宿主自己收）。
         # 只杀自拉起登记表里且命令行复核通过的那个：用户手动起的实例不受影响。
-        #
         # 会话结束（关机/注销）路径整段跳过：那条路径的纪律是「静默、快速、不再
         # 派生任何进程」（issue #111 的 0xc0000142 就是关机窗口里派生进程引起的），
         # taskkill 与 Get-CimInstance 同样属于派生，且机器马上断电、收口无收益。
         if not getattr(self, "_session_end_done", False):
-            self._stop_self_launched_harness()
-        try:
-            from .chat import session_store as _session_store
-
-            if not _session_store.close_all_writers(permanent=True):
-                logging.warning("退出时会话写盘 worker 未干净关闭")
-        except ImportError:
-            logging.info("退出收口：本构建没有 chat 模块，跳过会话写盘收口")
-        except Exception:
-            logging.exception("退出时关闭会话写盘 worker 失败")
+            self._run_exit_step("停止自拉起 dsh 服务", self._stop_self_launched_harness)
+        self._run_exit_step("关闭会话写盘 worker", self._close_chat_writers_for_exit)
         # 批5.2a：进程级共享子系统收口（agent_link / proactive / 全屏 watcher）。
         # 单窗关闭（退出这只）不触发——只有「全部退出」才停共享子系统。
         hotkeys = getattr(self, "_hotkeys", None)
         if hotkeys is not None:
-            try:
-                hotkeys.uninstall()
-            except Exception:
-                logging.debug("注销全局快捷键失败", exc_info=True)
-        if self._shared is not None:
-            try:
-                self._shared.stop_all()
-            except Exception:
-                logging.exception("退出时关闭共享子系统失败")
+            self._run_exit_step("注销全局快捷键", hotkeys.uninstall)
+        shared = getattr(self, "_shared", None)
+        if shared is not None:
+            self._run_exit_step("关闭共享子系统", shared.stop_all)
         # 批5.3：进程级共享解码 hub 收口（全部退出时才停；各窗的源/订阅早已
         # 由窗 closeEvent/_switch 的 shareable_end 逐素材收敛）。
-        try:
-            self._decode_hub.stop_all()
-        except Exception:
-            logging.exception("退出时关闭共享解码 hub 失败")
+        decode_hub = getattr(self, "_decode_hub", None)
+        if decode_hub is not None:
+            self._run_exit_step("关闭共享解码 hub", decode_hub.stop_all)
         # 设置页进程隔离：释放 config 目录 watcher 与两个定时器（无主 QTimer 的
         # timeout 连接会从 Qt C++ 侧强引用住本对象图，不停则阻碍回收）。
-        self._teardown_config_watcher()
+        self._run_exit_step("卸载设置目录监听", self._teardown_config_watcher)
+        logging.info(
+            "退出收口完成：总耗时 %.0f ms",
+            (time.perf_counter() - exit_started) * 1000.0)
 
     def _flush_chat_memory_hits(self) -> None:
         """退出前冲刷对话记忆命中队列（L2）：带总超时，失败只记日志。"""
@@ -4112,6 +5147,143 @@ class AppShell:
             flush_pending_hits(timeout=2.0)
         except Exception:
             logging.exception("退出时冲刷对话记忆命中失败")
+
+    # ------------------------------------------------------------ sleep-time 记忆整理
+    _MEMORY_SCHEDULER_TICK_MS = 60_000
+
+    def _memory_scheduler_wanted(self) -> bool:
+        try:
+            from .memory.scheduler import scheduler_enabled
+        except Exception:
+            return False
+        return scheduler_enabled(self.config)
+
+    def _memory_character_id(self) -> str:
+        try:
+            from .chat.ai_context import resolve_character_id
+
+            return resolve_character_id(self.config)
+        except Exception:
+            return str(self.config.get("character", "shenshen") or "shenshen")
+
+    def _memory_semantic_enabled(self) -> bool:
+        try:
+            raw = self.config.get("memory_semantic_enabled", True)
+        except Exception:
+            raw = True
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ("0", "false", "no", "off", "")
+        return bool(raw)
+
+    def _build_memory_scheduler_service(self):
+        from .memory.service import MemoryService
+
+        return MemoryService.for_config(
+            self.config,
+            character_id=self._memory_character_id(),
+            channel="chat",
+            semantic_enabled=self._memory_semantic_enabled(),
+        )
+
+    def _ensure_memory_scheduler(self):
+        scheduler = getattr(self, "_memory_scheduler", None)
+        if scheduler is not None:
+            return scheduler
+        from .memory.scheduler import MemoryScheduler, build_chat_llm_call
+
+        timer = getattr(self, "_memory_scheduler_timer", None)
+        if timer is None:
+            timer = QTimer()
+            timer.setInterval(self._MEMORY_SCHEDULER_TICK_MS)
+            timer.timeout.connect(self._on_memory_scheduler_tick)
+            self._memory_scheduler_timer = timer
+        self._memory_scheduler = MemoryScheduler(
+            self.config,
+            memory_service_factory=self._build_memory_scheduler_service,
+            llm_call_factory=lambda: build_chat_llm_call(self.config),
+            timer_stop=timer.stop,
+        )
+        return self._memory_scheduler
+
+    def _stop_memory_scheduler_timer(self) -> None:
+        timer = getattr(self, "_memory_scheduler_timer", None)
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except RuntimeError:
+            pass
+
+    def _sync_memory_scheduler(self) -> None:
+        """按配置启停 sleep-time 记忆整理定时器；启动时触发一次每日整理。"""
+        try:
+            wanted = self._memory_scheduler_wanted()
+            if wanted:
+                scheduler = self._ensure_memory_scheduler()
+                timer = getattr(self, "_memory_scheduler_timer", None)
+                if timer is not None:
+                    try:
+                        if not timer.isActive():
+                            timer.start()
+                    except RuntimeError:
+                        pass
+                scheduler.start()
+            else:
+                self._stop_memory_scheduler_timer()
+        except Exception:
+            logging.exception("同步记忆整理调度失败")
+
+    def _on_memory_scheduler_tick(self) -> None:
+        scheduler = getattr(self, "_memory_scheduler", None)
+        if scheduler is None:
+            return
+        try:
+            scheduler.tick(idle_seconds=self._system_idle_seconds())
+        except Exception:
+            logging.exception("记忆整理定时检查失败")
+
+    @staticmethod
+    def _system_idle_seconds() -> float | None:
+        """系统级用户空闲秒数（Windows GetLastInputInfo）；不支持时返回 None。"""
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _LastInputInfo(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("dwTime", wintypes.DWORD),
+                ]
+
+            info = _LastInputInfo()
+            info.cbSize = ctypes.sizeof(_LastInputInfo)
+            if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+                return None
+            elapsed_ms = int(ctypes.windll.kernel32.GetTickCount()) - int(info.dwTime)
+            return max(0.0, elapsed_ms / 1000.0)
+        except Exception:
+            return None
+
+    def _stop_memory_scheduler_for_exit(self) -> None:
+        """退出收口：停定时器 + 有界 flush/checkpoint PASSIVE（不拖慢退出）。"""
+        timer = getattr(self, "_memory_scheduler_timer", None)
+        self._stop_memory_scheduler_timer()
+        if timer is not None:
+            try:
+                timer.timeout.disconnect(self._on_memory_scheduler_tick)
+            except (RuntimeError, TypeError):
+                pass
+        scheduler = getattr(self, "_memory_scheduler", None)
+        self._memory_scheduler = None
+        self._memory_scheduler_timer = None
+        if scheduler is None:
+            return
+        try:
+            scheduler.shutdown(timeout=0.5)
+        except Exception:
+            logging.exception("退出时收口记忆整理调度失败")
 
     @classmethod
     def _shutdown_live_for_tests(cls) -> None:
@@ -4128,6 +5300,18 @@ class AppShell:
         """
         for shell in tuple(_LIVE_SHELLS):
             try:
+                if getattr(shell, "plugin_host", None) is not None:
+                    try:
+                        shell.plugin_host.stop_all()
+                    except Exception:
+                        logging.debug("测试收口插件宿主失败", exc_info=True)
+                    shell.plugin_host = None
+                stop_auto_update = getattr(shell, "_stop_auto_update_timer", None)
+                if callable(stop_auto_update):
+                    try:
+                        stop_auto_update()
+                    except Exception:
+                        logging.debug("测试收口自动更新定时器失败", exc_info=True)
                 service = getattr(shell, "todo_service", None)
                 if service is not None:
                     try:
@@ -4208,6 +5392,12 @@ class AppShell:
                         close_setup()
                     except Exception:
                         logging.debug("测试收口语音配置弹窗失败", exc_info=True)
+                close_fallback = getattr(shell, "_close_voice_fallback_dialog", None)
+                if callable(close_fallback):
+                    try:
+                        close_fallback()
+                    except Exception:
+                        logging.debug("测试收口本地语音回退弹窗失败", exc_info=True)
                 if getattr(shell, "instance", None) is not None:
                     win = getattr(shell.instance, "win", None)
                     lib = getattr(win, "lib", None)
@@ -4227,6 +5417,13 @@ class AppShell:
                         teardown_watcher()
                     except Exception:
                         logging.debug("测试收口 config watcher 失败", exc_info=True)
+                stop_memory_scheduler = getattr(
+                    shell, "_stop_memory_scheduler_for_exit", None)
+                if callable(stop_memory_scheduler):
+                    try:
+                        stop_memory_scheduler()
+                    except Exception:
+                        logging.debug("测试收口记忆整理调度失败", exc_info=True)
                 shell._settings_child_active = False
                 shell._instances = []
             except Exception:
@@ -5057,8 +6254,12 @@ class AppShell:
         except Exception:
             logging.exception("抽签提示失败")
 
-    def system_notify(self, title: str, message: str, *, on_click=None, duration_ms: int = 5000) -> None:
-        """Show a bottom-right desktop notification (self-drawn, tray-independent)."""
+    def system_notify(self, title: str, message: str, *, on_click=None, duration_ms: int = 5000):
+        """Show a bottom-right desktop notification (self-drawn, tray-independent).
+
+        返回通知控件（调用方可复用 ``set_message`` / ``touch`` 原地更新，避免
+        连续通知只显示第一条或堆叠）；无返回依赖的旧调用点忽略返回值即可。
+        """
         self._prune_toasts()
         toast = DesktopNotification(
             str(title),
@@ -5070,6 +6271,7 @@ class AppShell:
         toast.destroyed.connect(lambda _obj=None: self._prune_toasts())
         toast.show()
         position_stack(self._toast_windows)
+        return toast
 
     def _prune_toasts(self) -> None:
         self._toast_windows = [
@@ -5382,6 +6584,18 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
             logging.exception("启动失败")
             _show_startup_error("dsh-pet-standalone", str(exc))
             return 1
+
+        # 首次使用向导：只在真实入口（python -m pet / 冻结入口）调度，不放进
+        # AppShell.start()——大量单测直接构造 AppShell/PetInstance，放那里会在
+        # 测试中意外弹出模态对话框；--settings 与 worker 入口已在
+        # pet/__main__.py / 冻结入口提前分流，不会到达这里。
+        if enable_chat:
+            try:
+                from .onboarding_wizard import schedule_onboarding_on_startup
+
+                schedule_onboarding_on_startup(controller, enable_chat=enable_chat)
+            except Exception:
+                logging.exception("调度首次使用向导失败")
 
         logging.info("进入事件循环")
         return app.exec()

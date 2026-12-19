@@ -2084,7 +2084,7 @@ class BaseAgentMonitor(QObject):
                 # approval/requested；裸 approval/asked 只是状态/审计信号，绝不驱动
                 # 桌宠审批弹窗——普通工具调用（如 pwsh 跑 Get-Location）被宿主标成
                 # approval/asked 也不能误触发（收敛器同样不据此锁存审批态，见
-                # pet/dsh_state.py 的事件表）。减法后气泡是纯提示（无点选回写）。
+                # pet/agent_link/dsh_state.py 的事件表）。减法后气泡是纯提示（无点选回写）。
                 if ev in ("approval/request", "approval/requested"):
                     self._emit(self.approval_requested, (self.agent_key, data))
                 # 审批已结束（approval/decided 会话事件 或 approval/resolved 帧）：
@@ -2155,7 +2155,7 @@ class DshMonitor(BaseAgentMonitor):
     **单读方**（2026-10 减法）：DSH 桥目录只有这一个读者——一个
     DirGlobTailer + 一个轮询线程，每条记录解析一次后分发给两个消费者：
     既有信号分派（``_poll`` 直通/状态/工具信号）与 dsh_state 收敛器
-    （8 态收敛 + 审批/问题锁存，纯逻辑见 ``pet/dsh_state.py``）。offline
+    （8 态收敛 + 审批/问题锁存，纯逻辑见 ``pet/agent_link/dsh_state.py``）。offline
     判定的唯一来源——DSH 端口探活（旧 DshStateTracker 的 3s 节拍）——也
     并入本线程：worker 线程里同步 socket 探测不阻塞 Qt 主线程，不再需要
     旧跟踪器那套 QTimer + 探测线程 + 代次作废的组合。
@@ -5458,13 +5458,6 @@ class AgentLinkManager(QObject):
             for q in questions
         )
 
-    def _show_approval_bubble(self, agent_key: str) -> None:
-        """兼容别名：把该 agent 的全部 pending 审批/问题气泡挂上（等价
-        _show_interaction_bubble，按 agent 遍历其所有交互）。"""
-        for iid in list(self._pending_interactions):
-            if self._pending_interactions[iid].get("agent_key") == agent_key:
-                self._show_interaction_bubble(iid)
-
     def _monitor_generation(self, agent_key: str) -> int | None:
         """该 Agent 当前监测代次；监视器不存在或已停时返回 None（不做代次闸）。"""
         mon = self.monitors.get(agent_key)
@@ -5702,9 +5695,14 @@ class AgentLinkManager(QObject):
         if provider is None:
             return
         try:
-            api_key = self.cfg.resolve_api_key(provider)
+            from ..chat.ai_context import resolve_api_key
+
+            api_key = resolve_api_key(self.cfg, self.cfg.chat_settings(), provider)
         except Exception:
-            api_key = ""
+            try:
+                api_key = self.cfg.resolve_api_key(provider)
+            except Exception:
+                api_key = ""
         if not api_key:
             return
 

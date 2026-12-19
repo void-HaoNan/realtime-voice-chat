@@ -3,9 +3,10 @@ import functools
 import http.client
 import json, ssl, threading, urllib.error, urllib.parse, urllib.request
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from .http_pool import ConnectionPool, PooledHTTPResponse
 from .models import ProviderConfig
 
 import re as _re
@@ -84,6 +85,59 @@ def _urlopen(req, timeout, context):
     return opener.open(req, timeout=timeout)
 
 
+_HTTP_POOL = ConnectionPool()
+
+
+class _PoolFallback(Exception):
+    """连接池路径不可用/失败/遇到重定向，回退到原 urllib 路径。"""
+
+
+def close_http_pool() -> None:
+    _HTTP_POOL.close_all()
+
+
+def _proxy_applies_to(url: str) -> bool:
+    """该 URL 按 urllib 语义是否应走系统/环境代理。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        scheme = (parts.scheme or '').lower()
+        host = (parts.hostname or '').lower()
+        proxies = urllib.request.getproxies() or {}
+    except Exception:
+        return True
+    proxy = None
+    for key, value in proxies.items():
+        if str(key).lower() == scheme and value:
+            proxy = value
+            break
+    if not proxy:
+        return False
+    if host:
+        try:
+            if urllib.request.proxy_bypass(host):
+                return False
+        except Exception:
+            return True
+    return True
+
+
+def _pool_eligible(endpoint: str) -> bool:
+    if urllib.request.urlopen is not _ORIGINAL_URLOPEN:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(endpoint)
+        scheme = (parts.scheme or '').lower()
+        host = parts.hostname
+        if scheme not in ('http', 'https') or not host:
+            return False
+        port = parts.port
+        if port is not None and not (0 < port < 65536):
+            return False
+    except ValueError:
+        return False
+    return not _proxy_applies_to(endpoint)
+
+
 def build_browser_headers(extra: dict | None = None) -> dict[str, str]:
     """构造带浏览器特征的请求头，降低 Cloudflare 等 WAF 的机器人误判。
 
@@ -137,6 +191,319 @@ def normalize_chat_endpoint(base_url,chat_path='/v1/chat/completions'):
     if path=='/v1/chat/completions' and _re.search(r'/v\d+$',base): return base+'/chat/completions'
     return base+path
 
+
+# OpenAI 兼容 /models 发现：短超时 + 固定响应上限，避免慢接口或超大响应拖垮设置页。
+MODELS_TIMEOUT = 10.0
+MODELS_MAX_BYTES = 2 * 1024 * 1024
+MODELS_MAX_COUNT = 500
+
+_NON_CHAT_TOKENS = frozenset({
+    'embed', 'embedding', 'embeddings', 'tts', 'asr', 'whisper', 'audio', 'speech',
+    'voice', 'rerank', 'reranker', 'moderation', 'image', 'images', 'video', 'music',
+    'realtime', 'transcribe', 'transcription', 'sora', 'seedance', 'cogvideo', 'suno',
+    'bge', 'm3e', 'gte', 'dalle', 'imagen', 'dall',
+})
+_NON_CHAT_SUBSTRINGS = (
+    'embedding', 'dall-e', 'stable-diffusion', 'sdxl', 'midjourney', 'upscal',
+    'text-similarity', 'text-search', 'flux-', 'qwen-image', 'gpt-image',
+    'seedream', 'wanx', 'kling', 'audio-preview',
+)
+_VISION_TOKENS = frozenset({
+    'vl', 'vlm', 'vision', 'omni', 'multimodal', 'llava', 'pixtral', 'internvl',
+    'gemini', 'claude', 'moondream', 'minicpm', 'o1', 'o3', 'o4',
+})
+_VISION_SUBSTRINGS = (
+    'vision', '-vl', 'vl-', 'vlm', 'llava', 'pixtral', 'internvl', 'minicpm-v',
+    'moondream', 'gpt-4o', 'gpt-4.1', 'gpt-4.5', 'gpt-5', 'gemini', 'claude',
+    'glm-4v', 'glm-4.1v', 'glm-4.5v', 'glm-4.6v', 'qwen-vl', 'qwen2-vl',
+    'qwen2.5-vl', 'qwen3-vl', 'kimi-vl', 'step-1v', 'doubao-vision', 'doubao-seed',
+    'grok-4',
+)
+
+
+class _ModelsResponseError(Exception):
+    """模型列表响应本身不可用（过大/非 JSON/缺 data）。"""
+
+
+@dataclass
+class ModelListResult:
+    """模型列表拉取结果；error 为中文可读原因，永不包含 API Key。"""
+
+    ok: bool
+    models: list[str] = field(default_factory=list)
+    error: str = ''
+    capability: str = 'chat'
+
+
+def normalize_models_endpoint(base_url) -> str:
+    """把 API 基础地址归一成 OpenAI 兼容的 ``{base}/models``。"""
+    base = str(base_url or '').strip().rstrip('/')
+    if not base:
+        return ''
+    if base.endswith('/chat/completions'):
+        base = base[:-len('/chat/completions')].rstrip('/')
+    if base.endswith('/models'):
+        return base
+    return base + '/models'
+
+
+def _redact_secret(text, secret) -> str:
+    value = str(text or '')
+    if secret and len(str(secret)) >= 3:
+        value = value.replace(str(secret), '***')
+    return _re.sub(r'(?i)(bearer\s+)[A-Za-z0-9._\-]{6,}', r'\1***', value)
+
+
+def _model_id_of(item) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ('id', 'name', 'model'):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ''
+
+
+def _model_vision_metadata(item) -> bool | None:
+    """从返回项的可选元数据判断是否支持视觉；没有元数据返回 None。"""
+    if not isinstance(item, dict):
+        return None
+    for key in ('vision', 'supports_vision', 'supports_image_input'):
+        value = item.get(key)
+        if isinstance(value, bool):
+            return value
+    caps = item.get('capabilities')
+    if isinstance(caps, dict):
+        for key in ('vision', 'image_input', 'image', 'multimodal'):
+            value = caps.get(key)
+            if isinstance(value, bool):
+                return value
+    elif isinstance(caps, list):
+        lowered = {str(x).lower() for x in caps}
+        if lowered & {'vision', 'image_input', 'image', 'multimodal', 'vl'}:
+            return True
+        if lowered and lowered <= {'chat', 'text', 'completion', 'completions'}:
+            return False
+    arch = item.get('architecture')
+    modality = None
+    if isinstance(arch, dict):
+        modality = arch.get('modality') or arch.get('input_modalities')
+    if modality is None:
+        modality = item.get('modalities') or item.get('input_modalities')
+    if isinstance(modality, dict):
+        modality = modality.get('input')
+    if isinstance(modality, str):
+        low = modality.lower()
+        if 'image' in low or 'vision' in low or 'multimodal' in low:
+            return True
+        if 'text' in low:
+            return False
+    if isinstance(modality, (list, tuple)):
+        values = [str(x).lower() for x in modality]
+        if any('image' in value or 'vision' in value for value in values):
+            return True
+        if values and all('text' in value for value in values):
+            return False
+    return None
+
+
+def _model_is_non_chat(item, model_id: str) -> bool:
+    if isinstance(item, dict):
+        for key in ('type', 'model_type', 'task'):
+            value = str(item.get(key) or '').strip().lower()
+            if value in ('embedding', 'embeddings', 'tts', 'asr', 'audio', 'image',
+                         'images', 'video', 'moderation', 'rerank', 'transcription',
+                         'speech'):
+                return True
+        caps = item.get('capabilities')
+        if isinstance(caps, list):
+            lowered = {str(x).lower() for x in caps}
+            non_chat = {'embedding', 'embeddings', 'tts', 'asr', 'audio', 'image',
+                        'video', 'moderation', 'rerank', 'transcription', 'speech'}
+            if lowered and lowered <= non_chat:
+                return True
+    low = model_id.lower()
+    tokens = {token for token in _re.split(r'[^a-z0-9]+', low) if token}
+    if tokens & _NON_CHAT_TOKENS:
+        return True
+    return any(sub in low for sub in _NON_CHAT_SUBSTRINGS)
+
+
+def _is_vision_model_id(model_id: str) -> bool:
+    low = model_id.lower()
+    tokens = {token for token in _re.split(r'[^a-z0-9]+', low) if token}
+    if tokens & _VISION_TOKENS:
+        return True
+    for token in tokens:
+        if len(token) >= 2 and token.endswith('v') and token[:-1].replace('.', '').isdigit():
+            return True
+    return any(sub in low for sub in _VISION_SUBSTRINGS)
+
+
+def parse_models_payload(payload, capability: str = 'chat') -> list[str]:
+    """解析 /models 响应并按能力过滤（chat=对话可用模型，vision=支持视觉的模型）。"""
+    if isinstance(payload, dict):
+        items = None
+        for key in ('data', 'models'):
+            if isinstance(payload.get(key), list):
+                items = payload[key]
+                break
+        if items is None:
+            raise _ModelsResponseError('模型列表返回格式异常：缺少 data 数组')
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        raise _ModelsResponseError('模型列表返回格式异常：缺少 data 数组')
+    want_vision = str(capability or '').strip().lower() == 'vision'
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        model_id = _model_id_of(item)
+        if not model_id:
+            continue
+        key = model_id.lower()
+        if key in seen:
+            continue
+        if _model_is_non_chat(item, model_id):
+            continue
+        if want_vision:
+            metadata = _model_vision_metadata(item)
+            if metadata is False:
+                continue
+            if metadata is not True and not _is_vision_model_id(model_id):
+                continue
+        seen.add(key)
+        out.append(model_id)
+        if len(out) >= MODELS_MAX_COUNT:
+            break
+    return out
+
+
+def filter_models(models, capability: str = 'chat') -> list[str]:
+    """按能力过滤模型 ID 列表（供 UI/测试直接使用）。"""
+    return parse_models_payload(list(models or []), capability)
+
+
+def _read_models_body(response) -> bytes:
+    try:
+        body = response.read(MODELS_MAX_BYTES + 1)
+    except TypeError:
+        body = response.read()
+    if not isinstance(body, (bytes, bytearray)):
+        body = str(body).encode('utf-8')
+    body = bytes(body)
+    if len(body) > MODELS_MAX_BYTES:
+        limit_mb = MODELS_MAX_BYTES // (1024 * 1024)
+        raise _ModelsResponseError(f'模型列表响应过大（超过 {limit_mb}MB），请更换 API 地址')
+    return body
+
+
+def _models_http_error(status: int) -> str:
+    if status in (401, 403):
+        return f'API Key 无效或无权限（HTTP {status}），请检查 API Key 是否正确'
+    if status == 404:
+        return '该 API 地址不支持模型列表（HTTP 404），请检查 API 地址是否正确'
+    if status == 429:
+        return '请求过于频繁（HTTP 429），请稍后再试'
+    if status >= 500:
+        return f'服务商暂时不可用（HTTP {status}），请稍后重试'
+    return f'获取模型列表失败（HTTP {status}），请检查 API 地址与密钥'
+
+
+def _models_timeout_error(timeout: float) -> str:
+    return f'获取模型列表超时（{timeout:g} 秒），请检查网络或 API 地址'
+
+
+def _is_timeout_reason(exc) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    reason = getattr(exc, 'reason', exc)
+    if isinstance(reason, TimeoutError):
+        return True
+    text = str(reason).lower()
+    return 'timed out' in text or 'timeout' in text
+
+
+def fetch_model_list(config, *, capability: str = 'chat', timeout: float = MODELS_TIMEOUT) -> ModelListResult:
+    """用当前配置（可来自设置页草稿）GET ``{base_url}/models``，不写任何配置、不打印 Key。"""
+    capability = 'vision' if str(capability or '').strip().lower() == 'vision' else 'chat'
+    base_url = str(getattr(config, 'base_url', '') or '').strip()
+    api_key = str(getattr(config, 'api_key', '') or '').strip()
+    if not api_key:
+        return ModelListResult(False, [], '未配置 API Key：请先填写 API Key 再获取模型列表', capability)
+    endpoint = normalize_models_endpoint(base_url)
+    if not endpoint:
+        return ModelListResult(False, [], 'API 地址无效：请先填写 API 地址', capability)
+    try:
+        parts = urllib.parse.urlsplit(endpoint)
+        if (parts.scheme or '').lower() not in ('http', 'https') or not parts.hostname:
+            return ModelListResult(
+                False, [], 'API 地址无效：请填写以 http:// 或 https:// 开头的完整地址', capability)
+    except ValueError:
+        return ModelListResult(
+            False, [], 'API 地址无效：请填写以 http:// 或 https:// 开头的完整地址', capability)
+    try:
+        timeout_value = float(timeout if timeout is not None else MODELS_TIMEOUT)
+    except (TypeError, ValueError):
+        timeout_value = MODELS_TIMEOUT
+    if timeout_value <= 0:
+        timeout_value = MODELS_TIMEOUT
+
+    headers = build_browser_headers({'Accept': 'application/json'})
+    headers['Authorization'] = f'Bearer {api_key}'
+    req = urllib.request.Request(endpoint, headers=headers, method='GET')
+    context = _make_ssl_context(bool(getattr(config, 'verify_ssl', True)))
+    try:
+        with _urlopen(req, timeout=timeout_value, context=context) as resp:
+            status = int(getattr(resp, 'status', 200) or 200)
+            body = _read_models_body(resp)
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        reason = str(getattr(exc, 'reason', '') or '')
+        if int(getattr(exc, 'code', 0) or 0) in (301, 302, 303, 307, 308) or '拒绝重定向' in reason:
+            msg = 'API 地址要求重定向到其他主机或降级协议，已拒绝发送 API Key；请直接填写最终 API 地址'
+        else:
+            msg = _models_http_error(int(getattr(exc, 'code', 0) or 0))
+        return ModelListResult(False, [], _redact_secret(msg, api_key), capability)
+    except _ModelsResponseError as exc:
+        return ModelListResult(False, [], _redact_secret(str(exc), api_key), capability)
+    except (TimeoutError, urllib.error.URLError) as exc:
+        if _is_timeout_reason(exc):
+            return ModelListResult(False, [], _models_timeout_error(timeout_value), capability)
+        reason = getattr(exc, 'reason', exc)
+        hint = _CERT_HINT if _is_cert_verify_error(reason) else ''
+        msg = f'无法连接 API 地址，请检查网络与地址是否正确{hint}'
+        return ModelListResult(False, [], _redact_secret(msg, api_key), capability)
+    except ValueError as exc:
+        return ModelListResult(
+            False, [], f'API 地址无效：{_redact_secret(exc, api_key)}', capability)
+    except (http.client.HTTPException, OSError) as exc:
+        return ModelListResult(
+            False, [], f'网络请求失败：{_redact_secret(exc, api_key)}', capability)
+    except Exception as exc:
+        return ModelListResult(
+            False, [], f'获取模型列表失败：{_redact_secret(exc, api_key)}', capability)
+    if status >= 400:
+        return ModelListResult(False, [], _models_http_error(status), capability)
+    try:
+        payload = json.loads(body.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return ModelListResult(False, [], '模型列表返回格式异常：不是有效 JSON', capability)
+    if isinstance(payload, dict) and payload.get('error'):
+        err = payload['error']
+        detail = err.get('message', '获取模型列表失败') if isinstance(err, dict) else str(err)
+        return ModelListResult(
+            False, [], f'获取模型列表失败：{_redact_secret(detail, api_key)}', capability)
+    try:
+        models = parse_models_payload(payload, capability)
+    except _ModelsResponseError as exc:
+        return ModelListResult(False, [], str(exc), capability)
+    return ModelListResult(True, models, '', capability)
+
 class ProviderError(RuntimeError):
     def __init__(self,message,status=None): self.status=status; super().__init__(f'HTTP {status}: {message}' if status else message)
 
@@ -144,8 +511,67 @@ _SSE_EVENT_BOUNDARY = _re.compile(
     rb'\r\n\r\n|\r\n\n|\r\n\r|\n\r\n|\r\r\n|\n\n|\n\r|\r\r')
 
 
+def _usage_int(value, default=0):
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return default
+    if isinstance(value, str):
+        try:
+            return int(float(value))
+        except (ValueError, OverflowError):
+            return default
+    return default
+
+
+def normalize_usage(raw) -> dict | None:
+    """把 OpenAI / DeepSeek 的 usage 归一为稳定键集合的 dict。
+
+    稳定键：prompt_tokens / completion_tokens / total_tokens / cached_tokens；
+    附加键（reasoning_tokens 等）按存在情况保留。无有效 usage 返回 None。
+    """
+    if not isinstance(raw, dict) or not raw:
+        return None
+    details = raw.get('prompt_tokens_details')
+    completion_details = raw.get('completion_tokens_details')
+    hit = raw.get('prompt_cache_hit_tokens')
+    miss = raw.get('prompt_cache_miss_tokens')
+    prompt = raw.get('prompt_tokens')
+    if prompt is None and (hit is not None or miss is not None):
+        prompt = _usage_int(hit) + _usage_int(miss)
+    completion = raw.get('completion_tokens')
+    total = raw.get('total_tokens')
+    if total is None and (prompt is not None or completion is not None):
+        total = _usage_int(prompt) + _usage_int(completion)
+    cached = None
+    if isinstance(details, dict):
+        cached = details.get('cached_tokens')
+    if cached is None:
+        cached = hit
+    normalized = {
+        'prompt_tokens': _usage_int(prompt),
+        'completion_tokens': _usage_int(completion),
+        'total_tokens': _usage_int(total),
+        'cached_tokens': _usage_int(cached),
+    }
+    if isinstance(completion_details, dict) and completion_details.get('reasoning_tokens') is not None:
+        normalized['reasoning_tokens'] = _usage_int(completion_details.get('reasoning_tokens'))
+    elif raw.get('reasoning_tokens') is not None:
+        normalized['reasoning_tokens'] = _usage_int(raw.get('reasoning_tokens'))
+    for key, value in raw.items():
+        if key in ('prompt_tokens', 'completion_tokens', 'total_tokens',
+                   'prompt_tokens_details', 'completion_tokens_details', 'reasoning_tokens'):
+            continue
+        if key not in normalized:
+            normalized[key] = value
+    return normalized
+
+
 class SSEParser:
-    def __init__(self): self._buffer=b''; self.done=False; self.finish_reason=None
+    def __init__(self): self._buffer=b''; self.done=False; self.finish_reason=None; self.usage=None
     def feed_events(self,chunk:bytes):
         self._buffer+=chunk
         if len(self._buffer)>1024*1024: raise ProviderError('SSE 缓冲超过 1MB 上限（服务端未按事件分隔）')  # 审查 GLM-M5：防异常 provider 无界堆积
@@ -165,6 +591,11 @@ class SSEParser:
             except json.JSONDecodeError as exc: raise ProviderError('Provider 返回了无效 JSON') from exc
             if isinstance(payload,dict) and payload.get('error'):
                 err=payload['error']; msg=err.get('message','Provider 返回错误') if isinstance(err,dict) else str(err); raise ProviderError(str(msg))
+            if isinstance(payload,dict):
+                raw_usage=payload.get('usage')
+                if isinstance(raw_usage,dict) and raw_usage:
+                    normalized=normalize_usage(raw_usage)
+                    if normalized is not None: self.usage=normalized
             choices=payload.get('choices',[]) if isinstance(payload,dict) else []
             if choices and isinstance(choices[0],dict):
                 delta=choices[0].get('delta',{}) or {}
@@ -195,6 +626,19 @@ def _today_text():
 def _sends_thinking_param(config) -> bool:
     """auto 模式下仅对 DeepSeek 官方地址发送 thinking 参数，避免严格校验参数的服务报错。"""
     return getattr(config,'thinking','auto')!='auto' or 'deepseek.com' in str(config.base_url or '').lower()
+
+
+_STREAM_USAGE_HOSTS=('deepseek.com','openai.com','openai.azure.com')
+
+def _supports_stream_usage(config) -> bool:
+    """仅对确认支持的官方主机发送 stream_options.include_usage，避免严格网关 400。"""
+    try:
+        endpoint=normalize_chat_endpoint(config.base_url,config.chat_path)
+        host=(urllib.parse.urlsplit(endpoint).hostname or '').lower()
+    except Exception:
+        return False
+    if not host: return False
+    return any(host==suffix or host.endswith('.'+suffix) for suffix in _STREAM_USAGE_HOSTS)
 
 def thinking_payload(config, *, force_disable=False) -> dict[str,Any]:
     """DeepSeek V4 格式：thinking={'type':enabled/disabled}，reasoning_effort=low/high/max。"""
@@ -255,14 +699,120 @@ def inject_search_context(messages, notes: str):
 
 
 class OpenAICompatibleProvider:
+    def __init__(self, pool=None):
+        self._pool = pool if pool is not None else _HTTP_POOL
+
+    def close(self):
+        try: self._pool.close_all()
+        except Exception: pass
+
+    def shutdown(self):
+        self.close()
+
+    @staticmethod
+    def _provider_error_from_http(code, reason, raw_body):
+        detail = raw_body.decode('utf-8','replace') if isinstance(raw_body, (bytes, bytearray)) else str(raw_body or '')
+        msg = _safe_error_detail(detail) if detail.strip() else str(reason or 'Provider 请求失败')
+        return ProviderError(msg, code)
+
+    def _open_pooled(self, endpoint, body, headers, config, context, ssl_key):
+        parts=urllib.parse.urlsplit(endpoint)
+        scheme=(parts.scheme or '').lower()
+        host=parts.hostname
+        port=parts.port or (443 if scheme=='https' else 80)
+        path=parts.path or '/'
+        if parts.query: path += '?' + parts.query
+        pool=self._pool
+        timeout=config.timeout
+
+        def _checkout(reuse):
+            return pool.checkout(scheme, host, port, ssl_context=context, timeout=timeout, ssl_key=ssl_key, reuse=reuse)
+
+        def _send(pooled):
+            pooled.conn.request('POST', path, body=body, headers=headers)
+            return pooled.conn.getresponse()
+
+        try:
+            pooled=_checkout(True)
+        except (http.client.HTTPException, OSError):
+            raise _PoolFallback
+        reused=pooled.reused
+        try:
+            raw=_send(pooled)
+        except (http.client.HTTPException, OSError):
+            pooled.close()
+            if not reused:
+                raise _PoolFallback
+            try:
+                pooled=_checkout(False)
+            except (http.client.HTTPException, OSError):
+                raise _PoolFallback
+            try:
+                raw=_send(pooled)
+            except (http.client.HTTPException, OSError):
+                pooled.close()
+                raise _PoolFallback
+        except Exception:
+            pooled.close()
+            raise
+        status=getattr(raw,'status',None)
+        if status is not None and 300 <= status < 400:
+            try: raw.close()
+            except Exception: pass
+            pooled.close()
+            raise _PoolFallback
+        if status is not None and status >= 400:
+            raw_body=b''
+            try: raw_body=raw.read(2048)
+            except Exception: pass
+            try: raw.close()
+            except Exception: pass
+            pooled.close()
+            raise self._provider_error_from_http(status, getattr(raw,'reason',''), raw_body)
+        return PooledHTTPResponse(pooled, raw, url=endpoint)
+
+    def warmup(self, config, *, timeout=None) -> bool:
+        """后台预热一条到端点的连接（TCP + TLS 握手）并放回空闲池。
+
+        代理/不可池化场景或任何异常返回 False，不抛出。
+        """
+        try:
+            endpoint=normalize_chat_endpoint(config.base_url,config.chat_path)
+            if not _pool_eligible(endpoint):
+                return False
+            parts=urllib.parse.urlsplit(endpoint)
+            scheme=(parts.scheme or '').lower()
+            host=parts.hostname
+            if scheme not in ('http','https') or not host:
+                return False
+            port=parts.port or (443 if scheme=='https' else 80)
+            context=_make_ssl_context(config.verify_ssl) if scheme=='https' else None
+            wait=timeout if timeout is not None else getattr(config,'timeout',60.0)
+            pooled=self._pool.checkout(scheme, host, port, ssl_context=context,
+                                       timeout=wait, ssl_key=bool(config.verify_ssl), reuse=True)
+            if getattr(pooled.conn, 'sock', None) is None:
+                pooled.close()
+                return False
+            return bool(pooled.release())
+        except Exception:
+            return False
+
     def _open(self,payload,config,accept):
         endpoint=normalize_chat_endpoint(config.base_url,config.chat_path)
         headers=build_browser_headers({'Content-Type':'application/json','Accept':accept})
         if config.api_key: headers['Authorization']=f'Bearer {config.api_key}'
-        req=urllib.request.Request(endpoint,data=json.dumps(payload,ensure_ascii=False).encode('utf-8'),headers=headers,method='POST')
-        try: return _urlopen(req,timeout=config.timeout,context=_make_ssl_context(config.verify_ssl))
+        body=json.dumps(payload,ensure_ascii=False).encode('utf-8')
+        req=urllib.request.Request(endpoint,data=body,headers=headers,method='POST')
+        context=_make_ssl_context(config.verify_ssl)
+        if _pool_eligible(endpoint):
+            try:
+                return self._open_pooled(endpoint,body,headers,config,context,bool(config.verify_ssl))
+            except _PoolFallback:
+                pass
+        try: return _urlopen(req,timeout=config.timeout,context=context)
         except urllib.error.HTTPError as exc:
-            detail=exc.read(2048).decode('utf-8','replace')
+            try: detail=exc.read(2048).decode('utf-8','replace')
+            except Exception: detail=''
             msg=_safe_error_detail(detail) if detail.strip() else str(exc.reason or 'Provider 请求失败')
             raise ProviderError(msg,exc.code) from exc
         except urllib.error.URLError as exc:
@@ -272,7 +822,7 @@ class OpenAICompatibleProvider:
             raise ProviderError(f'API 地址无效：{exc}') from exc
         except (http.client.HTTPException, OSError) as exc: raise ProviderError(f'网络请求失败：{exc}') from exc
 
-    def stream(self,messages:list[dict[str,Any]],config:ProviderConfig,cancel_event:threading.Event,response_holder:list|None=None)->Iterator[str]:
+    def stream(self,messages:list[dict[str,Any]],config:ProviderConfig,cancel_event:threading.Event,response_holder:list|None=None,usage_holder:list|None=None)->Iterator[str]:
         web=getattr(config,'web_search',None)
         if web is not None and getattr(web,'enabled',False) and not cancel_event.is_set():
             notes=yield from self._research(messages,config,cancel_event,response_holder)
@@ -280,11 +830,13 @@ class OpenAICompatibleProvider:
             if notes:
                 messages=inject_search_context(messages,notes)
                 yield StreamEvent('status','已获取联网资料，正在组织回答…')
-        yield from self._stream_answer(messages,config,cancel_event,response_holder)
+        yield from self._stream_answer(messages,config,cancel_event,response_holder,usage_holder)
 
-    def _stream_answer(self,messages,config,cancel_event,response_holder):
+    def _stream_answer(self,messages,config,cancel_event,response_holder,usage_holder=None):
         payload:dict[str,Any]={'model':config.model,'messages':messages,'stream':True,'temperature':config.temperature,'max_tokens':config.max_tokens}
         payload.update(thinking_payload(config))
+        if _supports_stream_usage(config):
+            payload['stream_options']={'include_usage':True}
         response=self._open(payload,config,'text/event-stream')
         if response_holder is not None:
             response_holder.append(response)
@@ -305,6 +857,8 @@ class OpenAICompatibleProvider:
             except Exception: pass
         if got_reasoning and not got_content and parser.finish_reason=='length' and not cancel_event.is_set():
             raise ProviderError(f'深度思考用完了「最大输出 Token」（当前 {config.max_tokens}），还没来得及给出回答。请在 AI 设置 → 生成参数里调大（建议 8192 以上）。')
+        if usage_holder is not None and parser.usage is not None and not cancel_event.is_set():
+            usage_holder.append(dict(parser.usage))
 
     def _complete_json(self,payload,config,response_holder):
         response=self._open(payload,config,'application/json')

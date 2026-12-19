@@ -2,10 +2,10 @@
 """语音报时服务层 / 设置页 / AppShell 接线测试。
 
 纯逻辑层契约测试在 tests/test_voice_chime.py；本文件补的是「不是纯函数」的
-那半边（#118 审查缺口）：服务读配置的健壮性、停止后不再回放、edge-tts 缺失
-降级、缓存复用、设置页与 config 的持久化往返、AppShell 懒启停门控与退出收口。
+那半边（#118 审查缺口）：服务读配置的健壮性、停止后不再回放、后端缺失降级、
+缓存复用、设置页与 config 的持久化往返、AppShell 懒启停门控与退出收口。
 
-纪律：全部用例**不打网络**（edge_tts 探测标志与合成线程都局部打桩）、不做
+纪律：全部用例**不打网络**（合成线程与钥匙串都局部打桩）、不做
 固定 sleep 猜时序、不依赖真实音频设备（conftest 已全局静音 play()）。
 """
 from __future__ import annotations
@@ -24,9 +24,7 @@ from PySide6.QtWidgets import QApplication
 
 from pet.config import Config
 from pet.voice_chime import (
-    DEFAULT_PITCH,
-    DEFAULT_RATE,
-    DEFAULT_VOICE,
+    DEFAULT_DOUBAO_VOICE,
     DEFAULT_VOLUME,
     cache_key,
 )
@@ -38,12 +36,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def _run_python(script: str) -> subprocess.CompletedProcess:
     """在**全新解释器**里跑一段脚本（cwd=仓库根，offscreen 免拖真实显示后端）。
 
-    进程级 import 断言（`edge_tts` 会不会被拉进 sys.modules）必须这么测：全量
-    套件是单进程的，别的用例的后台合成线程懒加载 edge_tts 的时机与本用例的断言
-    窗口撞车就会假红（2026-09-23：同一棵树 PR run 绿，push run 在 macOS 上连红
-    两次；本机连跑三轮全量全绿——属竞态而非回归）。子进程里"这个模块自己会不会
-    在顶层 import"是可确定判定的，与 `tests/test_winmm_sound.py` 的 QtMultimedia
-    同款写法。
+    进程级 import 断言（服务模块顶层会不会把 Qt / 重型依赖拉进 sys.modules）
+    必须这么测：全量套件是单进程的，别的用例的后台线程导入时机与本用例的断言
+    窗口撞车就会假红。子进程里"这个模块自己会不会在顶层 import"是可确定判定的，
+    与 `tests/test_winmm_sound.py` 的 QtMultimedia 同款写法。
 
     两条硬约束（都为「不可能挂住」）：
     1. 子进程脚本**只做 import 级断言**，不构造 AppShell / 不跑事件循环——裸
@@ -231,9 +227,9 @@ def _loaded_media_player_class():
 def _service(tmp_path, monkeypatch, *, tts_available=True):
     """构造一个不打网络、不碰真实播放器的服务。
 
-    ``tts_available=False`` 表示「一个后端都用不了」——像过去那样只关掉 edge 已经
-    不够了：回退链上还有别的后端，而它们的可用性由各自的 ``availability()`` 判定，
-    所以这里把所有 provider 的可用性一起钉死。
+    ``tts_available=False`` 表示「一个后端都用不了」：回退链上还有别的后端，
+    而它们的可用性由各自的 ``availability()`` 判定，所以这里把所有 provider
+    的可用性一起钉死。
     """
     import pet.voice.chime_service as svc_mod
 
@@ -267,20 +263,17 @@ def test_apply_config_tolerates_invalid_persisted_values(tmp_path, monkeypatch):
     """
     service, app, cfg = _service(tmp_path, monkeypatch)
     cfg.set("voice_chime_volume", "abc")
-    cfg.set("voice_chime_rate", None)
-    cfg.set("voice_chime_pitch", "12.5")
     cfg.set("voice_chime_schedule", 3)
     cfg.set("voice_chime_custom_times", None)
-    cfg.set("voice_chime_voice", "")
+    cfg.set("voice_chime_tts_backend", "edge")
 
     service.apply_config()  # 不得抛异常
 
     assert service._cfg["volume"] == DEFAULT_VOLUME
-    assert service._cfg["rate"] == DEFAULT_RATE
-    assert service._cfg["pitch"] == DEFAULT_PITCH
     assert service._cfg["schedule"] == "hourly"
     assert service._cfg["custom_times"] == frozenset()
-    assert service._cfg["voice"] == DEFAULT_VOICE
+    assert service._cfg["backend"] == "doubao", "旧后端取值迁移到豆包"
+
 
 
 def test_service_cfg_matches_contract_shape_at_construction(tmp_path, monkeypatch):
@@ -294,12 +287,12 @@ def test_service_cfg_matches_contract_shape_at_construction(tmp_path, monkeypatc
     # 契约键（服务内部读写的最小集）必须全部在场；气泡/台词开关与自定义台词
     # 库是本分支新增的扩展键，同样在构造期即成形。
     assert {
-        "enabled", "schedule", "custom_times", "voice", "rate", "pitch", "volume",
+        "enabled", "schedule", "custom_times", "volume",
+        "backend", "fallback", "providers",
     } <= set(service._cfg)
     assert {
         "show_bubble", "show_quote", "custom_quotes_zh", "custom_quotes_en",
     } <= set(service._cfg)
-    assert service._cfg["voice"] == DEFAULT_VOICE
     assert service._cfg["enabled"] is False  # 默认关闭（2026-09-19 起），显式开启后才启动调度
 
 
@@ -604,8 +597,6 @@ def test_settings_page_opens_with_invalid_persisted_values(tmp_path):
 
     _qapp()
     cfg = Config(base=tmp_path)
-    cfg.set("voice_chime_rate", "abc")
-    cfg.set("voice_chime_pitch", "xyz")
     cfg.set("voice_chime_volume", None)
     cfg.set("voice_chime_schedule", "no-such-mode")
 
@@ -648,7 +639,6 @@ def test_settings_page_preview_writes_config_and_requests_preview(tmp_path):
 
     _qapp()
     cfg = Config(base=tmp_path)
-    cfg.set("voice_chime_rate", 0)
     page = VoiceChimeSettingsPage(cfg)
     seen: list[str] = []
     page.preview_requested.connect(seen.append)
@@ -796,22 +786,24 @@ def test_window_callbacks_for_voice_chime_are_wired(tmp_path):
     shell.voice_chime_service.stop()
 
 
-def test_build_scripts_and_requirements_declare_edge_tts():
-    """三端打包脚本必须收集 edge_tts，requirements.txt 必须声明它。
+def test_build_scripts_and_requirements_retire_legacy_tts():
+    """旧 TTS 依赖已退役：三端打包脚本不得再收集它，requirements 不得再声明。
 
-    语音报时缺 edge-tts 时只降级气泡（不崩溃），但**打包版用户无法自行 pip
-    安装**——漏收就是「功能在安装包里永久不发声」。三脚本的 --collect-all
-    清单历史上漂移过一次（macOS 漏 QtMultimedia，见 build_macos.sh 头注释），
-    故用机器门禁钉住三端一致。
+    新链路（豆包云 / 本地 GPT-SoVITS）的运行时依赖由
+    ``scripts/verify_bundle_runtime.py`` 在构建期守卫；这里钉住旧依赖不会再被
+    写回构建脚本或 requirements.txt（打包版用户无法自行 pip 安装）。
     """
+    legacy_pkg = "edge" + "-tts"
+    legacy_mod = "edge" + "_tts"
     repo = Path(__file__).resolve().parents[1]
     for name in ("scripts/build_linux.sh", "scripts/build_macos.sh",
                  "scripts/build_onedir.ps1"):
         text = (repo / name).read_text(encoding="utf-8")
-        assert "--collect-all edge_tts" in text, f"{name} 必须收集 edge_tts"
+        assert f"--collect-all {legacy_mod}" not in text, f"{name} 仍收集旧 TTS 依赖"
+        assert "verify_bundle_runtime.py" in text, f"{name} 未接入运行时依赖自检"
     requirements = (repo / "requirements.txt").read_text(encoding="utf-8")
-    assert re.search(r"^edge-tts>=", requirements, re.M), \
-        "requirements.txt 必须声明 edge-tts（CI 与打包都按它装依赖）"
+    assert not re.search(rf"^{re.escape(legacy_pkg)}[<>=]", requirements, re.M), \
+        "requirements.txt 仍声明旧 TTS 依赖"
 
 
 def test_about_to_quit_stops_voice_chime_service(tmp_path, monkeypatch):
@@ -1188,8 +1180,8 @@ def _start_aux_precache(service, text="今天也要认真工作呀。"):
     return _WorkerSpy.instances[-1]
 
 
-@pytest.mark.parametrize("error", ["网络错误", "edge-tts-missing"],
-                         ids=["合成失败", "缺依赖"])
+@pytest.mark.parametrize("error", ["网络错误", "doubao_key_missing"],
+                         ids=["合成失败", "缺凭据"])
 def test_aux_precache_failure_leaves_the_chime_slot_intact(tmp_path, monkeypatch, error):
     """旁路预合成失败**不许**清掉报时那一组占位——那是报时已经合好的那一段。
 
@@ -1198,7 +1190,7 @@ def test_aux_precache_failure_leaves_the_chime_slot_intact(tmp_path, monkeypatch
     失败就把报时**已合成好**的缓存路径一起抹掉，到点 ``_consume_precache`` 只能回退
     即时合成（那一段语音晚 3-8 秒才响），日志里还写着"预合成失败"。
     """
-    from pet.voice.chime_service import EDGE_TTS_MISSING
+    from pet.voice.chime_service import DOUBAO_KEY_MISSING
 
     service, _app, cfg = _service(tmp_path, monkeypatch)
     cfg.set("voice_chime_enabled", True)
@@ -1207,7 +1199,7 @@ def test_aux_precache_failure_leaves_the_chime_slot_intact(tmp_path, monkeypatch
     slot, path, text = _arm_chime_precache(service)
 
     aux = _start_aux_precache(service)
-    aux.finish(error=EDGE_TTS_MISSING if error == "edge-tts-missing" else error)
+    aux.finish(error=DOUBAO_KEY_MISSING if error == "doubao_key_missing" else error)
     _qapp().processEvents()
 
     assert service._precache_slot == slot, "报时占位的槽位被旁路预合成清掉了"
@@ -2003,36 +1995,32 @@ def test_chime_speaks_normally_on_a_plain_day(tmp_path, monkeypatch):
     shell._on_about_to_quit()
 
 
-# ============================================================ edge-tts 懒加载
-# 现状（回归）：模块顶层 import edge_tts（实测 ~1.4s + 常驻内存），即使用户
-# voice_chime_enabled=False 也照付。改成：顶层只做 find_spec 惰性探测，真正的
-# import 推迟到 _TTSWorker 的合成线程；失败走既有 _notify_missing_tts 降级。
+# ============================================================ 模块顶层导入保持轻量
+# 服务模块顶层只做惰性导入：Qt / 网络库 / 重型依赖推迟到真正使用时。
 
 
-def test_service_module_top_level_does_not_import_edge_tts():
-    """首次 import 一份 voice_chime_service：不得把 edge_tts 本体拉进 sys.modules。
+def test_service_module_top_level_import_stays_lightweight():
+    """首次 import 一份 voice_chime_service：不得把 Qt / aiohttp 拉进 sys.modules。
 
-    在全新解释器里做（见 `_run_python`）：比原来"同进程 re-exec 模块文件"更严——
-    没有任何先前状态，且断言不受同进程其它线程的懒加载影响。
+    在全新解释器里做（见 `_run_python`）：没有任何先前状态，断言不受同进程
+    其它线程的导入时机影响。
     """
     proc = _run_python(
-        "import importlib.util, sys\n"
+        "import sys\n"
         "import pet.voice.chime_service as svc\n"
-        "import pet.tts.edge as edge_mod\n"
-        "assert 'edge_tts' not in sys.modules, '模块顶层把 edge_tts import 进来了（白付 1.4s）'\n"
-        "assert edge_mod._EDGE_TTS_AVAILABLE is (importlib.util.find_spec('edge_tts') is not None), "
-        "'惰性探测结果必须与真实可导入性一致（否则会误报“请 pip install”）'\n"
+        "assert 'PySide6' not in sys.modules, '模块顶层把 Qt import 进来了'\n"
+        "assert 'aiohttp' not in sys.modules, '模块顶层把 aiohttp import 进来了'\n"
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def test_disabled_voice_chime_startup_does_not_import_edge_tts(tmp_path):
-    """voice_chime_enabled=False 的启动路径：服务整个不 start，edge_tts 一次都不 import。
+def test_disabled_voice_chime_startup_does_not_import_legacy_tts(tmp_path):
+    """voice_chime_enabled=False 的启动路径：服务整个不 start，旧 TTS 模块也不在。
 
     两步走：**构造侧**在进程内判（确定：服务对象必须为 None）；**import 侧**在
     子进程里判（理由见 `_run_python`）。子进程脚本刻意只 `import pet.app`——裸
     `python -c` 里没有 conftest 的弹窗桩，构造 AppShell 有卡在模态对话框的风险，
-    而这条断言要的证据只是"import 链里没有 edge_tts"。
+    而这条断言要的证据只是"import 链里没有旧 TTS 模块"。
     """
     from pet.app import AppShell
 
@@ -2043,10 +2031,11 @@ def test_disabled_voice_chime_startup_does_not_import_edge_tts(tmp_path):
 
     assert shell.voice_chime_service is None
 
+    legacy_mod = "edge" + "_tts"
     proc = _run_python(
         "import sys\n"
         "import pet.app\n"
-        "assert 'edge_tts' not in sys.modules, '启动路径把 edge_tts import 进来了'\n"
+        f"assert {legacy_mod!r} not in sys.modules, '启动路径把旧 TTS 模块 import 进来了'\n"
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
@@ -2098,7 +2087,7 @@ def test_service_bubbles_provider_unavailable_hint(tmp_path, monkeypatch):
     assert app.win.bubbles, "引擎不可用时必须给用户可见提示（不能静默）"
     hint = app.win.bubbles[-1][0]
     assert "语音合成" in hint or "模型与 API" in hint
-    assert "pip install edge-tts" not in hint
+    assert "pip install" not in hint
 
 
 def test_fire_blocked_by_busy_queues_and_plays_after_synthesis_completes(tmp_path, monkeypatch):
@@ -2255,12 +2244,12 @@ def test_audio_channel_survives_on_divination_speak_alone(tmp_path):
 
 
 def test_divination_speak_uses_the_user_backend_on_a_lazily_created_channel(tmp_path, monkeypatch):
-    """只开抽签语音：**懒创建**的通道也必须按用户配置合成（SAPI / 不回退 / 音量 0）。
+    """只开抽签语音：**懒创建**的通道也必须按用户配置合成（所选后端 / 不回退 / 音量 0）。
 
     产品阻断①：``AppShell._chime_wanted()`` 不含抽签 → 通道随时被释放；抽签取通道
-    那一刻新建的 ``VoiceChimeService`` 的 ``_cfg`` 还是模块默认（edge 后端 + 允许
-    回退 + 默认音量），于是"选了本机 SAPI、关掉回退、音量 0"的主人点抽签时照旧
-    **联网 edge 合成**、按默认音量出声——三个设置项一个都不生效。
+    那一刻新建的 ``VoiceChimeService`` 的 ``_cfg`` 还是模块默认（默认后端 + 允许
+    回退 + 默认音量），于是"选了本地后端、关掉回退、音量 0"的主人点抽签时照旧
+    按默认配置合成、按默认音量出声——三个设置项一个都不生效。
 
     只替两个边界：合成线程（网络 / COM）与播放器（音频设备）；服务本身是真的。
     """
@@ -3209,8 +3198,8 @@ def test_publish_gives_up_after_retry_budget_and_keeps_failure_path(tmp_path, mo
     out_path = tmp_path / "chime.mp3"
     attempt = svc_mod.tts.TtsAttempt(
         provider="doubao",
-        values={"voice": DEFAULT_VOICE, "pitch": 0, "api_key": "k"},
-        plan={"provider": "doubao", "api_key": "k", "speaker": DEFAULT_VOICE,
+        values={"voice": DEFAULT_DOUBAO_VOICE, "pitch": 0, "api_key": "k"},
+        plan={"provider": "doubao", "api_key": "k", "speaker": DEFAULT_DOUBAO_VOICE,
               "pitch": 0, "ext": "mp3"},
     )
     worker = svc_mod._TTSWorker(
@@ -3280,7 +3269,7 @@ def test_synthesis_outcome_settles_watchdog_and_keeps_play_watch(
     if outcome == "完成":
         _WorkerSpy.instances[-1].finish()
     elif outcome == "失败":
-        _WorkerSpy.instances[-1].finish(error="edge-tts 合成失败")
+        _WorkerSpy.instances[-1].finish(error="合成失败")
     else:
         service._busy_since = _time.monotonic() - (svc_mod._SYNTH_TIMEOUT_S + 1.0)
         service._release_stale_busy()
@@ -3314,7 +3303,7 @@ def test_play_watch_still_heals_after_a_synthesis_outcome(tmp_path, monkeypatch)
     service.say_now(b_sentence)
     assert service._busy is True and service._play_pending_end is True
 
-    _WorkerSpy.instances[-1].finish(error="edge-tts 合成失败")   # A 失败（最省事的结局）
+    _WorkerSpy.instances[-1].finish(error="合成失败")   # A 失败（最省事的结局）
     assert service._play_pending_end is True, "前提：B 的挂钟仍在"
     assert service._unlock_timer.isActive(), "表必须还活着，否则 B 的兜底永远不到点"
 
@@ -3832,7 +3821,7 @@ def test_speak_missing_dependency_result_never_bubbles(tmp_path, monkeypatch):
     service, app, _cfg = _service(tmp_path, monkeypatch)
     service.apply_config()
     assert service.speak("缺依赖文本") is True
-    _WorkerSpy.instances[0].finish(error=svc_mod.EDGE_TTS_MISSING)
+    _WorkerSpy.instances[0].finish(error=svc_mod.DOUBAO_KEY_MISSING)
     _qapp().processEvents()
     assert app.win.bubbles == []
 

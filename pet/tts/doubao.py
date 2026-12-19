@@ -38,8 +38,8 @@ from pathlib import Path
 from .base import TtsField, TtsProvider, TtsUnavailable, register
 
 PROVIDER_ID = "doubao"
-#: 展示名里的括号是「选它要付什么代价」，和 edge（免 Key）/ MiMo（需 API Key）对齐：
-#: 厂家名（火山引擎）在这里没用——用户要的是「点下去会不会让我填东西」。
+#: 展示名里的括号是「选它要付什么代价」：
+#: 用户要的是「点下去会不会让我填东西」。
 LABEL = "豆包语音 2.0（与语音对话共用 Key）"
 ENDPOINT = "https://openspeech.bytedance.com/api/v3/tts/unidirectional/sse"
 RESOURCE_ID = "seed-tts-2.0"

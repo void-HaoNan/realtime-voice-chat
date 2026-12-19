@@ -390,59 +390,6 @@ def test_generic_persona_uses_default_pack(qapp, keys, fake_player):
         assert svc._system_prompt == DEFAULT_SYSTEM_PROMPT
 
 
-# ---------------------------------------------------------------- 弹幕采集/仲裁接线
-
-def _danmaku_cfg(**overrides):
-    data = {
-        "voice_chat_danmaku_enabled": True,
-        "voice_chat_danmaku_platform": "bili",
-        "voice_chat_danmaku_room_id": "2233",
-        "voice_chat_danmaku_batch_window_ms": 1500,
-        "voice_chat_danmaku_cooldown_ms": 2500,
-    }
-    data.update(overrides)
-    return StubConfig(data)
-
-
-def test_danmaku_source_and_arbiter_built_from_config(qapp, keys, fake_player, monkeypatch):
-    from realtime_voice_chat import danmaku_source as ds_mod
-    from realtime_voice_chat.arbiter import InputArbiter
-
-    made = {}
-
-    class FakeSource:
-        def __init__(self, *, on_event, log=print):
-            made["source"] = self
-            made["on_event"] = on_event
-            made["log"] = log
-
-    monkeypatch.setattr(ds_mod, "DanmakuSource", FakeSource)
-    keys["voice_chat/danmaku_cookie"] = "SESSDATA=fake"
-    svc = factory.build_voice_chat_service(_danmaku_cfg())
-
-    assert isinstance(svc._arbiter, InputArbiter)
-    assert svc._arbiter._batch_window_ms == 1500.0
-    assert svc._arbiter._cooldown_ms == 2500.0
-    assert svc._arbiter._relevance is not None  # 默认放行钩子留缝
-    assert svc._danmaku_source is made["source"]
-    assert svc._danmaku_cfg["room_id"] == "2233"
-    assert svc._danmaku_cfg["cookie"] == "SESSDATA=fake"
-
-    evt = {"type": "chat", "who": "甲", "text": "你好", "ts": 0.0,
-           "user_id": "1", "native_id": "n1", "priority": 3}
-    made["on_event"](evt)
-    assert svc._danmaku_queue.get_nowait() == evt
-
-
-def test_invalid_danmaku_numeric_settings_fall_back(qapp, keys, fake_player):
-    svc = factory.build_voice_chat_service(_danmaku_cfg(
-        voice_chat_danmaku_batch_window_ms="bad",
-        voice_chat_danmaku_cooldown_ms=None,
-    ))
-    assert svc._arbiter._batch_window_ms == 2000.0
-    assert svc._arbiter._cooldown_ms == 3000.0
-
-
 def test_factory_applies_pet_volume_including_zero(qapp, keys, monkeypatch):
     volumes = []
 
@@ -469,30 +416,134 @@ def test_factory_applies_pet_volume_including_zero(qapp, keys, monkeypatch):
     assert volumes == [0]
 
 
-@pytest.mark.parametrize("overrides", [
-    {"voice_chat_danmaku_enabled": False},
-    {"voice_chat_danmaku_platform": "off"},
-    {"voice_chat_danmaku_room_id": ""},
-])
-def test_danmaku_not_built_when_gated(qapp, keys, fake_player, overrides):
-    svc = factory.build_voice_chat_service(_danmaku_cfg(**overrides))
-    assert svc._arbiter is None
-    assert svc._danmaku_source is None
+# ---------------------------------------------------------------- 通用仲裁/单 chat
 
 
-# ---------------------------------------------------------------- C7 弹幕独立 chat
-
-
-def test_factory_builds_separate_danmaku_chat_and_history_path(
+def test_factory_builds_single_chat_arbiter_and_history_path(
         qapp, keys, fake_player, tmp_path):
+    from realtime_voice_chat.arbiter import TurnArbiter
     from realtime_voice_chat.context import CONTEXT_FILE_NAME
 
     cfg = StubConfig()
     cfg.dir = tmp_path
     svc = factory.build_voice_chat_service(cfg)
 
-    assert svc._danmaku_chat is not None
-    assert svc._danmaku_chat is not svc._chat
+    assert isinstance(svc._arbiter, TurnArbiter)
     assert svc._chat.broadcast_finished is False
-    assert svc._danmaku_chat.broadcast_finished is False
     assert svc._history_path == tmp_path / CONTEXT_FILE_NAME
+    assert callable(svc.submit_external)
+
+
+@pytest.mark.parametrize("backend,expected", [
+    ("whisper", "http://127.0.0.1:8001"),
+    ("qwen3", "http://127.0.0.1:8002"),
+])
+def test_resolve_asr_url_defaults_follow_backend(backend, expected):
+    assert factory.default_local_asr_url(backend) == expected
+    assert factory.resolve_asr_url(StubConfig({}), backend) == expected
+    assert factory.resolve_asr_url(
+        StubConfig({"voice_chat_asr_url": "http://127.0.0.1:9999"}), backend
+    ) == "http://127.0.0.1:9999"
+
+
+def test_voice_uses_shared_sibling_provider_key(qapp, monkeypatch, fake_player):
+    """当前 Provider 空 Key 时，语音对话与聊天窗一样复用同端点其它 Provider 的 Key。"""
+    from pet.chat.models import ChatSettings
+
+    keys = {"provider/openai-main": "sk-shared"}
+
+    class SharedConfig:
+        def __init__(self):
+            self._settings = ChatSettings.from_dict({
+                "active_provider": "api-2",
+                "providers": {
+                    "openai-main": {
+                        "name": "DeepSeek",
+                        "base_url": "https://api.deepseek.com",
+                        "chat_path": "/v1/chat/completions",
+                        "model": "deepseek-v4-flash",
+                        "api_key_ref": "provider/openai-main",
+                    },
+                    "api-2": {
+                        "name": "DeepSeek 副本",
+                        "base_url": "https://api.deepseek.com",
+                        "chat_path": "/v1/chat/completions",
+                        "model": "deepseek-v4-flash",
+                        "api_key_ref": "provider/api-2",
+                    },
+                },
+            })
+
+        def chat_settings(self):
+            return self._settings
+
+        def resolve_api_key(self, provider):
+            return keys.get(getattr(provider, "api_key_ref", ""), "")
+
+        def get(self, key, default=None):
+            return default
+
+    monkeypatch.setattr(
+        factory.tts_secrets, "get",
+        lambda ref: "doubao-key" if ref == "voice_chat/doubao_key" else "")
+    svc = factory.build_voice_chat_service(SharedConfig())
+    assert svc._config.provider_id == "api-2"
+    assert svc._config.api_key == "sk-shared"
+
+
+def test_voice_persona_uses_character_manifest_priority(tmp_path, monkeypatch, qapp, fake_player, keys):
+    """语音对话人设与聊天窗同源：角色 manifest 人设优先于全局人设。"""
+    journal = tmp_path / "characters" / "shenshen"
+    journal.mkdir(parents=True)
+    (journal / "manifest.json").write_text(
+        '{"chat": {"system_prompt": "角色卡人设：蓝鲸女仆"}}', encoding="utf-8")
+    from pet.chat import ai_context
+
+    monkeypatch.setattr(ai_context, "characters_root", lambda: tmp_path / "characters")
+    cfg = StubConfig({"chat": {"default_system_prompt": "全局人设"}})
+    svc = factory.build_voice_chat_service(cfg)
+    assert svc._system_prompt.startswith("角色卡人设：蓝鲸女仆")
+    assert "两三句以内" in svc._system_prompt
+
+
+# ---------------------------------------------------------------- HTTP 预热接线
+
+
+def test_factory_warmups_chat_provider_in_background(
+        qapp, keys, fake_player, monkeypatch):
+    """build 返回前不阻塞：chat 的 provider.warmup 在后台线程异步调用。"""
+    import threading
+
+    from pet.chat.providers import OpenAICompatibleProvider
+
+    calls = []
+    done = threading.Event()
+
+    def fake_warmup(self, config, *, timeout=None):
+        calls.append((self, config, threading.current_thread().name))
+        done.set()
+        return True
+
+    monkeypatch.setattr(OpenAICompatibleProvider, "warmup", fake_warmup, raising=False)
+    svc = factory.build_voice_chat_service(StubConfig())
+    assert done.wait(3.0), "warmup 应在后台线程被 chat 的 provider 调用"
+    assert len(calls) == 1
+    assert calls[0][0] is svc._chat.provider
+    assert calls[0][1] is svc._config
+    assert calls[0][2] == "voice-http-warmup"
+
+
+def test_factory_without_provider_warmup_still_builds(qapp, keys, fake_player, monkeypatch):
+    """provider 没有 warmup（或预热抛错）不影响服务构建。"""
+    from pet.chat.providers import OpenAICompatibleProvider
+
+    monkeypatch.delattr(OpenAICompatibleProvider, "warmup", raising=False)
+    svc = factory.build_voice_chat_service(StubConfig())
+    assert isinstance(svc, VoiceChatService)
+
+    def boom(self, config, *, timeout=None):
+        raise RuntimeError("warmup 炸了")
+
+    monkeypatch.setattr(OpenAICompatibleProvider, "warmup", boom, raising=False)
+    svc2 = factory.build_voice_chat_service(StubConfig())
+    assert isinstance(svc2, VoiceChatService)

@@ -20,8 +20,6 @@ keyring 不可用（未随包 / 系统拒绝写入）时退化为**写它的那�
 from __future__ import annotations
 
 SERVICE_NAME = "dsh-pet-standalone"
-#: 小米 MiMo TTS 的 API Key 引用名（与 chat provider 的 provider/<id> 同构）
-MIMO_API_KEY_REF = "tts/mimo"
 
 #: keyring 不可用时的进程内兜底（只活到进程退出，绝不落盘）
 _memory: dict[str, str] = {}

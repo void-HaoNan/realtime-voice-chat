@@ -11,7 +11,7 @@ from pathlib import Path
 
 import shiboken6
 
-from PySide6.QtCore import QEvent, QFileInfo, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QFileInfo, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFontDatabase, QImageReader, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -87,6 +87,8 @@ SETTINGS_DOMAIN_NAV = (
     ("AI 与对话", "chat"),
     # 2026-12-18 信息架构改版：模型 / API / 本地服务配置集中到独立侧栏域（紧随 AI 与对话）。
     ("模型与 API", "chat"),
+    # 2026-12-19 信息架构改版（Q6 A）：记忆从「AI 与对话」域末尾迁出成独立侧栏域。
+    ("记忆", "chat"),
     ("自动化与联动", "automation"),
     ("语音", "sound"),
     # 2026-12-17 用户指令改版：语音对话从「语音」域迁出成独立域（一步直达），
@@ -1019,7 +1021,10 @@ class SettingRow(QFrame):
         self.setProperty("stackedControl", stacked)
         label = QLabel(title, self)
         label.setObjectName("settingLabel")
+        # 标题给满标题行宽度（用 stretch，见下），常规宽度单行显示；真的换行时
+        # _update_title_row_height 同步把标题行加高，绝不裁切（实机截图回归）。
         label.setWordWrap(True)
+        label.setToolTip(title)
         hint_label = QLabel(hint, self)
         hint_label.setObjectName("settingHint")
         hint_label.setWordWrap(True)
@@ -1063,48 +1068,83 @@ class SettingRow(QFrame):
         # 一页里有几十个同名按钮，读屏必须能说清是改哪一项（Tab 到才听得懂）
         self.default_reset_button.setAccessibleName(f"把「{title}」改回默认值")
         self.default_reset_button.hide()
-        title_line = QHBoxLayout()
+        # 标题 + 作用域标注 + 修改标记/重置按钮全部放在固定高度的标题行里：
+        # 修改选项时标记出现/消失不会改变行高（实机反馈：UI 随文字伸缩膨胀）。
+        self.default_reset_button.setFixedHeight(20)
+        reset_policy = QSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        reset_policy.setRetainSizeWhenHidden(True)
+        self.default_reset_button.setSizePolicy(reset_policy)
+        self.modified_mark.setFixedHeight(20)
+        mark_policy = QSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        mark_policy.setRetainSizeWhenHidden(True)
+        self.modified_mark.setSizePolicy(mark_policy)
+        self.modified_mark.setWordWrap(False)
+        self._title_row = QWidget(self)
+        title_line = QHBoxLayout(self._title_row)
         title_line.setContentsMargins(0, 0, 0, 0)
         title_line.setSpacing(6)
-        title_line.addWidget(label)
+        # 标题标签吃满标题行可用宽度（不用单独 stretch）：wordWrap 标签的 sizeHint
+        # 宽度只有实际文本的一半左右，只 addWidget 会让标题莫名换行并被固定标题行裁切
+        # （实机截图：语音报时页「自定义台词/歌词（中文）」断成两行压到说明上）。
+        title_line.addWidget(label, 1)
         title_line.addWidget(self.scope_separator)
         title_line.addWidget(self.scope_note)
-        title_line.addStretch(1)
-        mark_line = QHBoxLayout()
-        mark_line.setContentsMargins(0, 0, 0, 0)
-        mark_line.setSpacing(8)
-        mark_line.addWidget(self.modified_mark)
-        mark_line.addWidget(self.default_reset_button)
-        mark_line.addStretch(1)
+        title_line.addWidget(self.modified_mark)
+        title_line.addWidget(self.default_reset_button)
+        self._title_row.setFixedHeight(24)
+        self._title_label_stretch = label
+        self._control_slot = None
+        self._control_slot_layout = None
+        self._copy_layout = None
         if stacked:
             row = QVBoxLayout(self)
             row.setContentsMargins(16, 10, 16, 10)
             row.setSpacing(0)
-            row.addLayout(title_line)
+            row.addWidget(self._title_row)
             row.addWidget(hint_label)
-            row.addLayout(mark_line)
             row.addSpacing(7)
             row.addWidget(control)
             self._responsive_layout = None
             self.setProperty("responsiveStacked", True)
         else:
             row = QHBoxLayout(self)
-            row.setContentsMargins(16, 10, 16, 10)
+            row.setContentsMargins(16, 0, 16, 0)
             row.setSpacing(18)
             copy = QVBoxLayout()
-            copy.setContentsMargins(0, 0, 0, 0)
+            copy.setContentsMargins(0, 10, 0, 10)
             copy.setSpacing(2)
-            copy.addLayout(title_line)
+            copy.addWidget(self._title_row)
             copy.addWidget(hint_label)
-            copy.addLayout(mark_line)
             copy.addStretch(1)
             row.addLayout(copy, 1)
-            row.addWidget(control, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            # 控件放进占满整行高度的槽，由 _sync_control_slot 按标题行中心定位：
+            # 槽不参与标题行的宽度分配，说明文字宽度/行高与改动前一致；同时控件
+            # 与标题行里的「已修改 / 改回默认」共享同一垂直中心线（开关/下拉框/
+            # 输入框高度不同也能对齐）。
+            self._copy_layout = copy
+            self._control_slot = QWidget(self)
+            self._control_slot.setSizePolicy(
+                QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+            self._control_slot_layout = QVBoxLayout(self._control_slot)
+            self._control_slot_layout.setContentsMargins(0, 0, 0, 0)
+            self._control_slot_layout.setSpacing(0)
+            self._control_slot_layout.addWidget(
+                control, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+            self._control_slot_layout.addStretch(1)
+            row.addWidget(self._control_slot, 0)
             self._responsive_layout = row
             self.setProperty("responsiveStacked", False)
         self.label = label
         self.hint_label = hint_label
         self.control = control
+        if not stacked:
+            control.installEventFilter(self)
+        self._default_text: str | None = None
+        if hint:
+            # 说明文字自动适配换行高度（至少 1 行），窗口变窄/字体变大时不裁切。
+            lock_label_height(hint_label, lines=1)
+        self._update_title_row_height()
+        self._sync_control_slot()
 
     def set_scope_note(self, note: str) -> None:
         """给本行挂上/摘掉作用域标注（「（影响所有桌宠）」这类）。
@@ -1136,6 +1176,7 @@ class SettingRow(QFrame):
         self.scope_note.setText(note)
         self.scope_note.setVisible(bool(note))
         self.scope_separator.setVisible(bool(note))
+        self._update_title_row_height()
         control = self.control
         if control is None:
             return
@@ -1151,35 +1192,147 @@ class SettingRow(QFrame):
     def set_default_state(self, default_text: str | None, *, can_reset: bool) -> None:
         """切换本行的「已修改」呈现；``default_text=None`` 表示当前值就是默认值。
 
-        基线 hint 取「当前文本去掉上一次追加的默认值行」，而不是构造时那份原文：
-        别的入口会往 hint 尾部追加说明（子宠页的范围说明见
-        ``settings_pet_controls._apply_window_scope_rows``），写死原文会把它们抹掉。
-        每次刷新都重取基线，外部改写与这里的增删就不会互相踩。
-        依赖隐藏不做可见性记账：标记与按钮各自 ``setVisible``，父行不可见时它们自然
-        不呈现，父行重新显示后标记跟着回来（依赖行"改过没有"这件事一直记着）。
+        说明文字保持固定，绝不把默认值追加到 hint_label（那会让行高随修改状态
+        伸缩）。默认值放在修改标记/「改回默认」按钮的 tooltip 里；标记与按钮位于
+        固定高度的标题行，显隐不改变行高。
         """
         modified = default_text is not None
-        base_hint = self.hint_label.text().split("默认：", 1)[0].rstrip("\n")
-        self.hint_label.setText(
-            base_hint if not modified else f"{base_hint}\n默认：{default_text}"
-        )
+        self._default_text = default_text
+        if modified:
+            tip = f"已修改（默认：{default_text}）"
+            self.modified_mark.setToolTip(tip)
+            self.default_reset_button.setToolTip(
+                f"把这一项改回默认值（默认：{default_text}）。保存时机跟这一项自己的语义一致。"
+            )
+        else:
+            self.modified_mark.setToolTip("")
+            self.default_reset_button.setToolTip(
+                "把这一项改回默认值。保存时机跟这一项自己的语义一致：即时生效的开关会立刻"
+                "写入配置，其余项随设置窗关闭保存。"
+            )
         self.modified_mark.setVisible(modified)
         self.default_reset_button.setVisible(modified and can_reset)
+        self._update_title_row_height()
+
+    def _update_title_row_height(self) -> None:
+        """标题行至少 24px；标题换行时同步加高（只按可用宽度估算，不依赖延迟布局）。"""
+        try:
+            if not shiboken6.isValid(self):
+                return
+        except Exception:  # noqa: BLE001
+            return
+        row = getattr(self, "_title_row", None)
+        if row is None:
+            return
+        try:
+            if not shiboken6.isValid(row):
+                return
+        except Exception:  # noqa: BLE001
+            return
+        width = row.width()
+        if width <= 0:
+            width = max(0, self.width() - 32)
+        if width <= 0:
+            return
+        accessories = 0
+        count = 0
+        for widget in (self.scope_separator, self.scope_note,
+                       self.modified_mark, self.default_reset_button):
+            # 隐藏但保留占位（RetainSizeWhenHidden）的附件仍会压缩标题可用宽度；
+            # 只按 isVisible() 判断会低估标题换行高度，导致第二行被下方说明压住。
+            if widget.isVisible() or widget.sizePolicy().retainSizeWhenHidden():
+                count += 1
+                try:
+                    accessories += max(0, int(widget.sizeHint().width()))
+                except Exception:  # noqa: BLE001
+                    pass
+        if count:
+            accessories += 6 * count
+        label_width = max(24, width - accessories)
+        need = 24
+        try:
+            rect = self.label.fontMetrics().boundingRect(
+                QRect(0, 0, label_width, 0),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
+                self.label.text(),
+            )
+            need = max(24, int(rect.height()))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if row.minimumHeight() != need or row.maximumHeight() != need:
+                row.setFixedHeight(need)
+                self.updateGeometry()
+        except Exception:  # noqa: BLE001
+            pass
+        self._sync_control_slot()
+
+    def _control_width(self) -> int:
+        control = self.control
+        width = max(control.minimumWidth(), control.sizeHint().width())
+        preferred_inline_width = getattr(control, "preferred_inline_width", None)
+        if callable(preferred_inline_width):
+            width = max(width, preferred_inline_width())
+        return max(0, int(width))
+
+    def _control_height(self) -> int:
+        control = self.control
+        if control.isVisible() and 0 < control.height() < 2000:
+            return int(control.height())
+        hint = control.sizeHint().height()
+        if hint > 0:
+            return int(hint)
+        if control.minimumHeight() > 0:
+            return int(control.minimumHeight())
+        return 24
+
+    def _sync_control_slot(self) -> None:
+        """把右侧控件放进槽内，使控件中心与标题行中心对齐（不改变行高/说明宽度）。"""
+        slot = getattr(self, "_control_slot", None)
+        if slot is None or self._control_slot_layout is None:
+            return
+        try:
+            if not shiboken6.isValid(slot) or not shiboken6.isValid(self.control):
+                return
+        except Exception:  # noqa: BLE001
+            return
+        layout = self._control_slot_layout
+        stacked = bool(self.property("responsiveStacked"))
+        width = self._control_width()
+        if slot.minimumWidth() != width or slot.maximumWidth() != width:
+            slot.setFixedWidth(width)
+        if stacked:
+            top = 0
+        else:
+            title_height = self._title_row.height() or 24
+            top = max(0, int(round(10 + title_height / 2.0 - self._control_height() / 2.0)))
+        margins = layout.contentsMargins()
+        if margins.top() != top or margins.bottom() != 0:
+            layout.setContentsMargins(0, top, 0, 0)
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt API
+        if (
+            getattr(self, "_control_slot", None) is not None
+            and obj is getattr(self, "control", None)
+            and event.type() in (QEvent.Type.Resize, QEvent.Type.Show)
+        ):
+            self._sync_control_slot()
+        return super().eventFilter(obj, event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._update_title_row_height()
         layout = self._responsive_layout
         if layout is None:
             return
-        copy_minimum = min(320, max(180, self.label.sizeHint().width()))
-        control_width = max(
-            self.control.minimumWidth(), self.control.sizeHint().width()
-        )
-        preferred_inline_width = getattr(
-            self.control, "preferred_inline_width", None
-        )
-        if callable(preferred_inline_width):
-            control_width = max(control_width, preferred_inline_width())
+        text_width = self.label.fontMetrics().horizontalAdvance(self.label.text())
+        try:
+            title_minimum = int(self._title_row.minimumSizeHint().width())
+        except Exception:  # noqa: BLE001
+            title_minimum = 0
+        copy_minimum = min(
+            320, max(180, self.label.sizeHint().width(), text_width, title_minimum))
+        control_width = self._control_width()
         required_width = 32 + copy_minimum + 18 + control_width
         stacked = self.width() < required_width
         if self.property("responsiveStacked") is stacked:
@@ -1191,12 +1344,15 @@ class SettingRow(QFrame):
             else QBoxLayout.Direction.LeftToRight
         )
         layout.setSpacing(7 if stacked else 18)
+        if self._copy_layout is not None:
+            self._copy_layout.setContentsMargins(0, 10, 0, 0 if stacked else 10)
         layout.setAlignment(
-            self.control,
-            Qt.AlignmentFlag(0)
+            self._control_slot,
+            Qt.AlignmentFlag.AlignLeft
             if stacked
-            else Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            else Qt.AlignmentFlag(0),
         )
+        self._sync_control_slot()
         self.updateGeometry()
 
 class ResponsiveActionRow(QWidget):
@@ -1393,6 +1549,83 @@ class SettingsDisclosureHeader(QPushButton):
     def _sync_chevron(self, expanded: bool) -> None:
         self.chevron.setText("⌄" if expanded else "›")
 
+class _AutoHeightLabelFilter(QObject):
+    """让说明/状态标签至少保留 ``lines`` 行高度，但换行更长时自动长高不裁切。"""
+
+    def __init__(self, label: QLabel, min_lines: int):
+        super().__init__(label)
+        self._label = label
+        self._min_lines = max(1, int(min_lines))
+        self._updating = False
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt API
+        if obj is self._label and event.type() in (
+            QEvent.Type.Resize,
+            QEvent.Type.LayoutRequest,
+            QEvent.Type.FontChange,
+            QEvent.Type.Show,
+            QEvent.Type.Polish,
+            QEvent.Type.StyleChange,
+        ):
+            self.apply()
+        return False
+
+    def apply(self) -> None:
+        label = self._label
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            fm = label.fontMetrics()
+            if self._min_lines <= 1:
+                # 单行说明不预留额外高度（保持原有行高/滚动范围）；仅在真的换行时撑高
+                minimum = 0
+            else:
+                minimum = max(1, fm.lineSpacing()) * self._min_lines + 4
+            width = label.width()
+            # 用 QFontMetrics 直接量换行高度，不用 QLabel.heightForWidth：
+            # QLabel.heightForWidth 会被自身已设的 minimumHeight 抬高（一旦按初始
+            # 小宽度设大，后续变宽也缩不回来）。宽度过小（布局尚未落定）不推算。
+            if width >= 120 and label.wordWrap():
+                try:
+                    rect = fm.boundingRect(
+                        QRect(0, 0, width, 0),
+                        int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
+                        label.text(),
+                    )
+                    needed = int(rect.height())
+                except Exception:  # noqa: BLE001 - 字体度量失败按最小行数兜底
+                    needed = -1
+                if needed and needed > 0:
+                    minimum = max(minimum, needed)
+            if label.maximumHeight() != 16777215:
+                label.setMaximumHeight(16777215)
+            if label.minimumHeight() != minimum:
+                label.setMinimumHeight(int(minimum))
+        finally:
+            self._updating = False
+
+
+def lock_label_height(label: QLabel, *, lines: int = 2) -> None:
+    """说明/状态标签保底 ``lines`` 行高度，随实际换行自动长高（不再定高裁切）。
+
+    2026-12-19 实机反馈：固定高度 + 不同字体/窗口宽度会把换行文案截断。这里保留
+    最少行数作为稳定下限（短文案高度不跳），但把最大高度放开并在文本/宽度变化时
+    按 ``heightForWidth`` 抬高，保证完整可读。
+    """
+    label.setWordWrap(True)
+    label.setMaximumHeight(16777215)
+    existing = getattr(label, "_auto_height_filter", None)
+    if existing is not None:
+        existing._min_lines = max(1, int(lines))
+        existing.apply()
+        return
+    flt = _AutoHeightLabelFilter(label, int(lines))
+    label._auto_height_filter = flt
+    label.installEventFilter(flt)
+    flt.apply()
+
+
 def _section_description_label(text: str, parent: QWidget) -> QLabel:
     """组标题下的一句人话（``sectionDescription``）：文案在调用方，这里只管呈现。"""
     label = QLabel(str(text), parent)
@@ -1508,8 +1741,8 @@ def reveal_settings_row(row: SettingRow, page: QWidget) -> None:
     """把搜索命中的行露出来：展开它所在的折叠框，并切到它所在的页内标签。
 
     两种折叠形态都要管：``CollapsibleGroup`` 是 QWidget 嵌套（判祖先即可）；
-    语音报时的后端参数行由 ``voice_chime_tts_panel.TtsBackendPanel`` 折叠——那批行会被
-    「语音」域搬进一张平卡，容器活不下来，所以它只在行上挂一个 ``_reveal_fold`` 回调。
+    语音报时的后端参数行由行级折叠实现——那批行会被「语音」域搬进一张平卡，容器
+    活不下来，所以它只在行上挂一个 ``_reveal_fold`` 回调。
     """
     reveal = getattr(row, "_reveal_fold", None)
     if callable(reveal):
@@ -1690,8 +1923,11 @@ SIDEBAR_MIN_WIDTH = 200
 #: 34 → 31），**侧栏间距 3px 与导航行距 1px 一个都不动**（那是所有域共用的呼吸空间）。
 #: 29 装得下，本机余量 8px；行高是这一串预算里最后一格可动的地方——再加域就该动默认窗口
 #: 高度或侧栏结构，而不是继续压行高。
+#: 2026-12-19：用户指令新增「记忆」独立侧栏域（12 → 13 域，Q6 A）。13 行 × 29 实测溢出
+#: 23px，按同一判据校准行高 29 → 26（13 × 26 实测余量 16px，与 12 × 29 的 8px 相当），
+#: 侧栏间距 3px 与导航行距 1px 仍然一个都没动。
 SIDEBAR_ICON_SIZE = 16
-SIDEBAR_ROW_HEIGHT = 29
+SIDEBAR_ROW_HEIGHT = 26
 
 #: 项里的矢量图标请求：``(名字, 尺寸)``。侧栏导航行与快捷启动行都存这一格——列表项不是
 #: 控件，没法走 ``themedIconRequest`` 动态属性，只能记在数据角色上。取 ``UserRole`` 之后的

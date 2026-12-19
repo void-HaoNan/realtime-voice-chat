@@ -150,6 +150,38 @@ def test_menu_editor_empty_label_alias_roundtrip_no_double_nesting(qapp):
         qapp.processEvents()
 
 
+def test_menu_editor_hides_unregistered_retired_actions(qapp):
+    layout = {
+        "schema_version": 1,
+        "layout_id": "user",
+        "nodes": [
+            {"type": "action", "id": "chat", "visible": True},
+            {
+                "type": "submenu", "id": "music", "label": "音乐", "visible": True,
+                "children": [
+                    {"type": "action", "id": "music_pause", "visible": True},
+                    {"type": "action", "id": "music_lyric_align", "visible": True},
+                ],
+            },
+            {"type": "action", "id": "quit", "visible": True},
+        ],
+    }
+    editor = MenuLayoutEditor(layout)
+    try:
+        assert editor.item_for_action("chat") is not None
+        assert editor.item_for_action("music_pause") is None
+        assert editor.item_for_action("music_lyric_align") is None
+        assert _top_item_by_id(editor, "music") is None
+        saved_ids = [
+            node.get("id") for node in editor.value()["nodes"]
+        ]
+        assert "music" not in saved_ids
+        assert "music_pause" not in saved_ids
+    finally:
+        editor.close()
+        qapp.processEvents()
+
+
 def test_menu_editor_empty_available_actions_is_not_treated_as_all(qapp):
     editor = MenuLayoutEditor(None, available_actions=[])
     try:

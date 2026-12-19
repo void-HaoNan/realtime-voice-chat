@@ -13,7 +13,7 @@
   HTTP），完成后经 QObject 信号（queued）桥回 GUI 线程，用 QMediaPlayer +
   QAudioOutput 播放；
 - 合成后端与语音对话共用「模型与 API → 语音合成」配置（``voice_chat_tts_*``）与
-  豆包 Key（钥匙串 ``voice_chat/doubao_key``）；旧 edge/mimo/sapi 后端已移除；
+  豆包 Key（钥匙串 ``voice_chat/doubao_key``）；
 - 音频缓存于 config.dir/voice_chime_cache，按“文本+provider flavor”哈希
   去重，同句不重复合成；
 - 预合成降延迟：距下一报时点 ≤ 60s 时提前在后台线程合成该次报时音频并
@@ -174,11 +174,9 @@ def _remaining_unlock_ms(seconds: float) -> int:
 
 
 # 「缺东西」错误码：由 provider 自己声明（与 TtsProvider.availability_code 同源），
-# 服务层据此给可操作的降级提示，而不是笼统的「合成失败」。旧名字保留为兼容别名。
+# 服务层据此给可操作的降级提示，而不是笼统的「合成失败」。
 DOUBAO_KEY_MISSING = tts.doubao.AVAILABILITY_CODE
 GPT_SOVITS_UNAVAILABLE = tts.gpt_sovits.AVAILABILITY_CODE
-EDGE_TTS_MISSING = DOUBAO_KEY_MISSING  # 历史兼容别名（旧 edge 后端已移除）
-MIMO_KEY_MISSING = DOUBAO_KEY_MISSING  # 历史兼容别名（旧 MiMo 后端已移除）
 _MISSING_CODES = frozenset({DOUBAO_KEY_MISSING, GPT_SOVITS_UNAVAILABLE})
 _FALLBACK_MISSING_MESSAGE = (
     "语音合成服务不可用：请在「模型与 API → 语音合成」配置豆包 API Key "
@@ -437,8 +435,8 @@ class VoiceChimeService:
 
     配置键（config.py 平铺顶层键）：
       voice_chime_enabled / voice_chime_schedule / voice_chime_custom_times /
-      voice_chime_voice / voice_chime_rate / voice_chime_pitch / voice_chime_volume /
-      voice_chime_show_bubble / voice_chime_show_quote
+      voice_chime_volume / voice_chime_show_bubble / voice_chime_show_quote /
+      voice_chime_tts_fallback
     """
 
     TICK_INTERVAL_MS = 20_000
@@ -453,7 +451,7 @@ class VoiceChimeService:
         self._app = app
         config = getattr(app, "config", None)
         self._cache_dir = Path(getattr(config, "dir", Path("."))) / "voice_chime_cache"
-        # 契约形状（enabled/schedule/custom_times/voice/rate/pitch/volume）：
+        # 契约形状（enabled/schedule/custom_times/volume/backend/fallback/providers）：
         # 与 _on_tick/_fire 读取的键一致，勿用带 voice_chime_ 前缀的镜像默认值。
         self._cfg: dict = normalize_chime_config(None)
         self._last_slot: str | None = None

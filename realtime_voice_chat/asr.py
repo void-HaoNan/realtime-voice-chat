@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ASR provider：豆包云流式（WS）实现 + 本地 faster-whisper HTTP 客户端。
+"""ASR provider：豆包云流式（WS）实现 + 本地 HTTP 转写客户端（faster-whisper / Qwen3-ASR）。
 
 协议与生命周期改写自用户 douyin-live 实测实现（asr_doubao_stream.py / asr_stream.py，
 2026-11-08/11-17 实测结论），不照搬 Amadeus（AGPL）：
@@ -23,10 +23,12 @@ import json
 import queue
 import struct
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
 
+from .asr_filter import is_low_information_transcript, peak_frame_rms
 from .asr_service import DEFAULT_URL
 
 URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel"
@@ -456,7 +458,7 @@ class DoubaoCloudAsr:
                 return
 
 
-# ---------------------------------------------------------------------- 本地 faster-whisper HTTP
+# ---------------------------------------------------------------------- 本地 HTTP 转写
 
 
 def build_wav(pcm: bytes, *, sample_rate: int = SAMPLE_RATE,
@@ -552,7 +554,7 @@ def _build_multipart(wav_bytes: bytes, *, language: str, boundary: str) -> bytes
 
 
 class LocalWhisperAsr:
-    """本地 faster-whisper HTTP 转写会话（与 DoubaoCloudAsr 同鸭子协议）。
+    """本地 HTTP 转写会话（faster-whisper / Qwen3-ASR 工作进程，与 DoubaoCloudAsr 同鸭子协议）。
 
     start() 只探活 ``GET /health``；feed() 把 PCM16 攒进有界缓冲；stop() 关闭会话
     并起一个守护线程，把整段音频编码成 WAV 以 multipart 发到
@@ -646,10 +648,25 @@ class LocalWhisperAsr:
 
     # ---- 内部 ----
     def _probe_health(self, timeout: float) -> None:
+        """探活 /health；模型还在加载（503 + loading）时在 timeout 内轮询等待就绪。"""
+        deadline = time.monotonic() + max(0.1, float(timeout or 5.0))
+        while True:
+            remaining = deadline - time.monotonic()
+            request_timeout = max(0.05, min(5.0, remaining)) if remaining > 0 else 0.05
+            loading_detail = self._probe_health_once(request_timeout)
+            if loading_detail is None:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AsrUnavailable(f"{self.name}不可用：{loading_detail}")
+            time.sleep(min(0.2, remaining))
+
+    def _probe_health_once(self, timeout: float = 5.0) -> str | None:
+        """返回 None 表示就绪；返回加载中的原因表示可继续等；其余不可用直接抛。"""
         url = f"{self._url}/health"
         req = urllib.request.Request(url, method="GET")
         try:
-            resp = _open_local_url(req, timeout)
+            resp = _open_local_url(req, timeout=timeout)
             try:
                 status = getattr(resp, "status", None) or resp.getcode()
                 body = resp.read(65536)
@@ -672,6 +689,9 @@ class LocalWhisperAsr:
                 except Exception:  # noqa: BLE001
                     pass
             detail = _response_error(body) or f"HTTP {status}"
+            data = _parse_json_body(body)
+            if isinstance(data, dict) and data.get("loading") is True:
+                return detail
             raise AsrUnavailable(f"{self.name}不可用：{detail}") from exc
         except Exception as exc:  # noqa: BLE001 - 连接失败/超时都转成 AsrUnavailable
             reason = getattr(exc, "reason", exc)
@@ -680,13 +700,16 @@ class LocalWhisperAsr:
         data = _parse_json_body(body)
         healthy = (int(status or 0) == 200 and isinstance(data, dict)
                    and data.get("ok") is True and data.get("ready", True) is not False)
-        if not healthy:
-            detail = ""
-            if isinstance(data, dict):
-                detail = str(data.get("error") or "").strip()
-            if not detail:
-                detail = f"HTTP {status}"
-            raise AsrUnavailable(f"{self.name}不可用：{detail}")
+        if healthy:
+            return None
+        detail = ""
+        if isinstance(data, dict):
+            detail = str(data.get("error") or "").strip()
+        if not detail:
+            detail = f"HTTP {status}"
+        if isinstance(data, dict) and data.get("loading") is True:
+            return detail
+        raise AsrUnavailable(f"{self.name}不可用：{detail}")
 
     def _emit_final(self, text: str) -> None:
         with self._callback_lock:
@@ -733,8 +756,12 @@ class LocalWhisperAsr:
             if not isinstance(data, dict):
                 raise RuntimeError("服务响应不是 JSON 对象")
             text = str(data.get("text") or "").strip()
-            if text:
+            if text and not is_low_information_transcript(
+                    text, audio_ms=len(pcm) / 32.0,
+                    peak_rms=peak_frame_rms(pcm)):
                 self._emit_final(text)
+            elif text:
+                self._log(f"[{self._tag}] 丢弃低信息量转写（标点/短语气词）：{text!r}")
         except Exception as exc:  # noqa: BLE001 - 任何失败都回调 on_error 一次
             detail = _describe_request_error(exc)
             message = f"本地语音转写失败：{detail}"

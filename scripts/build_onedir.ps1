@@ -50,7 +50,7 @@
 
     Credential store + bundled notices (2026-10-17):
       Every variant collects keyring, including the no-chat ones: the voice-chime
-      settings page and its paid TTS backends (MiMo / Doubao API keys) exist in all
+      settings page and its paid TTS backend (Doubao API key) exist in all
       four variants, and a bundle without keyring can only keep a key in the memory
       of the process that wrote it (settings pages run in their own process), so the
       main pet process never sees it while the UI says "saved". The repo-root LICENSE
@@ -85,8 +85,8 @@ Write-Host "[build] pet-runtime-2026-09-01.1 build_started=$buildStamp source=$r
 $env:PYTHONUTF8 = '1'
 $env:PYTHONIOENCODING = 'utf-8'
 
-python scripts\verify_bundle_tts.py --environment
-if ($LASTEXITCODE -ne 0) { throw '[tts] upgrade build dependencies with pip install -r requirements.txt' }
+python scripts\verify_bundle_runtime.py --environment
+if ($LASTEXITCODE -ne 0) { throw '[runtime] upgrade build dependencies with pip install -r requirements.txt' }
 
 $variants = @{
     'webm-chat' = @{ Name = 'dsh-pet-standalone-webm-chat'; Entry = 'packaging\pet_entry.py' }
@@ -143,7 +143,7 @@ if ($nodeExe) {
 # GIF builds ship assets/characters_gif (webm dir must NOT be bundled, else runtime prefers webm)
 $datas = if ($isGif) { 'assets/characters_gif;assets/characters_gif' } else { 'assets/characters;assets/characters' }
 # no-chat 变体只排 chat 子系统本体（2026-10-17 起不再排 keyring）：
-# 语音报时设置页与它的收费 TTS 后端（MiMo / 豆包都要 API Key）在四个变体里都在，
+# 语音报时设置页与它的收费 TTS 后端（豆包需要 API Key）在四个变体里都在，
 # 少了 keyring 的变体只能把 Key 留在**写它的那个进程**的内存里——而设置页跑在独立
 # 进程（--settings），主程序读不到，界面却报「已保存」。四个变体三个平台都由
 # tests/test_packaging_keyring_notices.py 钉住。
@@ -163,13 +163,15 @@ $excludes += @('--exclude-module', 'OpenGL')
 # 它现在是随包必带的运行时依赖，不再是"打包机污染"。留着这一条的实测后果：
 # 冻结包的 OCR 全线不可用（.scratch/screen-capture/build_ocr-v3.log，v3 变体
 # 专门为验证这条而打包，运行即失败）。numpy 同理，见下面那条。
-foreach ($m in @('torch','transformers','datasets','langchain','langchain_core',
+foreach ($m in @('torch','torchaudio','torchvision','transformers',
+                 'faster_whisper','ctranslate2','qwen_asr','accelerate',
+                 'safetensors','bitsandbytes','datasets','langchain','langchain_core',
                  'langchain_openai','langsmith','langgraph','wandb','sentry_sdk',
                  'pandas','numba','llvmlite','pyarrow','polars','_polars_runtime_32',
                  'spacy','playwright','narwhals','sympy','fsspec')) {
     $excludes += @('--exclude-module', $m)
 }
-# Qt 绑定互斥（2026-09-22 实测：构建被直接中止——不修好这一条，edge-tts 根本
+# Qt 绑定互斥（2026-09-22 实测：构建被直接中止——不修好这一条，依赖根本
 # 打不进包，因为 PyInstaller 在收集阶段就退出了）。
 # 打包机上装了 PyQt5 时，上面那批库（连同 matplotlib 这类经笔记本/绘图栈被连带
 # 收集的模块）里的 `qt_compat` 会**条件导入任意 Qt 绑定**，于是 hook-PyQt5 与
@@ -205,7 +207,7 @@ foreach ($m in @('django','hypothesis')) {
 }
 # keyring 必须显式收集，且**四个变体都要**（API Key 的系统安全存储）：no-chat 变体把
 # pet.chat 排掉了，静态分析因此摸不到 keyring（chat 的 SecretStore 是它原来的唯一入口），
-# 而语音报时的收费后端（pet/tts/mimo、pet/tts/doubao）照旧收 API Key。少了它，凭据只能
+# 而语音报时的收费后端（pet/tts/doubao）照旧收 API Key。少了它，凭据只能
 # 留在写它的进程内存里，主程序永远读不到（见上面 $excludes 那段）。
 $keyringCollect = @('--collect-all', 'keyring')
 # **keyring 的 Windows 后端要 win32ctypes**（pywin32-ctypes 包，import 名 `win32ctypes`）。
@@ -223,7 +225,7 @@ $keyringCollect = @('--collect-all', 'keyring')
 # 仍然显式收集，理由换成加固：那条收集是**隐式**的，依赖 PyInstaller hook 与 keyring
 # 版本恰好的配合；hook 消失或依赖布局变化就静默丢，症状是钥匙串后端不可用（凭据只活在
 # 写它的进程内存里：界面显示"已保存"、重启后读到空）。显式收集让这件事在构建期可见，
-# 并进 `scripts/verify_bundle_tts.py` 的 **Windows** 兜底清单（缺了退出码 4；Linux/macOS
+# 并进 `scripts/verify_bundle_runtime.py` 的 **Windows** 兜底清单（缺了退出码 4；Linux/macOS
 # 不装这个依赖，门禁不许要求它）。
 $keyringCollect += @('--collect-all', 'win32ctypes')
 # 随包分发的许可与声明：assets\sounds\duck 下的内置点击音是 MeteorNOX 的 MIT 素材，
@@ -360,9 +362,10 @@ if (-not $SkipBuild) {
     # 漏掉这一行不会有任何报错（只有源文件不存在时 PyInstaller 才会挡下），因此由
     # tests/test_application_icon.py 的打包契约测试守着。见 docs\ONEDIR_PACKAGING.md
     # 「运行期应用图标」。
-    # 本地语音转写（faster-whisper）工作进程：faster_whisper 动态加载模型文件与
-    # ctranslate2/tokenizers 的 native 扩展，PyInstaller 静态分析收不全，显式 collect-all；
-    # hidden-import 兜住工作进程模块（命令行 `--local-asr-service` 路由，同 OCR worker）。
+    # 本地语音转写（faster-whisper）工作进程：核心包只带工作进程模块本身
+    # （命令行 `--local-asr-service` 路由），语音 ML 依赖（faster_whisper /
+    # ctranslate2 / torch / transformers / qwen_asr）一律排除，改由独立语音服务包
+    # 或用户确认后的外部组件提供；tokenizers 仍随包（记忆语义编码器直接使用）。
     python -m PyInstaller --noconfirm --clean --onedir --windowed --noupx `
         --name $name `
         --distpath dist-onedir `
@@ -371,11 +374,33 @@ if (-not $SkipBuild) {
         --collect-all imageio_ffmpeg `
         --collect-all certifi `
         --collect-all PySide6.QtMultimedia `
-        --collect-all edge_tts `
-        --collect-all faster_whisper `
-        --collect-all ctranslate2 `
         --collect-all tokenizers `
         --hidden-import realtime_voice_chat.asr_worker `
+        --hidden-import realtime_voice_chat.qwen3_asr_worker `
+        --hidden-import realtime_voice_chat.gpu_gate `
+        --hidden-import realtime_voice_chat.asr_filter `
+        --hidden-import pet.onboarding_wizard `
+        --hidden-import pet.voice_components `
+        --hidden-import pet.voice_fallback `
+        --hidden-import pet.voice_fallback_dialog `
+        --hidden-import pet.settings_environment `
+        --hidden-import pet.settings_draft `
+        --hidden-import pet.settings_memory_domain `
+        --hidden-import realtime_voice_chat.service_pack_manifest `
+        --hidden-import realtime_voice_chat.service_pack `
+        --hidden-import pet.service_pack_host `
+        --hidden-import pet.service_pack_ui `
+        --hidden-import pet.memory.service `
+        --hidden-import pet.memory.store `
+        --hidden-import pet.memory.migrate `
+        --hidden-import pet.memory.policy `
+        --hidden-import pet.memory.retrieval `
+        --hidden-import pet.memory.embedding `
+        --hidden-import pet.memory.extract `
+        --hidden-import pet.memory.consolidate `
+        --hidden-import pet.memory.scheduler `
+        --hidden-import pet.memory.sinks `
+        --hidden-import pet.memory.voice_adapter `
         --collect-all aiohttp `
         --collect-all aiofiles `
         --collect-all tzdata `
@@ -384,6 +409,7 @@ if (-not $SkipBuild) {
         --add-data $datas `
         --add-data "assets\big_blue_fat_fish;assets\big_blue_fat_fish" `
         --add-data "pet\persona_presets;pet\persona_presets" `
+        --add-data "packs;packs" `
         --add-data "pet\menu_templates;pet\menu_templates" `
         @chatData `
         --add-data "assets\sounds;assets\sounds" `
@@ -391,7 +417,11 @@ if (-not $SkipBuild) {
         --add-data "assets\icon.ico;assets" `
         --add-data "LICENSE;." `
         --add-data "THIRD_PARTY_NOTICES.md;." `
+        --add-data "PRIVACY.md;." `
+        --add-data "TRADEMARK.md;." `
+        --add-data "THIRD_PARTY_BUNDLE.md;." `
         --add-data "integrations;integrations" `
+        --add-data "resources\memory_models;resources\memory_models" `
         @rapidocrData `
         @rapidocrHidden `
         @excludes `
@@ -626,8 +656,10 @@ if ($LASTEXITCODE -ne 0) { throw "[rapidocr] bundle cannot run local OCR (module
 Write-Host "[rapidocr] bundle carries the engine module + models + rapidocr config" -ForegroundColor Green
 
 # ---------- exe smoke test（启动成功才继续打包） ----------
-python scripts\verify_bundle_tts.py --app-dir $appDir
-if ($LASTEXITCODE -ne 0) { throw '[tts] bundled dependency version or modules are invalid' }
+python scripts\verify_bundle_runtime.py --app-dir $appDir
+if ($LASTEXITCODE -ne 0) { throw '[runtime] bundled runtime modules are invalid' }
+python scripts\audit_dist.py --app-dir $appDir
+if ($LASTEXITCODE -ne 0) { throw '[audit] bundle manifest audit failed' }
 # 注意：PyInstaller --windowed 在 import 失败时会弹错误对话框且进程存活，
 # 只看"进程 8 秒没退出"是假阳性。这里先做确定性加载链验证（从 bundle 布局
 # 真实加载 Shiboken/QtCore/QtGui/QtWidgets），再启动 exe 检查主窗口出现。

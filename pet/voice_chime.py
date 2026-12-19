@@ -42,10 +42,6 @@ SCHEDULE_LABELS = {
     "custom": "自定义时间点",
 }
 
-# 历史兼容常量（旧 edge-tts 平铺键仍留在 config.py，不再参与合成）
-DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
-DEFAULT_RATE = 0  # 语速偏移（%），历史兼容
-DEFAULT_PITCH = 0  # 音调偏移（Hz），历史兼容
 DEFAULT_VOLUME = 80  # 播放音量（0-100）
 DEFAULT_SHOW_BUBBLE = True  # 报时气泡开关
 DEFAULT_SHOW_QUOTE = True  # 台词/歌词开关
@@ -65,15 +61,10 @@ _MAX_CUSTOM_QUOTE_LEN = 120  # 自定义单条台词长度上限（超长截断�
 # 真正的合成在 provider.synth() 里，由 pet/voice/chime_service.py 的后台线程调用。
 BACKEND_DOUBAO = "doubao"
 BACKEND_GPT_SOVITS = "gpt_sovits"
-#: 历史别名（旧 edge / MiMo 后端已移除，统一迁移到豆包）
-BACKEND_EDGE = BACKEND_DOUBAO
-BACKEND_MIMO = BACKEND_DOUBAO
-#: 旧模块文件保留在磁盘供直接 import，但绝不参与报时注册表/回退链
-_LEGACY_BACKEND_IDS = frozenset({"edge", "mimo", "sapi"})
 
 
 def _active_providers() -> tuple[tts.TtsProvider, ...]:
-    return tuple(p for p in tts.providers() if p.id not in _LEGACY_BACKEND_IDS)
+    return tuple(tts.providers())
 
 
 BACKENDS: tuple[str, ...] = tuple(p.id for p in _active_providers())
@@ -84,72 +75,7 @@ DEFAULT_BACKEND = BACKEND_DOUBAO
 DEFAULT_TTS_FALLBACK = True
 DEFAULT_DOUBAO_VOICE = "zh_female_peiqi_uranus_bigtts"
 
-# 历史 edge-tts 音色表与参数清洗函数保留为兼容导出（设置页/合成已不再使用）。
-VOICE_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("zh-CN-XiaoxiaoNeural", "晓晓（女 · 自然）"),
-    ("zh-CN-XiaoyiNeural", "晓伊（女 · 活泼）"),
-    ("zh-CN-YunjianNeural", "云健（男 · 浑厚）"),
-    ("zh-CN-YunxiNeural", "云希（男 · 阳光）"),
-    ("zh-CN-YunxiaNeural", "云夏（男 · 少年）"),
-    ("zh-CN-YunyangNeural", "云扬（男 · 新闻播报）"),
-    ("zh-CN-liaoning-XiaobeiNeural", "晓北（女 · 东北腔）"),
-    ("zh-CN-shaanxi-XiaoniNeural", "晓妮（女 · 陕西腔）"),
-    ("zh-TW-HsiaoChenNeural", "曉臻（女 · 台灣腔）"),
-    ("zh-TW-HsiaoYuNeural", "曉雨（女 · 台灣腔）"),
-    ("zh-TW-YunJheNeural", "雲哲（男 · 台灣腔）"),
-    ("zh-HK-HiuGaaiNeural", "曉佳（女 · 粵語）"),
-    ("zh-HK-HiuMaanNeural", "曉文（女 · 粵語）"),
-    ("zh-HK-WanLungNeural", "雲龍（男 · 粵語）"),
-    ("en-US-AriaNeural", "Aria（英文女声 · 自然）"),
-    ("en-US-JennyNeural", "Jenny（英文女声 · 甜美）"),
-    ("en-US-MichelleNeural", "Michelle（英文女声 · 温暖）"),
-    ("en-US-AnaNeural", "Ana（英文女声 · 童声）"),
-    ("en-US-AvaNeural", "Ava（英文女声 · 新一代）"),
-    ("en-US-EmmaNeural", "Emma（英文女声 · 新一代）"),
-    ("en-US-GuyNeural", "Guy（英文男声 · 沉稳）"),
-    ("en-US-ChristopherNeural", "Christopher（英文男声 · 沉稳）"),
-    ("en-US-EricNeural", "Eric（英文男声 · 年轻）"),
-    ("en-US-RogerNeural", "Roger（英文男声 · 成熟）"),
-    ("en-US-AndrewNeural", "Andrew（英文男声 · 新一代）"),
-    ("en-US-BrianNeural", "Brian（英文男声 · 新一代）"),
-    ("en-US-SteffanNeural", "Steffan（英文男声 · 沉稳）"),
-    ("en-US-AvaMultilingualNeural", "Ava（多语言女声）"),
-    ("en-US-EmmaMultilingualNeural", "Emma（多语言女声）"),
-    ("en-US-AndrewMultilingualNeural", "Andrew（多语言男声）"),
-    ("en-US-BrianMultilingualNeural", "Brian（多语言男声）"),
-    ("en-GB-SoniaNeural", "Sonia（英音女声）"),
-    ("en-GB-RyanNeural", "Ryan（英音男声）"),
-    ("en-GB-LibbyNeural", "Libby（英音女声）"),
-    ("en-GB-MaisieNeural", "Maisie（英音女童）"),
-    ("en-GB-ThomasNeural", "Thomas（英音男声）"),
-)
-
-#: 2026-09-22 实测已从微软在线音色表下线的音色（老清单里的 10 款）。
-DEPRECATED_VOICE_LABELS = {
-    "zh-CN-XiaochenNeural": "晓辰",
-    "zh-CN-XiaohanNeural": "晓涵",
-    "zh-CN-XiaomengNeural": "晓梦",
-    "zh-CN-XiaomoNeural": "晓墨",
-    "zh-CN-XiaoqiuNeural": "晓秋",
-    "zh-CN-XiaoruiNeural": "晓睿",
-    "zh-CN-XiaoshuangNeural": "晓双",
-    "zh-CN-XiaoxuanNeural": "晓萱",
-    "zh-CN-XiaoyanNeural": "晓颜",
-    "zh-CN-XiaoyouNeural": "晓悠",
-}
-
-
-def voice_label(value) -> str:
-    """音色的中文名：内置清单 → 已下线映射 → 原样返回 id（历史兼容）。"""
-    voice = str(value or "").strip()
-    for name, label in VOICE_OPTIONS:
-        if name == voice:
-            return label.split("（")[0]
-    return DEPRECATED_VOICE_LABELS.get(voice, voice)
-
 _CUSTOM_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
-_RATE_RE = re.compile(r"^[+-]?\d+$")
-_PITCH_RE = re.compile(r"^[+-]?\d+$")
 
 # 中文时刻文本（12 小时制）。
 _HOUR_CN = (
@@ -185,10 +111,6 @@ def default_chime_config() -> dict:
         "voice_chime_custom_quotes_en": "",  # 自定义英文台词/歌词（一行一条，留空用内置库）
         "voice_chime_tts_backend": DEFAULT_BACKEND,  # 主后端（注册表里的 provider id）
         "voice_chime_tts_fallback": DEFAULT_TTS_FALLBACK,  # 主后端失败自动回退后备后端
-        # 历史平铺键（config.py 仍保留；不再参与合成）
-        "voice_chime_voice": DEFAULT_VOICE,
-        "voice_chime_rate": DEFAULT_RATE,
-        "voice_chime_pitch": DEFAULT_PITCH,
     }
     for provider in _active_providers():
         for spec in provider.fields:
@@ -213,14 +135,12 @@ def clean_flag(value, default: bool = True) -> bool:
 
 
 def clean_backend(value) -> str:
-    """清洗合成后端 id：新后端直通，旧后端（edge/mimo/sapi）兼容迁移到默认后端。"""
+    """清洗合成后端 id：新后端直通，旧后端值（edge/mimo/sapi）与未知值迁到默认后端。"""
     text = str(value or "").strip().lower()
     if text == BACKEND_GPT_SOVITS:
         return BACKEND_GPT_SOVITS
     if text in ("doubao", "doubao_cloud"):
         return BACKEND_DOUBAO
-    if text in _LEGACY_BACKEND_IDS:
-        return DEFAULT_BACKEND
     if text in tts.provider_ids():
         return text
     return DEFAULT_BACKEND
@@ -244,10 +164,7 @@ def synth_attempts(cfg: dict, secrets: dict | None = None) -> tuple[tts.TtsAttem
     backend = clean_backend(cfg.get("backend", DEFAULT_BACKEND))
     order = [backend]
     if clean_flag(cfg.get("fallback", DEFAULT_TTS_FALLBACK), DEFAULT_TTS_FALLBACK):
-        order.extend(
-            pid for pid in tts.fallback_ids(exclude=backend)
-            if pid not in _LEGACY_BACKEND_IDS
-        )
+        order.extend(tts.fallback_ids(exclude=backend))
     values_map = cfg.get("providers") or {}
     secret_map = secrets or {}
     attempts: list[tts.TtsAttempt] = []
@@ -292,12 +209,6 @@ def clean_custom_times(value) -> frozenset[str]:
     return frozenset(times)
 
 
-def clean_voice(value) -> str:
-    """清洗音色名：仅保留可见字符，超长截断。"""
-    text = str(value or "").strip()
-    return text[:64] if text else DEFAULT_VOICE
-
-
 def clean_custom_quotes(value) -> tuple[str, ...]:
     """清洗自定义台词/歌词：按行拆分（一行一条），去空行/去重/保序。
 
@@ -322,24 +233,6 @@ def clean_custom_quotes(value) -> tuple[str, ...]:
     return tuple(quotes)
 
 
-def clean_rate(value) -> int:
-    """清洗语速偏移（%）：钳制到 [-100, 100]。"""
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return DEFAULT_RATE
-    return max(-100, min(100, number))
-
-
-def clean_pitch(value) -> int:
-    """清洗音调偏移（Hz）：钳制到 [-50, 50]。"""
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return DEFAULT_PITCH
-    return max(-50, min(50, number))
-
-
 def clean_volume(value) -> int:
     """清洗音量（0-100）。"""
     try:
@@ -353,15 +246,15 @@ def _resolve_backend(config) -> str:
     """合成后端跟随语音对话共享配置 ``voice_chat_tts_backend``。
 
     共享键存在时只认它（gpt_sovits → 本地；其余 → 豆包云）；共享键缺失时才回看
-    历史 ``voice_chime_tts_backend``（旧 edge/mimo/sapi 一律迁移到豆包）。
-    第三方注册 provider（非历史后端 id）仍允许通过旧键显式指定，供扩展与既有测试使用。
+    历史 ``voice_chime_tts_backend``（旧值 edge/mimo/sapi 不在注册表里，一律迁移到豆包）。
+    第三方注册 provider（非内置后端 id）仍允许通过旧键显式指定，供扩展与既有测试使用。
     """
     legacy = str(config.get("voice_chime_tts_backend", "") or "").strip().lower()
     shared = config.get("voice_chat_tts_backend", None)
     shared_text = str(shared or "").strip().lower()
     if (
         legacy in tts.provider_ids()
-        and legacy not in (_LEGACY_BACKEND_IDS | {"doubao", "doubao_cloud", "gpt_sovits"})
+        and legacy not in {"doubao", "doubao_cloud", "gpt_sovits"}
         and shared_text in ("", "doubao_cloud")
     ):
         return legacy
@@ -375,7 +268,7 @@ def normalize_chime_config(config) -> dict:
 
     ``providers`` 是各后端的字段值表（密钥留空，服务层按需注入）；豆包音色优先取
     共享 ``voice_chat_tts_voice``，本地 GPT-SoVITS 的地址/参考音频/语言直接读共享
-    ``voice_chat_tts_*`` 键。``voice`` / ``rate`` / ``pitch`` 仅作历史平铺兼容。
+    ``voice_chat_tts_*`` 键。
     """
     if config is None:
         config = {}
@@ -409,10 +302,6 @@ def normalize_chime_config(config) -> dict:
             config.get("voice_chime_tts_fallback", DEFAULT_TTS_FALLBACK), DEFAULT_TTS_FALLBACK
         ),
         "providers": providers,
-        # —— 历史平铺键（兼容既有调用点；不参与合成）——
-        "voice": clean_voice(config.get("voice_chime_voice", DEFAULT_VOICE)),
-        "rate": clean_rate(config.get("voice_chime_rate", DEFAULT_RATE)),
-        "pitch": clean_pitch(config.get("voice_chime_pitch", DEFAULT_PITCH)),
     }
 
 
@@ -489,8 +378,7 @@ def build_chime_text(now: datetime, cfg: dict) -> str:
     """组装报时文本：中文口播“现在是上午九点整 / 现在上午九点05分”。
 
     分钟用两位数字（TTS 读作「零五分」）；小时走 12 小时制中文
-    （0 点与 12 点都是「十二点」）。rate/pitch 为 TTS 参数、音量在播放侧，
-    都不进入正文。
+    （0 点与 12 点都是「十二点」）。音量在播放侧，不进入正文。
     """
     hour_12 = now.hour % 12 or 12
     hour_cn = _HOUR_CN[hour_12 % 12]
@@ -564,14 +452,14 @@ def _is_chinese_voice(voice, backend: str | None = None, language: str = "zh") -
 
 
 def _active_voice(cfg: dict):
-    """当前实际合成后端配置的音色（兼容旧平铺 ``voice`` 键）。"""
+    """当前实际合成后端配置的音色（紧凑 cfg 直接给 ``voice`` 时也认）。"""
     backend = clean_backend(cfg.get("backend", DEFAULT_BACKEND))
     providers = cfg.get("providers")
     if isinstance(providers, dict):
         values = providers.get(backend)
         if isinstance(values, dict) and "voice" in values:
             return values.get("voice"), backend
-    return cfg.get("voice", DEFAULT_VOICE), backend
+    return cfg.get("voice", ""), backend
 
 
 def _active_language(cfg: dict) -> str:
@@ -638,20 +526,6 @@ def build_bubble_sentence(now: datetime, cfg: dict) -> str:
         return text
     quote = pick_quote(now, cfg)
     return f"{text}。{quote}" if quote else text
-
-
-def edge_rate_arg(rate) -> str:
-    """edge-tts rate 参数：如 +10% / -20% / +0%。"""
-    value = clean_rate(rate)
-    sign = "+" if value >= 0 else ""
-    return f"{sign}{value}%"
-
-
-def edge_pitch_arg(pitch) -> str:
-    """edge-tts pitch 参数：如 +5Hz / -10Hz / +0Hz。"""
-    value = clean_pitch(pitch)
-    sign = "+" if value >= 0 else ""
-    return f"{sign}{value}Hz"
 
 
 def cache_key(text: str, cfg: dict | None = None, provider_id: str | None = None,

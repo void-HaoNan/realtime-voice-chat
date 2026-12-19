@@ -141,3 +141,67 @@ def test_tray_icon_poll_keeps_retrying_at_low_rate_after_budget(tmp_path):
         if timer is not None:
             timer.stop()
         shell._delete_runtime_marker()
+
+
+def test_idle_first_frame_categories_cached_and_invalidated(tmp_path, monkeypatch):
+    """托盘 500ms 轮询复用分类表；库状态变化（名字/目录表/版本号）必须失效。"""
+    from pet import catalog as catalog_mod
+
+    shell = _make_shell(tmp_path)
+    try:
+        pm = _pixmap()
+
+        class _Clip:
+            def currentPixmap(self):
+                return pm
+
+        class _Lib:
+            def __init__(self):
+                self.playable_stamp = 0
+                self.manifest = {"idle": "idle1"}
+                self.folder_map = {"idle1": "idle"}
+                self.folder_files = {"idle": ["idle1"]}
+                self._names = ["idle1"]
+
+            def names(self):
+                return list(self._names)
+
+            def movie(self, name):
+                assert name == "idle1"
+                return _Clip()
+
+        lib = _Lib()
+        shell.lib = lib
+        calls = []
+        real_build = catalog_mod.build_categories
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return real_build(*args, **kwargs)
+
+        monkeypatch.setattr(catalog_mod, "build_categories", counting)
+
+        for _ in range(3):
+            got = shell._idle_first_frame_pixmap()
+            assert got is not None and not got.isNull()
+        assert len(calls) == 1, "库状态未变时不得重建分类表"
+
+        lib._names = ["idle1", "idle2"]           # 可播放名变化 → 失效
+        shell._idle_first_frame_pixmap()
+        assert len(calls) == 2
+
+        lib.folder_files = {"idle": ["idle1"]}    # 目录表换对象 → 失效
+        shell._idle_first_frame_pixmap()
+        assert len(calls) == 3
+
+        lib.playable_stamp += 1                   # 可播放版本号变化 → 失效
+        shell._idle_first_frame_pixmap()
+        assert len(calls) == 4
+
+        def boom():
+            raise RuntimeError("库损坏")
+
+        lib.names = boom
+        assert shell._idle_first_frame_pixmap() is None
+    finally:
+        shell._delete_runtime_marker()

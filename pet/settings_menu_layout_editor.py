@@ -37,6 +37,7 @@ from .menu_layout import (
     load_default_menu_layout,
     materialize_implicit_separators,
     merge_default_menu_actions,
+    prune_menu_nodes,
     resolve_menu_layout,
 )
 from .settings_widgets import (
@@ -350,6 +351,10 @@ class MenuLayoutEditor(QWidget):
 
     def set_layout(self, layout: dict) -> None:
         layout = _sanitize_layout(layout)
+        if isinstance(layout.get("nodes"), list):
+            layout["nodes"] = prune_menu_nodes(
+                layout["nodes"], registered_actions=MENU_ACTIONS.ids
+            )
         layout, _diagnostics = merge_default_menu_actions(
             layout, registered_actions=MENU_ACTIONS.ids
         )

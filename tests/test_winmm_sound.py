@@ -415,6 +415,28 @@ def _fake_winmm_dll():
         dll.calls.append(("volume", int(packed)))
         return 0
 
+    def waveOutPause(handle):
+        dll.calls.append("pause")
+        return 0
+
+    def waveOutRestart(handle):
+        dll.calls.append("restart")
+        return 0
+
+    def waveOutGetPosition(handle, pmmtime, size):
+        dll.calls.append("position")
+        mmtime = pmmtime._obj
+        assert mmtime.wType == sound_winmm.TIME_MS
+        mmtime.wType = dll.position_type
+        if dll.position_type == sound_winmm.TIME_SAMPLES:
+            mmtime.sample = dll.position_value
+        else:
+            mmtime.ms = dll.position_value
+        return dll.position_rc
+
+    dll.position_type = sound_winmm.TIME_MS
+    dll.position_value = 0
+    dll.position_rc = 0
     dll.waveOutGetNumDevs = waveOutGetNumDevs
     dll.waveOutOpen = waveOutOpen
     dll.waveOutPrepareHeader = waveOutPrepareHeader
@@ -423,6 +445,9 @@ def _fake_winmm_dll():
     dll.waveOutReset = waveOutReset
     dll.waveOutClose = waveOutClose
     dll.waveOutSetVolume = waveOutSetVolume
+    dll.waveOutPause = waveOutPause
+    dll.waveOutRestart = waveOutRestart
+    dll.waveOutGetPosition = waveOutGetPosition
     return dll
 
 
@@ -455,6 +480,44 @@ def test_winmm_api_close_resets_before_unprepare_and_close():
     assert "unprepare" in dll.calls, "在途 header 必须 unprepare，不能泄漏"
     assert ("volume", 0x80008000) in dll.calls
     assert api.pending_count(handle) == 0
+
+
+def test_winmm_api_pause_restart_and_position_ms():
+    dll = _fake_winmm_dll()
+    api = sound_winmm.WinmmApi(dll)
+    handle = api.open(1, 22050)
+
+    api.pause(handle)
+    api.restart(handle)
+    assert dll.calls[-2:] == ["pause", "restart"]
+
+    dll.position_type = sound_winmm.TIME_MS
+    dll.position_value = 4321
+    assert api.position_ms(handle) == 4321
+    assert dll.calls[-1] == "position"
+
+    dll.position_type = sound_winmm.TIME_SAMPLES
+    dll.position_value = 44100
+    assert api.position_ms(handle, 22050) == 2000
+
+    dll.position_rc = 5
+    with pytest.raises(sound_winmm.WinmmError):
+        api.position_ms(handle)
+
+
+def test_winmm_api_tolerates_dll_without_pause_functions():
+    dll = _fake_winmm_dll()
+    del dll.waveOutPause
+    del dll.waveOutRestart
+    del dll.waveOutGetPosition
+    api = sound_winmm.WinmmApi(dll)  # 不因缺新函数而构造失败
+    handle = api.open(1, 22050)
+    with pytest.raises(sound_winmm.WinmmError):
+        api.pause(handle)
+    with pytest.raises(sound_winmm.WinmmError):
+        api.restart(handle)
+    with pytest.raises(sound_winmm.WinmmError):
+        api.position_ms(handle)
 
 
 # ---------------------------------------------------------------------------

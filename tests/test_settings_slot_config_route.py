@@ -5,7 +5,7 @@
 （``--instance slot-N`` → ``Config(instance_id="slot-N")`` → 读写
 ``config-slot-N.json``），而运行期只有 ``PER_SLOT_SETTING_KEYS`` 里的键逐宠取源
 （``overlay_shell._SpriteConfig.get``），其余键一律读主配置。于是子宠页上「语音
-报时 / 节日 / 待办 / 灵动岛 / 菜单外观 / 窗口级 7 键 …」保存成功、回显正确、
+报时 / 节日 / 待办 / 菜单外观 / 窗口级 7 键 …」保存成功、回显正确、
 运行期零效果——窗口级 7 行还写着「（对所有桌宠生效）」，实际对所有桌宠都不生效。
 
 本文件钉住修法的四件事（走真实 ``ModernSettingsDialog`` 这个公开 seam，不碰私有
@@ -245,7 +245,7 @@ def test_child_reset_confirm_copy_promise_equals_actual_scope(tmp_path, app, mon
     assert len(seen) == 1, "前提：子宠页确实弹了确认框"
     copy = "\n".join(seen[0])
     assert "只重置这只桌宠自己的那份设置" in copy
-    assert "语音报时、灵动岛、AI 对话等全局设置" in copy
+    assert "语音报时、AI 对话等全局设置" in copy
     assert "当前所在位置不变" in copy, "位置保留也是承诺的一部分（G1b）"
     assert "将重置全部设置" not in copy, "主宠页承诺不得出现在子宠页"
 

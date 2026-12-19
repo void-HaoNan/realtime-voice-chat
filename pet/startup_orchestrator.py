@@ -1,16 +1,15 @@
 # -*- coding: utf-8 -*-
 """语音对话启动服务编排器 + 右下角逐项进度弹窗的数据源。
 
-固定六步各自独立检查（只读现有 status API，不启动/不杀任何外部进程）：
+固定五步各自独立检查（只读现有 status API，不启动/不杀任何外部进程）：
 ① 语音模块/开关 ② LLM+豆包密钥 ③ 语音识别服务（云=密钥；本地=manager.status）
 ④ TTS 后端（云=密钥；本地=目录/exe/api_v2 + manager.status）
-⑤ 直播弹幕（平台/房间/登录/服务） ⑥ 显卡探测（hw_cache_ready，在飞=探测中）。
+⑤ 显卡探测（hw_cache_ready，在飞=探测中）。
 
 轮询：``scheduler``（宿主注入 QTimer 适配器 / 测试注入 fake）每 500ms 触发，
-直到全部步骤进入终态（ok|warn|fail|skip）或超过 ``timeout_ms``（默认 25s；
-本地 GPT-SoVITS 模型加载约 18s）。终态结果逐项缓存，不重复打 status。
-B站登录态 / 抖音弹幕服务状态查询走后台 worker + 队列回传，不在 GUI 线程
-阻塞；下一次 poll 取回结果，未返回前保持 pending。
+直到全部步骤进入终态（ok|warn|fail|skip）或超过 ``timeout_ms``（默认 90s；
+本地 Qwen3-ASR / GPT-SoVITS 模型冷加载可能超过 20s）。终态结果逐项缓存，
+不重复打 status。
 
 收尾：
 - 全部终态且无 fail/warn → 写 config ``voice_chat_startup_dialog_seen=True`` 并调用
@@ -28,8 +27,6 @@ from __future__ import annotations
 
 import logging
 import os
-import queue
-import threading
 import time
 
 from . import feature_activation as feature_activation_mod
@@ -38,13 +35,12 @@ from . import voice_factory
 
 log = logging.getLogger(__name__)
 
-STEP_IDS = ("voice", "keys", "asr", "tts", "danmaku", "gpu")
+STEP_IDS = ("voice", "keys", "asr", "tts", "gpu")
 STEP_LABELS = {
     "voice": "语音对话开关",
     "keys": "模型与语音密钥",
     "asr": "语音识别服务",
     "tts": "语音合成服务",
-    "danmaku": "直播弹幕",
     "gpu": "显卡探测",
 }
 TERMINAL_STATES = frozenset({"ok", "warn", "fail", "skip"})
@@ -52,12 +48,61 @@ SETTINGS_ACTION = "settings"
 MISSING_SUFFIX = "去设置安装/配置"
 
 POLL_INTERVAL_MS = 500
-TIMEOUT_MS = 25000
+# 本地 Qwen3-ASR 冷加载实测 12–38 秒（2026-12-19 日志），GPT-SoVITS 约 18 秒；
+# 25 秒会在模型仍在加载时误判超时，放宽到 90 秒覆盖冷启动。
+TIMEOUT_MS = 90000
+
+#: 启动服务气泡里每一项的短状态标记（与设置页通知的标记同口径）
+STEP_STATE_MARKS = {"ok": "✓", "warn": "⚠", "fail": "✗", "pending": "…", "skip": "·"}
+
+
+def _clip_detail(text: str, limit: int = 42) -> str:
+    value = " ".join(str(text or "").split())
+    if len(value) <= limit:
+        return value
+    return value[: max(1, limit - 1)] + "…"
+
+
+def format_progress_lines(steps) -> list[str]:
+    """把编排步骤渲染成启动气泡里的服务清单（跳过项不占行）。"""
+    lines: list[str] = []
+    for step in steps or ():
+        if not isinstance(step, dict):
+            continue
+        state = str(step.get("state") or "pending")
+        if state == "skip":
+            continue
+        label = str(step.get("label") or step.get("id") or "").strip()
+        detail = str(step.get("detail") or "").strip()
+        mark = STEP_STATE_MARKS.get(state, "·")
+        if state == "ok":
+            lines.append(f"{mark} {label}")
+        elif state == "pending":
+            lines.append(f"{mark} {label}：{_clip_detail(detail or '正在启动…')}")
+        else:
+            lines.append(f"{mark} {label}：{_clip_detail(detail or state, 52)}")
+    return lines
+
+
+def format_progress_summary(steps) -> str:
+    """启动气泡进度行：正在启动的服务数 / 待处理数 / 全部就绪。"""
+    relevant = [
+        step for step in (steps or ())
+        if isinstance(step, dict) and str(step.get("state") or "") != "skip"
+    ]
+    if not relevant:
+        return ""
+    pending = sum(1 for s in relevant if s.get("state") == "pending")
+    problems = sum(1 for s in relevant if s.get("state") in ("fail", "warn"))
+    done = sum(1 for s in relevant if s.get("state") == "ok")
+    if problems:
+        return f"有 {problems} 项需要处理，点击打开设置"
+    if pending:
+        return f"正在启动语音服务（{done}/{len(relevant)} 项已完成）"
+    return "✓ 全部服务已就绪"
 
 _SECRET_LLM = "voice_chat/llm_key"
 _SECRET_DOUBAO = "voice_chat/doubao_key"
-_SECRET_DANMAKU_COOKIE = "voice_chat/danmaku_cookie"
-_SECRET_DOUYIN_ACCOUNT = "voice_chat/douyin_account_id"
 
 _VOICE_SERVICE_UNSET = object()
 
@@ -92,14 +137,12 @@ class StartupOrchestrator:
         *,
         tts_manager=None,
         asr_manager=None,
-        douyinlive_manager=None,
         voice_service=_VOICE_SERVICE_UNSET,
         voice_error="",
         notify=None,
         open_settings=None,
         scheduler=None,
         dismiss=None,
-        danmaku_manager=None,
         poll_interval_ms: int = POLL_INTERVAL_MS,
         timeout_ms: int = TIMEOUT_MS,
         clock=None,
@@ -108,10 +151,8 @@ class StartupOrchestrator:
         self.config = config
         self._tts_manager = tts_manager
         self._asr_manager = asr_manager
-        self._douyinlive_manager = douyinlive_manager
         self._voice_service = voice_service
         self._voice_error = str(voice_error or "")
-        self._danmaku_manager = danmaku_manager
         self._notify = notify
         self._open_settings = open_settings
         self._dismiss = dismiss
@@ -141,10 +182,6 @@ class StartupOrchestrator:
         self._dismissed = False
         self._started_at = None
         self._polls = 0
-        self._status_queue: queue.Queue = queue.Queue()
-        self._status_results: dict = {}
-        self._status_inflight: dict = {}
-        self._status_generation = 0
 
     # ------------------------------------------------------------ 对外契约
     def start(self):
@@ -165,12 +202,9 @@ class StartupOrchestrator:
         return self.snapshot()
 
     def stop(self):
-        """停止轮询定时器并作废在飞状态查询（退出/取消时调用；重复调用安全）。"""
+        """停止轮询定时器（退出/取消时调用；重复调用安全）。"""
         self._stopped = True
         self._stop_scheduler()
-        self._status_generation += 1
-        self._status_inflight.clear()
-        self._status_results.clear()
 
     def snapshot(self):
         return {
@@ -193,18 +227,18 @@ class StartupOrchestrator:
         return self._finished
 
     def should_show(self):
-        """是否应展示启动状态弹窗：首启（未见标记）或存在 fail/warn。
+        """是否应展示启动进度气泡。
 
-        语音模块未激活/语音对话未开启时始终不展示（全 skip 无意义）；
-        评估过程中出现 fail/warn 即视为需要展示，不必等收尾。
+        语音模块激活且语音对话开启时：启动检查期间**每次都展示**（列清哪些服务
+        正在启动，全部就绪后由宿主收起）；收尾成功后返回 False；存在 fail/warn
+        时终态仍为 True，让气泡保留汇总可点击去设置。模块未激活/语音关闭
+        （全 skip）时不展示。
         """
         if self._enabled_gate():
             return False
-        try:
-            seen = bool(self.config.get("voice_chat_startup_dialog_seen", False))
-        except Exception:
-            seen = False
-        return (not seen) or self.needs_attention()
+        if self._finished:
+            return self.needs_attention()
+        return True
 
     def summary_text(self):
         """失败/警告汇总文案（供持久通知正文或行内展示）。"""
@@ -395,8 +429,6 @@ class StartupOrchestrator:
             return self._check_asr()
         if sid == "tts":
             return self._check_tts()
-        if sid == "danmaku":
-            return self._check_danmaku()
         if sid == "gpu":
             return self._check_gpu()
         return ("skip", "未知步骤", None)
@@ -573,23 +605,30 @@ class StartupOrchestrator:
         return ("pending", "等待本地语音识别服务启动…", None)
 
     def _asr_manager_for(self):
-        if self._asr_manager is not None:
+        if self._asr_manager is not None and getattr(self, "_asr_manager_key", None) is None:
             return self._asr_manager
         try:
-            from realtime_voice_chat.asr_service import LocalAsrServiceManager
+            from realtime_voice_chat.asr_service import (
+                LocalAsrServiceManager,
+                state_file_name_for_backend,
+            )
 
+            backend = self._asr_backend()
             service_dir = str(self.config.get("voice_chat_asr_service_dir") or "").strip()
             url = (
                 str(self.config.get("voice_chat_asr_url") or "").strip()
-                or voice_factory.DEFAULT_LOCAL_ASR_URL
+                or voice_factory.default_local_asr_url(backend)
             )
             model_dir = str(self.config.get("voice_chat_asr_model_dir") or "").strip()
             device = str(self.config.get("voice_chat_asr_device") or "auto").strip() or "auto"
             base_dir = getattr(self.config, "dir", None)
             status_path = (
-                os.path.join(str(base_dir), "voice-asr-service.json")
+                os.path.join(str(base_dir), state_file_name_for_backend(backend))
                 if base_dir else ""
             )
+            key = (backend, service_dir, url, model_dir, device, status_path)
+            if self._asr_manager is not None and getattr(self, "_asr_manager_key", None) == key:
+                return self._asr_manager
             self._asr_manager = LocalAsrServiceManager(
                 service_dir=service_dir,
                 url=url,
@@ -598,8 +637,10 @@ class StartupOrchestrator:
                 model="",
                 device=device,
                 config_dir=str(base_dir) if base_dir else "",
+                backend=backend,
                 log=lambda *_args: None,
             )
+            self._asr_manager_key = key
         except Exception:
             log.exception("构造本地语音识别服务状态管理器失败")
             return None
@@ -632,7 +673,10 @@ class StartupOrchestrator:
         status = status if isinstance(status, dict) else {}
         state = str(status.get("state") or "").strip().lower()
         if state == "running":
-            return ("ok", "本地合成服务已就绪", None)
+            owned = bool(status.get("owned"))
+            detail = ("本地合成服务已就绪（由桌宠启动）" if owned
+                      else "本地合成服务已就绪（外部启动，桌宠不会关闭它）")
+            return ("ok", detail, None)
         if state == "starting":
             return ("pending", "正在启动本地合成服务…", None)
         problem = self._tts_path_problem()
@@ -646,13 +690,25 @@ class StartupOrchestrator:
             return ("fail", f"本地合成服务未运行：{MISSING_SUFFIX}", SETTINGS_ACTION)
         return ("pending", "等待本地合成服务启动…", None)
 
+    def _tts_service_dir(self) -> str:
+        raw = str(self.config.get("voice_chat_tts_service_dir") or "").strip()
+        if raw:
+            return raw
+        try:
+            from .service_pack_host import resolve_tts_service_dir
+
+            return resolve_tts_service_dir(self.config)
+        except Exception:
+            log.debug("解析本地 TTS 服务包目录失败", exc_info=True)
+            return ""
+
     def _tts_manager_for(self):
         if self._tts_manager is not None:
             return self._tts_manager
         try:
             from realtime_voice_chat.tts_service import GptSovitsServiceManager
 
-            service_dir = str(self.config.get("voice_chat_tts_service_dir") or "").strip()
+            service_dir = self._tts_service_dir()
             url = str(
                 self.config.get("voice_chat_tts_url") or "http://127.0.0.1:9880"
             ).strip()
@@ -673,7 +729,7 @@ class StartupOrchestrator:
         return self._tts_manager
 
     def _tts_path_problem(self):
-        service_dir = str(self.config.get("voice_chat_tts_service_dir") or "").strip()
+        service_dir = self._tts_service_dir()
         if not service_dir or not os.path.isdir(service_dir):
             return "缺少 GPT-SoVITS 安装目录"
         exe_name = "python.exe" if os.name == "nt" else "python"
@@ -684,210 +740,6 @@ class StartupOrchestrator:
         if not os.path.isfile(script):
             return "缺少 api_v2.py"
         return ""
-
-    def _check_danmaku(self):
-        gate = self._enabled_gate()
-        if gate:
-            return ("skip", gate, None)
-        try:
-            enabled = bool(self.config.get("voice_chat_danmaku_enabled", False))
-        except Exception:
-            enabled = False
-        platform = str(self.config.get("voice_chat_danmaku_platform") or "off").strip().lower()
-        if not platform:
-            platform = "off"
-        if not enabled or platform == "off":
-            return ("skip", "弹幕未开启", None)
-        if platform not in ("bili", "douyin"):
-            return ("fail", f"弹幕平台配置无效：{MISSING_SUFFIX}", SETTINGS_ACTION)
-        room = self._danmaku_room(platform)
-        if not room:
-            return ("fail", f"缺少直播间号：{MISSING_SUFFIX}", SETTINGS_ACTION)
-        if platform == "douyin":
-            return self._check_danmaku_douyin(room)
-        return self._check_danmaku_bili(room)
-
-    def _danmaku_room(self, platform):
-        if platform == "douyin":
-            raw = (
-                self.config.get("voice_chat_danmaku_douyin_live_id")
-                or self.config.get("voice_chat_danmaku_room_id")
-                or ""
-            )
-        else:
-            raw = (
-                self.config.get("voice_chat_danmaku_bili_room_id")
-                or self.config.get("voice_chat_danmaku_room_id")
-                or ""
-            )
-        return str(raw).strip()
-
-    def _drain_status_queue(self):
-        while True:
-            try:
-                generation, key, data, error = self._status_queue.get_nowait()
-            except queue.Empty:
-                break
-            inflight_gen = self._status_inflight.get(key)
-            if generation != self._status_generation:
-                if inflight_gen == generation:
-                    self._status_inflight.pop(key, None)
-                continue
-            if inflight_gen == generation:
-                self._status_inflight.pop(key, None)
-            self._status_results[key] = (data, error)
-
-    def _take_status_result(self, key):
-        self._drain_status_queue()
-        if key in self._status_results:
-            return True, self._status_results.pop(key)
-        return False, (None, "")
-
-    def _start_status_query(self, key, provider):
-        self._drain_status_queue()
-        if key in self._status_inflight:
-            return
-        generation = self._status_generation
-        self._status_inflight[key] = generation
-        result_queue = self._status_queue
-
-        def worker():
-            data = None
-            error = ""
-            try:
-                raw = provider()
-                if isinstance(raw, dict):
-                    data = raw
-            except Exception as exc:  # noqa: BLE001 - worker 异常降级回传
-                error = f"{type(exc).__name__}: {exc}"
-                log.exception("后台查询弹幕状态失败（%s）", key)
-            result_queue.put((generation, key, data, error))
-
-        try:
-            threading.Thread(
-                target=worker, name=f"voice-startup-status-{key}", daemon=True).start()
-        except Exception as exc:  # noqa: BLE001 - 线程起不来按查询失败处理
-            self._status_inflight.pop(key, None)
-            self._status_results[key] = (None, f"{type(exc).__name__}: {exc}")
-
-    def _bili_status_provider(self):
-        try:
-            if self._danmaku_manager is not None:
-                return self._danmaku_manager.status
-            from realtime_voice_chat import danmaku_login
-
-            fn = getattr(danmaku_login, "status", None)
-            if callable(fn):
-                return fn
-            manager_cls = getattr(danmaku_login, "DanmakuLoginManager", None)
-            if manager_cls is None:
-                return None
-            override = str(self.config.get("voice_chat_danmaku_cli_path") or "").strip()
-            self._danmaku_manager = manager_cls(
-                bit_cli=override, secrets=self._secrets, log=lambda *_args: None)
-            return self._danmaku_manager.status
-        except Exception:
-            log.exception("构造 B站弹幕登录状态查询失败")
-            return None
-
-    def _check_danmaku_bili(self, room):
-        if self._secret(_SECRET_DANMAKU_COOKIE):
-            return ("ok", f"B站弹幕已就绪：房间 {room}", None)
-        found, (status, _error) = self._take_status_result("bili")
-        if not found:
-            provider = self._bili_status_provider()
-            if provider is None:
-                return (
-                    "warn",
-                    f"未检测到 bit 登录工具（B站未登录，匿名可听）：{MISSING_SUFFIX}",
-                    SETTINGS_ACTION,
-                )
-            self._start_status_query("bili", provider)
-            return ("pending", "正在查询B站登录状态…", None)
-        if not isinstance(status, dict):
-            return (
-                "warn",
-                f"未检测到 bit 登录工具（B站未登录，匿名可听）：{MISSING_SUFFIX}",
-                SETTINGS_ACTION,
-            )
-        if status.get("logged_in"):
-            return ("ok", f"B站弹幕已就绪：房间 {room}", None)
-        if not status.get("installed", True):
-            return (
-                "warn",
-                f"未检测到 bit 登录工具（B站未登录，匿名可听）：{MISSING_SUFFIX}",
-                SETTINGS_ACTION,
-            )
-        return ("warn", f"B站未登录（匿名可听）：{MISSING_SUFFIX}", SETTINGS_ACTION)
-
-    def _check_danmaku_douyin(self, room):
-        account = self._secret(_SECRET_DOUYIN_ACCOUNT)
-        if not account and self._douyinlive_manager is not None:
-            getter = getattr(self._douyinlive_manager, "account_id", None)
-            if callable(getter):
-                try:
-                    account = str(getter() or "").strip()
-                except Exception:
-                    account = ""
-        if not account:
-            return ("fail", f"缺少抖音登录账号：{MISSING_SUFFIX}", SETTINGS_ACTION)
-        manager = self._douyinlive_manager_for()
-        if manager is None:
-            return ("fail", f"缺少 douyinLive 服务：{MISSING_SUFFIX}", SETTINGS_ACTION)
-        found, (status, error) = self._take_status_result("douyin")
-        if not found:
-            self._start_status_query("douyin", manager.status)
-            return ("pending", "正在查询抖音弹幕服务…", None)
-        if error:
-            return (
-                "fail",
-                f"抖音弹幕服务状态查询失败：{error}（{MISSING_SUFFIX}）",
-                SETTINGS_ACTION,
-            )
-        status = status if isinstance(status, dict) else {}
-        state = str(status.get("state") or "").strip().lower()
-        running = bool(status.get("running"))
-        installed = bool(status.get("installed"))
-        if running or state == "running":
-            return ("ok", f"抖音弹幕服务已就绪：房间 {room}", None)
-        if state == "starting":
-            return ("pending", "正在启动抖音弹幕服务…", None)
-        if not installed:
-            return ("fail", f"缺少 douyinLive 服务：{MISSING_SUFFIX}", SETTINGS_ACTION)
-        if state == "failed":
-            reason = str(status.get("error") or status.get("reason") or "").strip()
-            detail = f"抖音弹幕服务启动失败：{reason}" if reason else "抖音弹幕服务启动失败"
-            return ("fail", f"{detail}：{MISSING_SUFFIX}", SETTINGS_ACTION)
-        return ("pending", "等待抖音弹幕服务启动…", None)
-
-    def _douyinlive_manager_for(self):
-        if self._douyinlive_manager is not None:
-            return self._douyinlive_manager
-        try:
-            from realtime_voice_chat.douyinlive_service import (
-                DEFAULT_URL,
-                DouyinLiveServiceManager,
-                status_file_path,
-            )
-
-            service_dir = str(
-                self.config.get("voice_chat_danmaku_douyinlive_dir") or "").strip()
-            status_path = ""
-            try:
-                status_path = str(status_file_path(self.config) or "")
-            except Exception:
-                status_path = ""
-            self._douyinlive_manager = DouyinLiveServiceManager(
-                service_dir=service_dir,
-                url=DEFAULT_URL,
-                status_path=status_path,
-                log=lambda *_args: None,
-                secrets=self._secrets,
-            )
-        except Exception:
-            log.exception("构造 douyinLive 状态管理器失败")
-            return None
-        return self._douyinlive_manager
 
     def _check_gpu(self):
         gate = self._enabled_gate()

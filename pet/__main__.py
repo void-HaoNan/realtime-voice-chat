@@ -59,9 +59,15 @@ def _exec_settings(app, config, *, include_ai: bool = True, initial_page: str = 
     # PR #333 审查 M1）
     dialog.raise_()
     dialog.activateWindow()
+    # 退出统一走 finished → app.quit()：关窗自动退出与 finished 各调一次 quit
+    # 会留下一个悬空 Quit 事件，令同进程后续 QDialog.exec() 立刻返回（测试里
+    # 共享 QApplication 会被污染）。
+    previous_quit_on_last_window_closed = app.quitOnLastWindowClosed()
+    app.setQuitOnLastWindowClosed(False)
     try:
         return app.exec()
     finally:
+        app.setQuitOnLastWindowClosed(previous_quit_on_last_window_closed)
         lock.unlock()
 
 
@@ -156,14 +162,28 @@ def _run_ocr_worker() -> int:
 
 
 def _run_local_asr_worker() -> int:
-    """--local-asr-service：本地语音转写（faster-whisper）HTTP 工作进程。
+    """--local-asr-service：本地语音转写 HTTP 工作进程（whisper / qwen3）。
 
     与 ``--ocr-worker`` 同一范式：不导入 pet.app、不导入 PySide，只付标准库 +
-    faster-whisper 的启动成本；路由必须在 ``from .app import main`` 之前分流。
+    对应引擎的惰性导入成本；路由必须在 ``from .app import main`` 之前分流。
+    ``--engine qwen3`` 走 Qwen3-ASR worker，其余走 faster-whisper worker。
     """
+    argv = sys.argv[1:]
+    engine = "whisper"
+    for index, token in enumerate(argv):
+        if token == "--engine" and index + 1 < len(argv):
+            engine = argv[index + 1].strip().lower()
+            break
+        if token.startswith("--engine="):
+            engine = token.split("=", 1)[1].strip().lower()
+            break
+    if engine == "qwen3":
+        from realtime_voice_chat.qwen3_asr_worker import main as qwen_worker_main
+
+        return qwen_worker_main(argv)
     from realtime_voice_chat.asr_worker import main as asr_worker_main
 
-    return asr_worker_main(sys.argv[1:])
+    return asr_worker_main(argv)
 
 
 def _main() -> int:

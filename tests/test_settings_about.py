@@ -64,7 +64,7 @@ def test_author_section_sits_on_the_updates_page(tmp_path, monkeypatch, include_
         page = dialog.pages.currentWidget()
         before = copy.deepcopy(cfg.data)
         for platform, handle in [("BiliBili", "@張墨林"), ("BiliBili", "@快乐小咸鱼a"),
-                                 ("抖音", "@Eager"), ("GitHub", "@MerZlin")]:
+                                 ("抖音", "@Eager"), ("GitHub", "@void-HaoNan")]:
             assert any(label.text() == handle for label in page.findChildren(QLabel))
             button = next(button for button in page.findChildren(QPushButton)
                           if button.accessibleName() == f"复制 {platform} 账号 {handle}")

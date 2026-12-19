@@ -1387,7 +1387,7 @@ def test_modern_settings_panel_uses_sidebar_and_includes_ai_settings(tmp_path, m
     # 2026-09-19 新增「文件识别」域（拖文件解读，settings_file_interpret）。
     # 2026-10-21 新增「功能」域（功能模块启用/停用卡片，settings_features）。
     # 2026-12-17 新增「语音对话」独立域（紧随「语音」，settings_voice_chat_domain）。
-    expected_pages = ["常规", "桌宠", "互动", "菜单", "功能", "AI 与对话", "模型与 API", "自动化与联动", "语音", "语音对话", "文件识别", "更新"]
+    expected_pages = ["常规", "桌宠", "互动", "菜单", "功能", "AI 与对话", "模型与 API", "记忆", "自动化与联动", "语音", "语音对话", "文件识别", "更新"]
     assert [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())] == expected_pages
     assert dialog.pages.count() == len(expected_pages)
     assert dialog.search_edit.placeholderText() == "搜索设置…"
@@ -3191,32 +3191,22 @@ def test_settings_image_directories_use_preview_but_audio_folders_do_not(tmp_pat
 
 
 def test_clear_proactive_memory_reports_failure_truthfully(tmp_path, monkeypatch):
-    """清空陪伴记忆失败时不得再报"已清空"（按 clear() 返回值分支）。
+    """清空陪伴记忆失败时不得再报"已清空"（按 clear 返回值分支）。
 
     设置页是**独立进程**（`python -m pet --settings`），与主进程后台主动识屏
-    写同一份记忆文件；拿不到跨进程锁就是"这次没清"。之前无条件弹"已清空"，
-    用户看到的是"清了还在"。
+    共用 SQLite 记忆库；清空失败（库被锁/不可用）必须如实提示。
     """
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     import pet.modern_settings_dialog as settings_mod
-    import pet.proactive as proactive_mod
+    import pet.memory.sinks as sinks_mod
     from pet.config import Config
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
     dialog = settings_mod.ModernSettingsDialog(Config(tmp_path), include_ai=True)
 
-    class _RefusingMemory:
-        """拿不到锁的 ProactiveMemory 替身（真实失败路径，不是异常）。"""
-
-        def __init__(self, path):
-            self.path = path
-
-        def clear(self):
-            return False
-
-    monkeypatch.setattr(proactive_mod, "ProactiveMemory", _RefusingMemory)
+    monkeypatch.setattr(sinks_mod, "clear_proactive_memory", lambda _cfg: False)
 
     shown: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -3236,25 +3226,34 @@ def test_clear_proactive_memory_reports_failure_truthfully(tmp_path, monkeypatch
     app.processEvents()
 
 
-def test_clear_proactive_memory_reports_success_and_removes_file(tmp_path, monkeypatch):
-    """对照组：真清空成功仍报"已清空"，且文件确实被删（返回值不是摆设）。"""
+def test_clear_proactive_memory_reports_success_and_clears_sqlite(tmp_path, monkeypatch):
+    """对照组：真清空成功仍报"已清空"，且 SQLite 里的 proactive 条目/事件确实清掉。"""
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     import pet.modern_settings_dialog as settings_mod
     from pet.config import Config
+    from pet.memory import MemoryService
+    from pet.memory.sinks import ScreenMemorySink
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
     config = Config(tmp_path)
-    dialog = settings_mod.ModernSettingsDialog(config, include_ai=True)
-
-    mem_file = config.dir / "proactive_screen_memory.json"
-    mem_file.parent.mkdir(parents=True, exist_ok=True)
-    mem_file.write_text(
-        json.dumps({"entries": [{"ts": 1.0, "process": "A.exe", "activity": "上网"}]},
-                   ensure_ascii=False),
-        encoding="utf-8",
+    sink = ScreenMemorySink(config, source_type="proactive")
+    try:
+        sink.record("A.exe", "", "上网")
+    finally:
+        sink.close()
+    service = MemoryService.for_config(
+        config, character_id="shenshen", channel="screen", semantic_enabled=False
     )
+    try:
+        service.store.add_proactive_event(1.0, process="A.exe", activity="上网")
+        assert len(service.load()) == 1
+        assert len(service.store.list_proactive_events()) == 1
+    finally:
+        service.close()
+
+    dialog = settings_mod.ModernSettingsDialog(config, include_ai=True)
 
     shown: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -3267,48 +3266,47 @@ def test_clear_proactive_memory_reports_success_and_removes_file(tmp_path, monke
     dialog._on_pro_clear_memory()
 
     assert [kind for kind, _, _ in shown] == ["info"], shown
-    assert not mem_file.exists(), "报了已清空就必须真的删掉文件"
+    assert not (config.dir / "proactive_screen_memory.json").exists(), \
+        "新实现不得再写旧 JSON 记忆文件"
+    verify = MemoryService.for_config(
+        config, character_id="shenshen", channel="screen", semantic_enabled=False
+    )
+    try:
+        assert verify.load() == []
+        assert verify.store.list_proactive_events() == []
+    finally:
+        verify.close()
     dialog.close()
     app.processEvents()
 
 
-def test_clear_proactive_memory_reports_failure_when_probe_fails(tmp_path, monkeypatch):
-    """探测失败（stat 报 EACCES/EIO/WinError）时设置页必须走既有的**失败分支**。
-
-    这条走**真实** `ProactiveMemory`（不是替身）：`clear()` 内部的存在性探测抛错。
-    以前异常从 `_on_pro_clear_memory` 直接穿出去——用户既没看到"已清空"也没看到
-    "清空失败"，只有一个异常；`clear()` 现在返回 False，走 `cleared is False`
-    分支弹警告，记忆文件一个字节都不动。
-    """
+def test_clear_proactive_memory_reports_failure_when_service_unavailable(tmp_path, monkeypatch):
+    """记忆库不可用时设置页必须走既有失败分支，且既有记忆不被改动。"""
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     import pet.modern_settings_dialog as settings_mod
     from pet.config import Config
+    from pet.memory import MemoryService
+    from pet.memory.sinks import ScreenMemorySink
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
     config = Config(tmp_path)
-    dialog = settings_mod.ModernSettingsDialog(config, include_ai=True)
+    sink = ScreenMemorySink(config, source_type="proactive")
+    try:
+        sink.record("A.exe", "", "上网")
+    finally:
+        sink.close()
 
-    mem_file = config.dir / "proactive_screen_memory.json"
-    mem_file.parent.mkdir(parents=True, exist_ok=True)
-    mem_file.write_text(
-        json.dumps({"entries": [{"ts": 1.0, "process": "A.exe", "activity": "上网"}]},
-                   ensure_ascii=False),
-        encoding="utf-8",
+    original_for_config = MemoryService.for_config
+    real_for_config = MemoryService.__dict__["for_config"]
+    monkeypatch.setattr(
+        MemoryService,
+        "for_config",
+        classmethod(lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db locked"))),
     )
-    before = mem_file.read_bytes()
 
-    real_stat = Path.stat
-    targets = {mem_file, mem_file.resolve()}
-
-    def denied_probe(self, *args, **kwargs):
-        # 只让记忆文件的探测失败（EACCES/WinError 5 这类 is_file 会原样上抛的错误）
-        if Path(self) in targets:
-            raise OSError(5, "Access is denied", None, 5)
-        return real_stat(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", denied_probe)
+    dialog = settings_mod.ModernSettingsDialog(config, include_ai=True)
 
     shown: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -3320,9 +3318,18 @@ def test_clear_proactive_memory_reports_failure_when_probe_fails(tmp_path, monke
 
     dialog._on_pro_clear_memory()
 
-    assert shown, "清空失败必须有用户可见反馈（探测失败也不许静默）"
+    assert shown, "清空失败必须有用户可见反馈（库不可用也不许静默）"
     assert all(kind != "info" for kind, _, _ in shown), f"失败仍报了成功：{shown}"
     assert shown[0][0] == "warn" and "失败" in shown[0][1], shown
-    assert mem_file.read_bytes() == before, "报失败时记忆文件不得被动过"
     dialog.close()
     app.processEvents()
+
+    monkeypatch.setattr(MemoryService, "for_config", real_for_config)
+    verify = MemoryService.for_config(
+        config, character_id="shenshen", channel="screen", semantic_enabled=False
+    )
+    try:
+        assert len(verify.load()) == 1, "报失败时既有记忆不得被动过"
+    finally:
+        verify.close()
+    assert original_for_config is not None

@@ -17,7 +17,7 @@ voice_chime*、config.py、UI 或服务层**（配置键仍需在 config.py 登�
 
 写 provider 的红线：
 
-1. 模块顶层**不得** import Qt，也不得 import 重量级/可选依赖（``edge_tts`` 这类要
+1. 模块顶层**不得** import Qt，也不得 import 重量级/可选依赖（``aiohttp`` 这类要
    惰性导入到 ``synth`` 里）——``tests/test_architecture.py::
    test_tts_providers_keep_top_level_imports_light`` 对 ``pet/tts/*.py`` 做机器化
    守卫（只扫顶层，函数体内的延迟 import 不受影响），违反即红；
@@ -62,7 +62,7 @@ class TtsField:
     secret_ref: str = ""
     advanced: bool = False
     #: 当另一个字段取到指定值时本行隐藏：``(字段 name, 值)``。
-    #: 例：MiMo 选「音色设计」模型时内置音色行没有意义。
+    #: 例：某 provider 选「音色设计」模型时内置音色行没有意义。
     hidden_when: tuple[str, object] | None = None
     #: 下拉里没有当前配置值时，是否补一个「自定义：<值>」项（兼容手改配置文件）。
     allow_custom: bool = True

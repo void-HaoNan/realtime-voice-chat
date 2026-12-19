@@ -36,7 +36,6 @@ INTERNAL_MODULES = {"pet", "realtime_voice_chat", "packaging", "integrations"}
 # 由已声明依赖带进来的传递依赖：不是我们直接依赖的东西，但代码确实 import 了。
 # 值 = 说明它由谁带进来（换依赖时回来改这里）。
 TRANSITIVE_ALLOWED = {
-    "comtypes": "pycaw 的依赖（pet/tts/sapi.py 的 SAPI 后端直接 import）",
     "shiboken6": "PySide6 的依赖（pet/app.py 用它做对象有效性判断）",
     # 打包期为变体生成、运行期由 --add-data 带上的模块，不属于 pip 依赖。
     "build_variant": "构建期生成的变体标记（packaging/build_variant.py）",
@@ -44,15 +43,25 @@ TRANSITIVE_ALLOWED = {
 
 
 def _declared_requirement_names() -> set[str]:
-    """requirements.txt 里的发行包名（规范化：小写、「_/.」统一成「-」）。"""
+    """requirements*.txt 里的发行包名（规范化：小写、「_/.」统一成「-」）。
+
+    核心运行时在 ``requirements.txt``；本地语音 ML 运行时（faster-whisper /
+    qwen-asr / torch）按 Phase 4 依赖拆分放在 ``requirements-voice-packs.txt``，
+    它们不随核心安装包分发，但源码/开发环境仍合法声明。
+    """
     names = set()
-    for raw in REQUIREMENTS.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or line.startswith("-"):
-            continue
-        name = re.split(r"[<>=!;\[\s]", line, maxsplit=1)[0]
-        if name:
-            names.add(_canonical(name))
+    files = [REQUIREMENTS]
+    optional = REPO_ROOT / "requirements-voice-packs.txt"
+    if optional.is_file():
+        files.append(optional)
+    for requirement_file in files:
+        for raw in requirement_file.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or line.startswith("-"):
+                continue
+            name = re.split(r"[<>=!;\[\s]", line, maxsplit=1)[0]
+            if name:
+                names.add(_canonical(name))
     return names
 
 

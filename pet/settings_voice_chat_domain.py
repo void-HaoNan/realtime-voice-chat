@@ -60,7 +60,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from .feature_activation import is_active, pending_enabled
-from .settings_widgets import SettingRow, SettingsSection, ToggleSwitch
+from .settings_widgets import SettingRow, SettingsSection, ToggleSwitch, lock_label_height
 
 #: 未激活态那一行的行键（**不是配置键**，见模块文档）。
 ACTIVATE_ROW_KEY = "voice_chat_activate"
@@ -238,6 +238,8 @@ class ServiceStatusBanner(QWidget):
         self.hint_label = QLabel(self)
         self.hint_label.setObjectName("settingHint")
         self.hint_label.setWordWrap(True)
+        lock_label_height(self.status_label, lines=2)
+        lock_label_height(self.hint_label, lines=2)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -254,7 +256,15 @@ class ServiceStatusBanner(QWidget):
     def _config_value(self, key: str, default: str = "") -> str:
         config = self._config
         raw = config.get(key, default) if config is not None else default
-        return str(raw or "").strip()
+        value = str(raw or "").strip()
+        if key == SERVICE_DIR_KEY and not value and config is not None:
+            try:
+                from .service_pack_host import resolve_tts_service_dir
+
+                value = str(resolve_tts_service_dir(config) or "").strip()
+            except Exception:  # noqa: BLE001 - 解析失败按未配置目录展示
+                value = ""
+        return value
 
     def _url(self) -> str:
         return self._config_value(TTS_URL_KEY, DEFAULT_TTS_URL) or DEFAULT_TTS_URL
@@ -279,6 +289,8 @@ class ServiceStatusBanner(QWidget):
         )
         self.status_label.setText(text)
         self.hint_label.setText(hint)
+        self.status_label.setToolTip(text)
+        self.hint_label.setToolTip(hint)
         self.setToolTip(
             f"服务地址：{self._url()}\n"
             f"状态文件：{self._state_path}（主进程写，这里只读）"

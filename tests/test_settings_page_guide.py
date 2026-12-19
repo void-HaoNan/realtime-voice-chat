@@ -289,9 +289,7 @@ def test_voice_and_festival_domains_split_into_groups(tmp_path, monkeypatch):
                     "voice_chime_tts_fallback"):
             assert key in voice_rows, f"「语音报时」丢了行：{key}"
         # 合成引擎/密钥统一迁到「模型与 API → 语音合成」：旧后端字段行不再出现在语音域
-        for key in ("voice_chime_tts_backend", "voice_chime_voice", "voice_chime_rate",
-                    "voice_chime_pitch", "voice_chime_mimo_model", "voice_chime_sapi_voice",
-                    "voice_chime_doubao_speaker"):
+        for key in ("voice_chime_tts_backend", "voice_chime_doubao_speaker"):
             assert key not in voice_rows, f"「语音报时」仍残留旧引擎行：{key}"
         # 节日提醒按卡归属
         expected = {
@@ -1039,8 +1037,8 @@ def test_the_last_group_of_a_page_can_be_top_aligned_in_one_click(tmp_path, monk
             dialog.resize(*size)
             app.processEvents()
             for domain, tab_key, title in (
-                # 页尾那一组：AI 域最后一组是「记忆」（「余额与服务状态」随岛删除）
-                ("AI 与对话", None, "记忆"),
+                # 页尾那一组：AI 域最后一组是「对话窗口」（「记忆」已迁出成独立域）
+                ("AI 与对话", None, "对话窗口"),
                 ("桌宠", "motion_collision", "碰撞参数（高级）"),
             ):
                 _page_widget, bar = _select(dialog, domain)

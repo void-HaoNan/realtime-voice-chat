@@ -190,12 +190,15 @@ def test_speculative_holds_playback_until_confirm(qapp):
     t = threading.Thread(target=svc._play_loop, daemon=True)
     t.start()
     time.sleep(0.3)
-    assert tts.asked == []  # 未确认，门控扣住不合成
+    # 投机首句在 gate 确认前已预取 TTS，但未写 player
+    assert tts.asked == ["你好呀。"]
+    assert player.writes == []
     svc._on_final("你好")  # 全等→放行
     t0 = time.perf_counter()
-    while not tts.asked and time.perf_counter() - t0 < 3.0:
+    while not player.writes and time.perf_counter() - t0 < 3.0:
         time.sleep(0.01)
     assert tts.asked == ["你好呀。"]
+    assert player.writes
     svc._play_stop.set()
     svc._sentences.put(None)
     t.join(3.0)
@@ -272,6 +275,8 @@ def test_speech_start_connect_is_async_and_feeds_cached_frames_in_order(qapp, mo
     f1, f2, f3, f4, f5 = (_voiced(4000 + i) for i in range(1, 6))
     for f in (f1, f2, f3, f4):
         svc._mic._ring.append(f)
+    # 新端点需累计 200ms 有效语音才 speech_start（2×100ms 帧），单帧不再开启一轮
+    svc._mic._queue.put(f3)
     svc._mic._queue.put(f4)
     t0 = time.perf_counter()
     svc._pump()
@@ -486,8 +491,49 @@ def test_local_asr_backend_opens_without_key(qapp, monkeypatch):
     asr = created[0]
     assert asr.url == "http://127.0.0.1:9001"
     assert asr.language == "en"
-    assert asr.started == [5.0]
+    assert asr.started == [15.0]
     assert svc._asr is asr
+
+
+def test_qwen3_local_asr_backend_uses_longer_start_timeout(qapp, monkeypatch):
+    from realtime_voice_chat import asr as asr_mod
+
+    created = []
+    monkeypatch.setattr(
+        asr_mod, "LocalWhisperAsr", _fake_local_asr_class(created), raising=False)
+    svc, _chat, _tts, _player = make_service(
+        asr_backend="qwen3", asr_url="http://127.0.0.1:9002")
+    svc._open_asr()
+    assert len(created) == 1
+    assert created[0].url == "http://127.0.0.1:9002"
+    assert created[0].started == [120.0]
+    assert svc._asr is created[0]
+
+
+def test_qwen3_local_asr_defaults_to_8002_url(qapp, monkeypatch):
+    from realtime_voice_chat import asr as asr_mod
+
+    created = []
+    monkeypatch.setattr(
+        asr_mod, "LocalWhisperAsr", _fake_local_asr_class(created), raising=False)
+    svc, _chat, _tts, _player = make_service(asr_backend="qwen3")
+    svc._open_asr()
+    assert len(created) == 1
+    assert created[0].url == "http://127.0.0.1:8002"
+    assert created[0].started == [120.0]
+
+
+def test_whisper_local_asr_defaults_to_8001_url(qapp, monkeypatch):
+    from realtime_voice_chat import asr as asr_mod
+
+    created = []
+    monkeypatch.setattr(
+        asr_mod, "LocalWhisperAsr", _fake_local_asr_class(created), raising=False)
+    svc, _chat, _tts, _player = make_service(asr_backend="whisper")
+    svc._open_asr()
+    assert len(created) == 1
+    assert created[0].url == "http://127.0.0.1:8001"
+    assert created[0].started == [15.0]
 
 
 def test_local_asr_late_final_accepted_after_new_session(qapp, monkeypatch):
@@ -541,3 +587,31 @@ def test_local_asr_start_failure_reports_clear_error(qapp, monkeypatch):
     assert svc._asr is None
     assert errors and errors[0][0] == "asr"
     assert "本地语音识别服务不可用" in errors[0][1]
+
+
+def test_noise_spike_and_single_loud_frame_do_not_start_turn(qapp):
+    opened = []
+    svc, chat, _tts, _player = make_service()
+    svc._open_asr = lambda force=False: opened.append(force)
+    svc._state = "listening"
+    # 单帧噪声（350，低于起始门限 600）
+    svc._mic._queue.put(_voiced(350))
+    svc._pump()
+    # 单帧很响（800）但不足 200ms，随后静音 → 也不得开启一轮
+    svc._mic._queue.put(_voiced(800))
+    svc._mic._queue.put(b"\x00\x00" * 1600)
+    svc._pump()
+    assert opened == []
+    assert svc._asr is None
+    assert chat.sent == []
+    assert svc._det._speaking is False
+    # 连续两帧有效语音（200ms）→ 才 speech_start 并尝试建连 ASR
+    svc._mic._queue.put(_voiced(800))
+    svc._mic._queue.put(_voiced(800))
+    svc._pump()
+    assert svc._det._speaking is True
+    t0 = time.perf_counter()
+    while not opened and time.perf_counter() - t0 < 3.0:
+        svc._pump()
+        time.sleep(0.005)
+    assert opened, "两帧有效语音应开启一轮并拉起 ASR"

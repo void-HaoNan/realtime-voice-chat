@@ -27,6 +27,26 @@ from pet.chat.memory_extract import (
 )
 
 
+class _UnavailableEncoder:
+    model_name = "unavailable"
+
+    def available(self):
+        return False
+
+    def encode_document(self, value):
+        raise AssertionError("不可用编码器不应被调用")
+
+    def encode_query(self, value):
+        raise AssertionError("不可用编码器不应被调用")
+
+
+@pytest.fixture(autouse=True)
+def _bm25_only(monkeypatch):
+    from pet.chat import memory as memory_mod
+
+    monkeypatch.setattr(memory_mod, "_shared_encoder", lambda: _UnavailableEncoder())
+
+
 def _qapp():
     app = QApplication.instance()
     return app or QApplication([])
@@ -78,6 +98,12 @@ def _join_extract_threads(timeout: float = 10.0) -> None:
 
 
 # ---------------------------------------------------------------- ops 解析
+def test_parse_ops_is_pet_memory_extract_pipeline():
+    from pet.memory import extract as memory_extract_core
+
+    assert parse_ops is memory_extract_core.parse_ops
+
+
 def test_parse_ops_valid_json():
     ops = parse_ops('[{"op":"ADD","text":"我不吃辣"},{"op":"FORGET","text":"旧偏好"}]')
     assert ops == [{"op": "ADD", "text": "我不吃辣"}, {"op": "FORGET", "text": "旧偏好"}]
@@ -268,6 +294,7 @@ def test_apply_ops_empty_is_noop(tmp_path):
     assert mem.apply_ops([], source="auto") is False
     assert mem.apply_ops([{"op": "ADD", "text": "  "}], source="auto") is False
     assert not (tmp_path / "memory.json").exists()
+    assert not (tmp_path / "memory.db").exists()
 
 
 # ---------------------------------------------------------------- 护栏
@@ -345,9 +372,14 @@ def test_extraction_happy_path_writes_auto_entry(tmp_path):
     provider = _RecordingProvider('[{"op":"ADD","text":"我不吃辣"}]')
     assert _schedule(tmp_path, _config(tmp_path), provider) is True
     _join_extract_threads()
-    entries = ChatMemory(tmp_path / "memory.json").load()
+    path = tmp_path / "memory.json"
+    mem = ChatMemory(path)
+    entries = mem.load()
     assert [e["text"] for e in entries] == ["我不吃辣"]
     assert entries[0]["source"] == "auto"
+    assert mem.db_path == tmp_path / "memory.db"
+    assert mem.db_path.exists()
+    assert not path.exists()
     # 非流式轻量调用：走 _complete_json，一个请求
     assert len(provider.complete_calls) == 1
     payload = provider.complete_calls[0]
@@ -377,6 +409,7 @@ def test_extraction_truncated_output_logs_warning(tmp_path, caplog):
         assert _schedule(tmp_path, _config(tmp_path), _Truncated()) is True
         _join_extract_threads()
     assert not (tmp_path / "memory.json").exists()
+    assert ChatMemory(tmp_path / "memory.json").load() == []
     messages = [rec.message for rec in caplog.records]
     assert any("截断" in message for message in messages)
     assert any("无法解析" in message for message in messages)
@@ -396,6 +429,7 @@ def test_extract_exception_never_raises(tmp_path, caplog):
         assert _schedule(tmp_path, _config(tmp_path), _Boom()) is True
     _join_extract_threads()
     assert not (tmp_path / "memory.json").exists()
+    assert ChatMemory(tmp_path / "memory.json").load() == []
     assert any("记忆提炼失败" in rec.message for rec in caplog.records) or any(
         "记忆提炼" in rec.message for rec in caplog.records
     )
@@ -474,7 +508,7 @@ def test_finished_path_not_blocked_by_extraction(tmp_path):
         assert window.service.busy is False
         assert window.session.messages[-1].content == "那今晚吃点清淡的吧。"
         assert not (window.store.root / "shenshen" / "memory.json").exists()
-        # 放行提炼 → 落 auto 条目
+        # 放行提炼 → 落 auto 条目（SQLite 库）
         scripted.extract_release.set()
         _join_extract_threads()
         entries = ChatMemory(window.store.root / "shenshen" / "memory.json").load()

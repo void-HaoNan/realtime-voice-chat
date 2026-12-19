@@ -70,12 +70,14 @@ class GptSovitsServiceManager:
 
     def __init__(self, *, service_dir: str, url: str, status_path: str, log=print,
                  popen=None, probe=None, ready_timeout_s: float = 180.0,
-                 poll_interval_s: float = 1.0):
+                 poll_interval_s: float = 1.0, adopt=None):
         self._service_dir = str(service_dir or "")
         self._url = str(url or "").rstrip("/")
         self._status_path = str(status_path or "")
         self._log = log
         self._popen = popen or _default_popen
+        # 宿主注入的进程收养钩子（如 Windows Job Object：父进程被强杀时内核连带结束子进程）
+        self._adopt = adopt if callable(adopt) else None
         self._probe_impl = probe
         self._ready_timeout_s = float(ready_timeout_s)
         self._poll_interval_s = max(0.01, float(poll_interval_s))
@@ -268,7 +270,13 @@ class GptSovitsServiceManager:
         if os.name == "nt":
             kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self._log(f"启动 GPT-SoVITS 服务：{' '.join(cmd)}（cwd={self._service_dir}）")
-        return self._popen(cmd, **kwargs)
+        proc = self._popen(cmd, **kwargs)
+        if self._adopt is not None:
+            try:
+                self._adopt(proc)
+            except Exception:
+                self._log("GPT-SoVITS 子进程收养钩子失败（不影响启动）")
+        return proc
 
     def _fail(self, gen: int, cancel: threading.Event, reason: str, proc=None) -> None:
         """进入 failed（若已被 stop_owned 取消/代次过期则保持现状）。"""

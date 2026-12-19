@@ -77,8 +77,9 @@ def test_prompt_priority_and_limits(tmp_path: Path):
     builder = PromptBuilder(tmp_path / "assets" / "characters")
     messages = builder.build_messages(settings, "cat", history, "question", role_prompt="override")
     assert messages[0]["role"] == "system"
-    assert messages[0]["content"].startswith("override\n\n【时间信息】")
-    assert messages[-1] == {"role": "user", "content": "question"}
+    assert messages[0]["content"] == "override"
+    assert messages[-1]["role"] == "user"
+    assert messages[-1]["content"].startswith("question\n\n<memory_context>\n【时间信息】")
     assert len(messages) <= 4
 
 
@@ -1547,7 +1548,7 @@ def test_old_error_bubble_retry_legacy_keeps_latest_reply_and_context(tmp_path: 
         assert latest_bubble.content == "第二回答"
         assert len(sent) == 3
         retried = sent[-1]
-        assert retried[-1]["content"] == "第一问"
+        assert retried[-1]["content"].startswith("第一问\n\n<memory_context>\n【时间信息】")
         history_text = " ".join(str(m.get("content", "")) for m in retried[:-1])
         assert "第二问" not in history_text
     finally:

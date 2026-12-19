@@ -27,6 +27,38 @@ CONTEXT_FILE_NAME = "voice-chat-context.json"
 _REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
 
 
+class HistoryEntry(dict):
+    """上下文历史条目：``role/content`` + 可选 ``source``/``trust``。
+
+    与不带扩展字段的等价 dict 相等——旧契约断言与窗口裁剪语义不变；
+    ``_sanitize``/``_build_messages`` 落盘与送 LLM 前只保留 ``role/content``。
+    """
+
+    def __init__(self, role: str, content: str, source: str | None = None,
+                 trust: str | None = None):
+        super().__init__(role=role, content=content)
+        if source is not None:
+            self["source"] = source
+        if trust is not None:
+            self["trust"] = trust
+
+    def __eq__(self, other):
+        if isinstance(other, dict):
+            extra = [k for k in ("source", "trust") if k in self and k not in other]
+            if extra:
+                base = {k: v for k, v in self.items() if k not in extra}
+                return dict.__eq__(base, other)
+        return dict.__eq__(self, other)
+
+    def __ne__(self, other):
+        eq = self.__eq__(other)
+        if eq is NotImplemented:
+            return NotImplemented
+        return not eq
+
+    __hash__ = None
+
+
 def context_file_path(config) -> Path | None:
     """配置目录下的上下文文件路径；配置没有目录（纯测试桩）返回 None。"""
     base = getattr(config, "dir", None)

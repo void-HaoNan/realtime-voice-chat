@@ -27,7 +27,9 @@ from .speech_bubble_text import truncate_bubble_text
 
 from .chat.models import ChatMessage
 from .chat.markdown_view import markdown_to_html
+from .chat.memory import ChatMemory, MemoryPayload, memory_payload
 from .chat.memory_extract import schedule_extraction
+from .chat.ai_context import resolve_provider, roleplay_kwargs
 from .chat.prompt import PromptBuilder
 from .chat.service import ChatService
 from .chat.session_store import SessionStore
@@ -73,6 +75,7 @@ class QuickChatBubble(QFrame):
         self.setMaximumWidth(460)
 
         style_id = str(config.get("self_talk_bubble_style", "classic_top") or "classic_top")
+        self._style_id = style_id
         self._preset = BUBBLE_STYLE_PRESETS.get(style_id, BUBBLE_STYLE_PRESETS["classic_top"])
         self._tail_up = False
 
@@ -157,6 +160,9 @@ class QuickChatBubble(QFrame):
         input_row.addWidget(self.send_btn)
         layout.addLayout(input_row)
 
+        self._apply_bubble_style()
+
+    def _apply_bubble_style(self) -> None:
         bg = self._preset["background"]
         fg = self._preset["foreground"]
         border = self._preset["border"]
@@ -174,6 +180,23 @@ class QuickChatBubble(QFrame):
                 border-radius: 8px; padding: 5px 8px;
             }}
         """)
+        self.update()
+
+    def refresh_shared_settings(self) -> None:
+        """重读共享的模型 API / 人设 / 气泡方案（设置页保存后立即生效）。
+
+        快速对话气泡是缓存单例：设置进程保存新 API、人设或气泡样式后，如果不在
+        打开/发送时重读，就会一直用创建时的旧快照（“共用一个 API/人设”断了）。
+        """
+        try:
+            self.settings = self.config.chat_settings()
+        except Exception:  # noqa: BLE001 - 配置暂不可读保留旧快照
+            pass
+        style_id = str(self.config.get("self_talk_bubble_style", "classic_top") or "classic_top")
+        if style_id != getattr(self, "_style_id", style_id):
+            self._style_id = style_id
+            self._preset = BUBBLE_STYLE_PRESETS.get(style_id, BUBBLE_STYLE_PRESETS["classic_top"])
+            self._apply_bubble_style()
 
     def _connect(self) -> None:
         self.close_btn.clicked.connect(self.close)
@@ -377,6 +400,16 @@ class QuickChatBubble(QFrame):
         self.activateWindow()
         self.input.setFocus()
 
+    def _chat_memory(self) -> ChatMemory:
+        return ChatMemory(self.store.root / self.character_id / "memory.json")
+
+    def _memory_injection(self) -> MemoryPayload:
+        """与完整聊天窗同一份角色记忆、同一个 chat_memory_enabled 开关。"""
+        return memory_payload(
+            self._chat_memory(),
+            bool(self.config.get("chat_memory_enabled", True)),
+        )
+
     # ------------------------------------------------------------ 发送
     def _send(self) -> None:
         if self.service.busy:
@@ -385,6 +418,9 @@ class QuickChatBubble(QFrame):
         text = self.input.text().strip()
         if not text:
             return
+        # 每次发送前重读共享设置：设置页（独立进程）改了 API / 人设 / 场景卡 /
+        # 记忆开关后，气泡不需要关闭重开就立即生效。
+        self.refresh_shared_settings()
         rearm_service(self.service)
         self.input.clear()
         # 陈旧快照防护（DS-M7 → R3 P1 硬修）：原子「读-追加-提交」
@@ -402,17 +438,12 @@ class QuickChatBubble(QFrame):
         self._pages = []
         self.page_widget.setVisible(False)
         self.hint_label.setText("思考中…")
-        config = self.settings.active_config
-        config.api_key = self.config.resolve_api_key(config)
-        # 气泡快速对话刻意不注入记忆：一次性问答，注入只会拖慢首字；它仍然
-        # 通过 service.memory_extract_hook 参与后台提炼（见 _schedule_memory_extract）。
+        self.settings, config = resolve_provider(self.config, self.settings)
+        # 与完整聊天窗同一份角色记忆、同一套场景卡与人设（可复用资产只有一个源）。
         messages = self.prompt_builder.build_messages(
             self.settings, self.character_id, self.session.messages[:-1], text,
-            # 每宠键：config 可能是 slot 路由视图，必须从 get 逐键读（chat_settings()
-            # 转发主配置，读不到这只宠的场景卡）。与 widgets.py / legacy_widgets.py 同口径。
-            roleplay_enabled=bool(self.config.get("roleplay_enabled", False)),
-            roleplay_scene=str(self.config.get("roleplay_scene", "") or ""),
-            roleplay_cast=str(self.config.get("roleplay_cast", "") or ""),
+            memory_payload=self._memory_injection(),
+            **roleplay_kwargs(self.config),
         )
         self._request_pet_window = self.pet_window
         self._active_request_id = self.service.send(messages, config)

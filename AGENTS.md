@@ -60,13 +60,15 @@ classDiagram
   unit-testable without audio hardware or network.
 - Module map: audio chain `mic / endpoint / asr / tts / tts_service / player / winmm /
   barge_in`; orchestration `service / context / arbiter / relevance / hwprobe`;
-  danmaku `danmaku_source / danmaku_login / douyinlive_service`; utilities `scheduler /
+  utilities `scheduler /
   speech_text / secrets`.
 
 ### Desktop pet adapter (`pet/`)
 
 - `pet/voice_factory.py` builds `VoiceChatService` from pet config + keyring + DeepSeek
-  provider and injects Qt seams. `pet/voice_chat/` holds the Qt settings page and danmaku
+  provider and injects Qt seams. `pet/voice_chat/` holds the Qt settings page. Live-danmaku
+  sources/login/policy/UI live in the private `dsh-pet-live` plugin repo; public core only has
+  generic external `TurnProposal`/`submit_external` and `pet/plugin_api.py`/`plugin_host.py`.
   login dialog. The rest of `pet/` is the pet shell (window/animation/bubble/menus/packaging/
   updater) inherited from `MerZlin/dsh-pet-indesktop` v4.4.0.
 - `python -m pet` enters through `pet/__main__.py`; `PetApp` owns application services,
@@ -166,30 +168,16 @@ classDiagram
 
 ## Context pointers
 
-找文档先查 `docs/INDEX.md`（每条一句话 + 何时必读；新文档入场必须登记并互链）。
-高频专项指针：
+找文档先查 `docs/INDEX.md`（活跃文档已合并精简；历史/详细材料在 `docs/history/`）。
 
-- **延迟/链路设计与历史实测数字**：`docs/history/PR-REPORT-VOICE-PHASE2-MIC-ASR-2026-12-17.md`（麦+端点+ASR）、
-  `docs/history/PR-REPORT-VOICE-PHASE3-OUTBOUND-2026-12-17.md`（TTS/播放/TTFA）、
-  `docs/history/PR-REPORT-VOICE-PHASE4-BARGE-IN-2026-12-17.md`（打断）、
-  `docs/history/PR-REPORT-VOICE-V1.0.2-COMPLETION-2026-12-18.md`（弹幕/主音量/上下文/人设/审计修复）、
-  `docs/history/ARCHITECTURE-AUDIT-2026-12-18.md`（整机实测与遗留项）。
-- **弹幕扫码登录 / cookie**：`docs/DANMAKU-BIT-LOGIN-2026-12-18.md`。
-- **设置落地**：`docs/SETTINGS-CHANGE-GATES.md`（新增/移动/改设置前必读）。
-- **联网与代理/VPN**：`docs/NETWORK-PROXY-AND-VPN-2026-09-22.md`（TTS/弹幕/更新/对话/本地服务）。
-- **新增 TTS provider**：`docs/ADDING-A-TTS-PROVIDER.md`（`pet/tts` 注册表；语音对话走
-  `realtime_voice_chat/tts.py` 的流式 provider）。
-- **打包 / 更新**：`docs/ONEDIR_PACKAGING.md`、`docs/ONLINE-UPDATE.md`（改 PyInstaller
-  spec、`--exclude-module`/`--collect-all`/`--add-data`、平台构建脚本或 `pet/updater.py` 前必读）。
-- **ffmpeg / 关机路径**：`docs/ISSUE-111-WINDOWS-SESSION-END-FFMPEG-2026-09-12.md`。
-- **角色素材**：`docs/ASSET-PIPELINE.md`、`docs/PACK-PUBLISHING.md`；`assets/characters/<id>/videos/`
-  加 manifest 是一个角色包，保留相对路径与大小写；`frameseq/` 是派生产物不入库。
-- **桌宠设置/菜单**：`docs/SETTINGS-INFORMATION-ARCHITECTURE-2026-08-27.md`、
-  `docs/CONTEXT-MENU-RESEARCH-AND-REFACTOR-2026-08-25.md`、`docs/WINDOW_PY_SPLIT_GUIDE.md`。
-- **人设/台词预设**：`docs/PERSONA-PHRASES-PRESET-STORAGE-2026-09-08.md`、
-  `docs/PERSONA-TEMPLATE-FIELD-ALIGNMENT-2026-09-05.md`。
-- **PR 合并教训**：`docs/PR-MERGE-LESSONS-2026-09-12.md`（叠放 PR 冲突、组合红线、时序 flake 纪律）。
-- **历史先例**：`docs/history/README.md`。
+- **主线方案/决策/阶段计划**：`docs/OPTIMIZATION-PLAN-2026-12-19.md`
+- **当前进度与下一步交接**：`HANDOFF-PROMPT.md`（当前唯一状态入口）
+- **设置准入 / 新模块接入 / 设置边界**：`docs/SETTINGS-CHANGE-GATES.md`（改设置/加模块必读）
+- **打包 / 服务包 / 更新 / 发布与商业化**：`docs/ONEDIR_PACKAGING.md`
+- **开发流程与交付证据**：`docs/DEV-HANDOVER.md`、`docs/PR-REPORT-TEMPLATE.md`、`docs/PR-REPORT-2026-12-19.md`
+- **领域词表**：`CONTEXT.md`；**本机语音指南**：`LOCAL-ASR-安装指引.md`、`GPT-SOVITS-安装指引.md`
+- **保留的高频技术参考**：`docs/ADDING-A-TTS-PROVIDER.md`、`docs/AGENT_LINK_PROTOCOL.md`、`docs/DSH-REQUEST-EVENT-CATALOG.md`、`docs/NETWORK-PROXY-AND-VPN-2026-09-22.md`、`docs/WINDOW_PY_SPLIT_GUIDE.md`
+- **历史/旧报告/旧计划**：`docs/history/README.md`（`docs/history/reports/` 与 `docs/history/archive/`）；旧桌宠设置/菜单/人设研究、旧 PR 合并教训等均已归档于此。
 
 ## Agent skills
 

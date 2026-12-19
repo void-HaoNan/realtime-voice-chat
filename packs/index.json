@@ -1,0 +1,135 @@
+{
+  "schema": 1,
+  "description": "本地语音服务包索引（独立目录 + 独立 Python 运行时；由 scripts/build_service_packs.ps1 产出安装包并回填 archive.size / sha256 / urls / published）。",
+  "packs": [
+    {
+      "schema": 1,
+      "id": "asr-qwen3",
+      "kind": "asr",
+      "version": "1.0.0",
+      "title": "Qwen3-ASR 本地语音包",
+      "description": "本地中文语音识别（Qwen3-ASR-0.6B）：离线可用、中文优先，需要 NVIDIA 显卡（总显存 ≥ 6GB、空闲显存 ≥ 4GB）。",
+      "core": {"min": "0.1.0", "max": "0.2.0"},
+      "python": {"min": "3.12", "max": "3.12", "abi": "cp312-win_amd64"},
+      "platform": "win-x64",
+      "channel": "stable",
+      "archive": {
+        "name": "asr-qwen3-1.0.0-win-x64.zip",
+        "size": 0,
+        "sha256": "",
+        "urls": [],
+        "published": false
+      },
+      "license": {
+        "name": "Apache-2.0",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0",
+        "accept_required": true
+      },
+      "install": {
+        "dir": "asr-qwen3",
+        "entry": "runtime/python.exe",
+        "args": ["server.py", "--host", "{host}", "--port", "{port}", "--model-dir", "{model_dir}"],
+        "health": {"type": "http", "path": "/health", "timeout_s": 120}
+      },
+      "models": [
+        {
+          "id": "Qwen3-ASR-0.6B",
+          "size": 0,
+          "sha256": "",
+          "urls": ["https://huggingface.co/Qwen/Qwen3-ASR-0.6B"],
+          "dest": "models/Qwen3-ASR-0.6B"
+        }
+      ],
+      "requires": {
+        "gpu": {"vendor": "nvidia", "min_total_mb": 6144, "min_free_mb": 4096},
+        "ram_mb": 8192,
+        "disk_mb": 4500
+      },
+      "resume": true,
+      "rollback": {"keep_previous": true}
+    },
+    {
+      "schema": 1,
+      "id": "asr-whisper",
+      "kind": "asr",
+      "version": "1.0.0",
+      "title": "faster-whisper 本地语音包",
+      "description": "本地语音识别（faster-whisper large-v3-turbo）：CPU 可运行，显存不足或低配机器推荐；离线可用。",
+      "core": {"min": "0.1.0", "max": "0.2.0"},
+      "python": {"min": "3.12", "max": "3.12", "abi": "cp312-win_amd64"},
+      "platform": "win-x64",
+      "channel": "stable",
+      "archive": {
+        "name": "asr-whisper-1.0.0-win-x64.zip",
+        "size": 0,
+        "sha256": "",
+        "urls": [],
+        "published": false
+      },
+      "license": {
+        "name": "MIT（faster-whisper）/ MIT（模型）",
+        "url": "https://github.com/SYSTRAN/faster-whisper/blob/master/LICENSE",
+        "accept_required": true
+      },
+      "install": {
+        "dir": "asr-whisper",
+        "entry": "runtime/python.exe",
+        "args": ["server.py", "--host", "{host}", "--port", "{port}", "--model-dir", "{model_dir}"],
+        "health": {"type": "http", "path": "/health", "timeout_s": 120}
+      },
+      "models": [
+        {
+          "id": "faster-whisper-large-v3-turbo",
+          "size": 0,
+          "sha256": "",
+          "urls": ["https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo"],
+          "dest": "models/faster-whisper-large-v3-turbo"
+        }
+      ],
+      "requires": {
+        "ram_mb": 4096,
+        "disk_mb": 2500
+      },
+      "resume": true,
+      "rollback": {"keep_previous": true}
+    },
+    {
+      "schema": 1,
+      "id": "tts-gpt-sovits",
+      "kind": "tts",
+      "version": "1.0.0",
+      "title": "GPT-SoVITS 本地语音包",
+      "description": "本地语音合成（GPT-SoVITS v2）：支持参考音频音色克隆；需要 NVIDIA 显卡（总显存 ≥ 8GB、空闲显存 ≥ 6GB），并在设置中选择 3–10 秒参考音频与逐字参考文本。",
+      "core": {"min": "0.1.0", "max": "0.2.0"},
+      "python": {"min": "3.10", "max": "3.12", "abi": ""},
+      "platform": "win-x64",
+      "channel": "stable",
+      "archive": {
+        "name": "tts-gpt-sovits-1.0.0-win-x64.zip",
+        "size": 0,
+        "sha256": "",
+        "urls": [],
+        "published": false
+      },
+      "license": {
+        "name": "MIT",
+        "url": "https://github.com/RVC-Boss/GPT-SoVITS/blob/main/LICENSE",
+        "accept_required": true
+      },
+      "install": {
+        "dir": "tts-gpt-sovits",
+        "entry": "runtime/python.exe",
+        "args": ["api_v2.py", "-a", "{host}", "-p", "{port}"],
+        "health": {"type": "http", "path": "/", "timeout_s": 180}
+      },
+      "models": [],
+      "requires": {
+        "gpu": {"vendor": "nvidia", "min_total_mb": 8192, "min_free_mb": 6144},
+        "ram_mb": 16384,
+        "disk_mb": 8000
+      },
+      "resume": true,
+      "rollback": {"keep_previous": true}
+    }
+  ]
+}

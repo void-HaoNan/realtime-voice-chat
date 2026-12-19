@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""本地语音转写（faster-whisper）服务的生命周期管理：探测、拉起、状态文件、只杀自己拉起的进程。
+"""本地语音转写服务（faster-whisper / Qwen3-ASR）的生命周期管理：探测、拉起、状态文件、只杀自己拉起的进程。
 
 与 ``tts_service.GptSovitsServiceManager`` 同一套所有权语义，但服务端是应用自带的
-HTTP 工作进程（``realtime_voice_chat.asr_worker``）：
+HTTP 工作进程（``realtime_voice_chat.asr_worker`` / ``qwen3_asr_worker``）：
 
 - 端口已有健康的本地转写服务（无论谁拉起）→ ``state="running"``，``owned`` 仅在
   状态文件声明 owned 且 pid 存活时才是 True；
@@ -35,16 +35,29 @@ from .tts import build_url_opener, is_loopback_url
 
 __all__ = [
     "APP_DIR_NAME",
+    "BACKEND_QWEN3",
+    "BACKEND_WHISPER",
     "DEFAULT_URL",
+    "QWEN3_DEFAULT_URL",
+    "QWEN3_STATE_FILE_NAME",
     "LocalAsrServiceManager",
     "STATE_FILE_NAME",
     "VALID_STATES",
+    "default_url_for_backend",
     "find_local_asr_model",
+    "find_qwen3_asr_model",
+    "normalize_local_asr_backend",
     "probe_local_asr",
+    "state_file_name_for_backend",
 ]
 
+BACKEND_WHISPER = "whisper"
+BACKEND_QWEN3 = "qwen3"
+LOCAL_ASR_BACKENDS = (BACKEND_WHISPER, BACKEND_QWEN3)
 DEFAULT_URL = "http://127.0.0.1:8001"
+QWEN3_DEFAULT_URL = "http://127.0.0.1:8002"
 STATE_FILE_NAME = "voice-asr-service.json"
+QWEN3_STATE_FILE_NAME = "voice-qwen3-asr-service.json"
 APP_DIR_NAME = "dsh-pet-standalone"
 VALID_STATES = (
     "running",
@@ -57,7 +70,27 @@ VALID_STATES = (
 )
 
 REASON_NOT_INSTALLED = "未安装本地语音转写组件（faster-whisper）"
+REASON_NOT_INSTALLED_QWEN3 = "未安装本地语音转写组件（Qwen3-ASR：torch / transformers / qwen-asr）"
 REASON_MODEL_MISSING = "缺少本地语音转写模型，请下载模型或在设置中指定模型目录"
+REASON_MODEL_MISSING_QWEN3 = "缺少本地 Qwen3-ASR 模型，请下载模型或在设置中指定模型目录"
+
+
+def normalize_local_asr_backend(backend) -> str:
+    """本地转写后端归一：qwen3 → qwen3，其余（含空/未知）→ whisper。"""
+    value = str(backend or "").strip().lower()
+    return BACKEND_QWEN3 if value == BACKEND_QWEN3 else BACKEND_WHISPER
+
+
+def default_url_for_backend(backend) -> str:
+    return QWEN3_DEFAULT_URL if normalize_local_asr_backend(backend) == BACKEND_QWEN3 else DEFAULT_URL
+
+
+def state_file_name_for_backend(backend) -> str:
+    if normalize_local_asr_backend(backend) == BACKEND_QWEN3:
+        return QWEN3_STATE_FILE_NAME
+    return STATE_FILE_NAME
+
+
 REASON_STOPPED = "本地语音转写服务已安装但未启动"
 REASON_STARTING = "本地语音转写服务正在启动（模型加载中）"
 REASON_FAILED = "本地语音转写服务启动失败"
@@ -161,9 +194,110 @@ def _model_dir_from_candidate(candidate) -> str:
     return _search_models_root(path)
 
 
-def find_local_asr_model(model_dir: str = "", *, config_dir: str = "",
+def _is_qwen3_model_dir(directory) -> bool:
+    """目录是否是 Qwen3-ASR 模型目录（config.json 声明 qwen3_asr + 有模型权重）。"""
+    try:
+        path = Path(directory)
+        if not path.is_dir():
+            return False
+        has_weights = False
+        try:
+            for entry in path.iterdir():
+                if entry.is_file() and (
+                        entry.suffix.lower() == ".safetensors"
+                        or entry.name.lower() in ("model.bin", "pytorch_model.bin")
+                        or entry.name.endswith(".safetensors.index.json")):
+                    has_weights = True
+                    break
+        except OSError:
+            return False
+        if not has_weights:
+            return False
+        try:
+            raw = json.loads((Path(directory) / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict):
+            model_type = str(raw.get("model_type") or "").lower()
+            archs = " ".join(str(item).lower() for item in (raw.get("architectures") or []))
+            if model_type == "qwen3_asr" or "qwen3asr" in archs:
+                return True
+        return "qwen3" in path.name.lower()
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _qwen3_model_under(root) -> str:
+    """在候选根目录下找 Qwen3-ASR 模型（直接目录 / asr 子目录 / qwen 子目录 / HF 快照）。"""
+    if not root:
+        return ""
+    try:
+        base = Path(os.path.expanduser(str(root).strip()))
+        if not base.is_dir():
+            return ""
+    except (OSError, TypeError, ValueError):
+        return ""
+    if _is_qwen3_model_dir(base):
+        return str(base)
+    candidates: list[Path] = [base / "asr"]
+    try:
+        children = sorted(base.iterdir(), key=lambda item: item.name.lower())
+    except OSError:
+        children = []
+    candidates.extend(children)
+    # HuggingFace 缓存布局：models--Qwen--Qwen3-ASR-0.6B/snapshots/<rev>/
+    for child in children:
+        try:
+            snapshots = child / "snapshots"
+            if snapshots.is_dir():
+                candidates.extend(sorted(snapshots.iterdir(), key=lambda item: item.name.lower()))
+        except OSError:
+            continue
+    for candidate in candidates:
+        try:
+            if not candidate.is_dir():
+                continue
+        except OSError:
+            continue
+        if _is_qwen3_model_dir(candidate):
+            return str(candidate)
+    return ""
+
+
+def find_qwen3_asr_model(model_dir: str = "", *, config_dir: str = "",
                          service_dir: str = "") -> str:
-    """按优先级找一个含 ``model.bin`` 的本地 faster-whisper 模型目录；找不到返回空串。"""
+    """按优先级找本地 Qwen3-ASR 模型目录；找不到返回空串。"""
+    roots: list = []
+    explicit = str(model_dir or "").strip()
+    if explicit:
+        roots.append(explicit)
+    env_dir = os.environ.get("LOCAL_QWEN3_ASR_MODEL_DIR", "").strip()
+    if env_dir:
+        roots.append(env_dir)
+    config_root = (Path(config_dir) if str(config_dir or "").strip()
+                   else _default_config_dir())
+    roots.extend((config_root / "models" / "qwen3-asr",
+                  config_root / "models" / "qwen3_asr",
+                  config_root / "models"))
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        roots.append(Path(local_app_data) / APP_DIR_NAME / "models")
+    service_dir_raw = str(service_dir or "").strip()
+    if service_dir_raw:
+        roots.extend((service_dir_raw, Path(service_dir_raw) / "models"))
+    for root in roots:
+        hit = _qwen3_model_under(root)
+        if hit:
+            return hit
+    return ""
+
+
+def find_local_asr_model(model_dir: str = "", *, config_dir: str = "",
+                         service_dir: str = "", backend: str = BACKEND_WHISPER) -> str:
+    """按优先级找本地识别模型目录；backend 决定引擎（whisper / qwen3）。"""
+    if normalize_local_asr_backend(backend) == BACKEND_QWEN3:
+        return find_qwen3_asr_model(
+            model_dir, config_dir=config_dir, service_dir=service_dir)
     if model_dir:
         hit = _model_dir_from_candidate(model_dir)
         if hit:
@@ -342,14 +476,18 @@ def _normalize_health(raw) -> dict:
 class LocalAsrServiceManager:
     """本地语音转写服务管理器（非 QObject；主进程与设置进程都可构造）。"""
 
-    def __init__(self, *, service_dir: str = "", url: str = DEFAULT_URL,
+    def __init__(self, *, service_dir: str = "", url: str = "",
                  status_path: str = "", model_dir: str = "", model: str = "",
                  device: str = "auto", config_dir: str = "", log=print,
                  language: str = "zh", popen=None, health_probe=None,
                  dependency_check=None, probe_timeout: float = 0.6,
-                 poll_interval_s: float = 0.5, start_timeout_s: float = 120.0):
+                 poll_interval_s: float = 0.5, start_timeout_s: float = 120.0,
+                 adopt=None, backend: str = BACKEND_WHISPER, pack_dir: str = ""):
+        self._backend = normalize_local_asr_backend(backend)
         self._service_dir = str(service_dir or "").strip()
-        self._url = (str(url or "").strip() or DEFAULT_URL).rstrip("/")
+        self._explicit_pack_dir = str(pack_dir or "").strip()
+        self._url = (str(url or "").strip()
+                     or default_url_for_backend(self._backend)).rstrip("/")
         self._config_dir = str(config_dir or "").strip()
         self._status_path = (str(status_path or "").strip()
                              or str(self._default_status_path()))
@@ -359,6 +497,7 @@ class LocalAsrServiceManager:
         self._language = str(language or "zh").strip() or "zh"
         self._log = log if callable(log) else (lambda *_a, **_k: None)
         self._popen = popen or subprocess.Popen
+        self._adopt = adopt if callable(adopt) else None
         self._health_probe_impl = health_probe
         self._dependency_check_impl = dependency_check
         self._probe_timeout = max(0.05, float(probe_timeout))
@@ -372,12 +511,81 @@ class LocalAsrServiceManager:
         self._monitor_thread: threading.Thread | None = None
         self._monitor_stop = threading.Event()
         self._host, self._port = _split_host_port(self._url)
+        self._pack_dir = (self._explicit_pack_dir or self._discover_pack_dir())
+        self._pack = self._pack_layout(self._pack_dir)
+
+    # ------------------------------------------------------------------ 服务包（独立运行时）
+
+    def _discover_pack_dir(self) -> str:
+        """数据目录下已安装的服务包目录：``<config_dir>/packs/asr-<backend>``。"""
+        if not self._config_dir:
+            return ""
+        return str(Path(self._config_dir) / "packs" / f"asr-{self._backend}")
+
+    @staticmethod
+    def _pack_layout(directory: str) -> dict:
+        """读取服务包布局：包内 ``manifest.json`` 声明入口，入口文件必须真实存在。"""
+        if not directory:
+            return {}
+        try:
+            base = Path(directory)
+            if not base.is_dir():
+                return {}
+            manifest_file = base / "manifest.json"
+            if not manifest_file.is_file():
+                return {}
+            doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        if not isinstance(doc, dict):
+            return {}
+        install = doc.get("install") if isinstance(doc.get("install"), dict) else {}
+        default_entry = "runtime/python.exe" if os.name == "nt" else "runtime/python"
+        entry = str(install.get("entry") or default_entry).replace("\\", "/")
+        raw_args = install.get("args")
+        if isinstance(raw_args, (list, tuple)) and raw_args:
+            args = [str(item) for item in raw_args]
+        else:
+            args = ["server.py", "--host", "{host}", "--port", "{port}",
+                    "--model-dir", "{model_dir}", "--device", "{device}",
+                    "--language", "{language}"]
+        python_path = base / entry
+        try:
+            if not python_path.is_file():
+                return {}
+        except OSError:
+            return {}
+        return {"python": str(python_path), "args": args, "dir": str(base)}
 
     # ------------------------------------------------------------------ 默认路径
 
     def _default_status_path(self) -> Path:
         base = Path(self._config_dir) if self._config_dir else _default_config_dir()
-        return base / STATE_FILE_NAME
+        return base / state_file_name_for_backend(self._backend)
+
+    def _reason_not_installed(self) -> str:
+        if self._backend == BACKEND_QWEN3:
+            return REASON_NOT_INSTALLED_QWEN3
+        return REASON_NOT_INSTALLED
+
+    def _reason_model_missing(self) -> str:
+        if self._backend == BACKEND_QWEN3:
+            return REASON_MODEL_MISSING_QWEN3
+        return REASON_MODEL_MISSING
+
+    def _find_model(self, model_dir: str = "") -> str:
+        hit = find_local_asr_model(
+            model_dir if model_dir else self._model_dir,
+            config_dir=self._config_dir,
+            service_dir=self._service_dir,
+            backend=self._backend,
+        )
+        if hit or not self._pack:
+            return hit
+        models_root = Path(self._pack["dir"]) / "models"
+        if self._backend == BACKEND_QWEN3:
+            return _qwen3_model_under(models_root)
+        return _model_dir_from_candidate(models_root)
 
     @property
     def status_path(self) -> str:
@@ -417,8 +625,16 @@ class LocalAsrServiceManager:
                 return bool(self._dependency_check_impl())
             except Exception:  # noqa: BLE001
                 return False
+        if self._pack:
+            # 服务包自带独立 Python 运行时与依赖，不看当前解释器里装了没有
+            return True
+        modules = (("torch", "transformers", "qwen_asr")
+                   if self._backend == BACKEND_QWEN3 else ("faster_whisper",))
         try:
-            return importlib.util.find_spec("faster_whisper") is not None
+            for module in modules:
+                if importlib.util.find_spec(module) is None:
+                    return False
+            return True
         except (ImportError, ValueError, AttributeError):
             return False
 
@@ -524,6 +740,7 @@ class LocalAsrServiceManager:
             "pid": pid,
             "owned": bool(owned),
             "url": self._url,
+            "backend": self._backend,
             "reason": str(reason or ""),
             "model_path": str(model_path or ""),
             "device": str(device or self._device),
@@ -598,7 +815,7 @@ class LocalAsrServiceManager:
     def _make_status(self, state: str, *, owned: bool = False, reason: str = "",
                      dependency: bool | None = None, installed: bool | None = None,
                      model_path: str = "", model_found: bool | None = None,
-                     device: str = "", pid=None, health_data=None) -> dict:
+                     device: str = "", pid=None) -> dict:
         if dependency is None:
             dependency = self._dependency_available()
         if installed is None:
@@ -609,6 +826,7 @@ class LocalAsrServiceManager:
             "state": state,
             "owned": bool(owned),
             "url": self._url,
+            "backend": self._backend,
             "reason": str(reason or ""),
             "installed": bool(installed),
             "dependency": bool(dependency),
@@ -649,8 +867,7 @@ class LocalAsrServiceManager:
         dependency = self._dependency_available()
         external = self._external_service_present()
         installed = bool(dependency or external)
-        model_path = find_local_asr_model(
-            self._model_dir, config_dir=self._config_dir, service_dir=self._service_dir)
+        model_path = self._find_model()
         model_found = bool(model_path) or external
         file_info = self._read_status_file()
         health = self._probe_health()
@@ -666,8 +883,7 @@ class LocalAsrServiceManager:
             data = health.get("data") if isinstance(health.get("data"), dict) else {}
             owned, pid = self._owned_from_file(file_info)
             device = str(data.get("device") or self._device)
-            return make("running", owned=owned, reason="", device=device, pid=pid,
-                        health_data=data)
+            return make("running", owned=owned, reason="", device=device, pid=pid)
 
         if health.get("kind") == "http" and int(health.get("status") or 0) == 503:
             data = health.get("data") if isinstance(health.get("data"), dict) else {}
@@ -693,10 +909,10 @@ class LocalAsrServiceManager:
 
         if not installed:
             return make("not_installed", owned=False, pid=None,
-                        reason=REASON_NOT_INSTALLED)
+                        reason=self._reason_not_installed())
         if not model_found:
             return make("model_missing", owned=False, pid=None,
-                        reason=REASON_MODEL_MISSING)
+                        reason=self._reason_model_missing())
 
         kind = health.get("kind")
         if kind == "refused":
@@ -747,11 +963,10 @@ class LocalAsrServiceManager:
                     raise RuntimeError(
                         current.get("reason")
                         or "检测到本地语音转写服务目录但服务未启动，请启动服务或留空改用随包组件")
-                raise RuntimeError(REASON_NOT_INSTALLED)
-            model_path = current["model_path"] or find_local_asr_model(
-                self._model_dir, config_dir=self._config_dir, service_dir=self._service_dir)
+                raise RuntimeError(self._reason_not_installed())
+            model_path = current["model_path"] or self._find_model()
             if not model_path:
-                raise RuntimeError(REASON_MODEL_MISSING)
+                raise RuntimeError(self._reason_model_missing())
 
             with self._lock:
                 # 清掉已退出的旧句柄，避免状态文件/owned 残留
@@ -767,6 +982,11 @@ class LocalAsrServiceManager:
             self._log(f"[语音对话] 启动本地语音转写服务：{' '.join(cmd)}")
             try:
                 proc = self._popen(cmd, **kwargs)
+                if self._adopt is not None:
+                    try:
+                        self._adopt(proc)
+                    except Exception:  # noqa: BLE001 - 收养失败不阻断服务启动
+                        self._log("[语音对话] 本地语音转写子进程收养钩子失败（不影响启动）")
             except Exception as exc:  # noqa: BLE001 - 启动失败写状态并让调用方看到原因
                 reason = f"本地语音转写服务启动失败：{type(exc).__name__}: {exc}"
                 self._write_status_file("failed", pid=None, owned=False, reason=reason,
@@ -843,11 +1063,26 @@ class LocalAsrServiceManager:
         hint = str(file_info.get("model_path") or "").strip()
         if hint:
             return hint
-        return find_local_asr_model(self._model_dir, config_dir=self._config_dir,
-                                    service_dir=self._service_dir)
+        return self._find_model()
 
     def _build_command(self, model_path: str) -> list[str]:
+        if self._pack:
+            values = {
+                "{host}": self._host or "127.0.0.1",
+                "{port}": str(self._port or 8001),
+                "{model_dir}": str(model_path),
+                "{device}": self._device,
+                "{language}": self._language,
+            }
+            args: list[str] = []
+            for arg in self._pack.get("args") or []:
+                text = str(arg)
+                for token, value in values.items():
+                    text = text.replace(token, value)
+                args.append(text)
+            return [str(self._pack["python"]), *args]
         args = [
+            "--engine", self._backend,
             "--host", self._host or "127.0.0.1",
             "--port", str(self._port or 8001),
             "--model-dir", str(model_path),
@@ -859,7 +1094,9 @@ class LocalAsrServiceManager:
         return [sys.executable, "-m", "pet", "--local-asr-service", *args]
 
     def _working_dir(self) -> str | None:
-        if getattr(sys, "frozen", False):
+        if self._pack:
+            candidate = str(self._pack["dir"])
+        elif getattr(sys, "frozen", False):
             candidate = os.path.dirname(os.path.abspath(sys.executable))
         else:
             candidate = str(Path(__file__).resolve().parent.parent)
@@ -869,7 +1106,11 @@ class LocalAsrServiceManager:
         env = os.environ.copy()
         frozen = bool(getattr(sys, "frozen", False))
         repo_root = str(Path(__file__).resolve().parent.parent)
-        if not frozen:
+        if self._pack:
+            # 独立运行时隔离：不吃仓库 PYTHONPATH / 用户 site-packages
+            env.pop("PYTHONPATH", None)
+            env["PYTHONNOUSERSITE"] = "1"
+        elif not frozen:
             current = env.get("PYTHONPATH", "")
             parts = [part for part in current.split(os.pathsep) if part]
             if repo_root not in parts:
@@ -992,14 +1233,16 @@ def probe_local_asr(config, *, status_path: str = "", config_dir: str = "") -> d
         dir_attr = getattr(config, "dir", None)
         if dir_attr:
             config_dir = str(dir_attr)
+    backend = normalize_local_asr_backend(get("voice_chat_asr_backend", BACKEND_WHISPER))
     manager = LocalAsrServiceManager(
         service_dir=str(get("voice_chat_asr_service_dir", "") or ""),
-        url=str(get("voice_chat_asr_url", "") or DEFAULT_URL),
+        url=str(get("voice_chat_asr_url", "") or ""),
         status_path=status_path,
         model_dir=str(get("voice_chat_asr_model_dir", "") or ""),
         model=str(get("voice_chat_asr_model", "") or ""),
         device=str(get("voice_chat_asr_device", "auto") or "auto"),
         config_dir=config_dir,
         language=str(get("voice_chat_asr_language", "zh") or "zh"),
+        backend=backend,
     )
     return manager.status()

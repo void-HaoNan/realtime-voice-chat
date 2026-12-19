@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """全局记忆 v2a：分层、检索打分、已见去重、首轮闸与 topic 归档。
 
-测试口径与 ``.scratch/memory-v2/SPEC-v2a.md`` 一致：
-- 老记忆文件（无 layer/keywords）读取即 fact，且**不迁移**（盘上原样）；
-- 打分对交集、idf、覆盖率、艾宾浩斯衰减、importance 各自单调；
+测试口径与 ``.scratch/memory-v2/SPEC-v2a.md`` 一致（检索统一走 pet.memory）：
+- 旧 memory.json 首次构造即幂等迁移进 SQLite（缺 layer 映射 fact）；
+- 打分对交集、idf、长度归一（BM25）、艾宾浩斯衰减、importance 各自单调；
 - top-3 的前 2 条不排除已见，第 3 条起跳过已见；
 - 首轮只注 user 快照，第二轮起才命中 fact/lesson/topic；
 - topic 连续 14 天未命中自动归档、可恢复；
@@ -21,6 +21,7 @@ import pytest
 from pet.chat.memory import (
     LAYERS,
     ChatMemory,
+    MemoryPayload,
     injection_text,
     layer_of,
     memory_path,
@@ -33,15 +34,13 @@ from pet.chat.memory_recall import (
     RECALL_TOP_K,
     RELATIVE_MIN_RATIO,
     TOPIC_ARCHIVE_DAYS,
-    _SEEN,
     _entry_key,
     _now,
     archive_stale_topics,
-    augment_for_turn,
+    bm25_search,
     decay,
     extract_keywords,
     is_archived,
-    rank_entries,
     recall,
     render_user_snapshot,
 )
@@ -49,6 +48,26 @@ from pet.chat.models import ChatMessage, ChatSettings
 from pet.chat.prompt import PromptBuilder
 
 NOW = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
+
+
+class _UnavailableEncoder:
+    model_name = "unavailable"
+
+    def available(self):
+        return False
+
+    def encode_document(self, value):
+        raise AssertionError("不可用编码器不应被调用")
+
+    def encode_query(self, value):
+        raise AssertionError("不可用编码器不应被调用")
+
+
+@pytest.fixture(autouse=True)
+def _bm25_only(monkeypatch):
+    from pet.chat import memory as memory_mod
+
+    monkeypatch.setattr(memory_mod, "_shared_encoder", lambda: _UnavailableEncoder())
 
 
 def _entry(
@@ -77,11 +96,15 @@ def _entry(
 
 
 def _scores(entries: list[dict], query: str, now: datetime = NOW) -> dict[str, float]:
-    return {entry["text"]: score for score, entry in rank_entries(entries, query, now=now)}
+    ranked = bm25_search(
+        entries, query, now=now, top_k=max(1, len(entries)), min_ratio=0.0)
+    return {entry["text"]: score for score, entry in ranked}
 
 
 # ---------------------------------------------------------------- 分层兼容
-def test_old_memory_file_reads_as_fact_without_migration(tmp_path):
+def test_legacy_memory_json_migrates_to_sqlite_as_fact(tmp_path):
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
     path.write_text(
         json.dumps(
@@ -102,12 +125,16 @@ def test_old_memory_file_reads_as_fact_without_migration(tmp_path):
         ),
         encoding="utf-8",
     )
-    before = path.read_text(encoding="utf-8")
-    entries = ChatMemory(path).load()
+    mem = ChatMemory(path)
+    entries = mem.load()
     assert entries[0]["layer"] == "fact"
     assert layer_of(entries[0]) == "fact"
-    assert entries[0]["keywords"]  # 老条目现场 bigram 兜底
-    assert path.read_text(encoding="utf-8") == before  # 无迁移写盘
+    assert entries[0]["keywords"]  # 老条目迁移后补关键词
+    assert not path.exists()
+    assert path.with_name("memory.json.migrated").exists()
+    with MemoryStore(mem.db_path) as store:
+        stored = store.get_entry("old-1")
+        assert stored is not None and stored.layer == "fact"
 
 
 def test_unknown_layer_falls_back_to_fact():
@@ -273,7 +300,8 @@ def test_bm25_length_normalization_keeps_long_entry_first(cap):
     shorts = [_entry(text, keywords=[text]) for text in ("发版", "日志", "灰度")]
     entries = [long_entry, *shorts]
     query = "鉴权 token 登录 发版 日志 灰度"
-    ranked = rank_entries(entries, query, now=NOW)
+    ranked = bm25_search(
+        entries, query, now=NOW, top_k=len(entries), min_ratio=0.0)
     assert ranked[0][1]["text"] == long_entry["text"], (
         f"cap={cap} 时长条目被短条目挤出第 1：{[e['text'] for _s, e in ranked]}")
     assert all(ranked[0][0] > score for score, _entry_ in ranked[1:])
@@ -304,12 +332,12 @@ def test_version_entry_not_hit_by_bare_number_but_hit_by_full_version():
 
 def test_single_char_is_gated_but_shared_common_word_is_relative():
     """v2f N2：单字仍挡；共享常见词不再被绝对 idf 门槛整体挡掉。"""
-    assert rank_entries(
-        [_entry("单字", keywords=["点"])], "点", now=NOW) == []
+    assert bm25_search(
+        [_entry("单字", keywords=["点"])], "点", now=NOW, min_ratio=0.0) == []
     common = [_entry(f"常见-{index}", keywords=["发版"]) for index in range(30)]
-    # 30 条同主题：旧 MIN_SCORE 会因 idf 被 df/N 压到 0.15 以下而返回 []；
-    # 相对门槛下它们分数相同，应全部可检索（top-3 由 recall 截取）。
-    assert len(rank_entries(common, "发版", now=NOW)) == 30
+    # 30 条同主题：相对门槛下它们分数相同，应全部可检索（top-3 由 recall 截取）。
+    assert len(bm25_search(
+        common, "发版", now=NOW, top_k=len(common), min_ratio=0.0)) == 30
     assert len(recall(common, "发版", now=NOW).entries) == RECALL_TOP_K
     assert RELATIVE_MIN_RATIO == 0.25
 
@@ -318,7 +346,7 @@ def test_zero_score_entry_is_never_injected():
     """v2f N2：衰减下溢成 0 分的条目（score <= 0）永不进入注入段。"""
     ancient = _entry(
         "论文", keywords=["论文"], updated_at=NOW - timedelta(days=20000))
-    assert rank_entries([ancient], "论文", now=NOW) == []
+    assert bm25_search([ancient], "论文", now=NOW, min_ratio=0.0) == []
     assert recall([ancient], "论文", now=NOW).entries == ()
 
 
@@ -326,14 +354,24 @@ def test_relative_threshold_prunes_entries_below_quarter_of_best():
     """v2f N2：相对门槛只保留 best_score * RELATIVE_MIN_RATIO 以上的条目。"""
     strong = _entry("strong", keywords=["alpha", "beta", "gamma"])
     weak = _entry("weak", keywords=["alpha"])
-    ranked = rank_entries(
+    ranked = bm25_search(
+        [strong, weak],
+        "alpha beta gamma",
+        now=NOW,
+        idf={"alpha": 0.01, "beta": 1.0, "gamma": 1.0},
+        avgdl=2.0,
+        min_ratio=0.0,
+        top_k=10,
+    )
+    assert [entry["text"] for _score, entry in ranked] == ["strong", "weak"]
+    pruned = bm25_search(
         [strong, weak],
         "alpha beta gamma",
         now=NOW,
         idf={"alpha": 0.01, "beta": 1.0, "gamma": 1.0},
         avgdl=2.0,
     )
-    assert [entry["text"] for _score, entry in ranked] == ["strong", "weak"]
+    assert [entry["text"] for _score, entry in pruned] == ["strong"]
     result = recall(
         [strong, weak],
         "alpha beta gamma",
@@ -429,7 +467,7 @@ def test_chitchat_false_injection_rate_stays_at_baseline():
     memories = [_entry(text) for text in _CHITCHAT_MEMORIES]
     injected = [
         line for line in _CHITCHAT_LINES
-        if recall(memories, line, now=NOW, turn_index=2).entries
+        if recall(memories, line, now=NOW).entries
     ]
     assert len(injected) <= 3, f"误注入 {len(injected)}/30：{injected}"
 
@@ -457,8 +495,9 @@ def test_first_turn_has_no_recall_and_second_turn_does():
     ]
     assert "我不吃辣" in render_user_snapshot(entries, now=NOW)
     assert "周三有课" not in render_user_snapshot(entries, now=NOW)
-    assert recall(entries, "周三有课吗", now=NOW, turn_index=1).entries == ()
-    second = recall(entries, "周三有课吗", now=NOW, turn_index=2)
+    # 检索层没有轮次概念：空查询不召回；首轮闸在 PromptBuilder 侧。
+    assert recall(entries, "", now=NOW).entries == ()
+    second = recall(entries, "周三有课吗", now=NOW)
     assert [e["text"] for e in second.entries] == ["周三有课"]
 
 
@@ -512,11 +551,16 @@ def test_missing_timestamp_entry_uses_neutral_decay_and_is_recallable():
     result = recall([legacy], "周三有课吗", now=NOW)
     assert [entry["text"] for entry in result.entries] == ["周三有课"]
     timed = _entry("周三有课", keywords=["周三", "有课"], updated_at=NOW)
-    scored = [score for score, _entry_ in rank_entries([legacy, timed], "周三有课", now=NOW)]
+    scored = [
+        score for score, _entry_ in bm25_search(
+            [legacy, timed], "周三有课", now=NOW, min_ratio=0.0, top_k=10)
+    ]
     assert len(scored) == 2 and scored[0] == pytest.approx(scored[1])
 
 
-def test_augment_reports_stable_keys_for_entries_missing_id():
+def test_prompt_reports_stable_keys_for_entries_missing_id():
+    from pet.chat import prompt as prompt_mod
+
     entries = []
     for index in range(4):
         entry = _entry(
@@ -528,14 +572,16 @@ def test_augment_reports_stable_keys_for_entries_missing_id():
         entries.append(entry)
     captured: list[list[str]] = []
     session = "memory-recall-test-missing-id"
+    payload = MemoryPayload(
+        entries=entries, session_key=session, note_hits=captured.append)
     try:
-        augment_for_turn(
-            entries, session, [ChatMessage("user", "上一轮")], "kw0 kw1 kw2 kw3",
-            now=NOW, note_hits=captured.append,
-        )
+        PromptBuilder().build_messages(
+            _settings(), "cat", [ChatMessage("user", "上一轮")],
+            "kw0 kw1 kw2 kw3", now=NOW, memory_payload=payload)
     finally:
-        for key in [key for key in _SEEN if key[0] == session]:
-            _SEEN.pop(key, None)
+        with prompt_mod._SEEN_LOCK:
+            for key in [key for key in prompt_mod._SEEN if key[0] == session]:
+                prompt_mod._SEEN.pop(key, None)
     assert captured and captured[-1]
     assert "" not in captured[-1]
     assert all(item.startswith("text:") for item in captured[-1])
@@ -544,19 +590,23 @@ def test_augment_reports_stable_keys_for_entries_missing_id():
 
 def test_first_turn_clears_all_seen_buckets_for_session():
     """v2f L2：无历史的轮次清掉该 session_key 前缀下的所有已见桶。"""
+    from pet.chat import prompt as prompt_mod
+
     session = "memory-recall-test-session"
     other = "memory-recall-test-other"
-    saved = dict(_SEEN)
+    saved = dict(prompt_mod._SEEN)
     try:
-        _SEEN[(session, "m1")] = frozenset({"a"})
-        _SEEN[(session, "m2")] = frozenset({"b"})
-        _SEEN[(other, "m1")] = frozenset({"c"})
-        assert augment_for_turn([], session, [], "你好") == ""
-        assert [key for key in _SEEN if key[0] == session] == []
-        assert (other, "m1") in _SEEN
+        prompt_mod._SEEN[(session, "m1")] = frozenset({"a"})
+        prompt_mod._SEEN[(session, "m2")] = frozenset({"b"})
+        prompt_mod._SEEN[(other, "m1")] = frozenset({"c"})
+        payload = MemoryPayload(entries=[], session_key=session)
+        PromptBuilder().build_messages(
+            _settings(), "cat", [], "你好", now=NOW, memory_payload=payload)
+        assert [key for key in prompt_mod._SEEN if key[0] == session] == []
+        assert (other, "m1") in prompt_mod._SEEN
     finally:
-        _SEEN.clear()
-        _SEEN.update(saved)
+        prompt_mod._SEEN.clear()
+        prompt_mod._SEEN.update(saved)
 
 
 def test_recall_empty_hit_does_not_render_placeholder():
@@ -599,11 +649,9 @@ def test_archive_stale_topics_only_touches_topics():
 
 
 def test_topic_auto_archive_persists_via_product_path(tmp_path):
-    """F：产品路径落盘（build_messages → augment_for_turn → note_recalled 巡检）。
+    """F：产品路径落盘（build_messages → note_recalled 巡检 → SQLite 归档）。"""
+    from pet.memory.store import MemoryStore
 
-    不是直接调 ``note_recalled([])`` 的假绿断言：这里从真实 prompt 构建进入，
-    由 daemon 写盘线程把 ``archived=True`` 落到 memory.json，再读盘核对。
-    """
     path = tmp_path / "memory.json"
     first = ChatMemory(path, clock=lambda: NOW)
     entry, _ = first.add("那个 Bug", layer="topic")
@@ -618,10 +666,12 @@ def test_topic_auto_archive_persists_via_product_path(tmp_path):
     )
     assert later_mem.flush_hits(5.0) is True
 
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    persisted = next(e for e in raw["entries"] if e["id"] == entry["id"])
-    assert persisted["archived"] is True
-    assert is_archived(persisted, later) is True
+    with MemoryStore(later_mem.db_path) as store:
+        persisted = store.get_entry(entry["id"])
+    assert persisted.status == "archived"
+    loaded = later_mem.load()[0]
+    assert loaded["archived"] is True
+    assert is_archived(loaded, later) is True
 
     assert later_mem.set_archived(entry["id"], False) is True
     restored = later_mem.load()[0]
@@ -631,6 +681,8 @@ def test_topic_auto_archive_persists_via_product_path(tmp_path):
 
 def test_note_recalled_empty_ids_archive_via_internal_api(tmp_path):
     """F 补充：覆盖内部异步批量 API——空命中同样触发归档巡检并最终落盘。"""
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
     first = ChatMemory(path, clock=lambda: NOW)
     entry, _ = first.add("那个 Bug", layer="topic")
@@ -638,16 +690,15 @@ def test_note_recalled_empty_ids_archive_via_internal_api(tmp_path):
     later_mem = ChatMemory(path, clock=lambda: later)
     later_mem.note_recalled([])
     assert later_mem.flush_hits(5.0) is True
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    persisted = next(e for e in raw["entries"] if e["id"] == entry["id"])
-    assert persisted["archived"] is True
+    with MemoryStore(later_mem.db_path) as store:
+        persisted = store.get_entry(entry["id"])
+    assert persisted.status == "archived"
 
 
 def test_note_hits_reports_all_injected_layers(tmp_path):
-    """发版交叉审 M1：fact/lesson 命中也计入 hits（淘汰与注入排序都依据 hits）。
+    """发版交叉审 M1：fact/lesson 命中也计入 hits（淘汰与注入排序都依据 hits）。"""
+    from pet.memory.store import MemoryStore
 
-    旧实现只上报 topic，fact/lesson 的 hits 永远停在 1。走真实产品路径
-    （build_messages → augment_for_turn → daemon 落盘）核对。"""
     import dataclasses
 
     path = tmp_path / "memory.json"
@@ -671,14 +722,13 @@ def test_note_hits_reports_all_injected_layers(tmp_path):
     )
     assert captured and set(captured[-1]) == {fact["id"], lesson["id"]}
     assert mem.flush_hits(5.0) is True
-    persisted = {
-        e["id"]: e
-        for e in json.loads(path.read_text(encoding="utf-8"))["entries"]
-    }
-    assert persisted[fact["id"]]["hits"] == 2
-    assert persisted[lesson["id"]]["hits"] == 2
+    with MemoryStore(mem.db_path) as store:
+        persisted_fact = store.get_entry(fact["id"])
+        persisted_lesson = store.get_entry(lesson["id"])
+    assert persisted_fact.hits == 2
+    assert persisted_lesson.hits == 2
     # last_hit_at 仍只刷新 topic（分层纪律不变）
-    assert "last_hit_at" not in persisted[fact["id"]]
+    assert persisted_fact.last_hit_at is None
 
 
 # ---------------------------------------------------------------- 手动钉四前缀
@@ -729,7 +779,7 @@ def test_manual_pin_remember_topic_unarchives(tmp_path):
     assert mem.load()[0]["archived"] is True
     again, created = mem.add("记住话题：那个 Bug")
     assert created is False
-    assert "archived" not in again
+    assert again.get("archived") is not True
     assert mem.load()[0].get("archived") is not True
 
 
@@ -767,14 +817,16 @@ def test_prompt_first_turn_skips_recall_then_second_turn_hits(tmp_path):
     first = builder.build_messages(
         _settings(), "cat", [], "周三有课吗", now=now, memory_payload=payload
     )
-    assert "我不吃辣" in first[0]["content"]
-    assert "周三有课" not in first[0]["content"]
+    assert "我不吃辣" in first[-1]["content"]
+    assert "- 周三有课" not in first[-1]["content"]
+    assert "我不吃辣" not in first[0]["content"]
 
     second = builder.build_messages(
         _settings(), "cat", _history(), "周三有课吗",
         now=now, memory_payload=payload,
     )
-    assert "周三有课" in second[0]["content"]
+    assert "- 周三有课" in second[-1]["content"]
+    assert "周三有课" not in second[0]["content"]
 
 
 # ---------------------------------------------------------------- v2b B：显式 payload
@@ -799,11 +851,12 @@ def test_payloads_do_not_cross_sessions(tmp_path):
     third = builder.build_messages(
         _settings(), "cat", _history(), "周三有课吗", now=now, memory_payload=payload_a)
 
-    assert "周三有课" in first[0]["content"]
-    assert "我不吃辣" not in first[0]["content"]
-    assert "我不吃辣" in second[0]["content"]
-    assert "周三有课" not in second[0]["content"]
-    assert "周三有课" in third[0]["content"]
+    assert "周三有课" in first[-1]["content"]
+    assert "我不吃辣" not in first[-1]["content"]
+    assert "我不吃辣" in second[-1]["content"]
+    assert "周三有课" not in second[-1]["content"]
+    assert "周三有课" in third[-1]["content"]
+    assert all("周三有课" not in m["content"] for m in first if m["role"] == "system")
 
 
 def test_payload_exception_does_not_pollute_next_build(tmp_path, monkeypatch):
@@ -814,23 +867,23 @@ def test_payload_exception_does_not_pollute_next_build(tmp_path, monkeypatch):
     now = datetime(2026, 10, 21, 12, 0).astimezone()
     payload_a = _payload_for(tmp_path, "alpha", "周三有课")
     payload_b = _payload_for(tmp_path, "beta", "我不吃辣")
-    real_augment = prompt_mod.augment_for_turn
+    real_build = prompt_mod.build_injection
     calls = {"count": 0}
 
     def flaky(*args, **kwargs):
         calls["count"] += 1
         if calls["count"] == 1:
             raise RuntimeError("构建中途失败")
-        return real_augment(*args, **kwargs)
+        return real_build(*args, **kwargs)
 
-    monkeypatch.setattr(prompt_mod, "augment_for_turn", flaky)
+    monkeypatch.setattr(prompt_mod, "build_injection", flaky)
     with pytest.raises(RuntimeError):
         builder.build_messages(
             _settings(), "cat", _history(), "周三有课吗", now=now, memory_payload=payload_a)
     recovered = builder.build_messages(
         _settings(), "cat", _history(), "我不吃辣吗", now=now, memory_payload=payload_b)
-    assert "我不吃辣" in recovered[0]["content"]
-    assert "周三有课" not in recovered[0]["content"]
+    assert "我不吃辣" in recovered[-1]["content"]
+    assert "周三有课" not in recovered[-1]["content"]
 
 
 def test_payload_wins_over_memory_text_without_duplicate_injection(tmp_path):
@@ -842,8 +895,11 @@ def test_payload_wins_over_memory_text_without_duplicate_injection(tmp_path):
         _settings(), "cat", _history(), "周三有课吗", now=now,
         memory_text="【关于用户的记忆】\n- 不该出现", memory_payload=payload)
     system = messages[0]["content"]
+    final_user = messages[-1]["content"]
     assert "不该出现" not in system
-    assert system.count("周三有课") == 1
+    assert "不该出现" not in final_user
+    assert "周三有课" not in system
+    assert final_user.count("- 周三有课") == 1
 
 
 def test_build_messages_without_payload_is_byte_identical():
@@ -860,17 +916,20 @@ def test_build_messages_without_payload_is_byte_identical():
     assert messages == [
         {
             "role": "system",
-            "content": (
-                "你是一只可爱的桌面宠物，请用自然、友善的中文和用户交流。\n\n"
-                "【时间信息】当前时间：2026-10-21 周三 12:00。对话记录中用户消息开头的"
-                "「[日期 时间]」是系统自动附加的发送时间，用来帮助你感知时间的流逝"
-                "（例如隔了多久没聊、现在是白天还是深夜、日期是否变了），回复时自然地"
-                "体现即可；不要在回复中复述或模仿这种时间标记。"
-            ),
+            "content": "你是一只可爱的桌面宠物，请用自然、友善的中文和用户交流。",
         },
         {"role": "user", "content": "[2026-10-21 周三 11:55] 上一条"},
         {"role": "assistant", "content": "回复"},
-        {"role": "user", "content": "你好"},
+        {
+            "role": "user",
+            "content": (
+                "你好\n\n<memory_context>\n"
+                "【时间信息】当前时间：2026-10-21 周三 12:00。对话记录中用户消息开头的"
+                "「[日期 时间]」是系统自动附加的发送时间，用来帮助你感知时间的流逝"
+                "（例如隔了多久没聊、现在是白天还是深夜、日期是否变了），回复时自然地"
+                "体现即可；不要在回复中复述或模仿这种时间标记。\n</memory_context>"
+            ),
+        },
     ]
 
 
@@ -889,14 +948,17 @@ def test_topic_hit_build_messages_fast_and_persists_async(tmp_path):
         _settings(), "cat", _history(), "那个 Bug 怎么样了",
         now=now, memory_payload=payload)
     elapsed = time.perf_counter() - started
-    assert "那个 Bug" in messages[0]["content"]
+    assert "那个 Bug" in messages[-1]["content"]
+    assert "那个 Bug" not in messages[0]["content"]
     assert elapsed < 0.005, f"GUI 线程构建耗时 {elapsed * 1000:.2f}ms，超过 5ms"
 
     assert mem.flush_hits(5.0) is True
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    persisted = next(e for e in raw["entries"] if e["id"] == topic["id"])
-    assert datetime.fromisoformat(persisted["last_hit_at"]) >= datetime.fromisoformat(
-        persisted["created_at"])
+    from pet.memory.store import MemoryStore
+
+    with MemoryStore(mem.db_path) as store:
+        persisted = store.get_entry(topic["id"])
+    assert datetime.fromisoformat(persisted.last_hit_at) >= datetime.fromisoformat(
+        persisted.created_at)
 
 
 def test_note_recalled_cache_visible_before_disk_write(tmp_path):
@@ -908,6 +970,8 @@ def test_note_recalled_cache_visible_before_disk_write(tmp_path):
     mem.note_recalled([topic["id"]], now=later)
     assert mem.load()[0]["last_hit_at"] == later.isoformat()
     assert mem.flush_hits(5.0) is True
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    persisted = next(e for e in raw["entries"] if e["id"] == topic["id"])
-    assert persisted["last_hit_at"] == later.isoformat()
+    from pet.memory.store import MemoryStore
+
+    with MemoryStore(mem.db_path) as store:
+        persisted = store.get_entry(topic["id"])
+    assert persisted.last_hit_at == later.isoformat()

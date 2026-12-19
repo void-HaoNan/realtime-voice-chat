@@ -2,9 +2,9 @@
 """语音报时（voice_chime）纯逻辑层契约测试。
 
 只覆盖 pet/voice_chime.py 的纯函数接缝（配置默认值 / 逐项清洗 /
-六种调度判定 / 距下一报时点秒数 / 槽位幂等 / 文本组装 / edge-tts 参数
-格式化 / 缓存键），零 Qt、零线程、零 edge_tts，全部同步断言，不依赖
-GUI 事件循环与固定 sleep（对齐 AGENTS.md「CI 优先纪律」）。
+六种调度判定 / 距下一报时点秒数 / 槽位幂等 / 文本组装 / 缓存键），
+零 Qt、零线程、零网络，全部同步断言，不依赖 GUI 事件循环与固定
+sleep（对齐 AGENTS.md「CI 优先纪律」）。
 """
 
 from __future__ import annotations
@@ -14,15 +14,11 @@ from datetime import datetime, timedelta
 import pytest
 
 from pet.voice_chime import (
-    DEFAULT_PITCH,
-    DEFAULT_RATE,
     DEFAULT_SHOW_BUBBLE,
     DEFAULT_SHOW_QUOTE,
     DEFAULT_BACKEND,
-    DEFAULT_VOICE,
     DEFAULT_VOLUME,
     SCHEDULE_KEYS,
-    VOICE_OPTIONS,
     build_bubble_sentence,
     build_chime_bubble_text,
     build_chime_sentence,
@@ -33,14 +29,9 @@ from pet.voice_chime import (
     clean_custom_quotes,
     clean_custom_times,
     clean_flag,
-    clean_pitch,
-    clean_rate,
     clean_schedule,
-    clean_voice,
     clean_volume,
     default_chime_config,
-    edge_pitch_arg,
-    edge_rate_arg,
     is_chime_minute,
     next_chime_in_seconds,
     normalize_chime_config,
@@ -67,9 +58,6 @@ def test_default_chime_config_has_all_flat_keys():
         "voice_chime_custom_quotes_en",
         "voice_chime_tts_backend",
         "voice_chime_tts_fallback",
-        "voice_chime_voice",
-        "voice_chime_rate",
-        "voice_chime_pitch",
         "voice_chime_doubao_pitch",
         "voice_chime_doubao_speaker",
         "voice_chat_tts_url",
@@ -129,50 +117,6 @@ def test_clean_custom_times_rejects_bad_entries():
     assert clean_custom_times("00:00, 23:59") == frozenset({"00:00", "23:59"})
 
 
-def test_clean_voice_defaults_and_truncates():
-    assert clean_voice("") == DEFAULT_VOICE
-    assert clean_voice(None) == DEFAULT_VOICE
-    assert clean_voice("  en-US-GuyNeural  ") == "en-US-GuyNeural"
-    long_voice = "x" * 200
-    assert clean_voice(long_voice) == "x" * 64
-
-
-@pytest.mark.parametrize(
-    "value,expected",
-    [
-        (0, 0),
-        (10, 10),
-        (-20, -20),
-        (150, 100),
-        (-150, -100),
-        ("25", 25),
-        ("abc", DEFAULT_RATE),
-        (None, DEFAULT_RATE),
-        (3.7, 3),
-    ],
-)
-def test_clean_rate_clamps(value, expected):
-    assert clean_rate(value) == expected
-
-
-@pytest.mark.parametrize(
-    "value,expected",
-    [
-        (0, 0),
-        (5, 5),
-        (-10, -10),
-        (60, 50),
-        (-60, -50),
-        ("12", 12),
-        ("abc", DEFAULT_PITCH),
-        (None, DEFAULT_PITCH),
-        (2.9, 2),
-    ],
-)
-def test_clean_pitch_clamps(value, expected):
-    assert clean_pitch(value) == expected
-
-
 @pytest.mark.parametrize(
     "value,expected",
     [
@@ -195,9 +139,6 @@ def test_normalize_chime_config_none_returns_defaults():
     assert cfg["enabled"] is False  # 默认关闭
     assert cfg["schedule"] == "hourly"
     assert cfg["custom_times"] == frozenset()
-    assert cfg["voice"] == DEFAULT_VOICE
-    assert cfg["rate"] == DEFAULT_RATE
-    assert cfg["pitch"] == DEFAULT_PITCH
     assert cfg["volume"] == DEFAULT_VOLUME
     assert cfg["show_bubble"] is DEFAULT_SHOW_BUBBLE
     assert cfg["show_quote"] is DEFAULT_SHOW_QUOTE
@@ -211,8 +152,6 @@ def test_normalize_chime_config_cleans_partial_dict():
             "voice_chime_enabled": False,
             "voice_chime_schedule": "every_15",
             "voice_chime_custom_times": "9:00, 25:00",
-            "voice_chime_rate": "999",
-            "voice_chime_pitch": "abc",
             "voice_chime_show_bubble": "false",
             "voice_chime_show_quote": "on",
             "voice_chime_custom_quotes_zh": "早呀\n\n  多喝水  \n早呀",
@@ -222,8 +161,6 @@ def test_normalize_chime_config_cleans_partial_dict():
     assert cfg["enabled"] is False
     assert cfg["schedule"] == "every_15"
     assert cfg["custom_times"] == frozenset({"09:00"})
-    assert cfg["rate"] == 100
-    assert cfg["pitch"] == DEFAULT_PITCH
     assert cfg["volume"] == DEFAULT_VOLUME
     assert cfg["show_bubble"] is False
     assert cfg["show_quote"] is True
@@ -620,32 +557,6 @@ def test_build_bubble_sentence_show_quote_off_returns_bubble_text_only():
     assert "。" not in bubble
 
 
-def test_voice_options_cover_20plus_bilingual():
-    """音色下拉内置 20+ 项，中英文（zh / en）音色均有且标签非空。
-
-    2026-09-22 按微软在线音色表重建清单后，中文音色从 21 降到 14（微软下架了
-    晓涵/晓辰/晓梦等 10 款），所以下界按**现实**校准到 12/12，而不是硬留旧数字。
-    真实可用性另有运行期兜底：配置音色不在在线表里时自动改用默认音色并提示
-    （见 tests/test_voice_chime_edge_voice.py）。
-    """
-    assert len(VOICE_OPTIONS) >= 20
-    zh_voices = [value for value, _label in VOICE_OPTIONS if value.startswith("zh")]
-    en_voices = [value for value, _label in VOICE_OPTIONS if value.startswith("en")]
-    assert len(zh_voices) >= 12
-    assert len(en_voices) >= 12
-    assert all(label.strip() for _value, label in VOICE_OPTIONS)
-    # 任务点名的关键音色必须在列
-    assert "zh-CN-XiaoxiaoNeural" in zh_voices
-    assert "zh-CN-YunyangNeural" in zh_voices
-    assert "zh-CN-liaoning-XiaobeiNeural" in zh_voices
-    assert "zh-CN-shaanxi-XiaoniNeural" in zh_voices
-    assert "zh-TW-HsiaoChenNeural" in zh_voices
-    assert "zh-HK-HiuGaaiNeural" in zh_voices
-    assert "en-US-AriaNeural" in en_voices
-    assert "en-US-GuyNeural" in en_voices
-    assert "en-US-MichelleNeural" in en_voices
-
-
 # ---------------------------------------------------------------- 服务层降延迟/气泡（纯逻辑面）
 
 
@@ -662,9 +573,6 @@ def _make_svc(cfg: dict | None = None):
         "show_quote": True,
         "backend": DEFAULT_BACKEND,
         "fallback": True,
-        "voice": DEFAULT_VOICE,
-        "rate": 0,
-        "pitch": 0,
         **(cfg or {}),
     }
     svc._precache_slot = None
@@ -909,41 +817,6 @@ def test_on_tick_uses_precached_bubble_text(monkeypatch, tmp_path):
     svc._on_tick(datetime(2026, 9, 15, 15, 0, 5))
     assert seen == [("现在是下午三点整。加油", "现在下午 15:00。加油")]
     assert svc._precache_bubble is None
-
-
-# ---------------------------------------------------------------- edge-tts 参数格式化
-
-
-@pytest.mark.parametrize(
-    "value,expected",
-    [
-        (0, "+0%"),
-        (10, "+10%"),
-        (-20, "-20%"),
-        (150, "+100%"),  # 钳制上限
-        (-150, "-100%"),  # 钳制下限
-        ("25", "+25%"),
-        ("abc", "+0%"),  # 非法回落默认
-    ],
-)
-def test_edge_rate_arg(value, expected):
-    assert edge_rate_arg(value) == expected
-
-
-@pytest.mark.parametrize(
-    "value,expected",
-    [
-        (0, "+0Hz"),
-        (5, "+5Hz"),
-        (-10, "-10Hz"),
-        (60, "+50Hz"),  # 钳制上限
-        (-60, "-50Hz"),  # 钳制下限
-        ("12", "+12Hz"),
-        ("abc", "+0Hz"),  # 非法回落默认
-    ],
-)
-def test_edge_pitch_arg(value, expected):
-    assert edge_pitch_arg(value) == expected
 
 
 # ---------------------------------------------------------------- 缓存键

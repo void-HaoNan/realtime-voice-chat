@@ -1831,12 +1831,17 @@ class OverlayShell(QObject):
         只有一个 DPR，每只的 pixmap/命中图按自己那块屏重建）。
         """
         for host in self._hosts:
-            for sprite in list(host.overlay.sprites):
+            overlay = host.overlay
+            # 每只屏归属只解析一次：映射喂给 DPR 归一化与屏信号接线复用，
+            # 避免 110Hz tick 上同一只反复解析三次（多屏单窗路径最贵）。
+            screens = {}
+            for sprite in list(overlay.sprites):
                 screen = self._screen_of_sprite(sprite)
+                screens[id(sprite)] = screen
                 if screen is None:
                     continue
                 sprite.home_screen = screen
-            host.overlay._feed_dpr()  # noqa: SLF001 - 同模块协作面
+            overlay._feed_dpr(screens)  # noqa: SLF001 - 同模块协作面
 
     @staticmethod
     def _default_corner_pos(bounds: QRect, rect: QRect) -> QPointF:
@@ -3318,15 +3323,20 @@ class OverlayShell(QObject):
         self._last_look_ts = now
         self._look_busy = True
         self._look_bubble("让我看看…", 6000)
-        # 主线程解析快照，后台 worker 只做网络/识图（同 window.py 的线程纪律）
-        settings = self._config.chat_settings()
-        provider = copy.copy(settings.active_config)
-        provider.api_key = self._config.resolve_api_key(provider)
-        system_prompt = settings.default_system_prompt
+        # 主线程解析统一 AI 上下文快照（同一 API + 同一人设），后台 worker 只做
+        # 网络/识图（同 window.py 的线程纪律）
+        cfg = self._sprite_config(target)
+        try:
+            from .chat.ai_context import resolve_ai_context
+            ctx = resolve_ai_context(cfg)
+        except Exception as exc:  # noqa: BLE001 - 缺配置/服务关闭走可见提示
+            self._look_busy = False
+            self._look_bubble(f"看不清啊…{str(exc)[:60]}", 5000)
+            return
+        provider = ctx.provider
+        system_prompt = ctx.persona
         # 角色展示名按**发起者**的身份取（子宠可以有自己的角色）
-        pet_name = self._config.character_display_name(str(
-            self._sprite_config(self._look_sprite).get(
-                "character", catalog.DEFAULT_CHARACTER)))
+        pet_name = cfg.character_display_name(ctx.character_id)
         threading.Thread(
             target=self._look_worker,
             args=(provider, system_prompt, pet_name),
@@ -3694,7 +3704,11 @@ class OverlayShell(QObject):
                 bubble.open_chat_callback = self.open_full_chat
                 self._quick_chat = bubble
             else:
-                bubble.settings = self._config.chat_settings()
+                refresh_shared = getattr(bubble, "refresh_shared_settings", None)
+                if callable(refresh_shared):
+                    refresh_shared()
+                else:
+                    bubble.settings = self._config.chat_settings()
                 bubble.refresh_session()
             bubble.show_for_pet(anchor)
             return True
@@ -4446,6 +4460,31 @@ class OverlayShell(QObject):
         return True
 
     # ---------------------------------------------------------------- 图标面
+    def _idle_categories(self) -> dict:
+        """idle 首帧取图用的分类表（按库状态缓存，托盘 500ms 轮询不再重建）。
+
+        失效键 = 库对象身份 + ``playable_stamp`` + manifest/folder 表身份 +
+        可播放名集合；任何一项变化（换角色、角色包重扫/收敛、目录表替换）都
+        重建，绝不返回陈旧分类。
+        """
+        lib = self.lib
+        names = tuple(lib.names())
+        manifest = lib.manifest
+        folder_map = lib.folder_map
+        folder_files = lib.folder_files
+        stamp = getattr(lib, "playable_stamp", 0)
+        cached = getattr(self, "_idle_categories_cache", None)
+        if (cached is not None and cached[0] is lib
+                and cached[1] == stamp and cached[2] is manifest
+                and cached[3] is folder_map and cached[4] is folder_files
+                and cached[5] == names):
+            return cached[6]
+        cats = catalog.build_categories(
+            names, manifest, folder_map, folder_files)
+        self._idle_categories_cache = (
+            lib, stamp, manifest, folder_map, folder_files, names, cats)
+        return cats
+
     def _idle_first_frame_pixmap(self):
         """idle 首帧位图（``_tray_icon`` 原有取图链）；取不到返回 ``None``。
 
@@ -4453,9 +4492,7 @@ class OverlayShell(QObject):
         ``None``，由调用方决定兜底（托盘回退爪印占位图标）。
         """
         try:
-            cats = catalog.build_categories(
-                self.lib.names(), self.lib.manifest,
-                self.lib.folder_map, self.lib.folder_files)
+            cats = self._idle_categories()
             idle = cats["idles"][0] if cats["idles"] else None
             pm = self.lib.movie(idle).currentPixmap() if idle else None
         except Exception:

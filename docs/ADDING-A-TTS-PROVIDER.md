@@ -7,8 +7,8 @@
 
 > 代码位置：接口与注册表 `pet/tts/base.py`；当前生效实现 `pet/tts/doubao.py`（豆包语音 2.0，
 > 与语音对话共用 `voice_chat/doubao_key`）与 `pet/tts/gpt_sovits.py`（本地 GPT-SoVITS，
-> 复用 `voice_chat_tts_*` 配置）。`edge.py` / `mimo.py` / `sapi.py` 为历史兼容模块，
-> **不再注册进默认注册表**，旧配置值会自动迁移到豆包。契约由 `tests/test_voice_chime_mimo.py::
+> 复用 `voice_chat_tts_*` 配置）。历史 edge / MiMo / SAPI 后端已彻底退役，旧配置值在读取时
+> 归一为豆包。契约由 `tests/test_voice_chime_backends.py::
 > test_every_registered_provider_satisfies_the_contract` 机器化守卫。
 
 ---
@@ -75,7 +75,7 @@ from . import gpt_sovits, doubao, mytts  # noqa: F401 —— import 即注册
 
 ### 4. 补测试
 
-- 抄 `tests/test_voice_chime_mimo.py` 的骨架：纯逻辑（plan/flavor/清洗）+ 服务层
+- 抄 `tests/test_voice_chime_backends.py` 的骨架：纯逻辑（plan/flavor/清洗）+ 服务层
   （`synth` 用 monkeypatch 假掉 HTTP，不打真网络）；
 - 契约用例会自动把你的 provider 一起验（字段键前缀、`plan["ext"]`、secret_ref…）。
 
@@ -117,9 +117,10 @@ from . import gpt_sovits, doubao, mytts  # noqa: F401 —— import 即注册
    用户配的是**当时有效**的值，之后失效时不能只表现为「没声音」。做法：
    ``preflight(values)`` 在 GUI 线程（**不联网**，只看缓存/内置清单）把失效值换成可用的
    并返回一句面向用户的说明；``synth()`` 里再重试 + 退默认值兜一层。范例见
-   ``pet/tts/edge.py``（晓涵等 10 款音色 2026-09-22 被微软下架那次事故）。
+   可参考 `pet/tts/doubao.py` 的 `preflight` 实现对已失效音色回退到默认音色
+   （历史事故记录：`docs/ISSUE-EDGE-TTS-VOICE-DEPRECATION-2026-09-22.md`）。
 1. **`pet/tts/*.py` 模块顶层不得 import Qt**，也不得 import 重量级/可选依赖
-   （`edge_tts` 这种惰性到 `synth()` 里）——`tests/test_architecture.py::
+   （HTTP/音频库这类惰性到 `synth()` 里）——`tests/test_architecture.py::
    test_tts_providers_keep_top_level_imports_light` 会红（只扫顶层；函数体内的
    延迟 import 不算违规）。
 2. **密钥只走 `secret_ref` → 钥匙串**；`config.json`、日志、缓存键里都不许出现。

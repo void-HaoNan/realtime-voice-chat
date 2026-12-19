@@ -12,7 +12,7 @@ test_architecture.py``）只剩 3 行余量，而本功能的主体是一张「�
 1. **折叠组标题不在索引里**：搜索索引原本只有「行 label + hint + objectName」，
    于是搜「启动项」/「碰撞参数」/「网络延迟检测」这类**组名** 0 命中——组名存在，
    但从来没进过索引。
-2. **用户口语与行文案不一致**：行标题写「灵动岛指标 · 网络」「开机自启」「API Key」，
+2. **用户口语与行文案不一致**：行标题写「语音识别服务 · 后端」「开机自启」「API Key」，
    用户说「壁纸」「开机启动」「密钥」，两边对不上就 0 命中。
 
 口径（主代理裁决）：
@@ -69,6 +69,36 @@ ROW_ALIASES: dict[str, tuple[str, ...]] = {
     # 「密钥」裸词的首条命中必须仍是 AI 域 api_key（首命中守卫钉死），
     # 所以口语「豆包密钥」单独指过去——别名⊂查询，裸「密钥」不会带上它。
     "豆包密钥": ("voice_chat_doubao_api_key",),
+    # 2026-12-19：记忆迁出成独立侧栏域（Q6 A）。「记忆」关键词本身已命中多行文案，
+    # 这里补「长期记忆 / memory」这类用户口语，指向记忆总开关与管理入口。
+    "长期记忆": ("chat_memory_enabled", "chat_memory_manage"),
+    "memory": ("chat_memory_enabled", "chat_memory_manage"),
+    # 2026-12-19 记忆 P1：语义召回 / 向量 / 外部写入是用户口语，行文案未必逐字覆盖。
+    "语义召回": ("memory_semantic_enabled",),
+    "语义搜索": ("memory_semantic_enabled",),
+    "向量": ("memory_semantic_enabled",),
+    "向量召回": ("memory_semantic_enabled",),
+    "外部记忆": ("chat_memory_external_write",),
+    "外部内容": ("chat_memory_external_write",),
+    "文件记忆": ("chat_memory_external_write",),
+    "语音记忆": ("voice_chat_memory_enabled",),
+    "语音对话记忆": ("voice_chat_memory_enabled",),
+    # 2026-12-19 记忆管理域补全：搜索/导出/导入/归档都在「查看与管理…」对话框内，
+    # 落点统一指到真实存在的记忆管理入口行（不指向不存在的设置行）。
+    "记忆搜索": ("chat_memory_manage",),
+    "记忆导出": ("chat_memory_manage",),
+    "记忆导入": ("chat_memory_manage",),
+    "记忆归档": ("chat_memory_manage",),
+    # 2026-12-19 Step 3：语音服务包（本地 ASR/TTS）在「模型与 API」的识别/合成小节里，
+    # 行文案写的是「识别引擎 / 合成引擎」，用户会搜「语音包 / 本地模型 / 引擎名」。
+    "语音包": ("voice_chat_asr_backend", "voice_chat_tts_backend"),
+    "本地语音包": ("voice_chat_asr_backend", "voice_chat_tts_backend"),
+    "离线导入": ("voice_chat_asr_backend", "voice_chat_tts_backend"),
+    "本地模型": ("voice_chat_asr_backend", "voice_chat_tts_backend"),
+    "qwen3": ("voice_chat_asr_backend",),
+    "whisper": ("voice_chat_asr_backend",),
+    "gpt-sovits": ("voice_chat_tts_backend",),
+    "豆包": ("voice_chat_doubao_api_key", "voice_chat_asr_backend", "voice_chat_tts_backend"),
     # 2026-10-08 行标题重写（14 行）后，老用户记忆里的旧说法在新文案里已经一个字都
     # 不剩，关键词命中覆盖不到——逐条补回来，免得改完标题老用户搜不着。
     # 「dry-run 验证模式」→「试运行（只记日志、不花钱）」

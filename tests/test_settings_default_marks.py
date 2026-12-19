@@ -30,7 +30,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import QApplication, QLineEdit, QSpinBox
 
 import pet.modern_settings_dialog as settings_mod
@@ -54,8 +54,12 @@ _SUPPORTED_TYPES = (ToggleSwitch, ModernSelect, BrowserSpinBox, QLineEdit)
 #: 现状文档化：新增这类行会让覆盖率用例变红，逼一次显式归类（不是静默漏掉）。
 NO_DEFAULT_ROWS = frozenset({
     # AI 服务商逐条目字段：每个服务商一套值，没有单一默认值可比
-    "provider_name", "api_url", "model", "api_key", "timeout", "max_tokens", "skip_ssl",
-    "vision_same", "vision_model", "vision_url", "vision_key",
+    # 2026-12-19：api_key / vision_key 行改为「密码框 + 清除按钮」复合控件（密钥三态），
+    # 不再属于四类受支持控件，从本快照移出（同样不显示默认标记）。
+    "provider_name", "api_url", "timeout", "max_tokens", "skip_ssl",
+    "vision_same", "vision_url",
+    # 2026-12-19：model / vision_model 行改为「输入框 + 获取模型列表按钮」复合控件，
+    # 不再属于四类受支持控件，从本快照移出（仍不显示默认标记）。
     # 深度思考开关/强度也是逐服务商字段（ProviderConfig.thinking/reasoning_effort）
     "thinking_mode", "reasoning_effort",
     # 搜索 API Key 是凭据字段（优先系统钥匙串），没有可比默认值
@@ -166,11 +170,17 @@ def test_mark_and_reset_fit_inside_the_row_without_overlapping_control(env):
         for width in (720, 900, 1200):  # compact / standard / wide 三档
             dialog.resize(width, 620)
             app.processEvents()
+            control_rect = QRect(
+                row.control.mapTo(row, row.control.rect().topLeft()),
+                row.control.size(),
+            )
             for widget in (row.modified_mark, row.default_reset_button):
-                assert row.rect().contains(widget.geometry()), (
-                    f"{key}@{width}: {widget.objectName()} 跑出行外 {widget.geometry()}"
+                widget_rect = QRect(
+                    widget.mapTo(row, widget.rect().topLeft()), widget.size())
+                assert row.rect().contains(widget_rect), (
+                    f"{key}@{width}: {widget.objectName()} 跑出行外 {widget_rect}"
                 )
-                assert not widget.geometry().intersects(row.control.geometry()), (
+                assert not widget_rect.intersects(control_rect), (
                     f"{key}@{width}: {widget.objectName()} 压住了控件"
                 )
             assert row.control.isVisible(), f"{key}@{width}: 控件被挤没了"
@@ -202,9 +212,11 @@ def test_changed_rows_light_marks_with_the_right_default_text(env):
     assert _marked(dialog) == [
         "festival_reminder_mode", "pet_opacity", "system_notifications_enabled",
     ]
-    assert toggle.hint_label.text().endswith("默认：开")
-    assert select.hint_label.text().endswith("默认：按提醒次数")
-    assert spin.hint_label.text().endswith("默认：100 %")
+    # 说明文字固定不改写（避免行高伸缩）；默认值放在重置按钮 tooltip 里
+    assert toggle.hint_label.text() == "对话完成 / 生成失败 / 需要授权时，即使切走窗口也会在桌面右下角提醒。"
+    assert "默认：开" in toggle.default_reset_button.toolTip()
+    assert "默认：按提醒次数" in select.default_reset_button.toolTip()
+    assert "默认：100 %" in spin.default_reset_button.toolTip()
     # 标记与重置入口都是真给用户看的（逐行切到它所在域后再判，三行分属三个域）
     for row in (toggle, select, spin):
         _reveal(dialog, row)
@@ -222,7 +234,8 @@ def test_line_edit_row_is_supported(env):
     row.control.setText("http://127.0.0.1:9000/asr")
     app.processEvents()
     assert not row.modified_mark.isHidden()
-    assert row.hint_label.text().endswith("默认：（空）")
+    assert "默认：（空）" in row.default_reset_button.toolTip()
+    assert "默认：" not in row.hint_label.text()
 
     row.default_reset_button.click()
     app.processEvents()

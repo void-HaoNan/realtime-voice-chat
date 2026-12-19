@@ -1,32 +1,17 @@
 # -*- coding: utf-8 -*-
 """档 B：回复后自动提炼记忆（静默，默认开）。
 
-每轮助手回复完成（``ChatService._finished``，三个对话前端共用的地方）后，
-后台线程做一次「记忆提炼」：最近 N 轮用户+助手文本（合计 ≤2000 字符，
-N = ``chat_memory_extract_interval``，默认 5）+ 现有记忆（≤1200 字符）
-→ 同一 provider 的轻量非流式小请求 → 严格 JSON 操作列表
-（``[{"op":"ADD|UPDATE|FORGET","text":"..."}]``）→ ``ChatMemory.apply_ops``
-本地合并（新条目 source="auto"，与档 A 的 manual 区分）。
+解析与提炼 prompt 统一复用 ``pet.memory.extract``（``parse_ops`` /
+``extract_ops_from_turns``）；合并落 SQLite 记忆库（``ChatMemory.apply_ops``）。
+本模块只保留调度护栏（有效字符下限、限频、开关、每 N 轮缓冲、静默后台线程）
+与既有 provider 轻量非流式调用适配。
 
 **静默是硬要求**：无气泡、无系统通知、不打断/不延迟正常回复；提炼失败只写
-日志；任何异常绝不抛出到对话路径（``schedule_extraction`` 与后台线程入口
-各自兜底）。
-
-护栏（全部在调度侧、发请求之前）：
-  ① 用户文本太短（有效字符 <4，标点/emoji 不算有效字符）跳过；
-  ② 30 秒限频（按记忆文件路径，上次提炼不足 30s 跳过）；
-  ③ ``chat_memory_enabled`` / ``chat_memory_auto_extract`` 任一关 = 不发；
-  ④ chat 模块未激活（功能模块化 ``is_active`` 既有口径）= 不发。
-合并侧护栏在 ``ChatMemory.apply_ops``：按文本归一去重（与档 A 同源）、
-FORGET 未命中忽略、UPDATE 未命中按 ADD。
-
-provider 调用复用既有网络层：优先 ``OpenAICompatibleProvider._complete_json``
-（联网检索同款的非流式路径），没有该方法就 drain ``stream()``——不新建网络层。
+日志；任何异常绝不抛出到对话路径。
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import threading
@@ -35,38 +20,37 @@ from pathlib import Path
 from typing import Any
 
 from .. import feature_activation as _fa
-from .memory import MAX_KEYWORDS, ChatMemory, render_injection
+from ..memory import extract as memory_extract_core
+from ..memory.text import is_archived
+from .memory import ChatMemory
 from .providers import thinking_payload
 
 log = logging.getLogger(__name__)
 
 #: 护栏①：用户文本有效字符下限（``\w``：字母/数字/汉字；标点、emoji 不计）。
 USER_TEXT_MIN_EFFECTIVE_CHARS = 4
-#: 护栏②：同一记忆文件两次提炼的最小间隔（成本控制，进程内口径）。
+#: 护栏②：同一记忆路径两次提炼的最小间隔（成本控制，进程内口径）。
 EXTRACT_INTERVAL_SECONDS = 30.0
-#: 本轮用户 / 助手文本各自截断上限；拼接后的近期对话整体再截到总预算。
-_DIALOGUE_PART_CHARS = 1000
-_DIALOGUE_TOTAL_CHARS = 2000
-#: 现有记忆注入提炼 prompt 的上限（render_injection 自带硬上限 1200）。
-#: 提炼响应阅读上限：与 max_tokens=2048 协调，避免正常带 keywords 的
-#: JSON 被过早切断；超过上限仍截断并记告警，解析侧会尽量恢复完整操作。
+#: 提炼响应阅读上限（与 max_tokens=2048 协调，避免正常 JSON 被过早切断）。
 _RESPONSE_CHAR_LIMIT = 16000
-#: 单次合并的操作数 / 单条操作文本上限（超预算截断）。
-_MAX_OPS = 8
-_OP_TEXT_CHARS = 200
+#: 与 pet.memory.extract 同口径的预算/解析别名。
+_DIALOGUE_PART_CHARS = memory_extract_core.DIALOGUE_PART_CHARS
+_DIALOGUE_TOTAL_CHARS = memory_extract_core.DIALOGUE_TOTAL_CHARS
+_MAX_OPS = memory_extract_core.MAX_OPS
+_OP_TEXT_CHARS = memory_extract_core.OP_TEXT_CHARS
 
-_VALID_OPS = ("ADD", "UPDATE", "FORGET")
 _EFFECTIVE_RE = re.compile(r"\w", re.UNICODE)
 
-#: 限频状态：记忆文件路径 → 上次提炼的 monotonic 时间（进程内，不入盘）。
+parse_ops = memory_extract_core.parse_ops
+
+#: 限频状态：记忆路径 → 上次提炼的 monotonic 时间（进程内，不入盘）。
 _last_run: dict[str, float] = {}
 _turn_count: dict[str, int] = {}
-#: 最近 N 轮待提炼对话缓冲：轮次闸放行前的轮次不丢（审查实测「每 5 轮只提
-#: 第 5 轮、前 4 轮被丢」的修复），到点合并成一份近期对话一起提炼。
+#: 最近 N 轮待提炼对话缓冲：轮次闸放行前的轮次不丢。
 _pending_turns: dict[str, list[tuple[str, str]]] = {}
 _last_run_lock = threading.Lock()
 
-#: 「每 N 轮回复提炼一次」的默认 N（共创者定稿 5：成本≈1/5，记忆延迟无感）
+#: 「每 N 轮回复提炼一次」的默认 N。
 DEFAULT_EXTRACT_EVERY_TURNS = 5
 
 
@@ -78,137 +62,10 @@ def _extract_every_turns(config) -> int:
         return DEFAULT_EXTRACT_EVERY_TURNS
     return max(1, min(20, n))
 
-_EXTRACT_SYSTEM = (
-    "你是记忆整理助手。从「用户和桌宠的最近几轮对话」中挑出值得长期记住的关于用户的事实"
-    "（偏好、习惯、明确说过的个人信息、约定），输出严格的 JSON 操作列表。\n"
-    "规则：\n"
-    "1. 只输出 JSON 数组本身，不要输出任何其它文字、解释或 Markdown 代码围栏。\n"
-    "2. 每条操作形如 {\"op\":\"ADD\",\"text\":\"...\",\"layer\":\"fact\","
-    "\"keywords\":[\"关键词\"]}；op 只能是 ADD / UPDATE / FORGET。\n"
-    "3. layer 只能是 fact / lesson / topic：稳定事实与偏好用 fact；"
-    "「上次搞错了 / 别再这样」这类教训用 lesson；带目标句的进行态用 topic。\n"
-    "4. keywords 是 0-48 个短关键词（优先 2 字词/实义词，尽量覆盖整条记忆），"
-    "用于以后按需检索。\n"
-    "5. 只记关于「用户」的长期事实；寒暄、闲聊、一次性请求、关于桌宠的事实都不记。\n"
-    "6. text 是一句简短的第一人称陈述（与已有记忆风格一致，如「我不吃辣」），不超过 50 字。\n"
-    "7. 已有记忆里已有同义事实时不要重复 ADD；事实有变化用 UPDATE；用户明确表示"
-    "「别记了 / 忘掉」用 FORGET（text 填要删掉的那条已有记忆）。\n"
-    "8. 没有值得记住的内容时，输出 []。"
-)
 
-_EXTRACT_USER = (
-    "【近期对话】\n{dialogue}\n\n"
-    "【已有记忆】\n{existing}\n\n"
-    "请输出记忆操作 JSON 数组（可带 layer 与 keywords 字段）。"
-)
-
-_EXTRACT_LAYERS = ("fact", "lesson", "topic")
-
-
-def _clean_keywords(value: Any) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    cleaned: list[str] = []
-    for item in value:
-        token = str(item or "").strip().lower()
-        if token and token not in cleaned:
-            cleaned.append(token)
-        if len(cleaned) >= MAX_KEYWORDS:
-            break
-    return cleaned
-
-
-def _validate_ops(data: list[Any]) -> list[dict[str, Any]]:
-    ops: list[dict[str, Any]] = []
-    for item in data[:_MAX_OPS]:
-        if not isinstance(item, dict):
-            continue
-        op = str(item.get("op", "")).strip().upper()
-        op_text = str(item.get("text", "")).strip()[:_OP_TEXT_CHARS]
-        if op not in _VALID_OPS or not op_text:
-            continue
-        parsed: dict[str, Any] = {"op": op, "text": op_text}
-        layer = str(item.get("layer", "")).strip().lower()
-        if layer in _EXTRACT_LAYERS:
-            parsed["layer"] = layer
-        keywords = _clean_keywords(item.get("keywords"))
-        if keywords:
-            parsed["keywords"] = keywords
-        ops.append(parsed)
-    return ops
-
-
-def _salvage_ops(text: str) -> list[dict[str, Any]]:
-    """从被截断的 JSON 数组里捞取完整的 ``{...}`` 操作对象。"""
-    start = text.find("[")
-    if start < 0:
-        return []
-    items: list[Any] = []
-    depth = 0
-    in_string = False
-    escaped = False
-    obj_start = -1
-    for index in range(start + 1, len(text)):
-        ch = text[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch == "{":
-            if depth == 0:
-                obj_start = index
-            depth += 1
-        elif ch == "}":
-            if depth > 0:
-                depth -= 1
-                if depth == 0 and obj_start >= 0:
-                    try:
-                        item = json.loads(text[obj_start:index + 1])
-                    except ValueError:
-                        item = None
-                    if isinstance(item, dict):
-                        items.append(item)
-                    obj_start = -1
-        elif ch == "]" and depth == 0:
-            break
-    return _validate_ops(items)
-
-
-def parse_ops(raw: str) -> list[dict[str, Any]]:
-    """容错解析提炼输出为操作列表；解析失败 / 超预算按无操作（[]）处理。
-
-    先整串 ``json.loads``，失败再截取首个 ``[`` 到末个 ``]``（模型在 JSON 前后
-    包了废话的形态）；仍失败（输出被截断）时逐个捞取完整的 ``{...}`` 操作对象
-    容错恢复，避免硬截断把整批合法操作切坏丢弃。逐项校验：必须是 dict、op 在
-    ADD/UPDATE/FORGET 内、text 非空（strip 后，截到单条上限）；操作总数截到
-    _MAX_OPS。
-
-    v2a：合法 ``layer``（fact/lesson/topic）与非空 ``keywords`` 原样带出；
-    老格式缺这两个字段时不补键（合并侧按 fact + 现场 bigram 兜底），保证
-    老 ops 的解析结果逐字节兼容。
-    """
-    text = str(raw or "").strip()
-    if not text:
-        return []
-    candidates = [text]
-    start, end = text.find("["), text.rfind("]")
-    if 0 <= start < end:
-        candidates.append(text[start:end + 1])
-    for candidate in candidates:
-        try:
-            data = json.loads(candidate)
-        except ValueError:
-            continue
-        if not isinstance(data, list):
-            continue
-        return _validate_ops(data)
-    return _salvage_ops(text)
+def _dialogue_transcript(turns) -> str:
+    """复用 pet.memory.extract 的近期对话拼接（每轮截断 + 总预算左截留最新）。"""
+    return memory_extract_core._dialogue_transcript(turns)
 
 
 def _effective_chars(text: str) -> int:
@@ -225,11 +82,7 @@ def schedule_extraction(
     provider,
     provider_config,
 ) -> bool:
-    """护栏全过后在**后台线程**安排一次记忆提炼；返回这次有没有真的安排上。
-
-    本函数只做微秒级的同步护栏检查，真正的读盘 / 网络 / 合并全在后台线程——
-    对话路径不被提炼阻塞。任何异常只写日志，绝不抛给对话路径（静默硬要求）。
-    """
+    """护栏全过后在**后台线程**安排一次记忆提炼；返回这次有没有真的安排上。"""
     try:
         if not _fa.is_active("chat"):
             return False
@@ -247,9 +100,6 @@ def schedule_extraction(
         key = str(path)
         now = time.monotonic()
         with _last_run_lock:
-            # 轮次闸：每 N 轮回复才提炼一次（默认 5）——成本约为每轮提炼的 1/N。
-            # 闸内的轮次进缓冲不丢，到点把最近 N 轮合在一起提（修复前只提
-            # 当轮、前 N-1 轮被静默丢弃）。
             count = _turn_count.get(key, 0) + 1
             _turn_count[key] = count
             n = _extract_every_turns(config)
@@ -259,9 +109,6 @@ def schedule_extraction(
             if count % n != 0:
                 return False
             if now - _last_run.get(key, -1e18) < EXTRACT_INTERVAL_SECONDS:
-                # 限频未过：本轮留在缓冲里等下一闸窗——但 del buf[:-n] 的裁剪
-                # 仍在执行，闸窗内聊得比 N 轮多时更早轮次会被挤掉（成本取舍，
-                # 不是「全部留住一起提」；k3 终审 F3）
                 return False
             _last_run[key] = now
             turns = list(buf)
@@ -287,57 +134,40 @@ def _run_safely(path: Path, turns: list[tuple[str, str]], provider, provider_con
         log.exception("记忆提炼失败（已静默）: %s", path)
 
 
-def _dialogue_transcript(turns: list[tuple[str, str]]) -> str:
-    """把最近 N 轮拼成一份近期对话：每轮用户/助手各自截断，整体再按总预算
-    左截（留最新）。空轮在入缓冲前已被调度侧过滤，这里不重复检查。"""
-    parts = []
-    for index, (user, reply) in enumerate(turns, 1):
-        user, reply = user[-_DIALOGUE_PART_CHARS:], reply[-_DIALOGUE_PART_CHARS:]
-        parts.append(f"第{index}轮\n用户：{user}\n桌宠：{reply}")
-    return "\n\n".join(parts)[-_DIALOGUE_TOTAL_CHARS:]
-
-
 def _run(path: Path, turns: list[tuple[str, str]], provider, provider_config) -> None:
     memory = ChatMemory(path)
-    # v2b：默认排除归档条目（render_injection(include_archived=False)），
-    # 避免后台提炼把归档 topic 再喂回模型、一重申就被静默复活。
-    existing = render_injection(memory.load())  # 自带 ≤1200 字符硬上限
-    prompt = _EXTRACT_USER.format(
-        dialogue=_dialogue_transcript(turns),
-        existing=existing or "（空）",
-    )
-    messages = [
-        {"role": "system", "content": _EXTRACT_SYSTEM},
-        {"role": "user", "content": prompt},
-    ]
-    raw = _complete(provider, messages, provider_config)
-    ops = parse_ops(raw)
+    existing = [entry for entry in memory.load() if not is_archived(entry)]
+    raw_holder: dict[str, Any] = {"raw": None}
+
+    def llm_call(messages: list[dict[str, Any]]) -> str:
+        raw = _complete(provider, messages, provider_config)
+        raw_holder["raw"] = raw
+        return raw
+
+    ops = memory_extract_core.extract_ops_from_turns(turns, existing, llm_call)
     if ops:
         memory.apply_ops(ops, source="auto")
-    elif str(raw or "").strip():
-        # 有输出却解析不出（截断/格式漂移）：静默丢弃会让"记不住事"无从排查。
-        log.warning("记忆提炼输出无法解析为操作（%d 字符），本批丢弃", len(str(raw)))
+    elif str(raw_holder["raw"] or "").strip():
+        log.warning(
+            "记忆提炼输出无法解析为操作（%d 字符），本批丢弃",
+            len(str(raw_holder["raw"])),
+        )
 
 
 def _complete(provider, messages: list[dict[str, Any]], config) -> str:
-    """轻量非流式调用，复用既有网络层（不新建）：优先 provider 的
-    ``_complete_json``（联网检索同款），没有就 drain ``stream()``。"""
+    """轻量非流式调用，复用既有网络层：优先 ``_complete_json``，否则 drain stream()。"""
     complete_json = getattr(provider, "_complete_json", None)
     if callable(complete_json):
         payload: dict[str, Any] = {
             "model": config.model,
             "messages": messages,
             "stream": False,
-            # 发版交叉审 H1：512 装不下带 layer+keywords 的新格式（5 条×20 关键词
-            # 实测 ~569 tokens，8×48 上限形态 ~1665），截断后整批静默丢弃；给足
-            # 上限形态的余量。
             "max_tokens": 2048,
             "temperature": 0.2,
         }
         payload.update(thinking_payload(config, force_disable=True))
         message = complete_json(payload, config, None)
         if isinstance(message, dict) and message.get("finish_reason") == "length":
-            # 输出被服务端截断：这批多半解析不出，但必须留下线索而不是静默丢弃。
             log.warning("记忆提炼输出被 max_tokens 截断，本批可能丢失")
         content = message.get("content") if isinstance(message, dict) else ""
         text = str(content or "")
@@ -354,7 +184,7 @@ def _complete(provider, messages: list[dict[str, Any]], config) -> str:
     truncated = False
     for chunk in provider.stream(messages, config, cancel):
         if not isinstance(chunk, str):
-            continue  # StreamEvent（reasoning/status）：提炼只看正文
+            continue
         parts.append(chunk)
         used += len(chunk)
         if used > _RESPONSE_CHAR_LIMIT:

@@ -484,3 +484,108 @@ def test_modern_ai_page_save_preserves_external_provider_and_web_edits(tmp_path)
     finally:
         page.deleteLater()
         app.processEvents()
+
+
+def test_modern_ai_page_add_provider_copies_shared_api_key(tmp_path, monkeypatch):
+    """添加副本沿用当前服务的 API Key（共用一个 API），不会切到空 Key 的副本。"""
+    import pet.modern_settings_dialog as settings_mod
+    from pet.chat import models as chat_models
+
+    store = {"provider/openai-main": "sk-shared-base"}
+
+    class FakeStore:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, ref):
+            return store.get(ref, "")
+
+        def set(self, ref, value):
+            store[ref] = value
+            return True
+
+        def clear(self, ref):
+            store.pop(ref, None)
+            return True
+
+    monkeypatch.setattr(chat_models, "SecretStore", FakeStore)
+    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    _app()
+    cfg = Config(tmp_path)
+    dlg = settings_mod.ModernSettingsDialog(cfg, include_ai=True)
+    try:
+        page = dlg.ai_page
+        page._add_provider()
+        new_pid = page.settings.active_provider
+        assert new_pid != "openai-main"
+        assert page._provider_drafts[new_pid]["key"] == "sk-shared-base"
+        assert page.provisional_config().api_key == "sk-shared-base"
+        page.save()
+        assert store.get(f"provider/{new_pid}") == "sk-shared-base"
+        assert "voice_chat/llm_key" not in store
+    finally:
+        dlg.close()
+        _app().processEvents()
+
+
+def test_modern_ai_page_model_list_button_uses_draft_without_saving(tmp_path, monkeypatch):
+    """「获取模型列表」按钮跟随草稿 Key/地址，拉取后选择只更新草稿不落盘。"""
+    import time
+
+    from pet.chat import models as chat_models
+    from pet.chat import providers
+
+    store = {}
+
+    class FakeStore:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, ref):
+            return store.get(ref, "")
+
+        def set(self, ref, value):
+            store[ref] = value
+            return True
+
+        def clear(self, ref):
+            store.pop(ref, None)
+            return True
+
+    monkeypatch.setattr(chat_models, "SecretStore", FakeStore)
+    app = _app()
+    cfg = Config(tmp_path)
+    assert cfg.save() is True
+    before = cfg.path.read_bytes()
+    from pet.chat.ai_settings_page import _AiSettingsPage
+
+    page = _AiSettingsPage(cfg)
+    seen = []
+
+    def fake_fetch(provider, *, capability="chat", timeout=10.0):
+        seen.append((provider.base_url, provider.api_key, capability))
+        return providers.ModelListResult(True, ["deepseek-chat"], "", capability)
+
+    page._fetch_model_list = fake_fetch
+    try:
+        assert page.fetch_models_btn.isEnabled() is False
+        assert page.vision_fetch_models_btn.isEnabled() is False
+        page.url.setText("https://draft.example.com/v1")
+        page.key.setText("sk-draft-1234")
+        assert page.fetch_models_btn.isEnabled() is True
+        page.fetch_models_btn.click()
+        dialog = page._model_dialog
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if dialog is not None and dialog.list_widget.count() == 1:
+                break
+            time.sleep(0.01)
+        assert seen == [("https://draft.example.com/v1", "sk-draft-1234", "chat")]
+        dialog.apply_button.click()
+        assert page.model.text() == "deepseek-chat"
+        assert page._provider_drafts[page.settings.active_provider]["model"] == "deepseek-chat"
+        assert cfg.path.read_bytes() == before
+    finally:
+        page.deleteLater()
+        app.processEvents()

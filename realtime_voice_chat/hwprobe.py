@@ -20,11 +20,15 @@ import json
 import re
 import shutil
 import subprocess
+import threading
+import time
 
 VRAM_MIN_MB = 6 * 1024  # 本地推荐下限 6GB（nvidia-smi memory.total 以 MiB 报）
 NVIDIA50_MARKERS = ("RTX 50", "BLACKWELL", "SM_120")  # 大小写不敏感子串匹配
 
 NVIDIA_QUERY = "name,memory.total,driver_version"
+NVIDIA_MEMORY_QUERY = "memory.free,memory.total"
+GPU_MEMORY_CACHE_TTL = 8.0  # 空闲显存探测缓存 TTL（秒）：门禁评估不必每次拉进程
 NVIDIA_TIMEOUT = 5.0
 WMI_TIMEOUT = 25.0  # PowerShell Get-CimInstance 冷启动实测 10–12s，留余量防误判失败
 WMI_COMMAND = (
@@ -34,6 +38,8 @@ WMI_COMMAND = (
 )
 
 _MIB_RE = re.compile(r"\d+(?:\.\d+)?")
+_GPU_MEMORY_LOCK = threading.Lock()
+_GPU_MEMORY_CACHE: dict = {"valid": False, "at": 0.0, "value": None}
 
 
 def empty_result() -> dict:
@@ -89,6 +95,75 @@ def parse_nvidia_smi(text: str) -> dict | None:
         driver = row[2].strip() if len(row) > 2 else ""
         return build_result(name, parse_mib(row[1]), driver)
     return None
+
+
+def parse_gpu_memory(text: str) -> dict | None:
+    """解析 `--query-gpu=memory.free,memory.total --format=csv,noheader,nounits`。
+
+    返回 {"free_mb": int, "total_mb": int}；多卡取首行；空行/N/A/非数字行跳过，
+    无可解析行 → None。不改变 parse_nvidia_smi 的固定键集。
+    """
+    for row in csv.reader(io.StringIO(text or "")):
+        if len(row) < 2:
+            continue
+        free_match = _MIB_RE.search(str(row[0] or ""))
+        total_match = _MIB_RE.search(str(row[1] or ""))
+        if not free_match or not total_match:
+            continue
+        return {
+            "free_mb": max(0, int(float(free_match.group(0)))),
+            "total_mb": max(0, int(float(total_match.group(0)))),
+        }
+    return None
+
+
+def _probe_nvidia_smi_memory(runner=None) -> dict | None:
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    argv = [exe, f"--query-gpu={NVIDIA_MEMORY_QUERY}",
+            "--format=csv,noheader,nounits"]
+    try:
+        if runner is not None:
+            out = runner(argv)
+        else:
+            out = _run(argv, NVIDIA_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_gpu_memory(out) if out is not None else None
+
+
+def reset_gpu_memory_cache() -> None:
+    """清空空闲显存探测缓存（测试用；进程运行时通常无需调用）。"""
+    with _GPU_MEMORY_LOCK:
+        _GPU_MEMORY_CACHE["valid"] = False
+        _GPU_MEMORY_CACHE["at"] = 0.0
+        _GPU_MEMORY_CACHE["value"] = None
+
+
+def probe_gpu_memory(*, runner=None, use_cache: bool = True,
+                     ttl: float = GPU_MEMORY_CACHE_TTL, clock=None) -> dict | None:
+    """探测 NVIDIA 空闲/总显存（MiB）；失败/无 nvidia-smi → None，不抛。
+
+    - 默认结果按 ``ttl``（默认 8s）缓存，成功与失败都缓存，避免门禁评估频繁拉起
+      nvidia-smi；``use_cache=False`` 强制重新探测。
+    - ``runner(argv) -> str | None`` 可注入（测试边界）；默认走 ``_run``。
+    - ``clock`` 可注入单调时钟（测试 TTL）；默认 ``time.monotonic``。
+    """
+    now = float((clock or time.monotonic)())
+    if use_cache:
+        with _GPU_MEMORY_LOCK:
+            if (_GPU_MEMORY_CACHE["valid"]
+                    and now - float(_GPU_MEMORY_CACHE["at"]) < max(0.0, float(ttl))):
+                value = _GPU_MEMORY_CACHE["value"]
+                return dict(value) if isinstance(value, dict) else None
+    value = _probe_nvidia_smi_memory(runner)
+    if use_cache:
+        with _GPU_MEMORY_LOCK:
+            _GPU_MEMORY_CACHE["valid"] = True
+            _GPU_MEMORY_CACHE["at"] = now
+            _GPU_MEMORY_CACHE["value"] = dict(value) if isinstance(value, dict) else None
+    return value
 
 
 def _adapterram_mb(value) -> int:

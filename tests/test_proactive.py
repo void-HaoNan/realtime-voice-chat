@@ -679,7 +679,6 @@ class TestVisionAndWatcherPhase2:
             _dispose_watcher(watcher, app)
 
     def test_capture_window_rect_coordinates_and_clamping(self, monkeypatch):
-        import ctypes
         import types
 
         from pet import vision
@@ -1185,185 +1184,156 @@ class TestPhase5ShortTermMemory:
         assert classify_activity("", "") == "桌面上"
         assert classify_activity("cmd.exe", "命令提示符") == "在电脑前"
 
-    def test_proactive_memory_persist_and_prune(self, tmp_path):
-        from pet.proactive import ProactiveMemory
+    def test_proactive_memory_persist_and_clear(self, tmp_path):
+        """新 SQLite 行为：主动识屏元数据写入记忆库（不再写旧 JSON 文件）。"""
+        from pet.memory.sinks import ScreenMemorySink, clear_proactive_memory
 
-        mem_file = tmp_path / "memory.json"
-        cur_time = [1000.0]
-        mem = ProactiveMemory(mem_file, clock=lambda: cur_time[0], max_entries=3)
+        cfg = Config(base=tmp_path)
+        sink = ScreenMemorySink(cfg, source_type="proactive")
+        try:
+            assert sink.load() == []
+            assert sink.latest() is None
 
-        assert mem.load() == []
-        assert mem.latest() is None
+            sink.record("Code.exe", "main.py", "写代码")
+            assert sink.latest()["activity"] == "写代码"
+            sink.record("chrome.exe", "bilibili", "看视频")
+            entries = sink.load()
+            assert entries[0]["activity"] == "看视频"
+            assert entries[1]["activity"] == "写代码"
+            assert (cfg.dir / "memory.db").is_file()
+            assert not (cfg.dir / "proactive_screen_memory.json").exists()
+        finally:
+            sink.close()
 
-        # 记录 1
-        mem.record("Code.exe", "main.py", "写代码")
-        assert mem.latest()["activity"] == "写代码"
-
-        # 记录超过 max_entries (3条)
-        cur_time[0] += 10.0
-        mem.record("chrome.exe", "bilibili", "看视频")
-        cur_time[0] += 10.0
-        mem.record("steam.exe", "game", "打游戏")
-        cur_time[0] += 10.0
-        mem.record("msedge.exe", "doc.pdf", "办公或看文档")
-
-        entries = mem.load()
-        assert len(entries) == 3
-        # 最新在最前
-        assert entries[0]["activity"] == "办公或看文档"
-        assert entries[1]["activity"] == "打游戏"
-        assert entries[2]["activity"] == "看视频"
-
-        # 清除记忆
-        mem.clear()
-        assert mem.load() == []
+        assert clear_proactive_memory(cfg) is True
+        verify = ScreenMemorySink(cfg, source_type="proactive")
+        try:
+            assert verify.load() == []
+        finally:
+            verify.close()
 
     def test_memory_never_persists_window_title(self, tmp_path):
-        """#206：docstring 与实现矛盾的收口——title 参数只作签名兼容，绝不落盘。"""
-        from pet.proactive import ProactiveMemory
+        """#206：title 参数只作签名兼容，绝不落盘（SQLite 条目也不含标题）。"""
+        from pet.memory.sinks import ScreenMemorySink
 
-        mem = ProactiveMemory(tmp_path / "memory.json")
-        mem.record("Code.exe", "工作汇报机密.docx - Word", "办公或看文档")
+        cfg = Config(base=tmp_path)
+        sink = ScreenMemorySink(cfg, source_type="proactive")
+        try:
+            sink.record("Code.exe", "工作汇报机密.docx - Word", "办公或看文档")
+            entry = sink.latest()
+            assert entry["process"] == "Code.exe"
+            assert entry["activity"] == "办公或看文档"
+            assert "title" not in entry
+            assert "机密" not in json.dumps(sink.load(), ensure_ascii=False)
+            service = sink.memory_service
+            assert service is not None
+            dumped = json.dumps(service.load(), ensure_ascii=False)
+            assert "机密" not in dumped
+        finally:
+            sink.close()
 
-        entry = mem.latest()
-        assert entry["process"] == "Code.exe"
-        assert entry["activity"] == "办公或看文档"
-        assert "title" not in entry
-        assert "机密" not in json.dumps(mem.load(), ensure_ascii=False)
+    def test_memory_write_creates_sqlite_metadata_ttl_and_no_legacy_json(self, tmp_path):
+        """新 SQLite 行为：external/fact/private + TTL 1 天，不产生旧 JSON。"""
+        from pet.memory.sinks import ScreenMemorySink
 
-    def test_memory_write_goes_through_atomic_replace_with_unique_tmp(self, tmp_path, monkeypatch):
-        """#196：落盘必须 temp（名带 PID，多实例不抢同一临时文件）+ 原子替换。"""
-        from pet.proactive import memory as pm
+        cfg = Config(base=tmp_path)
+        sink = ScreenMemorySink(cfg, source_type="proactive")
+        try:
+            sink.record("Code.exe", "main.py", "写代码")
+            service = sink.memory_service
+            assert service is not None
+            entries = service.load()
+            assert len(entries) == 1
+            item = entries[0]
+            assert item["source_type"] == "proactive"
+            assert item["trust"] == "external"
+            assert item["layer"] == "fact"
+            assert item["visibility"] == "private"
+            assert item["valid_to"] is not None
+            assert item["meta"]["ttl_days"] == 1
+            assert not (cfg.dir / "proactive_screen_memory.json").exists()
+            assert list(cfg.dir.glob("*.tmp")) == []
+        finally:
+            sink.close()
 
-        mem_file = tmp_path / "memory.json"
-        mem = pm.ProactiveMemory(mem_file)
-        seen: list[tuple[Path, Path]] = []
-        real = pm.atomic_replace_with_retry
+    def test_memory_write_failure_is_logged_not_swallowed(self, tmp_path, caplog):
+        """写入失败只记 warning 且不抛出（不阻断主动识屏主流程）。"""
+        from pet.memory.sinks import ScreenMemorySink
 
-        def spy(temp, target, attempts=5):
-            seen.append((Path(temp), Path(target)))
-            real(temp, target, attempts)
+        class _BrokenService:
+            def apply_ops(self, *args, **kwargs):
+                raise OSError("db unavailable")
 
-        monkeypatch.setattr(pm, "atomic_replace_with_retry", spy)
-        mem.record("Code.exe", "main.py", "写代码")
-
-        assert seen, "记忆落盘必须经原子替换（不得直写最终路径）"
-        temp, target = seen[0]
-        assert target == mem_file
-        assert temp != mem_file and temp.parent == tmp_path
-        assert temp.name.endswith(".tmp") and temp != pm.lock_path_for(mem_file), \
-            f"临时文件必须同目录且不是旁路锁文件：{temp}"
-        assert json.loads(mem_file.read_text(encoding="utf-8"))["entries"][0]["process"] == "Code.exe"
-        assert list(tmp_path.glob("*.tmp")) == [], "成功路径不得残留 .tmp"
-
-    def test_memory_write_fsyncs_before_replace(self, tmp_path, monkeypatch):
-        """#204：替换前必须 fsync——否则掉电/崩溃后 rename 已生效而内容还在页缓存。"""
-        from pet.proactive import memory as pm
-
-        synced: list[int] = []
-        real_fsync = os.fsync
-
-        def spy_fsync(fd):
-            synced.append(fd)
-            return real_fsync(fd)
-
-        monkeypatch.setattr(pm.os, "fsync", spy_fsync)
-        pm.ProactiveMemory(tmp_path / "memory.json").record("Code.exe", "main.py", "写代码")
-
-        assert synced, "落盘必须 fsync 文件描述符后再替换"
-
-    def test_memory_write_failure_is_logged_not_swallowed(self, tmp_path, monkeypatch, caplog):
-        """#196：写盘失败不得静默吞——记 warning，且旧内容完整保留、不留 .tmp。"""
-        from pet.proactive import memory as pm
-
-        mem_file = tmp_path / "memory.json"
-        old = {"entries": [{"ts": 1.0, "process": "old.exe", "activity": "上网"}]}
-        mem_file.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
-
-        def deny(temp, target, attempts=5):
-            raise OSError("replace denied")
-
-        monkeypatch.setattr(pm, "atomic_replace_with_retry", deny)
+        cfg = Config(base=tmp_path)
+        sink = ScreenMemorySink(cfg, memory_service=_BrokenService(), source_type="proactive")
         with caplog.at_level(logging.WARNING):
-            pm.ProactiveMemory(mem_file).record("Code.exe", "main.py", "写代码")
+            assert sink.record("Code.exe", "main.py", "写代码") is None
+        assert "记忆" in caplog.text
 
-        assert "记忆" in caplog.text or "proactive" in caplog.text.lower(), \
-            "写盘失败必须留下可发现的日志，不能 except OSError: pass"
-        assert json.loads(mem_file.read_text(encoding="utf-8")) == old, \
-            "替换失败时旧内容必须完整保留（不得半写/覆盖）"
-        assert list(tmp_path.glob("*.tmp")) == [], "失败路径同样不得残留 .tmp"
+    def test_clear_proactive_memory_clears_sqlite_entries_and_events(self, tmp_path):
+        """清理入口同时清除 proactive_events 与 screen/proactive 条目。"""
+        from pet.memory import MemoryService
+        from pet.memory.sinks import ScreenMemorySink, clear_proactive_memory
 
-    def test_memory_lock_is_shared_per_path_inside_process(self, tmp_path):
-        """#196：同进程内同一路径共用一把锁——设置页清理与主动记录是两个实例。"""
-        from pet.proactive import memory as pm
+        cfg = Config(base=tmp_path)
+        sink = ScreenMemorySink(cfg, source_type="proactive")
+        try:
+            sink.record("Code.exe", "main.py", "写代码")
+        finally:
+            sink.close()
+        service = MemoryService.for_config(
+            cfg, character_id="shenshen", channel="screen", semantic_enabled=False
+        )
+        try:
+            service.store.add_proactive_event(1.0, process="old.exe", activity="上网")
+            assert len(service.store.list_proactive_events()) == 1
+            assert len(service.load()) == 1
+        finally:
+            service.close()
 
-        path = tmp_path / "memory.json"
-        first = pm.ProactiveMemory(path)
-        second = pm.ProactiveMemory(path)
-        other = pm.ProactiveMemory(tmp_path / "other.json")
+        assert clear_proactive_memory(cfg) is True
+        verify = MemoryService.for_config(
+            cfg, character_id="shenshen", channel="screen", semantic_enabled=False
+        )
+        try:
+            assert verify.load() == []
+            assert verify.store.list_proactive_events() == []
+        finally:
+            verify.close()
 
-        assert pm._lock_for(path) is first._lock
-        assert pm._lock_for(path) is pm._lock_for(tmp_path / "memory.json"), \
-            "同一路径必须复用同一把锁（弱引用注册表下也要稳定）"
-        assert pm._lock_for(path) is not pm._lock_for(tmp_path / "other.json")
-        assert first is not second
-
-    def test_concurrent_records_lose_no_entries(self, tmp_path, monkeypatch):
-        """#196：并发 record 的 load→改→写必须整体互斥，不得丢写。
-
-        实测口径（本机复刻同一并发模式、去掉锁）：4×10 次里只剩 10 条，且旧
-        实现的 ``except OSError: pass`` 把 tmp 抢写/替换冲突（WinError 5）全吞掉。
-        这里用 Event 同步构造真实重叠窗口（不赌 sleep），并直接断言替换过程
-        的最大并发度为 1——互斥是断言出来的，不是靠时序巧合。
-        """
+    def test_concurrent_records_lose_no_entries(self, tmp_path):
+        """并发 record 走 MemoryService 锁，40 条唯一记录不得丢写。"""
         import threading
 
-        from pet.proactive import memory as pm
+        from pet.memory import MemoryService
+        from pet.memory.sinks import ScreenMemorySink
 
-        mem_file = tmp_path / "memory.json"
-        writers = [pm.ProactiveMemory(mem_file, max_entries=200) for _ in range(4)]
-        real = pm.atomic_replace_with_retry
-        gate = threading.Event()
-        started = threading.Event()
-        counter = threading.Lock()
-        stats = {"calls": 0, "live": 0, "max_live": 0}
+        cfg = Config(base=tmp_path)
+        sink = ScreenMemorySink(cfg, source_type="proactive")
 
-        def slow_replace(temp, target, attempts=5):
-            with counter:
-                stats["calls"] += 1
-                stats["live"] += 1
-                stats["max_live"] = max(stats["max_live"], stats["live"])
-            try:
-                # 第一个进入替换的线程把写窗口撑开：给其他线程足够机会抢 load
-                if not started.is_set():
-                    started.set()
-                    gate.wait(5.0)
-                real(temp, target, attempts)
-            finally:
-                with counter:
-                    stats["live"] -= 1
-
-        monkeypatch.setattr(pm, "atomic_replace_with_retry", slow_replace)
-
-        def worker(mem, tag):
+        def worker(tag):
             for i in range(10):
-                mem.record(f"{tag}.exe", "t", "上网")
+                sink.record(f"{tag}-{i}.exe", "t", "上网")
 
-        threads = [threading.Thread(target=worker, args=(m, f"w{i}")) for i, m in enumerate(writers)]
-        for t in threads:
-            t.start()
-            if started.is_set():
-                gate.set()  # 窗口只开第一个线程，其余必须堵在锁上
-        for t in threads:
-            t.join(30)
-        gate.set()
+        threads = [
+            threading.Thread(target=worker, args=(f"w{i}",))
+            for i in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
         assert all(not t.is_alive() for t in threads), "并发 record 不得死锁"
+        sink.close()
 
-        assert stats["calls"] == 40, f"每次 record 恰好一次替换，实得 {stats['calls']}"
-        assert stats["max_live"] == 1, \
-            f"读→改→写必须整体互斥，替换并发度实得 {stats['max_live']}"
-        entries = pm.ProactiveMemory(mem_file).load()
-        assert len(entries) == 40, f"4 线程 × 10 条不得丢写，实得 {len(entries)}"
+        service = MemoryService.for_config(
+            cfg, character_id="shenshen", channel="screen", semantic_enabled=False
+        )
+        try:
+            entries = service.load()
+            assert len(entries) == 40, f"4 线程 × 10 条不得丢写，实得 {len(entries)}"
+        finally:
+            service.close()
 
     def test_build_memory_context(self):
         from pet.proactive import build_memory_context

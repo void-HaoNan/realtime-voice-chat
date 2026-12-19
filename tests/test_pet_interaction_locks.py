@@ -380,7 +380,7 @@ def test_pet_opacity_applied_and_synced(app, tmp_path):
 
 def test_tray_menu_syncs_mouse_through_from_config(tmp_path):
     from PySide6.QtGui import QPixmap
-    from PySide6.QtWidgets import QApplication, QWidget
+    from PySide6.QtWidgets import QApplication
 
     from pet.app import AppShell
     from pet.config import Config

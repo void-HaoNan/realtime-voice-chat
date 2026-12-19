@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import catalog
+from .menu_layout import prune_menu_nodes
 
 
 DEFAULT_ANIMATION_GAP_SECONDS = 0.0
@@ -108,27 +109,25 @@ DEFAULT_QUICK_LAUNCH_APPS = [
 ]
 
 
-# 2026-09-23：右键菜单去掉「鼠标穿透」（该开关的唯一入口收敛到桌宠设置 + 托盘菜单），
-# 用户旧布局里残留的该节点在此一次性剔除——否则菜单编辑器会把它一直回存成「此平台
-# 不可用」，旧入口就没有干净去向（docs/SETTINGS-CHANGE-GATES.md「旧 key/旧入口有去向」）。
-# 同名 action id 若将来重新引入，删掉这里即可。
-_MENU_LAYOUT_DROPPED_ACTIONS = frozenset({"mouse_through"})
-
-
-def _drop_removed_menu_actions(nodes):
-    kept = []
-    for node in nodes:
-        if not isinstance(node, dict):
-            kept.append(node)
-            continue
-        if (node.get("type") == "action"
-                and str(node.get("id") or "") in _MENU_LAYOUT_DROPPED_ACTIONS):
-            continue
-        children = node.get("children")
-        if isinstance(children, list):
-            node["children"] = _drop_removed_menu_actions(children)
-        kept.append(node)
-    return kept
+# 已退役的右键菜单动作：用户旧布局里的残留节点载入时就地剔除——否则菜单编辑器
+# 会把它一直回存成「此平台不可用」（docs/SETTINGS-CHANGE-GATES.md「旧 key/旧入口
+# 有去向」）。mouse_through 的入口收敛到桌宠设置 + 托盘菜单；music_* 与
+# balance/network_info 随音乐播放器/灵动岛退役删除。同名 action id 若将来重新
+# 引入，删掉这里即可。
+_MENU_LAYOUT_DROPPED_ACTIONS = frozenset({
+    "mouse_through",
+    "balance",
+    "network_info",
+    "music_pause",
+    "music_next",
+    "music_prev",
+    "music_quit",
+    "music_lyric_align",
+    "music_open_netease",
+    "music_open_qqmusic",
+    "music_open_kugou",
+    "music_open_soda",
+})
 
 
 def _clean_menu_layout_override(value):
@@ -137,7 +136,9 @@ def _clean_menu_layout_override(value):
     cleaned = copy.deepcopy(value)
     nodes = cleaned.get("nodes")
     if isinstance(nodes, list):
-        cleaned["nodes"] = _drop_removed_menu_actions(nodes)
+        cleaned["nodes"] = prune_menu_nodes(
+            nodes, dropped_actions=_MENU_LAYOUT_DROPPED_ACTIONS
+        )
     return cleaned
 
 
@@ -637,7 +638,21 @@ def _clean_self_talk_texts(value):
 
 VOICE_CHAT_ASR_BACKENDS = ("qwen3", "whisper", "doubao_cloud")
 VOICE_CHAT_TTS_BACKENDS = ("gpt_sovits", "doubao_cloud")
-VOICE_CHAT_DANMAKU_PLATFORMS = ("off", "bili", "douyin")
+#: 旧版公开核心的直播弹幕配置键（已迁出到私有直播插件）：公开核心不再登记默认值/
+#: 白名单/归一化，旧 config.json 里残留的键读取期忽略且不崩；插件首次启用时按此
+#: 清单做一次性迁移（读取原始配置或迁移后接管）。
+VOICE_CHAT_LEGACY_LIVE_KEYS = (
+    "voice_chat_danmaku_enabled",
+    "voice_chat_danmaku_platform",
+    "voice_chat_danmaku_room_id",
+    "voice_chat_danmaku_bili_room_id",
+    "voice_chat_danmaku_douyin_live_id",
+    "voice_chat_danmaku_cli_path",
+    "voice_chat_danmaku_douyinlive_dir",
+    "voice_chat_danmaku_batch_window_ms",
+    "voice_chat_danmaku_cooldown_ms",
+    "voice_chat_danmaku_speak",
+)
 #: 显卡探测缓存显存上限（MB）：只做脏值护栏（1TB）。
 VOICE_CHAT_HW_VRAM_MAX_MB = 1024 * 1024
 
@@ -645,15 +660,12 @@ VOICE_CHAT_HW_VRAM_MAX_MB = 1024 * 1024
 #: 让端点永远判不出来"的护栏；默认值与 pet/voice_chat/service.py 的构造默认一致。
 VOICE_CHAT_ENDPOINT_MAX_MS = 10000
 VOICE_CHAT_ENDPOINT_MAX_RMS = 32768
-#: 弹幕批处理窗口 / 冷却上限：同样只做护栏（方向文档 §6 的相关性筛选+限流）。
-VOICE_CHAT_DANMAKU_MAX_WINDOW_MS = 60000
-VOICE_CHAT_DANMAKU_MAX_COOLDOWN_MS = 600000
 #: 设备序号上限：waveOut / 采集设备的序号远小于这个值，越界只可能是脏数据。
 VOICE_CHAT_DEVICE_MAX_INDEX = 1024
 
 
 def _clean_voice_chat_text(value, maximum: int = 500) -> str:
-    """语音对话/弹幕文本键：只收字符串、去首尾空白、按字段上限截断。
+    """语音对话文本键：只收字符串、去首尾空白、按字段上限截断。
 
     非字符串一律 ``""``（= 没填）：列表/字典的 stringify 结果既没有意义，
     也会把脏值带进消费方的 URL/路径解析。
@@ -926,6 +938,9 @@ class Config:
             # decide_and_freeze 在启动早期写回）；判定后为
             # {"version": 1, "enabled": [...]}。合法空列表 = 用户明确选择纯核心。
             "feature_activation": None,
+            # 首次使用向导完成版本：0=未看过（首次启动自动弹出），1=已完成或跳过。
+            # 全局键（不进 PER_PET 档案）；设置页可重开向导，清空配置后重新出现。
+            "onboarding_version": 0,
             "rx": None,
             "ry": None,
             "screen_name": None,
@@ -1039,39 +1054,33 @@ class Config:
             # 待办语音播报：复用语音报时服务的音频通道（音色/语速/音调/音量同报时），
             # 故不新增独立的语音参数键。默认关闭（主动打扰型能力）。
             "todo_reminder_speak": False,  # 待办提醒是否语音播报
-            # 语音报时（edge-tts 在线 TTS + 台词/歌词每天整套换新、日内顺序轮换）
+            # 语音报时（pet/tts 注册表：默认豆包云 / 本地 GPT-SoVITS；台词/歌词每天整套换新、日内顺序轮换）
             "voice_chime_enabled": False,  # 语音报时总开关（默认关闭：主动打扰型功能，用户显式开启）
             "voice_chime_schedule": "hourly",  # hourly / every_30 / every_15 / every_5 / every_minute / custom
             "voice_chime_custom_times": "",  # 自定义时间点（HH:MM 逗号分隔，custom 模式生效）
-            "voice_chime_voice": "zh-CN-XiaoxiaoNeural",  # edge-tts 音色
-            "voice_chime_rate": 0,  # 语速偏移（%），-100~100
-            "voice_chime_pitch": 0,  # 音调偏移（Hz），-50~50
             "voice_chime_volume": 80,  # 播放音量（0~100）
             "voice_chime_show_bubble": True,  # 报时气泡开关
             "voice_chime_show_quote": True,  # 台词/歌词开关
             "voice_chime_custom_quotes_zh": "",  # 自定义中文台词/歌词（一行一条，留空回退内置库）
             "voice_chime_custom_quotes_en": "",  # 自定义英文台词/歌词（一行一条，留空回退内置库）
             "chat_reply_voice_enabled": False,  # 助手回复朗读（默认关：主动打扰型；复用报时服务的音频通道）
+            "update_auto_update": False,  # 应用自动更新开关（默认关闭；开启后仅空闲且无服务运行时执行）
+            "update_channel": "stable",  # 更新频道（仅 stable）
             "chat_memory_enabled": True,  # 对话全局记忆注入总开关（档 A 手动钉；关 = system 不附「关于用户的记忆」段）
             "chat_memory_auto_extract": True,  # 档 B：回复后静默自动提炼记忆（默认开：被动形成；关 = 只手动钉）
             "chat_memory_extract_interval": 5,  # 提炼频率：每 N 轮回复提炼一次（1=每轮；共创者定稿 5）
-            # 合成后端：edge（edge-tts，免 Key）/ mimo（小米 MiMo TTS，OpenAI 兼容接口，
-            # API Key 存系统钥匙串）/ sapi（Windows 本地语音）/ doubao（豆包 2.0）；
-            # 主后端失败时按 fallback 自动回退另一个。
-            # 默认 edge（2026-10-13 改，原为 mimo）：面向公众发包时，陌生人装上就要能听见
-            # 声音——mimo / doubao 都要用户自备 API Key，拿它们当默认等于新装即静音；
-            # edge 不需要任何凭据，且失败照走既有自动回退。只改仓库默认值，不动任何人
-            # 本机 config.json 里的显式取值。
+            "memory_semantic_enabled": True,  # 记忆语义召回开关（默认开；语义模型缺失/失败自动退化关键词匹配）
+            "chat_memory_external_write": True,  # 外部内容写入记忆开关（默认开；外部内容只作不可信外部资料）
+            # 合成后端：doubao（豆包云 2.0，默认）/ gpt_sovits（本地 GPT-SoVITS）；
+            # 主后端失败时按 voice_chime_tts_fallback 自动回退另一个。
+            # 旧配置里的 edge / mimo / sapi 后端取值自动迁移到 doubao；旧版遗留的
+            # 平铺键已退役，读取旧 config.json 时未知键直接忽略。只改仓库默认值，
+            # 不动任何人本机 config.json 里的显式取值。
             "voice_chime_tts_backend": "doubao",  # doubao / gpt_sovits（旧 edge/mimo/sapi 自动迁移到 doubao）
             "voice_chime_tts_fallback": True,  # 主后端失败自动回退另一个新后端
-            "voice_chime_mimo_model": "mimo-v2.5-tts",  # 或 mimo-v2.5-tts-voicedesign
-            "voice_chime_mimo_voice": "冰糖",  # 内置音色 id（中文名即 id）
-            "voice_chime_mimo_style": "",  # 风格指令（自然语言，留空用模型默认）
-            "voice_chime_sapi_voice": "",  # SAPI5 本地音色（留空＝自动挑中文音色）
-            "voice_chime_sapi_rate": 0,  # SAPI5 语速 −10..10（0 为系统默认）
             "voice_chime_doubao_speaker": "zh_female_peiqi_uranus_bigtts",  # 豆包 2.0 音色
             "voice_chime_doubao_pitch": 15,  # 豆包本地变调百分比（0–30）
-            # —— 实时语音对话 + 直播弹幕（蓝图 §5.1；全部**进程级全局键**）——
+            # —— 实时语音对话（蓝图 §5.1；全部**进程级全局键**）——
             # 麦克风、播放设备、后端与端点参数都只有一份，不随每宠不同（不进
             # PER_SLOT_SETTING_KEYS：每宠各存一份就是双真值）。
             # 总开关默认关：主动打扰型能力，与 voice_chime_enabled 同口径。
@@ -1101,6 +1110,10 @@ class Config:
             # 目录空 = 完全不管理本地服务：autostart 默认 True 也不会凭空起进程。
             "voice_chat_tts_autostart": True,
             "voice_chat_tts_service_dir": "",  # GPT-SoVITS 整合包目录（如 D:\GPT-SoVITS-v5）
+            # 切云后下次启动自动重试本地的内部状态键（默认空 = 无待重试）：
+            # 由本地语音回退弹窗写入，启动时恢复后清空；不提供设置页 UI。
+            "voice_chat_local_retry_asr": "",  # "" / whisper / qwen3
+            "voice_chat_local_retry_tts": "",  # "" / gpt_sovits
             # 显卡探测缓存（蓝图 §4.5）：factory 首次构建时后台探测写入一次；
             # vram_mb = -1 表示尚未探测（探测过但无可用 N 卡写 0）。
             "voice_chat_hw_gpu_name": "",
@@ -1117,25 +1130,10 @@ class Config:
             "voice_chat_endpoint_short_ms": 160,
             "voice_chat_endpoint_long_ms": 450,
             "voice_chat_endpoint_rms": 300,
-            # —— 直播弹幕（与麦克风同级的第二路输入；蓝图 §5.1）——
-            # cookie 属敏感信息：走 keyring（secret_ref voice_chat/danmaku_cookie），
-            # **不进 config.json**，与云密钥同一纪律。
-            "voice_chat_danmaku_enabled": False,
-            "voice_chat_danmaku_platform": "off",  # off / bili / douyin
-            # 房间号按平台分键；旧 voice_chat_danmaku_room_id 保留为兼容镜像
-            # （迁移时按当前平台回填对应平台键，写回时随当前平台同步）。
-            "voice_chat_danmaku_room_id": "",  # 旧键：当前平台房间号兼容镜像
-            "voice_chat_danmaku_bili_room_id": "",  # B站直播间号
-            "voice_chat_danmaku_douyin_live_id": "",  # 抖音直播间号
-            # 扫码登录用的 bit 可执行文件路径覆盖；空 = 按提取台同序自动查找
-            "voice_chat_danmaku_cli_path": "",
-            # douyinLive 外部服务目录覆盖；空 = D:\douyinLive → PATH 自动查找
-            "voice_chat_danmaku_douyinlive_dir": "",
-            "voice_chat_danmaku_batch_window_ms": 2000,  # 批处理聚合窗口
-            "voice_chat_danmaku_cooldown_ms": 3000,  # 弹幕回复冷却（限流）
-            "voice_chat_danmaku_speak": True,  # 弹幕回复是否语音朗读（S2 消费）
-            # 启动进度弹窗首启标记：全就绪写入 True 后不再弹（失败/警告仍会显示）
+            # 启动进度气泡首启标记（兼容保留）：启动进度气泡现每次启动都展示，
+            # 全部就绪后自动收起；失败/警告保持显示。此键仍按原语义记录首启成功。
             "voice_chat_startup_dialog_seen": False,
+            "voice_chat_memory_enabled": True,  # 语音对话记忆开关（默认开；受 chat_memory_enabled 总开关约束，只记录说出口的用户文本）
             # 节日提醒（农历/24 节气/西方节日；命中当日用气泡告知并附氛围匹配文案）。
             # 总开关默认关闭：属"主动打扰"型功能，升级后不应突然冒出来，由用户显式开启。
             "festival_reminder_enabled": False,  # 节日提醒总开关
@@ -1430,11 +1428,13 @@ class Config:
             "chat_memory_enabled",
             "chat_memory_auto_extract",
             "chat_memory_extract_interval",
+            "memory_semantic_enabled",
+            "chat_memory_external_write",
+            "update_auto_update",
+            "update_channel",
+            "voice_chat_memory_enabled",
             "voice_chime_schedule",
             "voice_chime_custom_times",
-            "voice_chime_voice",
-            "voice_chime_rate",
-            "voice_chime_pitch",
             "voice_chime_volume",
             "voice_chime_show_bubble",
             "voice_chime_show_quote",
@@ -1442,14 +1442,9 @@ class Config:
             "voice_chime_custom_quotes_en",
             "voice_chime_tts_backend",
             "voice_chime_tts_fallback",
-            "voice_chime_mimo_model",
-            "voice_chime_mimo_voice",
-            "voice_chime_mimo_style",
-            "voice_chime_sapi_voice",
-            "voice_chime_sapi_rate",
             "voice_chime_doubao_speaker",
             "voice_chime_doubao_pitch",
-            # 实时语音对话 + 直播弹幕（蓝图 §5.1；进程级全局键）
+            # 实时语音对话（蓝图 §5.1；进程级全局键）
             "voice_chat_enabled",
             "voice_chat_asr_backend",
             "voice_chat_asr_url",
@@ -1468,6 +1463,8 @@ class Config:
             "voice_chat_tts_voice",
             "voice_chat_tts_autostart",
             "voice_chat_tts_service_dir",
+            "voice_chat_local_retry_asr",
+            "voice_chat_local_retry_tts",
             "voice_chat_hw_gpu_name",
             "voice_chat_hw_vram_mb",
             "voice_chat_hw_local_recommended",
@@ -1479,16 +1476,6 @@ class Config:
             "voice_chat_endpoint_short_ms",
             "voice_chat_endpoint_long_ms",
             "voice_chat_endpoint_rms",
-            "voice_chat_danmaku_enabled",
-            "voice_chat_danmaku_platform",
-            "voice_chat_danmaku_room_id",
-            "voice_chat_danmaku_bili_room_id",
-            "voice_chat_danmaku_douyin_live_id",
-            "voice_chat_danmaku_cli_path",
-            "voice_chat_danmaku_douyinlive_dir",
-            "voice_chat_danmaku_batch_window_ms",
-            "voice_chat_danmaku_cooldown_ms",
-            "voice_chat_danmaku_speak",
             "voice_chat_startup_dialog_seen",
             "festival_reminder_enabled",
             "festival_reminder_cn",
@@ -1532,6 +1519,7 @@ class Config:
             "hotkey_screen_capture",
             "hotkey_voice_chat",
             "feature_activation",
+            "onboarding_version",
         ):
             if key not in raw:
                 continue
@@ -1824,6 +1812,10 @@ class Config:
     def _normalize_pet_settings(self):
         target = str(self.data.get("harness_launch_target") or "auto").strip().lower()
         self.data["harness_launch_target"] = target if target in ("auto", "service", "web", "desktop") else "auto"
+        # 首次使用向导完成版本：整数 0=未完成，>=1=已完成/跳过；脏值回 0（首次启动
+        # 仍会弹向导，不能让手改的字符串/容器阻断 Config 构造或误判已完成）。
+        self.data["onboarding_version"] = int(_float_or_default(
+            self.data.get("onboarding_version"), 0.0, 0.0, 1000000.0))
         dialogue_mode = str(self.data.get("dialogue_mode") or "legacy").lower()
         self.data["dialogue_mode"] = dialogue_mode if dialogue_mode in {"legacy", "whale_maid", "custom"} else "legacy"
         raw_phrases = self.data.get("dialogue_phrases")
@@ -1850,6 +1842,7 @@ class Config:
         self.data["animation_gap_seconds"] = _float_or_default(self.data.get("animation_gap_seconds"), DEFAULT_ANIMATION_GAP_SECONDS, 0.0, 3600.0)
         self.data["self_talk_voice_precache_enabled"] = _bool_or_default(self.data.get("self_talk_voice_precache_enabled"), False)
         self.data["cursor_hidden_passthrough"] = _bool_or_default(self.data.get("cursor_hidden_passthrough"), True)
+        self.data["update_channel"] = "stable" if str(self.data.get("update_channel") or "").strip().lower() == "stable" else "stable"
         self.data["allow_cross_screen"] = _bool_or_default(self.data.get("allow_cross_screen"), False)
         self.data["spawn_inherit_size"] = _bool_or_default(self.data.get("spawn_inherit_size"), True)
         self.data["spawn_scale"] = _float_or_default(self.data.get("spawn_scale"), catalog.DEFAULT_SCALE, 0.1, 4.0)
@@ -1902,9 +1895,9 @@ class Config:
         # 统一走 _float_or_default 再取整（int() 遇 Infinity/NaN 会抛 OverflowError）。
         self.data["pet_volume"] = int(_float_or_default(
             self.data.get("pet_volume"), 100.0, 0.0, 100.0))
-        # 实时语音对话 + 直播弹幕（蓝图 §5.1）：布尔同规防字符串布尔误开；
+        # 实时语音对话（蓝图 §5.1）：布尔同规防字符串布尔误开；
         # 枚举先 str() 再判成员（list/dict 脏值不抛 unhashable）；文本只收字符串；
-        # 端点/批处理窗口/冷却夹进护栏区间；设备 -1 = 系统默认（负数/脏值一律 -1）。
+        # 端点夹进护栏区间；设备 -1 = 系统默认（负数/脏值一律 -1）。
         self.data["voice_chat_enabled"] = _bool_or_default(
             self.data.get("voice_chat_enabled"), False)
         self.data["voice_chat_asr_backend"] = _clean_voice_chat_choice(
@@ -1946,6 +1939,13 @@ class Config:
             self.data.get("voice_chat_tts_autostart"), True)
         self.data["voice_chat_tts_service_dir"] = _clean_voice_chat_text(
             self.data.get("voice_chat_tts_service_dir"))
+        # 切云后待重试的原本地后端：只接受合法本地后端，其余（含脏容器）归一 ""。
+        self.data["voice_chat_local_retry_asr"] = _clean_voice_chat_choice(
+            self.data.get("voice_chat_local_retry_asr"),
+            ("whisper", "qwen3"), "")
+        self.data["voice_chat_local_retry_tts"] = _clean_voice_chat_choice(
+            self.data.get("voice_chat_local_retry_tts"),
+            ("gpt_sovits",), "")
         # 显卡探测缓存：名字文本截断；显存 -1=未探测、其余夹到 [0, 1TB]；
         # 布尔走标准闸防手改字符串布尔误开。
         self.data["voice_chat_hw_gpu_name"] = _clean_voice_chat_text(
@@ -1976,44 +1976,7 @@ class Config:
         self.data["voice_chat_endpoint_rms"] = int(_float_or_default(
             self.data.get("voice_chat_endpoint_rms"), 300.0, 0.0,
             VOICE_CHAT_ENDPOINT_MAX_RMS))
-        self.data["voice_chat_danmaku_enabled"] = _bool_or_default(
-            self.data.get("voice_chat_danmaku_enabled"), False)
-        self.data["voice_chat_danmaku_platform"] = _clean_voice_chat_choice(
-            self.data.get("voice_chat_danmaku_platform"),
-            VOICE_CHAT_DANMAKU_PLATFORMS, "off")
-        legacy_room = _clean_voice_chat_text(
-            self.data.get("voice_chat_danmaku_room_id"), 64)
-        bili_room = _clean_voice_chat_text(
-            self.data.get("voice_chat_danmaku_bili_room_id"), 64)
-        douyin_live = _clean_voice_chat_text(
-            self.data.get("voice_chat_danmaku_douyin_live_id"), 64)
-        platform = self.data["voice_chat_danmaku_platform"]
-        # 旧键迁移：只在两个平台键都还空时把旧值填进对应平台键（旧键同时也被
-        # 当作当前平台镜像；已有平台键时不再把镜像复制到另一个平台）。
-        if legacy_room and not bili_room and not douyin_live:
-            if platform == "douyin":
-                douyin_live = legacy_room
-            else:
-                bili_room = legacy_room
-        self.data["voice_chat_danmaku_bili_room_id"] = bili_room
-        self.data["voice_chat_danmaku_douyin_live_id"] = douyin_live
-        # 旧键保持为「当前平台房间号」兼容镜像：运行期消费方仍读旧键
-        self.data["voice_chat_danmaku_room_id"] = (
-            douyin_live if platform == "douyin" else bili_room)
-        self.data["voice_chat_danmaku_cli_path"] = _clean_voice_chat_text(
-            self.data.get("voice_chat_danmaku_cli_path"))
-        self.data["voice_chat_danmaku_douyinlive_dir"] = _clean_voice_chat_text(
-            self.data.get("voice_chat_danmaku_douyinlive_dir"))
-        self.data["voice_chat_danmaku_batch_window_ms"] = int(_float_or_default(
-            self.data.get("voice_chat_danmaku_batch_window_ms"), 2000.0, 0.0,
-            VOICE_CHAT_DANMAKU_MAX_WINDOW_MS))
-        self.data["voice_chat_danmaku_cooldown_ms"] = int(_float_or_default(
-            self.data.get("voice_chat_danmaku_cooldown_ms"), 3000.0, 0.0,
-            VOICE_CHAT_DANMAKU_MAX_COOLDOWN_MS))
-        # 弹幕是否朗读（默认开，S2 消费）与启动进度弹窗首启标记（默认未见）：
-        # 布尔一律走标准闸，防手改字符串布尔误开/误关。
-        self.data["voice_chat_danmaku_speak"] = _bool_or_default(
-            self.data.get("voice_chat_danmaku_speak"), True)
+        # 启动进度弹窗首启标记（默认未见）：布尔走标准闸，防手改字符串布尔误开/误关。
         self.data["voice_chat_startup_dialog_seen"] = _bool_or_default(
             self.data.get("voice_chat_startup_dialog_seen"), False)
         # 免打扰（issue #208）：默认时长归一到一个合法档位（手改成 7 分钟不该让
@@ -2096,6 +2059,10 @@ class Config:
             ("chat_reply_voice_enabled", False),
             ("chat_memory_enabled", True),
             ("chat_memory_auto_extract", True),
+            ("memory_semantic_enabled", True),
+            ("chat_memory_external_write", True),
+            ("voice_chat_memory_enabled", True),
+            ("update_auto_update", False),
             ("festival_reminder_enabled", False),
             ("festival_reminder_cn", True),
             ("festival_reminder_solar_terms", True),
@@ -2219,8 +2186,13 @@ class Config:
             "todo_reminder_enabled",
             "todo_reminder_lead_minutes",
             "todo_reminder_speak",
+            "memory_semantic_enabled",
+            "chat_memory_external_write",
+            "voice_chat_memory_enabled",
+            "update_auto_update",
+            "update_channel",
             "pet_volume",
-            # 实时语音对话 + 直播弹幕：布尔/枚举/数值/设备/热键需要归一化（freetext
+            # 实时语音对话：布尔/枚举/数值/设备/热键需要归一化（freetext
             # 的 URL/路径/参考文本没有可归一的东西，不进这个触发集合——例外是
             # service_dir：它直接进 Popen(cwd=...)，尾随空格就是「目录不存在」）。
             "voice_chat_enabled",
@@ -2231,6 +2203,8 @@ class Config:
             "voice_chat_tts_voice",
             "voice_chat_tts_autostart",
             "voice_chat_tts_service_dir",
+            "voice_chat_local_retry_asr",
+            "voice_chat_local_retry_tts",
             "voice_chat_hw_gpu_name",
             "voice_chat_hw_vram_mb",
             "voice_chat_hw_local_recommended",
@@ -2243,16 +2217,6 @@ class Config:
             "voice_chat_endpoint_long_ms",
             "voice_chat_endpoint_rms",
             "hotkey_voice_chat",
-            "voice_chat_danmaku_enabled",
-            "voice_chat_danmaku_platform",
-            "voice_chat_danmaku_room_id",
-            "voice_chat_danmaku_bili_room_id",
-            "voice_chat_danmaku_douyin_live_id",
-            "voice_chat_danmaku_cli_path",
-            "voice_chat_danmaku_douyinlive_dir",
-            "voice_chat_danmaku_batch_window_ms",
-            "voice_chat_danmaku_cooldown_ms",
-            "voice_chat_danmaku_speak",
             "voice_chat_startup_dialog_seen",
             "proactive_screen",
             "hotkey_open_chat",
@@ -2279,6 +2243,7 @@ class Config:
             "weather_city",
             "weather_city_list",
             "weather_city_codes",
+            "onboarding_version",
         }:
             self._normalize_pet_settings()
             # 本次显式赋的键是**整值替换**，不是"用户删了里面的子键"：把它的规范化

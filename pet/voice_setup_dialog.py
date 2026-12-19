@@ -42,6 +42,9 @@ log = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ASR_MODEL_URL = "https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+QWEN3_ASR_MODEL_URL = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B"
+ASR_MODEL_URLS = {"whisper": ASR_MODEL_URL, "qwen3": QWEN3_ASR_MODEL_URL}
+ASR_MODEL_LABELS = {"whisper": "faster-whisper-large-v3-turbo", "qwen3": "Qwen3-ASR-0.6B"}
 LOCAL_ASR_GUIDE = "LOCAL-ASR-安装指引.md"
 GPT_SOVITS_GUIDE = "GPT-SOVITS-安装指引.md"
 DOUBAO_SECRET = "voice_chat/doubao_key"
@@ -133,28 +136,51 @@ def _recheck_cb(recheck):
 
 def _default_asr_manager(config):
     try:
-        from realtime_voice_chat.asr_service import LocalAsrServiceManager
+        from realtime_voice_chat.asr_service import (
+            LocalAsrServiceManager,
+            normalize_local_asr_backend,
+            state_file_name_for_backend,
+        )
 
         base_dir = getattr(config, "dir", None)
+        backend = normalize_local_asr_backend(
+            _cfg(config, "voice_chat_asr_backend", "whisper"))
         status_path = (
-            str(Path(base_dir) / "voice-asr-service.json") if base_dir else ""
+            str(Path(base_dir) / state_file_name_for_backend(backend))
+            if base_dir else ""
         )
         return LocalAsrServiceManager(
             service_dir=str(_cfg(config, "voice_chat_asr_service_dir", "") or "").strip(),
             url=(
                 str(_cfg(config, "voice_chat_asr_url", "") or "").strip()
-                or voice_factory.DEFAULT_LOCAL_ASR_URL
+                or voice_factory.default_local_asr_url(backend)
             ),
             status_path=status_path,
             model_dir=str(_cfg(config, "voice_chat_asr_model_dir", "") or "").strip(),
             model="",
             device=str(_cfg(config, "voice_chat_asr_device", "auto") or "auto").strip() or "auto",
             config_dir=str(base_dir) if base_dir else "",
+            language=str(_cfg(config, "voice_chat_asr_language", "zh") or "zh").strip() or "zh",
+            backend=backend,
             log=lambda *_args: None,
         )
     except Exception:
         log.debug("构造本地语音识别服务管理器失败", exc_info=True)
         return None
+
+
+def _tts_service_dir(config) -> str:
+    """GPT-SoVITS 服务目录：手填优先，留空则使用已安装的 ``tts-gpt-sovits`` 服务包。"""
+    raw = str(_cfg(config, "voice_chat_tts_service_dir", "") or "").strip()
+    if raw:
+        return raw
+    try:
+        from .service_pack_host import resolve_tts_service_dir
+
+        return resolve_tts_service_dir(config)
+    except Exception:
+        log.debug("解析本地 TTS 服务包目录失败", exc_info=True)
+        return ""
 
 
 def _default_tts_manager(config):
@@ -166,7 +192,7 @@ def _default_tts_manager(config):
             str(Path(base_dir) / "voice-tts-service.json") if base_dir else ""
         )
         return GptSovitsServiceManager(
-            service_dir=str(_cfg(config, "voice_chat_tts_service_dir", "") or "").strip(),
+            service_dir=_tts_service_dir(config),
             url=(
                 str(_cfg(config, "voice_chat_tts_url", "") or "").strip()
                 or "http://127.0.0.1:9880"
@@ -180,7 +206,7 @@ def _default_tts_manager(config):
 
 
 def _tts_path_problem(config) -> str:
-    service_dir = str(_cfg(config, "voice_chat_tts_service_dir", "") or "").strip()
+    service_dir = _tts_service_dir(config)
     if not service_dir or not os.path.isdir(service_dir):
         return "缺少 GPT-SoVITS 安装目录"
     exe_name = "python.exe" if os.name == "nt" else "python"
@@ -278,11 +304,13 @@ def collect_voice_setup_issues(
         issues.append({
             "id": "doubao_key",
             "title": "缺少豆包云密钥",
-            "reason": f"当前使用豆包云{joined}，需要在「语音对话」里填写豆包云 API Key。",
-            "settings_page": "voice_chat",
+            "reason": f"当前使用豆包云{joined}，需要在「模型与 API → 语音合成」里填写豆包云 API Key。",
+            "settings_page": "models",
             "actions": [
-                ("去「语音对话」配置",
-                 _settings_cb(open_settings, "voice_chat")),
+                ("去「模型与 API」填写",
+                 _settings_cb(open_settings, "models")),
+                ("改用本地语音包",
+                 _settings_cb(open_settings, "models")),
             ],
         })
 
@@ -293,8 +321,9 @@ def collect_voice_setup_issues(
                 "id": "asr_service",
                 "title": "本地语音识别服务不可用",
                 "reason": "没有找到本地语音识别服务管理组件。",
-                "settings_page": "voice_chat",
+                "settings_page": "models",
                 "actions": [
+                    ("下载本地语音包", _settings_cb(open_settings, "models")),
                     ("打开安装指引", _guide_cb(open_guide, LOCAL_ASR_GUIDE)),
                     ("重新检查", _recheck_cb(recheck)),
                 ],
@@ -312,8 +341,9 @@ def collect_voice_setup_issues(
                     "id": "asr_service",
                     "title": "本地语音识别服务状态查询失败",
                     "reason": failed_query,
-                    "settings_page": "voice_chat",
+                    "settings_page": "models",
                     "actions": [
+                        ("下载本地语音包", _settings_cb(open_settings, "models")),
                         ("打开安装指引", _guide_cb(open_guide, LOCAL_ASR_GUIDE)),
                         ("重新检查", _recheck_cb(recheck)),
                     ],
@@ -326,21 +356,23 @@ def collect_voice_setup_issues(
                         "id": "asr_service",
                         "title": "本地语音识别服务未安装",
                         "reason": reason or "还没有安装本地语音识别运行环境，安装后才能离线转写。",
-                        "settings_page": "voice_chat",
+                        "settings_page": "models",
                         "actions": [
+                            ("下载本地语音包", _settings_cb(open_settings, "models")),
                             ("打开安装指引", _guide_cb(open_guide, LOCAL_ASR_GUIDE)),
-                            ("去设置安装", _settings_cb(open_settings, "voice_chat")),
                             ("重新检查", _recheck_cb(recheck)),
                         ],
                     })
                 elif state == "model_missing":
+                    asr_key = "qwen3" if asr_backend == "qwen3" else "whisper"
                     issues.append({
                         "id": "asr_service",
                         "title": "本地语音识别模型未下载",
-                        "reason": reason or "需要下载 faster-whisper-large-v3-turbo 模型文件。",
-                        "settings_page": "voice_chat",
+                        "reason": reason or f"需要下载 {ASR_MODEL_LABELS[asr_key]} 模型文件。",
+                        "settings_page": "models",
                         "actions": [
-                            ("下载模型", _url_cb(open_url, ASR_MODEL_URL)),
+                            ("下载本地语音包", _settings_cb(open_settings, "models")),
+                            ("下载模型", _url_cb(open_url, ASR_MODEL_URLS[asr_key])),
                             ("打开安装指引", _guide_cb(open_guide, LOCAL_ASR_GUIDE)),
                             ("重新检查", _recheck_cb(recheck)),
                         ],
@@ -360,11 +392,11 @@ def collect_voice_setup_issues(
                         "id": "asr_service",
                         "title": title,
                         "reason": reason or default_reason,
-                        "settings_page": "voice_chat",
+                        "settings_page": "models",
                         "actions": [
+                            ("下载本地语音包", _settings_cb(open_settings, "models")),
                             ("打开安装指引", _guide_cb(open_guide, LOCAL_ASR_GUIDE)),
                             ("重新检查", _recheck_cb(recheck)),
-                            ("去设置", _settings_cb(open_settings, "voice_chat")),
                         ],
                     })
                 elif state == "stopped":
@@ -378,9 +410,9 @@ def collect_voice_setup_issues(
                         "id": "asr_service",
                         "title": "本地语音识别服务未启动",
                         "reason": reason or default_reason,
-                        "settings_page": "voice_chat",
+                        "settings_page": "models",
                         "actions": [
-                            ("去设置启动", _settings_cb(open_settings, "voice_chat")),
+                            ("去设置启动", _settings_cb(open_settings, "models")),
                             ("重新检查", _recheck_cb(recheck)),
                         ],
                     })
@@ -392,9 +424,9 @@ def collect_voice_setup_issues(
                 "id": "tts_ref_audio",
                 "title": "缺少参考音频",
                 "reason": "本地 GPT-SoVITS 需要一段参考音频和对应文本才能克隆音色。",
-                "settings_page": "voice_chat",
+                "settings_page": "models",
                 "actions": [
-                    ("去设置配置", _settings_cb(open_settings, "voice_chat")),
+                    ("去设置配置", _settings_cb(open_settings, "models")),
                     ("打开安装指引", _guide_cb(open_guide, GPT_SOVITS_GUIDE)),
                 ],
             })
@@ -404,10 +436,10 @@ def collect_voice_setup_issues(
                 "id": "tts_install",
                 "title": "GPT-SoVITS 未安装或不完整",
                 "reason": problem,
-                "settings_page": "voice_chat",
+                "settings_page": "models",
                 "actions": [
+                    ("下载本地语音包", _settings_cb(open_settings, "models")),
                     ("打开安装指引", _guide_cb(open_guide, GPT_SOVITS_GUIDE)),
-                    ("去设置安装", _settings_cb(open_settings, "voice_chat")),
                 ],
             })
         else:
@@ -425,7 +457,7 @@ def collect_voice_setup_issues(
                         "id": "tts_service",
                         "title": "本地语音合成服务状态查询失败",
                         "reason": failed_query,
-                        "settings_page": "voice_chat",
+                        "settings_page": "models",
                         "actions": [
                             ("打开安装指引", _guide_cb(open_guide, GPT_SOVITS_GUIDE)),
                             ("重新检查", _recheck_cb(recheck)),
@@ -444,11 +476,11 @@ def collect_voice_setup_issues(
                             "id": "tts_service",
                             "title": "本地语音合成服务启动失败",
                             "reason": reason or default_reason,
-                            "settings_page": "voice_chat",
+                            "settings_page": "models",
                             "actions": [
+                                ("下载本地语音包", _settings_cb(open_settings, "models")),
                                 ("打开安装指引", _guide_cb(open_guide, GPT_SOVITS_GUIDE)),
                                 ("重新检查", _recheck_cb(recheck)),
-                                ("去设置", _settings_cb(open_settings, "voice_chat")),
                             ],
                         })
                     elif state == "stopped":
@@ -462,10 +494,10 @@ def collect_voice_setup_issues(
                             "id": "tts_service",
                             "title": "本地语音合成服务未运行",
                             "reason": reason or default_reason,
-                            "settings_page": "voice_chat",
+                            "settings_page": "models",
                             "actions": [
                                 ("打开安装指引", _guide_cb(open_guide, GPT_SOVITS_GUIDE)),
-                                ("去设置启动", _settings_cb(open_settings, "voice_chat")),
+                                ("去设置启动", _settings_cb(open_settings, "models")),
                                 ("重新检查", _recheck_cb(recheck)),
                             ],
                         })
@@ -476,10 +508,10 @@ def collect_voice_setup_issues(
             "id": "voice_error",
             "title": "语音对话启动失败",
             "reason": error_text,
-            "settings_page": "voice_chat",
+            "settings_page": "models",
             "actions": [
                 ("重新检查", _recheck_cb(recheck)),
-                ("打开设置", _settings_cb(open_settings, "voice_chat")),
+                ("打开设置", _settings_cb(open_settings, "models")),
             ],
         })
     return issues

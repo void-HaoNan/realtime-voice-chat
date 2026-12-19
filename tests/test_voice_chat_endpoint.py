@@ -93,3 +93,30 @@ def test_new_utterance_after_definite():
 
 # 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
 pytestmark = pytest.mark.core
+
+
+# ---- 迟滞起始门限 + 最短语音（Amadeus 能量回退同思路）----
+
+def test_single_noise_frame_below_start_threshold_is_ignored():
+    det = EndpointDetector(rms_threshold=300, min_speech_ms=200)
+    noise = struct.pack("<" + "h" * 1600, *([350] * 1600))  # 100ms，高于结束但低于起始 600
+    assert det.feed(noise) == []
+    assert det.feed(_ms(600)) == []
+    assert det._speaking is False
+
+
+def test_min_speech_requires_two_voiced_frames_before_speech_start():
+    det = EndpointDetector(rms_threshold=300, min_speech_ms=200)
+    assert det.feed(VOICE) == []  # 100ms < 200ms
+    assert det.feed(VOICE) == [SPEECH_START]
+
+
+def test_hysteresis_keeps_speaking_between_start_and_end_threshold():
+    det = EndpointDetector(rms_threshold=300, short_ms=160, long_ms=450,
+                           min_speech_ms=200)
+    assert det.feed(VOICE) == []
+    assert det.feed(VOICE) == [SPEECH_START]
+    mid = struct.pack("<" + "h" * 1600, *([400] * 1600))
+    assert det.feed(mid) == []  # 400 >= 结束阈值 300：仍算续说
+    assert det.feed(_ms(200)) == [PROBABLE_END]
+    assert det.feed(mid) == [SPEECH_RESUME]

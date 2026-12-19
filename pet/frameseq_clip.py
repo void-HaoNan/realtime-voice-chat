@@ -66,6 +66,8 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QImage, QPixmap
 
+from .clip_interval import ClipIntervalMixin
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_FPS = 24.0
@@ -344,7 +346,7 @@ class _PrefetchWorker(QObject):
         self.deleteLater()
 
 
-class FrameSeqClip(QObject):
+class FrameSeqClip(QObject, ClipIntervalMixin):
     """与 WebMClip 接口兼容的帧序列 clip（链式一次性播放）。"""
 
     frameChanged = Signal(int)
@@ -658,39 +660,6 @@ class FrameSeqClip(QObject):
         self.playback_speed = max(0.1, float(speed))
         if self._running and not self._paused:
             self._apply_interval(self._interval_ms())
-
-    def _apply_interval(self, interval: int) -> None:
-        """落地帧表间隔：同值不重设；运行中真变速排到下一次 timeout 落地。
-
-        对运行中的 QTimer 重设间隔（``setInterval`` / ``start(ms)`` 同语义）会
-        重开倒计时，抹掉当拍已走掉的时间（下一帧最多被推迟一个整间隔）。同值
-        直接不碰；真变了且帧表在跑 → 记 ``_pending_interval``，由 ``_advance``
-        入口落地（那一刻倒计时本来就要重开，零额外代价）。帧表未运行时立即
-        落地（起播前设速率的老语义不变）。
-        """
-        interval = max(1, int(interval))
-        if interval == self._timer.interval():
-            self._pending_interval = None
-            return
-        if self._timer.isActive():
-            self._pending_interval = interval
-            return
-        self._pending_interval = None
-        self._timer.setInterval(interval)
-
-    def _flush_pending_interval(self) -> None:
-        """把排队的间隔落地（由帧表 timeout 入口调用：倒计时刚重开，零代价）。"""
-        pending = self._pending_interval
-        if pending is None:
-            return
-        self._pending_interval = None
-        if pending != self._timer.interval():
-            self._timer.setInterval(pending)
-
-    def _set_interval_now(self, interval: int) -> None:
-        """立即落地间隔（帧表未运行 / 即将 start 的路径：没有倒计时要保）。"""
-        self._pending_interval = None
-        self._timer.setInterval(max(1, int(interval)))
 
     # ---------------------------------------------------------------- 解码层兼容（本实现无 webm 解码层语义，全为良性 no-op）
     def warm_meta(self) -> None:

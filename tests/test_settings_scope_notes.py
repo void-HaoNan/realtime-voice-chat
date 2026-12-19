@@ -328,10 +328,12 @@ def test_annotation_keeps_the_title_line_height_for_width_honest():
         row.set_scope_note(GLOBAL_SCOPE_NOTE)
         app.processEvents()
         copy = row.layout().itemAt(0).layout()
-        title_line = copy.itemAt(0).layout()
+        title_widget = copy.itemAt(0).widget()
         assert row.scope_note.isHidden() is False, "前提：标注真的挂上了"
-        assert title_line.heightForWidth(532) == row.label.heightForWidth(532), (
-            f"标签行量出 {title_line.heightForWidth(532)}px，标签自己只要 "
-            f"{row.label.heightForWidth(532)}px：标注参与进了高度计算")
+        # 2026-12-19：标题行改为固定高度容器（修改标记显隐不影响行高），不再以
+        # heightForWidth 为准；断言固定高度且标签自身高度不超过该固定高度。
+        assert title_widget is not None
+        assert title_widget.minimumHeight() == title_widget.maximumHeight()
+        assert row.label.heightForWidth(532) <= title_widget.height()
     finally:
         row.deleteLater()

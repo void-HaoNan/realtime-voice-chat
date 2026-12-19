@@ -21,7 +21,8 @@ pytest.importorskip("PySide6")
 
 EXPECTED_SIDEBAR = [
     # 2026-12-17：「语音对话」独立成域，紧随「语音」。
-    "常规", "桌宠", "互动", "菜单", "功能", "AI 与对话", "模型与 API", "自动化与联动", "语音", "语音对话", "文件识别", "更新",
+    # 2026-12-19：记忆独立成域（Q6 A），紧随「模型与 API」。
+    "常规", "桌宠", "互动", "菜单", "功能", "AI 与对话", "模型与 API", "记忆", "自动化与联动", "语音", "语音对话", "文件识别", "更新",
 ]
 # 标签键/名：键给代码（稳定），名给用户（可读）。顺序 = 使用顺序。
 # 「天气」（issue #209，2026-10-07）是"桌宠替你看一眼外部数据"的互动面，
@@ -244,8 +245,9 @@ def test_sidebar_spacing_and_row_height_are_not_squeezed(dialog):
     docs/SETTINGS-CHANGE-GATES.md）后按「默认 800×560 装下全部域」重新校准为 31——
     11 × 31 在本机余量 17px，与 10 × 34 时的 19px 相当（间距与行距一个都没动）。
     2026-12-17 新增「语音对话」独立域（11 → 12 域，用户指令）后按同一判据再校准为
-    29（31 / 30 各差 1px，实测本机余量 8px），间距与行距仍然一个都没动。再压行高
-    （< 29）或动间距/行距来多塞域，都不许。
+    29（31 / 30 各差 1px，实测本机余量 8px），间距与行距仍然一个都没动。
+    2026-12-19 新增「记忆」独立域（12 → 13 域，Q6 A，用户指令）后按同一判据校准为 26
+    （13 × 26 实测余量 16px），间距与行距仍然一个都没动。
     """
     from PySide6.QtWidgets import QFrame
 
@@ -255,7 +257,7 @@ def test_sidebar_spacing_and_row_height_are_not_squeezed(dialog):
     assert pane is not None, "侧栏容器没找到"
     assert pane.layout().spacing() == 3, "侧栏布局间距被压过（原值 3）"
     assert dialog.sidebar.spacing() == 1, "侧栏导航行距被压过（原值 1）"
-    assert SIDEBAR_ROW_HEIGHT == 29
+    assert SIDEBAR_ROW_HEIGHT == 26
     assert dialog.sidebar.sizeHintForRow(0) >= SIDEBAR_ROW_HEIGHT
 
 

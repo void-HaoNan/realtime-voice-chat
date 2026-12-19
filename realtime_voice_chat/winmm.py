@@ -140,6 +140,8 @@ WAVE_FORMAT_PCM = 0x0001
 MMSYSERR_NOERROR = 0
 WHDR_DONE = 0x00000001
 CALLBACK_NULL = 0x00000000
+TIME_MS = 0x0001
+TIME_SAMPLES = 0x0002
 
 DEFAULT_POOL_SIZE = 4          # 与 ClickSoundPool._PLAYER_POOL_SIZE 同规模
 MAX_FORMATS = 4                # 同时保持的 (声道, 采样率) 组数上限
@@ -187,6 +189,23 @@ class WAVEOUTCAPSW(ctypes.Structure):
         ("wChannels", ctypes.c_ushort),
         ("wReserved1", ctypes.c_ushort),
         ("dwSupport", ctypes.c_uint32),
+    ]
+
+
+class _MMTIMEUnion(ctypes.Union):
+    _fields_ = [
+        ("ms", ctypes.c_uint32),
+        ("sample", ctypes.c_uint32),
+        ("cb", ctypes.c_uint32),
+        ("ticks", ctypes.c_uint32),
+    ]
+
+
+class MMTIME(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [
+        ("wType", ctypes.c_uint),
+        ("u", _MMTIMEUnion),
     ]
 
 
@@ -417,6 +436,16 @@ class WinmmApi:
         dll.waveOutClose.restype = ctypes.c_uint
         dll.waveOutSetVolume.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         dll.waveOutSetVolume.restype = ctypes.c_uint
+        for name in ("waveOutPause", "waveOutRestart"):
+            func = getattr(dll, name, None)
+            if func is not None:
+                func.argtypes = [ctypes.c_void_p]
+                func.restype = ctypes.c_uint
+        get_position = getattr(dll, "waveOutGetPosition", None)
+        if get_position is not None:
+            get_position.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(MMTIME), ctypes.c_uint]
+            get_position.restype = ctypes.c_uint
         caps = getattr(dll, "waveOutGetDevCapsW", None)
         if caps is not None:
             caps.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
@@ -528,6 +557,37 @@ class WinmmApi:
 
     def set_volume(self, handle: int, packed: int) -> None:
         self._check(self._dll.waveOutSetVolume(self._handle_ref(handle), int(packed)), "waveOutSetVolume")
+
+    def pause(self, handle: int) -> None:
+        """暂停播放（保留队列与播放头，restart 可从原位续播）。"""
+        fn = getattr(self._dll, "waveOutPause", None)
+        if fn is None:
+            raise WinmmError("waveOutPause 不可用")
+        self._check(fn(self._handle_ref(handle)), "waveOutPause")
+
+    def restart(self, handle: int) -> None:
+        """从 pause 处恢复播放。"""
+        fn = getattr(self._dll, "waveOutRestart", None)
+        if fn is None:
+            raise WinmmError("waveOutRestart 不可用")
+        self._check(fn(self._handle_ref(handle)), "waveOutRestart")
+
+    def position_ms(self, handle: int, sample_rate: int = 0) -> int:
+        """当前播放头位置（毫秒）；驱动只回 samples 时按 sample_rate 换算。"""
+        fn = getattr(self._dll, "waveOutGetPosition", None)
+        if fn is None:
+            raise WinmmError("waveOutGetPosition 不可用")
+        position = MMTIME()
+        position.wType = TIME_MS
+        self._check(
+            fn(self._handle_ref(handle), ctypes.byref(position), ctypes.sizeof(MMTIME)),
+            "waveOutGetPosition",
+        )
+        if position.wType == TIME_MS:
+            return max(0, int(position.ms))
+        if position.wType == TIME_SAMPLES and int(sample_rate) > 0:
+            return max(0, int(position.sample) * 1000 // int(sample_rate))
+        return 0
 
 
 # ---------------------------------------------------------------------------

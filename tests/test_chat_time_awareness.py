@@ -1,7 +1,8 @@
-"""对话时间感知：历史用户消息带发送时间，system 附当前时间与距上条消息的间隔。
+"""对话时间感知：历史用户消息带发送时间，当前时间与间隔附在最后一条 user 消息尾部。
 
 时间来自已落盘的 ChatMessage.created_at（旧会话文件本来就有该字段），
-只在发给模型时附加，不改写会话文件。
+只在发给模型时附加，不改写会话文件。system 只保留静态人设/扮演内容，
+便于 provider 命中 prefix cache。
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ def _settings():
     return ChatSettings(default_system_prompt="你是桌宠")
 
 
-def test_history_user_messages_are_stamped_and_system_knows_now_and_gap():
+def test_history_user_messages_are_stamped_and_final_user_knows_now_and_gap():
     sent = datetime(2026, 9, 12, 11, 13, tzinfo=timezone.utc)
     replied = sent + timedelta(seconds=20)
     now = datetime(2026, 10, 12, 2, 30, tzinfo=TZ8)
@@ -36,33 +37,68 @@ def test_history_user_messages_are_stamped_and_system_knows_now_and_gap():
     messages = PromptBuilder().build_messages(_settings(), "cat", history, "我回来啦", now=now)
 
     system = messages[0]["content"]
-    assert system.startswith("你是桌宠\n\n【时间信息】")
-    assert f"当前时间：{_local(now)}" in system
+    assert system == "你是桌宠"
+    assert "【时间信息】" not in system
+    assert "当前时间" not in system
+    final_user = messages[-1]["content"]
+    assert final_user.startswith("我回来啦\n\n<memory_context>\n【时间信息】")
+    assert f"当前时间：{_local(now)}" in final_user
     gap = format_elapsed((now - replied).total_seconds())
-    assert f"距离上一条消息（{_local(replied)}）已经过去约 {gap}" in system
+    assert f"距离上一条消息（{_local(replied)}）已经过去约 {gap}" in final_user
     assert gap.startswith("29 天")
-    # 用户历史消息带时间标记；助手消息原样（防止模型模仿标记）；本轮输入原样
+    assert final_user.endswith("</memory_context>")
+    # 用户历史消息带时间标记；助手消息原样（防止模型模仿标记）
     assert messages[1] == {"role": "user", "content": f"[{_local(sent)}] 早上好"}
     assert messages[2] == {"role": "assistant", "content": "早呀"}
-    assert messages[3] == {"role": "user", "content": "我回来啦"}
 
 
 def test_continuous_conversation_has_no_gap_note():
     now = datetime(2026, 10, 12, 2, 30, tzinfo=TZ8)
     history = [ChatMessage("user", "hi", (now - timedelta(minutes=3)).isoformat())]
-    system = PromptBuilder().build_messages(_settings(), "cat", history, "again", now=now)[0]["content"]
-    assert "当前时间" in system
-    assert "已经过去" not in system
+    messages = PromptBuilder().build_messages(_settings(), "cat", history, "again", now=now)
+    assert "当前时间" not in messages[0]["content"]
+    final_user = messages[-1]["content"]
+    assert final_user.startswith("again\n\n<memory_context>")
+    assert "当前时间" in final_user
+    assert "已经过去" not in final_user
 
 
 def test_new_session_and_unparseable_timestamps_degrade_gracefully():
     now = datetime(2026, 10, 12, 2, 30, tzinfo=TZ8)
     messages = PromptBuilder().build_messages(_settings(), "cat", [], "hi", now=now)
-    assert "当前时间" in messages[0]["content"] and "已经过去" not in messages[0]["content"]
+    assert "当前时间" not in messages[0]["content"]
+    assert "当前时间" in messages[-1]["content"] and "已经过去" not in messages[-1]["content"]
 
     broken = [ChatMessage("user", "旧消息", "not-a-date")]
     messages = PromptBuilder().build_messages(_settings(), "cat", broken, "hi", now=now)
     assert messages[1] == {"role": "user", "content": "旧消息"}
+
+
+def test_system_is_prefix_cache_stable_across_turns():
+    """同人设跨轮：时间、间隔、记忆快照与查询都变，system 仍逐字节一致。"""
+    builder = PromptBuilder()
+    sent = datetime(2026, 9, 12, 11, 13, tzinfo=timezone.utc)
+    now1 = datetime(2026, 10, 12, 2, 30, tzinfo=TZ8)
+    now2 = now1 + timedelta(days=2, hours=5)
+    history = [
+        ChatMessage("user", "早上好", sent.isoformat()),
+        ChatMessage("assistant", "早呀", (sent + timedelta(seconds=20)).isoformat()),
+    ]
+    first = builder.build_messages(
+        _settings(), "cat", history, "我回来啦", now=now1,
+        memory_text="【关于用户的记忆】\n- 我不吃辣",
+    )
+    second = builder.build_messages(
+        _settings(), "cat", history + [ChatMessage("user", "晚饭呢", now1.isoformat())],
+        "今天吃啥", now=now2,
+        memory_text="【关于用户的记忆】\n- 我不吃辣\n- 周三有课",
+    )
+    assert first[0] == second[0] == {"role": "system", "content": "你是桌宠"}
+    assert "【时间信息】" not in first[0]["content"]
+    assert "【关于用户的记忆】" not in first[0]["content"]
+    assert "【时间信息】" in first[-1]["content"]
+    assert "【关于用户的记忆】" in first[-1]["content"]
+    assert first[-1]["content"] != second[-1]["content"]
 
 
 def test_format_elapsed():
@@ -94,7 +130,7 @@ def test_existing_session_file_gets_timestamps_without_being_rewritten(tmp_path)
     messages = PromptBuilder().build_messages(_settings(), "cat", session.messages, "新问题", now=now)
     stamp = _local(datetime(2026, 9, 12, 8, 31, 40, tzinfo=timezone.utc))
     assert messages[1]["content"] == f"[{stamp}] 旧问题"
-    assert "已经过去约 29 天" in messages[0]["content"]
+    assert "已经过去约 29 天" in messages[-1]["content"]
     assert path.read_bytes() == before
     assert session.messages[0].content == "旧问题"
 

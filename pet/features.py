@@ -224,12 +224,12 @@ FEATURES: dict[str, FeatureSpec] = {
     # ============================================================ 第二批：声音
     # 语音 voice —— ENTRY-INVENTORY §语音报时 + §点击朗读 + §TTS 注册表
     #   菜单：registry.py:377-382（voice_chime_now / voice_chime_toggle）
-    #   配置：config.py:1263-1289（20 个 voice_chime_*，含各 TTS 后端字段键）
-    #         + config.py:1155-1157/1116（点击朗读四键）
+    #   配置：config.py 的 12 个 voice_chime_*（报时行为 + 后端选择/豆包参数）
+    #         + config.py 的点击朗读四键
     #   点击朗读的「使能半边」click_show_self_talk 本体属互动域的核心行为，
     #   朗读部分归本模块（SPEC §5.2 点名的那类拆行）；预缓存名单第二来源是
     #   character_profiles.<角色>.click_talk_bindings（每宠嵌套，不登记为配置键）。
-    #   needs_paid：默认引擎 edge 免费，MiMo/豆包要用户自备凭据——按主路径记 False。
+    #   needs_paid：按既有主路径口径记 False（本地 GPT-SoVITS 无按次费用，豆包云用用户自备 Key）。
     "voice": FeatureSpec(
         id="voice",
         name="语音",
@@ -250,14 +250,6 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chime_custom_quotes_en",
             "voice_chime_tts_backend",
             "voice_chime_tts_fallback",
-            "voice_chime_voice",
-            "voice_chime_rate",
-            "voice_chime_pitch",
-            "voice_chime_mimo_model",
-            "voice_chime_mimo_voice",
-            "voice_chime_mimo_style",
-            "voice_chime_sapi_voice",
-            "voice_chime_sapi_rate",
             "voice_chime_doubao_speaker",
             "voice_chime_doubao_pitch",
             "self_talk_speak_enabled",
@@ -265,7 +257,7 @@ FEATURES: dict[str, FeatureSpec] = {
             "self_talk_voice_precache_enabled",
             "self_talk_texts",
         ),
-        needs_network=True,  # edge / MiMo / 豆包三个后端都在合成线程里联网
+        needs_network=True,  # 合成线程按所选后端访问网络或本机 GPT-SoVITS 服务
         needs_paid=False,
         needs_external_process=True,  # 豆包本地变调拉 ffmpeg（pet/tts/doubao.py:199-216）
         batch=BATCH_SECOND,
@@ -274,19 +266,18 @@ FEATURES: dict[str, FeatureSpec] = {
     # ============================================================ 第三批：声音（语音对话）
     # 语音对话 voice_chat —— 实时麦克风对话（蓝图 §7；WP1-WP8 的落点）
     #   菜单：registry.py 的 voice_chat_toggle（默认布局 visible:false, section=tools）
-    #   配置：蓝图 §5.1 的 24 个 voice_chat_* + hotkey_voice_chat。弹幕 cookie 走
-    #         keyring（secret_ref="voice_chat/danmaku_cookie"）不进 config.json，
-    #         豆包云密钥同理（tts_secrets）——两者都不是本模块的配置键。
+    #   配置：蓝图 §5.1 的 voice_chat_* + hotkey_voice_chat。豆包云密钥走
+    #         keyring（tts_secrets）不进 config.json，不是本模块的配置键。
     #   硬依赖 chat：回复文本来自 ChatService；voice 只是**可选**增强（实时链路自带
     #   播放器，不靠报时通道，缺了 voice 顶多少一个音色来源）。
     #   **不进 MIGRATION_BASELINE**：老版本里不存在的能力，升级后默认关（功能页可开）。
     "voice_chat": FeatureSpec(
         id="voice_chat",
         name="语音对话",
-        desc="对着麦克风说话就能实时对话：边说边答，可打断、可念回复气泡，也支持弹幕。",
+        desc="对着麦克风说话就能实时对话：边说边答，可打断、可念回复气泡。",
         category=CATEGORY_VOICE,
         search_aliases=("语音对话", "语音聊天", "实时语音", "麦克风", "说话", "打断",
-                        "弹幕", "voice chat", "voice_chat", "realtime voice"),
+                        "voice chat", "voice_chat", "realtime voice"),
         requires=("chat",),
         optional_deps=("voice",),
         menu_action_ids=("voice_chat_toggle",),
@@ -309,6 +300,8 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chat_tts_voice",
             "voice_chat_tts_autostart",
             "voice_chat_tts_service_dir",
+            "voice_chat_local_retry_asr",
+            "voice_chat_local_retry_tts",
             "voice_chat_hw_gpu_name",
             "voice_chat_hw_vram_mb",
             "voice_chat_hw_local_recommended",
@@ -320,17 +313,8 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chat_endpoint_short_ms",
             "voice_chat_endpoint_long_ms",
             "voice_chat_endpoint_rms",
+            "voice_chat_memory_enabled",
             "hotkey_voice_chat",
-            "voice_chat_danmaku_enabled",
-            "voice_chat_danmaku_platform",
-            "voice_chat_danmaku_room_id",
-            "voice_chat_danmaku_bili_room_id",
-            "voice_chat_danmaku_douyin_live_id",
-            "voice_chat_danmaku_cli_path",
-            "voice_chat_danmaku_douyinlive_dir",
-            "voice_chat_danmaku_batch_window_ms",
-            "voice_chat_danmaku_cooldown_ms",
-            "voice_chat_danmaku_speak",
             "voice_chat_startup_dialog_seen",
         ),
         needs_network=True,  # 云 ASR/TTS + chat provider 都是网络请求
@@ -369,6 +353,10 @@ FEATURES: dict[str, FeatureSpec] = {
             "chat_always_on_top",
             "system_notifications_enabled",
             "hotkey_open_chat",
+            # 对话记忆设置（2026-12-19 迁入独立「记忆」设置域；归属仍属 chat 能力）
+            "chat_memory_enabled",
+            "chat_memory_auto_extract",
+            "chat_memory_extract_interval",
         ),
         needs_network=True,
         needs_paid=True,  # 主路径必须自备模型服务凭据

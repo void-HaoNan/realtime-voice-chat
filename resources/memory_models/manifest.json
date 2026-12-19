@@ -1,0 +1,26 @@
+{
+  "model": "bge-small-zh-v1.5",
+  "format": "onnx-int8",
+  "dim": 512,
+  "max_seq_len": 512,
+  "license": "MIT",
+  "source": {
+    "model": "https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_int8.onnx",
+    "base_model": "https://hf-mirror.com/BAAI/bge-small-zh-v1.5",
+    "note": "BAAI/bge-small-zh-v1.5 官方仓库未提供 onnx/ 目录；此处使用 Xenova/bge-small-zh-v1.5 发布的同源单文件 int8 转换权重，tokenizer/config 取自 BAAI 原仓。"
+  },
+  "files": {
+    "bge-small-zh-v1.5-int8.onnx": "b9837c19ce154ff0726d398ee77abbc03a7faf0476c6f93016c84e531be7ebb5",
+    "tokenizer.json": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26",
+    "config.json": "3853a7979202c348751b753e36f579c41d8da7d36af617d3d907e1fc9b441f2a",
+    "tokenizer_config.json": "e6f3b96db926a37d4039995fbf5ad17de158dfb8f6343d607e4dbaad18d75f5a",
+    "special_tokens_map.json": "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3"
+  },
+  "sizes": {
+    "bge-small-zh-v1.5-int8.onnx": 23903394,
+    "tokenizer.json": 439125,
+    "config.json": 776,
+    "tokenizer_config.json": 367,
+    "special_tokens_map.json": 125
+  }
+}

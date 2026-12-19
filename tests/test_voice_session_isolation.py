@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""C7 会话隔离 + C12 prompt 语义 + 语音上下文持久化。
+"""通用外部回合接线 + 语音上下文持久化。
 
-- 弹幕回合走独立 ChatService（rid 按来源隔离，麦/弹幕信号不互串）；
-- 弹幕 prompt 带「背景上下文」约束，麦回合与混合回复保持原语义；
+- 外部回合经单一 ChatService 与 generation/rid 隔离，不再需要独立弹幕 chat；
+- 外部 prompt 带不可信定界包装 + system 约束，麦回合与混合回复保持原语义；
 - 语音上下文异步原子落盘，start 加载、stop 不清盘（重启续聊）、
   窗口裁剪、清空记忆（service.clear_history / 设置页按钮）。
 """
@@ -17,14 +17,14 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from realtime_voice_chat import context
-from realtime_voice_chat.arbiter import DANMAKU, MIC, InputArbiter
+from realtime_voice_chat.arbiter import (
+    EXTERNAL_UNTRUSTED_RULE,
+    MIC,
+    TurnArbiter,
+    TurnProposal,
+)
 from realtime_voice_chat.service import DEFAULT_SYSTEM_PROMPT, VoiceChatService
 from realtime_voice_chat.tts import StreamFormat, TtsStream
-
-DANMAKU_RULE = (
-    "以下是直播间观众弹幕，作为背景上下文；只回应值得回应的（提问/互动/礼物/醒目），"
-    "观众没问你的不要主动搭话，不要自问自答，不要逐条复读弹幕"
-)
 
 
 @pytest.fixture(scope="module")
@@ -90,23 +90,18 @@ class RecPlayer:
         return 0
 
 
-def make_service(*, arbiter=None, history_path=None, mic_chat=None,
-                 danmaku_chat=None, **kw):
-    mic_chat = mic_chat if mic_chat is not None else FakeChat()
-    danmaku_chat = danmaku_chat if danmaku_chat is not None else FakeChat()
+def make_service(*, arbiter=None, history_path=None, **kw):
+    chat = FakeChat()
     svc = VoiceChatService(
-        chat_service=mic_chat, danmaku_chat=danmaku_chat,
-        provider_config=object(), tts=FakeTts(), player=RecPlayer(),
-        asr_key="", arbiter=arbiter, history_path=history_path, **kw,
+        chat_service=chat, provider_config=object(), tts=FakeTts(),
+        player=RecPlayer(), asr_key="", arbiter=arbiter,
+        history_path=history_path, **kw,
     )
-    return svc, mic_chat, danmaku_chat
+    return svc, chat
 
 
-def _evt(who, text, kind="chat"):
-    return {
-        "type": kind, "who": who, "text": text, "ts": 0.0,
-        "user_id": "1", "native_id": f"n-{who}-{text}", "priority": 3,
-    }
+def _proposal(text="你好？", *, source="plugin", tier=2, **kw):
+    return TurnProposal(source=source, tier=tier, text=text, **kw)
 
 
 def _drain(svc):
@@ -134,101 +129,104 @@ def _stub_start(svc):
     svc._player.open = lambda *a, **k: None
 
 
-# ---------------------------------------------------------------- C7 隔离
+# ---------------------------------------------------------------- 通用外部回合
 
 
-def test_danmaku_turn_uses_dedicated_chat_and_rid(qapp):
+def test_external_turn_uses_single_chat_untrusted_rule_and_rid(qapp):
     clock = FakeClock()
-    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=clock)
-    svc, mic_chat, dm_chat = make_service(arbiter=arb)
+    arb = TurnArbiter(now_ms=clock)
+    svc, chat = make_service(arbiter=arb)
 
-    svc._danmaku_queue.put(_evt("甲", "你好？"))
+    svc.submit_external(_proposal("你好？", source="plugin"))
     svc._pump()
 
-    assert len(dm_chat.sent) == 1
-    assert mic_chat.sent == []
-    rid, messages = dm_chat.sent[0]
-    assert svc._turn_source == DANMAKU
-    assert svc._danmaku_rid == rid
-    assert messages[-1] == {"role": "user", "content": "观众弹幕背景：甲：你好？"}
+    assert len(chat.sent) == 1
+    rid, messages = chat.sent[0]
+    assert svc._turn_source == "plugin"
+    assert svc._llm_rid == rid
+    assert "<external_content" in messages[-1]["content"]
+    assert "你好" in messages[-1]["content"]
     system = messages[0]["content"]
     assert system.startswith(DEFAULT_SYSTEM_PROMPT)
-    assert DANMAKU_RULE in system
+    assert EXTERNAL_UNTRUSTED_RULE in system
 
-    # 两个假 chat 的 rid 都是 rid1（同名字符串）：主 chat 的 delta 不得串进弹幕回合
-    mic_chat.delta.emit(rid, "麦的串话。")
-    qapp.processEvents()
-    dm_chat.delta.emit(rid, "弹幕回复。")
+    chat.delta.emit(rid, "外部回复。")
     got = _wait_for_sentence(qapp, svc)
-    assert got == [(svc.generation, "弹幕回复。")]
+    assert got == [(svc.generation, "外部回复。")]
 
 
-def test_mic_final_routes_to_main_chat_and_isolates_stale_danmaku(qapp):
+def test_mic_final_cancels_external_and_isolates_stale_rid(qapp):
     clock = FakeClock()
-    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=clock)
-    svc, mic_chat, dm_chat = make_service(arbiter=arb)
+    arb = TurnArbiter(now_ms=clock)
+    svc, chat = make_service(arbiter=arb)
     svc._rearm_asr_async = lambda: None
 
-    svc._danmaku_queue.put(_evt("甲", "主播在吗？"))
+    svc.submit_external(_proposal("外部在吗？", source="plugin"))
     svc._pump()
-    assert len(dm_chat.sent) == 1
-    old_dm_rid = dm_chat.sent[0][0]
+    assert len(chat.sent) == 1
+    old_ext_rid = chat.sent[0][0]
 
     svc._on_final("我在")
 
-    assert len(mic_chat.sent) == 1
-    assert len(dm_chat.sent) == 1  # 麦回合不进弹幕 chat
-    mic_rid, mic_msgs = mic_chat.sent[0]
+    assert len(chat.sent) == 2
+    mic_rid, mic_msgs = chat.sent[-1]
     assert mic_msgs[-1] == {"role": "user", "content": "我在"}
-    assert DANMAKU_RULE not in mic_msgs[0]["content"]
-    assert dm_chat.stops >= 1  # 麦打断弹幕链路
+    assert EXTERNAL_UNTRUSTED_RULE not in mic_msgs[0]["content"]
+    assert chat.stops >= 1  # 麦打断外部链路
     assert svc._turn_source == MIC
     assert svc._llm_rid == mic_rid
-    assert svc._danmaku_rid is None
-    assert arb.danmaku_active is False and arb.mic_active is True
+    assert arb.external_active is False and arb.mic_active is True
 
-    # 旧弹幕 chat 的迟到 delta（同 rid 字符串）不得串进麦回合
-    dm_chat.delta.emit(old_dm_rid, "旧弹幕回答。")
+    # 旧外部 rid 的迟到 delta 不得串进麦回合
+    chat.delta.emit(old_ext_rid, "旧外部回答。")
     qapp.processEvents()
-    mic_chat.delta.emit(mic_rid, "麦回复。")
+    chat.delta.emit(mic_rid, "麦回复。")
     got = _wait_for_sentence(qapp, svc)
     assert got == [(svc.generation, "麦回复。")]
 
 
-# ---------------------------------------------------------------- C12 语义
-
-
 def test_mic_prompt_unchanged_and_mixed_reply_keeps_summary(qapp):
     clock = FakeClock()
-    arb = InputArbiter(batch_window_ms=5000, cooldown_ms=0, now_ms=clock)
-    svc, mic_chat, dm_chat = make_service(arbiter=arb)
+    arb = TurnArbiter(now_ms=clock)
+    svc, chat = make_service(arbiter=arb)
 
-    svc._danmaku_queue.put(_evt("甲", "吃了吗"))
+    # 麦回合进行中到达的外部输入只进 pending
+    mic_turn = arb.submit(MIC, "占位", {})
+    svc._active_turn = mic_turn
+    svc.submit_external(_proposal("吃了吗", source="plugin"))
     svc._pump()
-    assert dm_chat.sent == []
+    assert chat.sent == []
+    assert len(arb.pending) == 1
+    arb.finish(mic_turn)
+    svc._active_turn = None
 
     svc._on_final("主播在干嘛")
-    assert len(mic_chat.sent) == 1
-    messages = mic_chat.sent[0][1]
+    assert len(chat.sent) == 1
+    messages = chat.sent[0][1]
     assert messages[0] == {"role": "system", "content": DEFAULT_SYSTEM_PROMPT}
-    assert messages[-1] == {
-        "role": "user",
-        "content": "主播在干嘛（顺带回应观众弹幕：甲：吃了吗）",
-    }
-    assert dm_chat.sent == []
+    assert messages[-1]["role"] == "user"
+    assert messages[-1]["content"].startswith("主播在干嘛")
+    assert "顺带回应外部消息" in messages[-1]["content"]
+    assert "吃了吗" in messages[-1]["content"]
 
 
-def test_danmaku_history_uses_background_prefix(qapp):
+def test_external_history_uses_wrapped_prompt_and_external_trust(qapp):
     clock = FakeClock()
-    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=clock)
-    svc, mic_chat, dm_chat = make_service(arbiter=arb)
-    svc._danmaku_queue.put(_evt("乙", "点首歌", kind="superchat"))
+    arb = TurnArbiter(now_ms=clock)
+    svc, chat = make_service(arbiter=arb)
+    svc.submit_external(_proposal("问个问题", source="plugin"))
     svc._pump()
-    assert len(dm_chat.sent) == 1
-    assert dm_chat.sent[0][1][-1] == {
-        "role": "user", "content": "观众弹幕背景：乙：点首歌",
-    }
-    assert mic_chat.sent == []
+    rid, messages = chat.sent[0]
+    assert "<external_content" in messages[-1]["content"]
+    svc._spoken_text = "答一下。"
+    svc._inbox.put(("done", svc.generation))
+    svc._pump()
+    assert svc._history[-2]["role"] == "user"
+    assert "<external_content" in svc._history[-2]["content"]
+    assert svc._history[-2]["source"] == "plugin"
+    assert svc._history[-2]["trust"] == "external"
+    assert svc._history[-1] == {"role": "assistant", "content": "答一下。"}
+    assert svc._history[-1]["trust"] == "external"
 
 
 # ---------------------------------------------------------------- 持久化
@@ -247,7 +245,7 @@ def test_commit_persists_context_atomically_in_background(
         orig_write(target, history)
 
     monkeypatch.setattr(context, "write_history", slow_write)
-    svc, _, _ = make_service(history_path=path)
+    svc, _ = make_service(history_path=path)
     svc._turn_user_text = "问一句"
     svc._spoken_text = "答一句。"
     t0 = time.perf_counter()
@@ -312,7 +310,7 @@ def test_write_failure_keeps_old_file_and_cleans_tmp(tmp_path, monkeypatch):
 
 def test_restart_continues_from_persisted_history(qapp, tmp_path):
     path = tmp_path / context.CONTEXT_FILE_NAME
-    svc1, _, _ = make_service(history_path=path)
+    svc1, _ = make_service(history_path=path)
     svc1._turn_user_text = "昨天聊的"
     svc1._spoken_text = "记得呀。"
     svc1._commit_turn()
@@ -322,7 +320,7 @@ def test_restart_continues_from_persisted_history(qapp, tmp_path):
     assert path.exists(), "stop 不清盘，保留上下文供重启续聊"
     assert svc1._history == []
 
-    svc2, mic_chat2, _ = make_service(history_path=path)
+    svc2, chat2 = make_service(history_path=path)
     _stub_start(svc2)
     try:
         svc2.start()
@@ -331,7 +329,7 @@ def test_restart_continues_from_persisted_history(qapp, tmp_path):
             {"role": "assistant", "content": "记得呀。"},
         ]
         svc2._on_final("继续聊")
-        messages = mic_chat2.sent[-1][1]
+        messages = chat2.sent[-1][1]
         assert messages[1:3] == svc2._history
         assert messages[-1] == {"role": "user", "content": "继续聊"}
     finally:
@@ -373,7 +371,7 @@ def test_load_corrupt_or_missing_returns_empty(tmp_path):
 
 def test_service_clear_history_clears_memory_and_disk(qapp, tmp_path):
     path = tmp_path / context.CONTEXT_FILE_NAME
-    svc, _, _ = make_service(history_path=path)
+    svc, _ = make_service(history_path=path)
     svc._turn_user_text = "问"
     svc._spoken_text = "答。"
     svc._commit_turn()

@@ -68,6 +68,9 @@ if sys.platform == "win32":
 # 命中阈值：alpha >= 16 视为不透明（与现架构 _is_transparent_at 同口径）
 ALPHA_HIT_THRESHOLD = 16
 
+# 调用方未传入按屏映射时的缺省标记（``None`` 是合法映射值：解析失败回退本窗屏）
+_SCREEN_UNSET = object()
+
 log = logging.getLogger(__name__)
 
 
@@ -410,13 +413,27 @@ class OverlayWindow(QWidget):
                 return screen
         return self._screen
 
-    def _feed_sprite_dpr(self, sprite) -> bool:
+    def _resolve_sprite_screen(self, sprite, screens=None):
+        """取该 sprite 所在屏；调用方已解析的 ``id(sprite) -> screen`` 映射优先。
+
+        映射值是壳层 ``_screen_of_sprite`` 的原始返回（可为 ``None``）；``None``
+        与 :meth:`_sprite_screen` 同口径回退本窗屏。映射未覆盖该 sprite 时回退
+        直接解析（add_sprite / showEvent / 屏事件等非 tick 路径）。
+        """
+        if screens is not None:
+            screen = screens.get(id(sprite), _SCREEN_UNSET)
+            if screen is not _SCREEN_UNSET:
+                return screen if screen is not None else self._screen
+        return self._sprite_screen(sprite)
+
+    def _feed_sprite_dpr(self, sprite, screens=None) -> bool:
         """按这只所在屏喂 DPR；返回 DPR 是否真的变了。"""
         set_dpr = getattr(sprite, "set_dpr", None)
         if not callable(set_dpr):
             return False
         before = getattr(sprite, "dpr", None)
-        set_dpr(float(self._sprite_screen(sprite).devicePixelRatio()))
+        set_dpr(float(self._resolve_sprite_screen(sprite, screens)
+                      .devicePixelRatio()))
         return getattr(sprite, "dpr", None) != before
 
     @staticmethod
@@ -425,7 +442,7 @@ class OverlayWindow(QWidget):
         getter = getattr(sprite, "paint_bounds", None)
         return QRect(getter()) if callable(getter) else QRect(sprite.rect())
 
-    def _feed_dpr(self) -> None:
+    def _feed_dpr(self, screens=None) -> None:
         """把各只所在屏的 DPR 喂给全部 sprite（add_sprite/showEvent/屏事件）。
 
         覆盖所有 sprite（不只主宠）：4.2b 生成的子 sprite 同样必须按屏 DPR
@@ -433,14 +450,17 @@ class OverlayWindow(QWidget):
         只有一个 DPR（Qt 物理限制），混合缩放时画的还是那一份，但每只的
         pixmap/命中图按它自己那块屏重建，跨屏拖动后不会停在旧缩放的成品上。
         只在 DPR 真正变化时补一次全窗重绘（同值零开销——屏幕信号会重复上报）。
+
+        ``screens``：壳层每 tick 已解析好的 ``id(sprite) -> screen`` 映射；传入时
+        本方法与随后 watch 同步都复用它，避免同一拍重复解析屏归属。
         """
         changed = False
         for sprite in self.sprites:
-            if self._feed_sprite_dpr(sprite):
+            if self._feed_sprite_dpr(sprite, screens):
                 changed = True
         if changed:
             self.update()
-        self._sync_sprite_screen_watch()
+        self._sync_sprite_screen_watch(screens)
 
     @staticmethod
     def _connect_screen_signal(screen, name: str, slot) -> None:
@@ -498,13 +518,13 @@ class OverlayWindow(QWidget):
         if not was_connected:
             self._connect_screen_signals(screen)
 
-    def _sync_sprite_screen_watch(self) -> None:
+    def _sync_sprite_screen_watch(self, screens=None) -> None:
         """按各 sprite 实际取数屏增删 DPI/几何信号接线（逐只 DPR 语义）。"""
         if self._dpr_watch_screen is None:
             return
         wanted = [self._dpr_watch_screen]
         for sprite in self.sprites:
-            screen = self._sprite_screen(sprite)
+            screen = self._resolve_sprite_screen(sprite, screens)
             if screen is not None and screen not in wanted:
                 wanted.append(screen)
         for screen in list(self._dpr_watch_screens):

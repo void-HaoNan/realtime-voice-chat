@@ -122,7 +122,7 @@ def test_missing_doubao_key_when_cloud_backend():
     by_id = {i["id"]: i for i in issues}
     assert "doubao_key" in by_id
     assert "豆包云" in by_id["doubao_key"]["reason"]
-    assert by_id["doubao_key"]["settings_page"] == "voice_chat"
+    assert by_id["doubao_key"]["settings_page"] == "models"
 
 
 def test_local_asr_and_local_tts_do_not_require_doubao_key(tmp_path):
@@ -189,7 +189,7 @@ def test_local_asr_model_missing_has_download_and_guide_actions():
     assert "打开安装指引" in labels
     assert "重新检查" in labels
     labels["下载模型"]()
-    assert calls["urls"] == [vsd.ASR_MODEL_URL]
+    assert calls["urls"] == [vsd.QWEN3_ASR_MODEL_URL]
     labels["打开安装指引"]()
     assert calls["guides"] == [vsd.LOCAL_ASR_GUIDE]
     labels["重新检查"]()
@@ -367,3 +367,39 @@ def test_open_guide_file_and_url_use_desktop_services(monkeypatch, tmp_path):
     assert len(opened) == 2
     assert opened[0].endswith(guide.name)
     assert opened[1] == vsd.ASR_MODEL_URL
+
+
+def test_whisper_model_missing_still_uses_whisper_download_url():
+    calls = {"urls": []}
+    cfg = _base_config(voice_chat_asr_backend="whisper")
+    issues = vsd.collect_voice_setup_issues(
+        cfg,
+        secrets=_all_keys(),
+        asr_manager=FakeManager(state="model_missing"),
+        open_url=lambda url: calls["urls"].append(url),
+    )
+    labels = {label: cb for label, cb in issues[0]["actions"]}
+    labels["下载模型"]()
+    assert calls["urls"] == [vsd.ASR_MODEL_URL]
+
+
+def test_default_asr_manager_passes_qwen3_backend(monkeypatch, tmp_path):
+    captured = {}
+
+    class FakeServiceManager:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def status(self):
+            return {"state": "stopped"}
+
+    monkeypatch.setattr(
+        "realtime_voice_chat.asr_service.LocalAsrServiceManager", FakeServiceManager)
+    cfg = _base_config(voice_chat_asr_backend="qwen3")
+    cfg.dir = tmp_path
+    manager = vsd._default_asr_manager(cfg)
+    assert manager is not None
+    assert captured["backend"] == "qwen3"
+    assert captured["url"] == vsd.voice_factory.QWEN3_LOCAL_ASR_URL
+    assert captured["status_path"].replace("\\", "/").endswith(
+        "voice-qwen3-asr-service.json")

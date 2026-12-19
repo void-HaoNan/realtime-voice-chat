@@ -11,7 +11,7 @@
 
 - **像打电话一样说话**：说完一句（能量端点）立刻识别、立刻开抢跑生成、按子句流式出声；不等整段文字。
 - **能被打断**：播放中用户开口，能量阈检测到后立即停播/取消当前轮，并重臂 ASR 接收新一句。
-- **能听直播弹幕**：B站直播间（纯 aiohttp，零额外依赖）与抖音（经本机 `douyinLive` 外部服务）；麦绝对优先，麦可打断弹幕回合，混合回复。
+- **直播弹幕插件（可选）**：B站直播间与抖音（本机 `douyinLive` 外部服务）来源已迁入私有插件仓 `dsh-pet-live`，公开核心不含直播实现；安装并手动启用 `live_danmaku` 功能后，麦克风绝对优先、麦可打断外部回合、混合回复。
 - **有上下文**：内存滚动窗口（12 轮 / 2000 字成对裁剪），播出才入史，人设恒在首位；0–48 轮首 token 无明显增长。
 - **可插拔输出**：核心包不依赖 Qt；桌宠适配器提供悬浮窗、字幕式气泡、独立设置页与在线更新。
 
@@ -97,9 +97,9 @@ svc.start()
 python -m pet
 ```
 
-模型与 API 配置统一在设置页「模型与 API」域：①「对话模型」维护 Provider / API 地址 / 模型 / API Key（语音对话与聊天共用同一套 active provider）；②「语音识别」选择豆包云或本地 faster-whisper（本地服务状态与模型目录在同一个状态条里展示，支持复用「视频信息提取台」已下载模型）；③「语音合成」选择豆包云或本地 GPT-SoVITS（语音对话、语音报时、节日提醒共用同一引擎，状态条显示本地服务是否就绪）；豆包云密钥只需在「语音合成」填一次。在「语音对话」域配置开关/音量/麦克风/扬声器/断句/直播弹幕（B站扫码 / 抖音 douyinLive 目录）。核心语音缺少密钥或本地服务时会主动弹出配置向导，并提供安装指引/模型下载按钮。
+模型与 API 配置统一在设置页「模型与 API」域：①「对话模型」维护 Provider / API 地址 / 模型 / API Key（语音对话与聊天共用同一套 active provider）；②「语音识别」选择豆包云或本地 faster-whisper（本地服务状态与模型目录在同一个状态条里展示，支持复用「视频信息提取台」已下载模型）；③「语音合成」选择豆包云或本地 GPT-SoVITS（语音对话、语音报时、节日提醒共用同一引擎，状态条显示本地服务是否就绪）；豆包云密钥只需在「语音合成」填一次。在「语音对话」域配置开关/音量/麦克风/扬声器/断句；直播弹幕（B站扫码 / 抖音 douyinLive 目录）由已启用的 `dsh-pet-live` 插件注册独立「直播弹幕」设置域。核心语音缺少密钥或本地服务时会主动弹出配置向导，并提供安装指引/模型下载按钮。
 
-打包（onedir + Inno Setup 安装包）见 `docs/ONEDIR_PACKAGING.md`，在线更新协议见 `docs/ONLINE-UPDATE.md`。
+打包（onedir + Inno Setup 安装包）、语音组件外部一键下载、三通道在线更新与发布分发统一见 `docs/ONEDIR_PACKAGING.md`；隐私/商标/随包第三方组件见 `PRIVACY.md`、`TRADEMARK.md`、`THIRD_PARTY_BUNDLE.md`。
 
 ---
 
@@ -112,10 +112,10 @@ python -m pet
 | **LLM** | DeepSeek（`deepseek-flash`） | OpenAI 兼容流式；首 token 快；可换任意兼容端点（`pet.chat` provider 配置） |
 | **TTS（本地优先）** | GPT-SoVITS `api_v2` | HTTP 流式 WAV→PCM16，吐字可调；服务随桌宠启停，**已运行的外部服务只当客户端绝不接管/不杀** |
 | **TTS（云端兜底）** | 豆包云 TTS 3.0 | HTTP JSONL 流式 PCM；首包约 0.5s；无显卡或未配参考音频时默认 |
-| **B站弹幕** | 内置轻量客户端 | aiohttp + zlib，匿名 WS；`bit` CLI 可选扫码登录（cookie 入 keyring） |
-| **抖音弹幕** | 本机 `douyinLive` 外部服务 | WS `127.0.0.1:1088`；同样只读、绝不杀外部进程 |
+| **B站弹幕** | 私有插件 `dsh-pet-live` | 轻量客户端（aiohttp + zlib，匿名 WS；`bit` CLI 可选扫码登录，cookie 入插件 keyring 命名空间） |
+| **抖音弹幕** | 私有插件 `dsh-pet-live` | 本机 `douyinLive` 外部服务 WS `127.0.0.1:1088`；只读、绝不杀外部进程 |
 
-密钥只进系统 keyring（`voice_chat/doubao_key`、各聊天 Provider 的 `provider/<id>`、旧版 `voice_chat/llm_key` 仅作兼容回退；弹幕 cookie 独立键），不写入 `config.json`。
+密钥只进系统 keyring（`voice_chat/doubao_key`、各聊天 Provider 的 `provider/<id>`、旧版 `voice_chat/llm_key` 仅作兼容回退；直播弹幕 cookie 在插件命名空间 `plugin/dsh-pet-live/*`，旧 `voice_chat/*` 由插件一次性迁移），不写入 `config.json`。
 
 ---
 
@@ -164,7 +164,7 @@ update.json              # 在线更新清单（指向本仓）
 
 ## English Summary
 
-**realtime-voice-chat** is a real-time voice chat engine: microphone → energy endpointing → streaming ASR → speculative LLM streaming → clause-level segmentation → streaming TTS → playback → barge-in → livestream danmaku arbitration → rolling multi-turn context. A desktop pet (PySide6) is the default output adapter, while the core package `realtime_voice_chat/` depends only on the Python standard library and `aiohttp` and can run headless with injected scheduler / chat / secret protocols. Providers: Doubao Cloud streaming ASR, DeepSeek LLM, local GPT-SoVITS or Doubao Cloud TTS, Bilibili and douyinLive (external) danmaku. Measured: local TTFA ~2s, cloud TTFA ~1.2s, barge-in <300ms (94–111ms on-device), flat first-token latency across 0–48 context turns. Licensed under MIT, with attribution to MerZlin/dsh-pet-indesktop v4.4.0 and other upstream references listed above.
+**realtime-voice-chat** is a real-time voice chat engine: microphone → energy endpointing → streaming ASR → speculative LLM streaming → clause-level segmentation → streaming TTS → playback → barge-in → generic external-turn arbitration → rolling multi-turn context (plus SQLite FTS5/semantic memory P1). Livestream danmaku sources/login/policy live in the private `dsh-pet-live` plugin and are loaded through the public plugin host only after manual enable. A desktop pet (PySide6) is the default output adapter, while the core package `realtime_voice_chat/` depends only on the Python standard library and `aiohttp` and can run headless with injected scheduler / chat / secret protocols. Providers: Doubao Cloud streaming ASR, local faster-whisper/Qwen3-ASR, DeepSeek LLM, local GPT-SoVITS or Doubao Cloud TTS; wizards fetch external voice components from hf-mirror; livestream danmaku is provided by the private `dsh-pet-live` plugin. Measured: local TTFA ~2s, cloud TTFA ~1.2s, barge-in <300ms (94–111ms on-device), flat first-token latency across 0–48 context turns. Licensed under MIT, with attribution to MerZlin/dsh-pet-indesktop v4.4.0 and other upstream references listed above.
 
 ---
 

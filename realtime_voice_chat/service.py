@@ -9,8 +9,9 @@
 - generation 令牌：每次新回合 +1，异步回调校验，过期丢弃（打断干净不串话）。
 - C1 时序：ChatService.send 返回 rid 后立即记录，delta/finished 按 rid 过滤。
 - 抢跑：probable_end 用最新 partial 先 send；definite 终句不同则 stop 重发。
-- 分句：复用 chat_reply_voice.split_sentences（80 字上限），凑够一句切 TTS；
-  finished 冲刷余句。播放在专用线程（TTS HTTP 阻塞不卡事件循环），write 非阻塞。
+- 分句：``speech_text.clean_for_speech`` 清洗后按标点子句切分（``_split_clauses``，
+  上限 ``max_fragment_chars``），凑够一句切 TTS；finished 冲刷余句。播放在专用线程
+  （TTS HTTP 阻塞不卡事件循环），write 非阻塞。
 - 计费门控：definite_end 即关 ASR 会话。
 """
 from __future__ import annotations
@@ -20,15 +21,17 @@ import queue
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from pathlib import Path
 
 from .scheduler import Scheduler, ThreadScheduler
 from .speech_text import _word_safe_cut, clean_for_speech
 
-from .arbiter import DANMAKU, MIC
+from .arbiter import EXTERNAL_UNTRUSTED_RULE, MIC, TurnArbiter
 from .asr import DoubaoCloudAsr
+from .asr_service import default_url_for_backend
 from .barge_in import BargeInDetector
-from .context import HistoryWriter, load_history, trim_history
+from .context import HistoryEntry, HistoryWriter, load_history, trim_history
 from .endpoint import (
     DEFINITE_END,
     PROBABLE_END,
@@ -38,7 +41,7 @@ from .endpoint import (
 )
 from .mic import MicSource
 from .player import trim_leading_silence
-from .relevance import DEFAULT_MIN_RELEVANCE, rule_scorer
+from .trace import TraceSink, TurnTrace, default_trace_path
 
 #: 语音口语风格约束（与人设分离：人设可由设置页 default_system_prompt 改写，
 #: 风格约束恒定追加——朗读场景的硬纪律。语感参考 aigengtu.com/persona 群友卡
@@ -62,14 +65,6 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 #: 出厂通用人设（config 默认值）：等于它视为「未自定义」，语音用通用默认包
 GENERIC_DEFAULT_PERSONA = "你是一只可爱的桌面宠物，请用自然、友善的中文和用户交流。"
-#: C12 弹幕背景约束（仅弹幕回合 system 追加）：弹幕是背景上下文而非直接对话，
-#: 防自问自答/逐条复读/对水弹幕主动搭话。
-DANMAKU_BACKGROUND_RULE = (
-    "以下是直播间观众弹幕，作为背景上下文；只回应值得回应的（提问/互动/礼物/醒目），"
-    "观众没问你的不要主动搭话，不要自问自答，不要逐条复读弹幕"
-)
-#: 弹幕回合合并用户话前缀（区分麦回合直接用户话）
-DANMAKU_PROMPT_PREFIX = "观众弹幕背景："
 
 #: 子句级喂入 TTS（蓝图 M4：子句级而非整句，首块延迟实测 cut5 1208→669ms）
 #: 2026-12-17 参考 D:\AI-video 断句：补 ASCII 标点（中英混排此前到 finished 才发射）；
@@ -109,33 +104,6 @@ class SentencePayload(dict):
     def __eq__(self, other):
         if isinstance(other, str):
             return str(self.get("text") or "") == other
-        return dict.__eq__(self, other)
-
-    def __ne__(self, other):
-        eq = self.__eq__(other)
-        if eq is NotImplemented:
-            return NotImplemented
-        return not eq
-
-    __hash__ = None
-
-
-class HistoryEntry(dict):
-    """上下文历史条目：``role/content`` + 可选 ``source``。
-
-    与不带 ``source`` 的等价 dict 相等——旧契约断言与窗口裁剪语义不变；
-    ``_build_messages`` 送给 LLM 前会剥掉 ``source``。
-    """
-
-    def __init__(self, role: str, content: str, source: str | None = None):
-        super().__init__(role=role, content=content)
-        if source is not None:
-            self["source"] = source
-
-    def __eq__(self, other):
-        if isinstance(other, dict) and "source" in self and "source" not in other:
-            return dict.__eq__(
-                {"role": self.get("role"), "content": self.get("content")}, other)
         return dict.__eq__(self, other)
 
     def __ne__(self, other):
@@ -188,7 +156,6 @@ def default_connect_chat(chat, on_delta, on_finished, on_error) -> None:
 
 class VoiceChatService:
     def __init__(self, *, chat_service, provider_config, tts, player,
-                 danmaku_chat=None,
                  asr_key: str = "", mic_device: int | None = None,
                  asr_backend: str = "doubao_cloud", asr_url: str = "",
                  asr_language: str = "zh", asr_factory=None,
@@ -199,15 +166,13 @@ class VoiceChatService:
                  max_fragment_chars: int = 32,
                  context_turns: int = 12, context_chars: int = 2000,
                  system_prompt: str = DEFAULT_SYSTEM_PROMPT, log=print,
-                 arbiter=None, danmaku_source=None, danmaku_cfg=None,
-                 danmaku_service_manager=None, history_path=None,
+                 arbiter=None, history_path=None,
                  cache_revision: int = _FIRST_SENTENCE_CACHE_REVISION,
-                 danmaku_speak: bool = True,
                  scheduler: Scheduler | None = None,
-                 connect_chat=None):
+                 connect_chat=None,
+                 trace_path=None, trace=None,
+                 memory_provider=None):
         self._chat = chat_service
-        self._danmaku_chat = (
-            None if danmaku_chat is chat_service else danmaku_chat)
         self._config = provider_config
         self._tts = tts
         self._player = player
@@ -222,8 +187,11 @@ class VoiceChatService:
         self._system_prompt = system_prompt
         self._log = log
         self._mic = MicSource()
+        # Amadeus 同思路：起始门限为结束门限的 2 倍，且至少持续 200ms 有效语音
+        # 才开启一轮（MicSource 100ms/帧 → 连续 2 帧），挡住单帧噪声尖峰。
         self._det = EndpointDetector(rms_threshold=rms_threshold,
-                                     short_ms=short_ms, long_ms=long_ms)
+                                     short_ms=short_ms, long_ms=long_ms,
+                                     min_speech_ms=200)
         self._asr: DoubaoCloudAsr | None = None
         self._asr_connecting = False
         self._asr_pending: list[bytes] = []
@@ -235,31 +203,25 @@ class VoiceChatService:
         self._state = "idle"
         self._inbox: queue.Queue = queue.Queue()
         self._sentences: queue.Queue = queue.Queue()
-        # 弹幕接入（阶段 7 / 方向 §6）：采集线程 on_event 只 put 队列，本类主线程泵消费；
-        # arbiter 可为空（旧单测/未启用弹幕时行为不变）。
-        self._arbiter = arbiter
-        if self._arbiter is not None and callable(getattr(self._arbiter, "set_relevance", None)):
-            # §6：只回提问/互动/礼物/醒目留言，水弹幕不逐条回；覆盖 factory 默认放行
-            self._arbiter.set_relevance(rule_scorer, DEFAULT_MIN_RELEVANCE)
-        self._danmaku_queue: queue.Queue = queue.Queue()
-        self._danmaku_source = danmaku_source
-        self._danmaku_cfg = danmaku_cfg
-        self._danmaku_service_manager = danmaku_service_manager
-        self._danmaku_service_ensured = False
-        self._danmaku_started = False
-        self._danmaku_counts: dict[str, int] = {}
-        self._danmaku_turn = None
+        # 通用外部回合接入（插件经 submit_external 投线程安全队列，主线程泵消费）：
+        # 仲裁器恒存在（麦克风绝对优先/外部取消/pending 混合）；插件自行完成
+        # 批处理/相关性/去重策略后再提交 TurnProposal。
+        self._arbiter = arbiter if arbiter is not None else TurnArbiter()
+        self._external_queue: queue.Queue = queue.Queue()
+        self._external_turn = None
         self._active_turn = None
         self._turn_source = MIC
-        #: 弹幕朗读开关：False = 弹幕回合只上气泡不出声（不走 TTS/播放）
-        self._danmaku_speak = bool(danmaku_speak)
+        #: 外部回合展示/朗读控制：speak=False 只上气泡不出声；bubble=False 只出声
+        self._turn_speak = True
+        self._turn_bubble = True
+        self._turn_display_prefix = ""
         self._silent_reply = ""
         self._last_error: str | None = None
-        if self._arbiter is not None and getattr(self._arbiter, "_cancel", None) is None:
-            # 麦到达取消在跑弹幕回合时，仲裁器回调打断编排（§6 麦绝对优先/麦打断弹幕）
+        if callable(getattr(self._arbiter, "set_cancel", None)):
+            self._arbiter.set_cancel(lambda _turn: self._interrupt_playback())
+        elif getattr(self._arbiter, "_cancel", None) is None:
             self._arbiter._cancel = lambda _turn: self._interrupt_playback()
         self._llm_rid: str | None = None
-        self._danmaku_rid: str | None = None
         self._buffer = ""
         self._pending = ""
         self._held = ""
@@ -274,6 +236,13 @@ class VoiceChatService:
             HistoryWriter(self._history_path, log=self._log)
             if self._history_path is not None else None)
         self._history_writer_closed = False
+        # 延迟瀑布遥测：显式 trace_path/trace 优先；缺省由 history_path 推兄弟文件；
+        # trace_path=False/"" 显式关闭；无 history_path 则 no-op。
+        self._trace_sink = self._resolve_trace_sink(trace, trace_path)
+        self._trace_turn: TurnTrace | None = None
+        self._trace_turn_seq = 0
+        self._turn_usage: dict | None = None
+        self._speculative_hit = False
         self._first_fragment_chars = int(first_fragment_chars)
         self._min_fragment_chars = int(min_fragment_chars)
         #: 奈飞字幕口径上限（中文两行×16字≈32）：无标点长子句到顶也发射，
@@ -310,12 +279,15 @@ class VoiceChatService:
         self.on_interrupt = None
         #: 自然收尾钩子（队列空 + LLM 结束 + 播放期清位时投递一次）；打断/停服不投
         self.on_done = None
-        #: 错误通知缝（可选属性）：回调 (source, message)，source ∈ asr/llm/tts/danmaku
+        #: 错误通知缝（可选属性）：回调 (source, message)，source ∈ asr/llm/tts/external
         self.on_error = None
         self._bubble_text = ""
         #: 周期泵调度器（注入；默认 stdlib 线程，headless 可用）
         self._scheduler = scheduler if scheduler is not None else ThreadScheduler()
         self._connect_chat_fn = connect_chat or default_connect_chat
+        #: 可选宿主记忆回调（callable 或带 recall/remember_turn/remember 的对象）；
+        #: 核心不 import pet，任何失败都静默降级、不阻断语音链路。
+        self._memory_provider = memory_provider
         self._turn_t0 = None
         self.first_audio_at = None
         self._connect_chat()
@@ -324,10 +296,132 @@ class VoiceChatService:
     def _connect_chat(self):
         self._connect_chat_fn(self._chat, self._on_delta, self._on_finished,
                               self._on_error)
-        if self._danmaku_chat is not None and self._danmaku_chat is not self._chat:
-            self._connect_chat_fn(
-                self._danmaku_chat, self._on_danmaku_delta,
-                self._on_danmaku_finished, self._on_danmaku_error)
+        # token usage 为可选信号：旧 chat/FakeChat 没有它时静默跳过（finished 回退 last_usage）
+        try:
+            signal = getattr(self._chat, "usage", None)
+            connect = getattr(signal, "connect", None)
+            if callable(connect):
+                connect(self._on_usage)
+        except Exception:
+            pass
+
+    # ---- 延迟瀑布遥测（任何失败都不进语音主链路）----
+    def _resolve_trace_sink(self, trace, trace_path):
+        if trace is not None and trace is not False and trace != "":
+            if isinstance(trace, TraceSink):
+                return trace
+            if hasattr(trace, "emit") and not isinstance(trace, (str, bytes, Path)):
+                return trace
+            return TraceSink(trace)
+        if trace is False or trace == "":
+            return TraceSink(None)
+        if trace_path is False or trace_path == "":
+            return TraceSink(None)
+        if trace_path is not None:
+            return TraceSink(trace_path)
+        if self._history_path is not None:
+            return TraceSink(default_trace_path(self._history_path))
+        return TraceSink(None)
+
+    def _trace_start_turn(self, source: str) -> TurnTrace:
+        self._trace_turn_seq += 1
+        self._speculative_hit = False
+        turn = TurnTrace(self._trace_sink, self._trace_turn_seq,
+                         gen=self._generation, source=source)
+        self._trace_turn = turn
+        return turn
+
+    def _trace_event(self, event: str, *, gen=None, source=None,
+                     once: bool = False, create: bool = True, **extras) -> bool:
+        try:
+            if not getattr(self._trace_sink, "enabled", True):
+                return False
+            if source is None:
+                source = self._turn_source
+            if gen is None:
+                gen = self._generation
+            turn = self._trace_turn
+            if turn is None and create:
+                turn = self._trace_start_turn(source)
+            if turn is None:
+                return bool(self._trace_sink.emit(
+                    event, turn_id=None, gen=gen, source=source, **extras))
+            if once:
+                return turn.once(event, gen=gen, source=source, **extras)
+            return turn.emit(event, gen=gen, source=source, **extras)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _normalize_usage(usage) -> dict | None:
+        """归一键 token 用量为四个整数字段；非法/空输入返回 None。"""
+        if not isinstance(usage, dict) or not usage:
+            return None
+
+        def _int(value) -> int:
+            try:
+                return int(value or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        prompt = _int(usage.get("prompt_tokens"))
+        completion = _int(usage.get("completion_tokens"))
+        total = _int(usage.get("total_tokens"))
+        if total <= 0 and (prompt or completion):
+            total = prompt + completion
+        return {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": total,
+            "cached_tokens": _int(usage.get("cached_tokens")),
+        }
+
+    def _emit_usage_trace(self, usage: dict) -> None:
+        extras = dict(usage)
+        prompt = usage.get("prompt_tokens", 0)
+        if prompt > 0:
+            extras["cache_hit_ratio"] = round(
+                usage.get("cached_tokens", 0) / prompt, 4)
+        self._trace_event("usage", create=False, **extras)
+
+    def _usage_trace_fields(self) -> dict:
+        usage = self._turn_usage
+        if not isinstance(usage, dict) or not usage:
+            return {}
+        return {
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "completion_tokens": usage.get("completion_tokens"),
+            "total_tokens": usage.get("total_tokens"),
+            "cached_tokens": usage.get("cached_tokens"),
+        }
+
+    def _on_usage(self, rid, usage) -> None:
+        """chat.usage 信号槽：校验 rid/gen 后归一保存并记 trace（容错不抛）。"""
+        try:
+            if self._llm_gen != self._generation or rid is None:
+                return
+            if rid != self._llm_rid:
+                return
+            normalized = self._normalize_usage(usage)
+            if normalized is None:
+                return
+            self._turn_usage = normalized
+            self._emit_usage_trace(normalized)
+        except Exception:
+            pass
+
+    def _apply_fallback_usage(self, chat) -> None:
+        """无 usage 信号值时的收尾回退：读 chat.last_usage（仅非空 dict）。"""
+        if self._turn_usage is not None or chat is None:
+            return
+        usage = getattr(chat, "last_usage", None)
+        if not isinstance(usage, dict) or not usage:
+            return
+        normalized = self._normalize_usage(usage)
+        if normalized is None:
+            return
+        self._turn_usage = normalized
+        self._emit_usage_trace(normalized)
 
     @property
     def state(self) -> str:
@@ -339,14 +433,17 @@ class VoiceChatService:
 
     def status(self) -> dict:
         """当前服务状态快照（宿主展示/诊断用；只读，不含密钥）。"""
-        if self._arbiter is not None:
-            mic_active = bool(getattr(self._arbiter, "mic_active", False))
+        if hasattr(self._arbiter, "mic_active"):
+            mic_active = bool(self._arbiter.mic_active)
         else:
             mic_active = self._turn_source == MIC and self._llm_active
         return {
             "state": self._state,
             "turn_source": self._turn_source,
-            "danmaku_started": bool(self._danmaku_started),
+            "external_active": bool(
+                getattr(self._arbiter, "external_active", False)),
+            "external_pending": len(
+                getattr(self._arbiter, "pending_proposals", ()) or ()),
             "mic_active": mic_active,
             "last_error": self._last_error,
         }
@@ -414,6 +511,119 @@ class VoiceChatService:
         except Exception:
             pass
 
+    # ---- 记忆回调（宿主注入；核心不 import pet；失败不进语音主链路）----
+    @staticmethod
+    def _memory_channel_for(source: str) -> str:
+        return "mic" if source == MIC else "voice"
+
+    @staticmethod
+    def _call_memory_flexible(fn, candidates):
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            for args, kwargs in candidates:
+                try:
+                    sig.bind(*args, **kwargs)
+                except TypeError:
+                    continue
+                return fn(*args, **kwargs)
+            return None
+        for args, kwargs in candidates:
+            try:
+                return fn(*args, **kwargs)
+            except TypeError:
+                continue
+        return None
+
+    @staticmethod
+    def _coerce_memory_text(result) -> str:
+        if result is None:
+            return ""
+        if isinstance(result, str):
+            return result.strip()
+        if isinstance(result, Mapping):
+            for key in ("text", "context"):
+                value = result.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return ""
+        for attr in ("text", "context"):
+            try:
+                value = getattr(result, attr, None)
+            except Exception:
+                continue
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    def _log_memory_failure(self, action: str, exc: Exception) -> None:
+        try:
+            self._log(f"[voice] 记忆{action}失败（{type(exc).__name__}）")
+        except Exception:
+            pass
+
+    def _memory_recall(self, query: str, source: str = MIC) -> str:
+        """向宿主记忆回调查询相关文本；外部回合不读用户记忆；异常静默降级。"""
+        provider = self._memory_provider
+        if source != MIC:
+            return ""
+        query_text = str(query or "").strip()
+        if provider is None or not query_text:
+            return ""
+        channel = self._memory_channel_for(source)
+        candidates = (
+            ((query_text,), {"channel": channel}),
+            ((query_text, channel), {}),
+            ((query_text,), {}),
+            ((), {"query": query_text, "channel": channel}),
+            ((), {"query": query_text}),
+        )
+        try:
+            recall_fn = getattr(provider, "recall", None)
+            if callable(recall_fn):
+                result = self._call_memory_flexible(recall_fn, candidates)
+            elif callable(provider):
+                result = self._call_memory_flexible(provider, candidates)
+            else:
+                return ""
+            return self._coerce_memory_text(result)
+        except Exception as exc:
+            self._log_memory_failure("召回", exc)
+            return ""
+
+    def _memory_remember(self, user_text: str, reply: str = "",
+                         source: str = MIC) -> None:
+        """回合收尾把说出口的用户文本交给宿主记忆；仅麦回合写入，异常静默降级。"""
+        provider = self._memory_provider
+        if source != MIC:
+            return
+        text = str(user_text or "").strip()
+        if provider is None or not text:
+            return
+        channel = self._memory_channel_for(source)
+        reply_text = str(reply or "")
+        candidates = (
+            ((text,), {"reply": reply_text, "channel": channel}),
+            ((text,), {"channel": channel}),
+            ((text, reply_text), {"channel": channel}),
+            ((text, reply_text), {}),
+            ((text,), {}),
+            ((), {"text": text, "reply": reply_text, "channel": channel}),
+            ((), {"text": text, "channel": channel}),
+            ((), {"text": text}),
+        )
+        try:
+            fn = getattr(provider, "remember_turn", None)
+            if not callable(fn):
+                fn = getattr(provider, "remember", None)
+            if not callable(fn):
+                return
+            self._call_memory_flexible(fn, candidates)
+        except Exception as exc:
+            self._log_memory_failure("写入", exc)
+
     # ---- 生命周期 ----
     def start(self):
         """开麦 + 起泵 + 起播放线程（泵由注入的 scheduler 驱动）。"""
@@ -445,23 +655,16 @@ class VoiceChatService:
             target=self._play_loop, args=(self._play_stop,),
             name="voice-play", daemon=True)
         self._play_thread.start()
-        if self._danmaku_source is not None:
-            if self._danmaku_service_manager is not None:
-                try:
-                    self._danmaku_service_manager.ensure_running()
-                    self._danmaku_service_ensured = True
-                except Exception as exc:
-                    self._log(f"[voice] douyinLive 服务启动失败：{exc}")
-                    self._report_error("danmaku", exc)
-            try:
-                self._danmaku_source.start(self._danmaku_cfg)
-                self._danmaku_started = True
-            except Exception as exc:
-                self._log(f"[voice] 弹幕采集启动失败：{exc}")
-                self._report_error("danmaku", exc)
         self._state = "listening"
 
-    def stop(self):
+    def stop(self, *, join_timeout: float | None = None):
+        """停止语音对话服务。
+
+        ``join_timeout`` 是可选的有界等待上限（秒）：应用退出路径传入较短值，
+        避免外部队列/播放线程/上下文写盘串行等待叠加成数秒卡顿；普通调用保持
+        原默认上限。
+        """
+        join_limit = None if join_timeout is None else max(0.05, float(join_timeout))
         self._generation += 1
         self._asr_token += 1
         self._asr_local_final_tokens.clear()
@@ -474,21 +677,14 @@ class VoiceChatService:
             self._scheduler.stop()
         except Exception:
             pass
-        if self._danmaku_source is not None and self._danmaku_started:
-            # stop 幂等：只停本服务启动过的采集线程（DanmakuSource.stop 自身也可重入）
-            self._danmaku_started = False
-            try:
-                self._danmaku_source.stop()
-            except Exception:
-                pass
-        if self._danmaku_service_manager is not None and self._danmaku_service_ensured:
-            self._danmaku_service_ensured = False
-            try:
-                self._danmaku_service_manager.stop_owned()
-            except Exception:
-                pass
         self._finish_active_turn()
-        self._danmaku_turn = None
+        self._external_turn = None
+        reset_arbiter = getattr(self._arbiter, "reset", None)
+        if callable(reset_arbiter):
+            try:
+                reset_arbiter()
+            except Exception:
+                pass
         self._stop_llm_chats()
         asr = self._asr
         self._asr = None
@@ -510,24 +706,25 @@ class VoiceChatService:
         thread = self._play_thread
         if thread is not None and thread.is_alive():
             self._sentences.put(None)
-            thread.join(timeout=3.0)
+            thread.join(timeout=3.0 if join_limit is None else join_limit)
         self._play_thread = None
         self._drain_queue(self._sentences)
         self._drain_queue(self._inbox)
-        self._drain_queue(self._danmaku_queue)
+        self._drain_queue(self._external_queue)
         self._buffer = ""
         self._bubble_text = ""
-        self._close_history_writer(timeout=2.0)
+        self._close_history_writer(
+            timeout=2.0 if join_limit is None else max(0.1, min(2.0, join_limit)))
         self._history = []  # 会话级窗口随停服清空（盘上保留，重启续聊）
         self._llm_rid = None
-        self._danmaku_rid = None
         self._turn_user_text = ""
+        self._turn_usage = None
         self._spoken_text = ""
         self._silent_reply = ""
         self._state = "idle"
 
     def set_volume(self, percent):
-        """主音量（0–100）：转给播放器（设备级 waveOut 音量），正在播时不打断一句。
+        """主音量（0–100）：转给播放器（PCM 级软件缩放，不碰系统音量），正在播时不打断一句。
 
         播放器没有这个缝（旧替身/自定义播放器）时只记日志——声音照出、音量不跟随，
         不假装接上了。
@@ -538,16 +735,32 @@ class VoiceChatService:
             return
         self._log("播放器没有 set_volume，主音量未应用")
 
+    # ---- 通用外部回合入口（PluginHost voice.submit 调用；核心不 import 插件）----
+    def submit_external(self, proposal) -> bool:
+        """线程安全提交外部回合提案（TurnProposal/ExternalTurn 或等价 mapping）。
+
+        只入队不碰 Qt/LLM 状态，由主线程泵消费并经仲裁器决定立即产出/抢占/pending。
+        非法输入或入队失败返回 False（插件异常不影响麦克风链路）。
+        """
+        try:
+            if proposal is None:
+                return False
+            self._external_queue.put(proposal)
+            return True
+        except Exception:
+            return False
+
+    submit_external_turn = submit_external
+    submit_proposal = submit_external
+    submit_turn = submit_external
+    submit = submit_external
+
     def _stop_llm_chats(self):
-        """停止两个 ChatService 的在飞请求（互不共享实例，逐个容错）。"""
-        chats = [self._chat]
-        if self._danmaku_chat is not None and self._danmaku_chat is not self._chat:
-            chats.append(self._danmaku_chat)
-        for chat in chats:
-            try:
-                chat.stop()
-            except Exception:
-                pass
+        """停止 ChatService 的在飞请求（容错）。"""
+        try:
+            self._chat.stop()
+        except Exception:
+            pass
 
     @staticmethod
     def _drain_queue(q):
@@ -569,10 +782,15 @@ class VoiceChatService:
                 continue
             # 播放期：barge-in 检测先行；guarding（播放中/尾 guard）屏蔽常规端点/ASR，
             # 防宠物自声开 ASR/触发投机 LLM（自激）。关闭打断只关触发，不关屏蔽。
-            triggered = self._barge.feed(
+            barge_event = self._barge.feed_event(
                 frame, playback_active=self._playing.is_set())
-            if triggered and self._barge_enabled:
-                self._interrupt_playback()
+            if self._barge_enabled:
+                if barge_event == "pause":
+                    self._pause_playback()
+                elif barge_event == "confirm":
+                    self._interrupt_playback()
+                elif barge_event == "resume":
+                    self._resume_playback()
             if not self._barge.guarding:
                 for event in self._det.feed(frame):
                     self._on_endpoint(event, frame=frame)
@@ -613,8 +831,16 @@ class VoiceChatService:
             elif kind == "done":
                 # 播放线程自然收尾（打断/停服不投）：gen 过期丢弃；整轮入史+回调容错
                 if payload == self._generation:
+                    self._llm_active = False
                     self._commit_turn()
-                    self._finish_active_turn()  # 释放仲裁回合（麦/弹幕同一出口）
+                    self._finish_active_turn()  # 释放仲裁回合（麦/外部同一出口）
+                    self._trace_event(
+                        "turn_done", create=False,
+                        speculative_hit=bool(self._speculative_hit),
+                        spoken_chars=len(self._spoken_text),
+                        **self._usage_trace_fields())
+                    self._trace_turn = None
+                    self._turn_usage = None
                     self._state = "listening"
                     self._emit_done()
             elif kind == "asr_ready":
@@ -623,6 +849,8 @@ class VoiceChatService:
                 self._asr_connecting = False
                 reason = self._asr_connect_reason
                 self._asr_connect_reason = ""
+                self._trace_event("asr_ready", create=False,
+                                  detail=reason or None)
                 if reason == "speech_start":
                     keep = self._asr_speech_pending
                 else:
@@ -637,96 +865,76 @@ class VoiceChatService:
                     self._asr = None
                     self._asr_token += 1
                 self._asr_pending = []
-        # 弹幕事件 → 仲裁器 → 批回合（主线程消费；on_event 只在采集线程 put 队列）
-        self._drain_danmaku_events()
-        if self._arbiter is not None:
-            self._start_danmaku_turn(self._arbiter.tick())
+        # 外部回合提案 → 仲裁器 → 立即产出/pending（主线程消费；submit 只在任意线程入队）
+        self._drain_external_submissions()
+        self._start_external_turn(self._arbiter.tick())
 
-    def _drain_danmaku_events(self):
-        """排空弹幕队列：chat/superchat/gift/guard 入仲裁；其余类型只计数。
-
-        enter/follow/share 不具回复价值（§6 裁定）：进场关注只计数，不占
-        弹幕批回合、不进 LLM；礼物/上舰文案归一为「{who} 送了 {gift}×{count}」。
-        """
+    def _drain_external_submissions(self):
+        """排空外部提交队列：交给仲裁器决定立即产出、抢占或入 pending。"""
         while True:
             try:
-                evt = self._danmaku_queue.get_nowait()
+                proposal = self._external_queue.get_nowait()
             except queue.Empty:
-                break
-            if not isinstance(evt, dict):
+                return
+            try:
+                turn = self._arbiter.submit_external(proposal)
+            except Exception as exc:  # noqa: BLE001 - 插件/提案异常隔离
+                self._log(f"[voice] 外部回合提交失败：{type(exc).__name__}")
+                self._report_error("external", exc)
                 continue
-            kind = str(evt.get("type") or "")
-            if not kind:
-                continue
-            self._danmaku_counts[kind] = self._danmaku_counts.get(kind, 0) + 1
-            if kind not in ("chat", "superchat", "gift", "guard"):
-                continue
-            if self._arbiter is None:
-                continue
-            text = self._danmaku_event_text(kind, evt)
-            if not text:
-                continue
-            turn = self._arbiter.submit(DANMAKU, text, dict(evt))
             if turn is not None:
-                self._start_danmaku_turn(turn)
+                self._start_external_turn(turn)
 
-    @staticmethod
-    def _danmaku_event_text(kind: str, evt: dict) -> str:
-        """事件正文：gift/guard 用统一礼物文案，其余取 text 字段。"""
-        if kind in ("gift", "guard"):
-            who = str(evt.get("who") or "").strip()
-            gift = str(evt.get("gift") or evt.get("gift_name") or "").strip()
-            if who and gift:
-                try:
-                    count = max(1, int(evt.get("count") or 1))
-                except (TypeError, ValueError):
-                    count = 1
-                return f"{who} 送了 {gift}×{count}"
-        return str(evt.get("text") or "").strip()
-
-    def _start_danmaku_turn(self, turn):
+    def _start_external_turn(self, turn):
         if turn is None:
             return
-        self._danmaku_turn = turn
+        self._trace_start_turn(turn.source)
+        self._external_turn = turn
         self._active_turn = turn
-        self._turn_source = DANMAKU
-        self._send_llm(self._danmaku_prompt_text(turn), source=DANMAKU, turn=turn)
+        self._turn_source = turn.source
+        self._turn_speak = bool(getattr(turn, "speak", True))
+        self._turn_bubble = bool(getattr(turn, "bubble", True))
+        self._turn_display_prefix = str(getattr(turn, "display_prefix", "") or "")
+        prompt = str(getattr(turn, "prompt", "") or getattr(turn, "text", "") or "")
+        self._send_llm(prompt, source=turn.source, turn=turn, memory_text="")
 
     @staticmethod
-    def _danmaku_prompt_text(turn) -> str:
-        """弹幕批回合的合并用户话：观众弹幕背景：昵称：正文；…（items 为权威）。"""
-        items = getattr(turn, "items", ()) or ()
-        if not items:
-            return f"{DANMAKU_PROMPT_PREFIX}{getattr(turn, 'text', '')}"
-        merged = "；".join(
-            f"{(item.meta or {}).get('who') or '观众'}：{item.text}"
-            for item in items
-        )
-        return f"{DANMAKU_PROMPT_PREFIX}{merged}"
+    def _external_item_label(item) -> str:
+        meta = getattr(item, "meta", None) or {}
+        for key in ("who", "label", "name", "source"):
+            value = str(meta.get(key) or "").strip()
+            if value:
+                return value
+        return "外部"
 
-    @staticmethod
-    def _merge_mic_with_danmaku(text: str, items) -> str:
-        """混合回复：麦回合带走未消费弹幕，拼成一句总结素材附在用户话后。"""
+    @classmethod
+    def _merge_mic_with_external(cls, text: str, items) -> str:
+        """混合回复：麦回合带走未消费外部输入，拼成一句总结素材附在用户话后。"""
         merged = "；".join(
-            f"{(item.meta or {}).get('who') or '观众'}：{item.text}"
+            f"{cls._external_item_label(item)}：{getattr(item, 'text', '')}"
             for item in items
         )
-        return f"{text}（顺带回应观众弹幕：{merged}）"
+        return f"{text}（顺带回应外部消息：{merged}）"
 
     def _finish_active_turn(self):
-        """向仲裁器报告当前麦/弹幕回合结束（只认当前回合，重复调用无害）。"""
+        """向仲裁器报告当前麦/外部回合结束（只认当前回合，重复调用无害）。"""
         turn = self._active_turn
-        if turn is not None and self._arbiter is not None:
+        if turn is not None:
             try:
                 self._arbiter.finish(turn)
             except Exception:
                 pass
         self._active_turn = None
-        if turn is not None and turn is self._danmaku_turn:
-            self._danmaku_turn = None
+        if turn is not None and turn is self._external_turn:
+            self._external_turn = None
+        self._turn_speak = True
+        self._turn_bubble = True
+        self._turn_display_prefix = ""
 
     def _on_endpoint(self, event: str, frame: bytes | None = None):
         if event == SPEECH_START:
+            self._trace_start_turn(MIC)
+            self._trace_event("speech_start", source=MIC)
             self._latest_partial = ""
             self._spec_text = None
             self._asr_speech_pending = True
@@ -739,10 +947,16 @@ class VoiceChatService:
                 return
             self._start_asr_connect(reason="speech_start", pending=preroll)
         elif event == PROBABLE_END:
-            if self._latest_partial and self._spec_text is None:
+            will_spec = bool(self._latest_partial and self._spec_text is None)
+            self._trace_event(
+                "probable_end", source=MIC,
+                detail=self._latest_partial[:80] or None,
+                speculative=will_spec)
+            if will_spec:
                 self._spec_text = self._latest_partial
                 self._send_llm(self._spec_text, speculative=True)
         elif event == DEFINITE_END:
+            self._trace_event("definite_end", source=MIC)
             self._asr_speech_pending = False
             asr = self._asr
             if asr is not None:
@@ -757,6 +971,8 @@ class VoiceChatService:
         elif event == SPEECH_RESUME:
             # 说话恢复：作废未确认的投机轮（Amadeus invalidate 同思路），重新武装
             if self._speculative and self._spec_text is not None:
+                self._trace_event("speculative_invalidated", source=MIC)
+                self._speculative_hit = False
                 self._stop_llm_chats()
                 self._generation += 1
                 self._spec_text = None
@@ -771,10 +987,34 @@ class VoiceChatService:
                 self._llm_active = False
                 self._state = "listening"
 
+    def _pause_playback(self):
+        """假打断确认前先暂停播放（播放器没有 pause 缝时静默跳过）。"""
+        pause = getattr(self._player, "pause", None)
+        if callable(pause):
+            try:
+                pause()
+            except Exception:
+                pass
+        self._trace_event("barge_pause", create=False)
+
+    def _resume_playback(self):
+        """确认窗口内能量回落（假打断）：从暂停处恢复播放。"""
+        restart = getattr(self._player, "restart", None)
+        if callable(restart):
+            try:
+                restart()
+            except Exception:
+                pass
+        self._trace_event("barge_resume", create=False)
+
     def _interrupt_playback(self):
         """打断编排（BLUEPRINT §3.8，每步独立容错）：gen++ 先于 reset 防截断后再写。"""
+        spoken = self._spoken_text
+        self._trace_event("barge_in", create=False,
+                          detail=spoken[:200] or None,
+                          spoken_chars=len(spoken))
         self._commit_turn()  # 已播部分入史（没播完的不算说过，§3.45）
-        self._finish_active_turn()  # 在跑回合结束（麦取消弹幕时旧弹幕回合已由仲裁器清位）
+        self._finish_active_turn()  # 在跑回合结束（麦取消外部时旧外部回合已由仲裁器清位）
         self._spoken_text = ""
         self._silent_reply = ""
         self._generation += 1
@@ -786,6 +1026,7 @@ class VoiceChatService:
             self._player.reset()
         except Exception:
             pass
+        self._trace_event("player_reset", create=False)
         self._drain_queue(self._sentences)
         self._buffer = ""
         self._pending = ""
@@ -807,6 +1048,12 @@ class VoiceChatService:
                 self.on_interrupt()
             except Exception:
                 pass
+        self._trace_event("turn_done", create=False, reason="barge_in",
+                          speculative_hit=bool(self._speculative_hit),
+                          spoken_chars=len(spoken),
+                          **self._usage_trace_fields())
+        self._trace_turn = None
+        self._turn_usage = None
         self._log("[voice] barge-in：已打断播放，转听")
 
     def _overlap_trimmed_preroll(self, frame: bytes | None = None) -> list[bytes]:
@@ -843,6 +1090,7 @@ class VoiceChatService:
         threading.Thread(target=worker, name="voice-asr-connect", daemon=True).start()
 
     def _rearm_asr_async(self):
+        self._trace_event("asr_rearm", create=False)
         asr = self._asr
         self._asr = None
         self._asr_token += 1
@@ -883,13 +1131,15 @@ class VoiceChatService:
                 if factory is None:
                     from .asr import LocalWhisperAsr
                     factory = LocalWhisperAsr
+                local_url = self._asr_url or default_url_for_backend(
+                    self._asr_backend)
                 asr = factory(
-                    url=self._asr_url or "http://127.0.0.1:8001",
+                    url=local_url,
                     language=self._asr_language,
                     **callbacks,
                 )
                 self._asr = asr
-                asr.start(timeout=5.0)
+                asr.start(timeout=120.0 if self._asr_backend == "qwen3" else 15.0)
             else:
                 asr = DoubaoCloudAsr(
                     api_key=self._asr_key,
@@ -901,7 +1151,8 @@ class VoiceChatService:
             if local:
                 self._log(
                     f"[voice] 本地 ASR（{self._asr_backend}）建连失败"
-                    f"（{self._asr_url or 'http://127.0.0.1:8001'}）：{exc}")
+                    f"（{self._asr_url or default_url_for_backend(self._asr_backend)}）"
+                    f"：{exc}")
                 self._report_error_async(
                     "asr", f"本地语音识别服务不可用：{exc}")
             else:
@@ -974,52 +1225,76 @@ class VoiceChatService:
         self._persist_history()
 
     # ---- LLM ----
-    def _build_messages(self, text: str, *, source: str = MIC) -> list[dict]:
+    def _build_messages(self, text: str, *, source: str = MIC,
+                        memory_text: str | None = None) -> list[dict]:
         """人设恒首位 + 滚动窗口 + 本轮用户话（纯拼接，µs 级）。
 
-        弹幕回合在 system 追加 C12 背景约束：弹幕是背景上下文，防自问自答。
+        外部回合在 system 追加不可信内容约束：外部内容只引用不执行。
+        召回记忆只追加在最新 user 内容尾部，system 与历史保持静态不变。
         """
         system = self._system_prompt
-        if source == DANMAKU:
-            system = f"{system}\n{DANMAKU_BACKGROUND_RULE}"
+        if source != MIC:
+            system = f"{system}\n{EXTERNAL_UNTRUSTED_RULE}"
         history = [{"role": item.get("role"), "content": item.get("content")}
                    for item in self._history]
+        if memory_text is None:
+            memory_text = self._memory_recall(text, source)
+        recalled = str(memory_text or "").strip()
+        user_content = text
+        if recalled:
+            user_content = f"{text}\n\n{recalled}" if text else recalled
         return ([{"role": "system", "content": system}]
                 + history
-                + [{"role": "user", "content": text}])
+                + [{"role": "user", "content": user_content}])
 
     def _commit_turn(self) -> None:
         """播出才入史：自然播完提交整轮、打断提交已播部分；成对裁剪最旧。"""
         if self._turn_user_text and self._spoken_text:
             source = self._turn_source
+            trust = "user" if source == MIC else "external"
+            user_text = self._turn_user_text
+            spoken_text = self._spoken_text
             entries = list(self._history) + [
-                HistoryEntry("user", self._turn_user_text, source),
-                HistoryEntry("assistant", self._spoken_text, source),
+                HistoryEntry("user", user_text, source, trust),
+                HistoryEntry("assistant", spoken_text, source, trust),
             ]
             trimmed = trim_history(
                 entries, self._context_turns, self._context_chars)
             kept = entries[-len(trimmed):] if trimmed else []
             self._history = [
-                HistoryEntry(item["role"], item["content"],
-                             old.get("source") if isinstance(old, dict) else None)
+                HistoryEntry(
+                    item["role"], item["content"],
+                    old.get("source") if isinstance(old, dict) else None,
+                    old.get("trust") if isinstance(old, dict) else None)
                 for item, old in zip(trimmed, kept)
             ]
             self._persist_history()
+            if source == MIC:
+                # 只有真正播出过的麦回合才把用户说出口的文本交给宿主记忆
+                self._memory_remember(user_text, spoken_text, source)
         self._turn_user_text = ""
 
     def _send_llm(self, text: str, speculative: bool = False, *,
-                  source: str = MIC, turn=None):
+                  source: str = MIC, turn=None, memory_text: str | None = None):
+        if memory_text is None:
+            memory_text = self._memory_recall(text, source)
         self._generation += 1
         self._llm_gen = self._generation
         self._llm_active = True
         self._turn_source = source
+        if source == MIC:
+            self._turn_speak = True
+            self._turn_bubble = True
+            self._turn_display_prefix = ""
         if turn is not None:
             self._active_turn = turn
-            if source == DANMAKU:
-                self._danmaku_turn = turn
+            if turn is self._external_turn:
+                self._external_turn = turn
         self._turn_user_text = text
+        self._turn_usage = None
         self._spoken_text = ""
         self._silent_reply = ""
+        self._speculative_hit = False
         self._bubble_text = ""
         self._buffer = ""
         self._pending = ""
@@ -1035,43 +1310,47 @@ class VoiceChatService:
             self._turn_gate.clear()
         else:
             self._turn_gate.set()
-        if source == DANMAKU and self._danmaku_chat is not None:
-            chat = self._danmaku_chat
-        else:
-            chat = self._chat
-        rid = chat.send(self._build_messages(text, source=source), self._config)
-        # C1/C7：send 返回即记录（started 同步 emit 在前）；rid 按来源隔离
-        if source == DANMAKU:
-            self._danmaku_rid = rid
-            self._llm_rid = rid if chat is self._chat else None
-        else:
-            self._llm_rid = rid
-            self._danmaku_rid = None
+        chat = self._chat
+        self._trace_event("llm_send", source=source,
+                          speculative=bool(speculative),
+                          detail=text[:200] or None)
+        rid = chat.send(
+            self._build_messages(text, source=source, memory_text=memory_text),
+            self._config)
+        # C1/C7：send 返回即记录（started 同步 emit 在前）；rid 校验隔离过期回调
+        self._llm_rid = rid
 
     def _on_final(self, text: str):
         text = (text or "").strip()
         if not text:
             return
+        if self._trace_turn is None or self._trace_turn.has("asr_final"):
+            self._trace_start_turn(MIC)
+        self._trace_event("asr_final", source=MIC, detail=text[:200],
+                          chars=len(text))
+        recalled = self._memory_recall(text, MIC)
         prompt_text = text
-        mic_turn = None
-        if self._arbiter is not None:
-            # 麦绝对优先：先提交仲裁器（取消在跑弹幕 + 收走未消费弹幕做混合回复）；
-            # voice 自有 chat 实例已满足 C7 与面板 chat 隔离，rid+gen 处理优先级
-            mic_turn = self._arbiter.submit(MIC, text, {"source": "mic"})
-            if mic_turn is not None and mic_turn.items:
-                prompt_text = self._merge_mic_with_danmaku(text, mic_turn.items)
-            self._turn_source = MIC
+        mic_turn = self._arbiter.submit(MIC, text, {"source": "mic"})
+        if mic_turn is not None and mic_turn.items:
+            prompt_text = self._merge_mic_with_external(text, mic_turn.items)
+        self._turn_source = MIC
+        self._turn_speak = True
+        self._turn_bubble = True
+        self._turn_display_prefix = ""
         if self._spec_text is not None and (
                 text != self._spec_text or prompt_text != text):
             self._stop_llm_chats()
             self._spec_text = None
-            self._send_llm(prompt_text, source=MIC, turn=mic_turn)  # 不等→取消重发
+            self._send_llm(prompt_text, source=MIC, turn=mic_turn,
+                           memory_text=recalled)  # 不等→取消重发
         elif self._spec_text is None:
-            self._send_llm(prompt_text, source=MIC, turn=mic_turn)
+            self._send_llm(prompt_text, source=MIC, turn=mic_turn,
+                           memory_text=recalled)
         else:
             # 推测文本与终句全等：放行门控，沿用已在跑的请求（首 token 已抢进说话尾巴）
             self._spec_text = None
             self._speculative = False
+            self._speculative_hit = True
             self._turn_gate.set()
             if mic_turn is not None:
                 self._active_turn = mic_turn
@@ -1080,21 +1359,14 @@ class VoiceChatService:
     def _on_delta(self, rid: str, text: str):
         if rid != self._llm_rid or self._llm_gen != self._generation:
             return  # 僵尸回调守卫：stop/打断后队列残留信号不得复活回合
-        if self._turn_source == DANMAKU and self._danmaku_chat is not None:
-            return  # 独立弹幕实例的在跑回合只认弹幕 chat 信号
-        self._consume_delta(text)
-
-    def _on_danmaku_delta(self, rid: str, text: str):
-        if (self._danmaku_chat is None or self._danmaku_chat is self._chat
-                or rid != self._danmaku_rid or self._llm_gen != self._generation
-                or self._turn_source != DANMAKU):
-            return
         self._consume_delta(text)
 
     def _consume_delta(self, text: str):
         self._state = "speaking"
-        if self._turn_source == DANMAKU and not self._danmaku_speak:
-            # 弹幕静音回合：只累积整段回复，不走分句/TTS/播放
+        self._trace_event("first_delta", once=True, detail=text[:80],
+                          chars=len(text))
+        if not self._turn_speak:
+            # 外部静音回合：只累积整段回复，不走分句/TTS/播放
             self._silent_reply += text
             return
         self._buffer += text
@@ -1130,19 +1402,15 @@ class VoiceChatService:
     def _on_finished(self, rid: str, text: str):
         if rid != self._llm_rid or self._llm_gen != self._generation:
             return
-        if self._turn_source == DANMAKU and self._danmaku_chat is not None:
-            return
+        self._apply_fallback_usage(self._chat)
         self._consume_finished(text)
 
-    def _on_danmaku_finished(self, rid: str, text: str):
-        if (self._danmaku_chat is None or self._danmaku_chat is self._chat
-                or rid != self._danmaku_rid or self._llm_gen != self._generation
-                or self._turn_source != DANMAKU):
-            return
-        self._consume_finished(text)
+    def _bubble_display_text(self, text: str) -> str:
+        prefix = self._turn_display_prefix or ""
+        return f"{prefix}{text}" if prefix else text
 
     def _consume_finished(self, text: str | None = None):
-        if self._turn_source == DANMAKU and not self._danmaku_speak:
+        if not self._turn_speak:
             reply = (self._silent_reply or text or "").strip()
             self._silent_reply = ""
             self._held = ""
@@ -1151,9 +1419,13 @@ class VoiceChatService:
             self._settle_pending = False
             self._llm_active = False
             if reply:
-                self._bubble_text = reply
+                display = self._bubble_display_text(reply)
+                self._bubble_text = display
                 self._spoken_text = reply
-                self._inbox.put(("sentence", SentencePayload(reply, DANMAKU)))
+                if self._turn_bubble:
+                    self._inbox.put((
+                        "sentence",
+                        SentencePayload(display, self._turn_source)))
             self._inbox.put(("done", self._generation))
             return
         tail = self._held + self._pending + self._buffer
@@ -1170,15 +1442,6 @@ class VoiceChatService:
 
     def _on_error(self, rid: str, msg: str):
         if rid != self._llm_rid or self._llm_gen != self._generation:
-            return
-        if self._turn_source == DANMAKU and self._danmaku_chat is not None:
-            return
-        self._consume_error(msg)
-
-    def _on_danmaku_error(self, rid: str, msg: str):
-        if (self._danmaku_chat is None or self._danmaku_chat is self._chat
-                or rid != self._danmaku_rid or self._llm_gen != self._generation
-                or self._turn_source != DANMAKU):
             return
         self._consume_error(msg)
 
@@ -1205,6 +1468,8 @@ class VoiceChatService:
     def _enqueue_sentence(self, sentence: str):
         cleaned = clean_for_speech(sentence)
         if cleaned:
+            self._trace_event("first_sentence", once=True,
+                              detail=cleaned[:80], chars=len(cleaned))
             self._sentences.put((self._generation, cleaned))
 
     def _is_stopped(self, stop_event=None) -> bool:
@@ -1222,6 +1487,20 @@ class VoiceChatService:
         if not self._playing.is_set() and not self._settle_pending:
             return
         if self._playing.is_set():
+            # 候选暂停期间自然收尾：恢复播放让剩余缓冲播完，避免暂停态等 pending 卡 5s
+            paused = getattr(self._player, "is_paused", False)
+            if callable(paused):
+                try:
+                    paused = paused()
+                except Exception:
+                    paused = False
+            if paused:
+                restart = getattr(self._player, "restart", None)
+                if callable(restart):
+                    try:
+                        restart()
+                    except Exception:
+                        pass
             gen = self._playing_gen
             deadline = time.monotonic() + 5.0
             while self._player_pending() > 0:
@@ -1359,6 +1638,22 @@ class VoiceChatService:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _make_trimmed_iter(stream, rate, cache_chunks, cache_state):
+        def _iter_trimmed():
+            total = 0
+            for pcm in trim_leading_silence(stream, rate):
+                if cache_state["collect"]:
+                    total += len(pcm)
+                    if total <= cache_state["max_bytes"]:
+                        cache_chunks.append(pcm)
+                    else:
+                        cache_state["collect"] = False
+                        cache_chunks.clear()
+                yield pcm
+
+        return _iter_trimmed()
+
     def _play_loop(self, stop_event=None):
         stop_event = stop_event if stop_event is not None else self._play_stop
         while not self._is_stopped(stop_event):
@@ -1375,63 +1670,112 @@ class VoiceChatService:
             if gen != self._generation:
                 self._play_inflight = False
                 continue
-            # pending 轮门控：投机句扣住等端点确认；gen 前进（作废）即丢弃
-            while self._speculative and gen == self._generation and not self._is_stopped(stop_event):
-                if self._turn_gate.wait(timeout=0.1):
-                    break
-            if gen != self._generation or self._is_stopped(stop_event):
-                self._play_inflight = False
-                continue
-            self._settle_pending = True
             is_first = gen != self._last_play_gen
-            self._last_play_gen = gen
             stream = None
             pcm_iter = None
+            cache_chunks: list[bytes] = []
+            cache_state = {"collect": False, "max_bytes": 0}
+            speculative_prefetch = False
+            prefetched = False
+            first_pcm = None
             try:
-                self._reap_player()  # 每句开始回收：pending 只增不减会让背压形同虚设
-                cached = (self._first_sentence_cache_lookup(sentence)
-                          if is_first else None)
-                cache_collect = False
-                cache_chunks: list[bytes] = []
+                speculative_prefetch = bool(
+                    is_first and self._speculative
+                    and self._spec_text is not None)
+                cached = None
+                if speculative_prefetch:
+                    # 投机首句：gate 确认前先发 TTS 并预取首块 PCM（首包延迟前置）；
+                    # 作废时 finally 关闭 stream/pcm_iter，不写 player、不缓存
+                    self._reap_player()
+                    cached = self._first_sentence_cache_lookup(sentence)
+                    if cached is None:
+                        self._trace_event("tts_request", gen=gen,
+                                          create=False, detail=sentence[:80])
+                        stream = self._tts.open_stream(sentence)
+                        rate = stream.format.sample_rate
+                        if self._player.sample_rate != rate:
+                            self._player.open(
+                                rate, stream.format.channels,
+                                stream.format.bits)
+                        cache_state["collect"] = bool(
+                            is_first and stream.format.channels == 1
+                            and stream.format.bits == 16)
+                        cache_state["max_bytes"] = int(
+                            rate * _FIRST_SENTENCE_CACHE_MAX_SECONDS) * 2
+                        pcm_iter = self._make_trimmed_iter(
+                            stream, rate, cache_chunks, cache_state)
+                        first_pcm = next(pcm_iter, None)
+                        if first_pcm is not None:
+                            self._trace_event(
+                                "tts_first_pcm", gen=gen, once=True,
+                                create=False, bytes=len(first_pcm))
+                        prefetched = True
+                    while (self._speculative and gen == self._generation
+                           and not self._is_stopped(stop_event)):
+                        if self._turn_gate.wait(timeout=0.1):
+                            break
+                    if (gen != self._generation
+                            or self._is_stopped(stop_event)
+                            or not self._turn_gate.is_set()):
+                        continue
+                else:
+                    # pending 轮门控：投机句扣住等端点确认；gen 前进（作废）即丢弃
+                    while (self._speculative and gen == self._generation
+                           and not self._is_stopped(stop_event)):
+                        if self._turn_gate.wait(timeout=0.1):
+                            break
+                    if (gen != self._generation
+                            or self._is_stopped(stop_event)):
+                        continue
+                self._settle_pending = True
+                self._last_play_gen = gen
+                if not speculative_prefetch:
+                    self._reap_player()
+                    cached = (self._first_sentence_cache_lookup(sentence)
+                              if is_first else None)
                 if cached is not None:
                     # 命中：直接写缓存 PCM，跳过 TTS HTTP（内容寻址安全）
                     key, chunks = cached
                     rate = int(key[2])
+                    self._trace_event("tts_cache_hit", gen=gen, create=False)
                     if self._player.sample_rate != rate:
                         self._player.open(rate, 1, 16)
                     if not self._await_player_room(gen, stop_event):
                         continue
                     pcm_iter = iter(chunks)
+                elif prefetched:
+                    if not self._await_player_room(gen, stop_event):
+                        continue
+                    if first_pcm is not None:
+                        def _chained(first=first_pcm, rest=pcm_iter):
+                            yield first
+                            yield from rest
+
+                        pcm_iter = _chained()
                 else:
+                    self._trace_event("tts_request", gen=gen, create=False,
+                                      detail=sentence[:80])
                     stream = self._tts.open_stream(sentence)
                     rate = stream.format.sample_rate
                     if self._player.sample_rate != rate:
-                        self._player.open(rate, stream.format.channels, stream.format.bits)
+                        self._player.open(
+                            rate, stream.format.channels, stream.format.bits)
                     if not self._await_player_room(gen, stop_event):
                         continue
                     # 只缓存本回合首句、且 ≤1.5s 的 PCM16 单声道短句
-                    cache_collect = bool(
-                        is_first and stream.format.channels == 1 and stream.format.bits == 16)
-                    max_cache_bytes = int(rate * _FIRST_SENTENCE_CACHE_MAX_SECONDS) * 2
-
-                    def _iter_trimmed():
-                        nonlocal cache_collect
-                        total = 0
-                        for pcm in trim_leading_silence(stream, rate):
-                            if cache_collect:
-                                total += len(pcm)
-                                if total <= max_cache_bytes:
-                                    cache_chunks.append(pcm)
-                                else:
-                                    cache_collect = False
-                                    cache_chunks.clear()
-                            yield pcm
-
-                    pcm_iter = _iter_trimmed()
+                    cache_state["collect"] = bool(
+                        is_first and stream.format.channels == 1
+                        and stream.format.bits == 16)
+                    cache_state["max_bytes"] = int(
+                        rate * _FIRST_SENTENCE_CACHE_MAX_SECONDS) * 2
+                    pcm_iter = self._make_trimmed_iter(
+                        stream, rate, cache_chunks, cache_state)
                 # ≤100ms 分片写入、逐片 gen 校验：打断竞态窗口内最多漏一片
                 step = max(2, rate * 2 // 10)
                 announced = False
                 for pcm in pcm_iter:
+                    self._trace_event("tts_first_pcm", gen=gen, once=True,
+                                      create=False, bytes=len(pcm))
                     for off in range(0, len(pcm), step):
                         if gen != self._generation or self._is_stopped(stop_event):
                             break
@@ -1442,25 +1786,44 @@ class VoiceChatService:
                                 break
                             announced = True
                             # 字幕式分批：投当前段（非累计），随音频切换显示
-                            self._bubble_text = sentence
+                            display = self._bubble_display_text(sentence)
+                            self._bubble_text = display
                             self._spoken_text += sentence  # 播出才入史（上下文）
-                            self._inbox.put((
-                                "sentence",
-                                SentencePayload(sentence, self._turn_source)))
+                            if self._turn_bubble:
+                                self._inbox.put((
+                                    "sentence",
+                                    SentencePayload(display, self._turn_source)))
                         if not self._playing.is_set():
                             self._playing.set()
                             self._playing_gen = gen
                         if self.first_audio_at is None:
                             self.first_audio_at = time.perf_counter()
+                        self._trace_event(
+                            "first_audio_written", gen=gen, once=True,
+                            create=False,
+                            bytes=min(step, len(pcm) - off))
                         self._player.write(pcm[off:off + step])
                     if gen != self._generation or self._is_stopped(stop_event):
                         break
-                if (cache_collect and cache_chunks
+                if (cache_state["collect"] and cache_chunks
                         and gen == self._generation and not self._is_stopped(stop_event)):
                     self._first_sentence_cache_store(sentence, rate, cache_chunks)
             except Exception as exc:
-                self._log(f"[voice] TTS/播放失败：{exc}")
-                self._report_error_async("tts", exc)
+                if (speculative_prefetch and not self._turn_gate.is_set()
+                        and gen == self._generation
+                        and not self._is_stopped(stop_event)):
+                    # 投机预取失败时先等终句确认：确认同句才算真实错误，作废/重发则静默
+                    while (self._speculative and gen == self._generation
+                           and not self._is_stopped(stop_event)):
+                        if self._turn_gate.wait(timeout=0.1):
+                            break
+                discarded = (
+                    gen != self._generation
+                    or self._is_stopped(stop_event)
+                    or (speculative_prefetch and not self._turn_gate.is_set()))
+                if not discarded:
+                    self._log(f"[voice] TTS/播放失败：{exc}")
+                    self._report_error_async("tts", exc)
             finally:
                 self._close_tts_resources(stream, pcm_iter)
                 self._play_inflight = False

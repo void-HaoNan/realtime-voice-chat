@@ -28,7 +28,6 @@ TECHNICAL_MARKERS = (
     "错误码",
     "资源号",
     "uuid",
-    "sapi5",
     "ffmpeg",
     "comtypes",
     "keyring",
@@ -59,22 +58,12 @@ def test_page_has_no_old_backend_or_credential_rows(tmp_path):
     for gone in (
         "voice_chime_tts_backend",
         "tts_credentials",
-        "voice_chime_voice",
-        "voice_chime_rate",
-        "voice_chime_pitch",
-        "voice_chime_mimo_model",
-        "voice_chime_mimo_voice",
-        "voice_chime_mimo_style",
-        "voice_chime_mimo_api_key",
-        "voice_chime_sapi_voice",
-        "voice_chime_sapi_rate",
         "voice_chime_doubao_speaker",
         "voice_chime_doubao_pitch",
     ):
         assert gone not in keys, f"旧引擎配置行不该还在：{gone}"
     assert not hasattr(page, "backend_select")
     assert not hasattr(page, "voice_select")
-    assert not hasattr(page, "mimo_key_edit")
 
 
 def test_page_keeps_behavior_rows_and_engine_shortcut(tmp_path):

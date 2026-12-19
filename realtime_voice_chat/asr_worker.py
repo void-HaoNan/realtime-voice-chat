@@ -28,6 +28,7 @@ import argparse
 import email.message
 import importlib
 import json
+import os
 import re
 import socket
 import struct
@@ -79,19 +80,103 @@ def _describe(exc: BaseException) -> str:
     return detail if detail else type(exc).__name__
 
 
+_CUDA_DLL_HANDLES: list = []
+_CUDA_DLL_DIRS_ADDED: set[str] = set()
+
+
+def _cuda_dll_search_dirs() -> list[str]:
+    """候选 cuBLAS / cuDNN 目录：显式目录、CUDA Toolkit、pip 的 nvidia 包与 torch。"""
+    found: list[str] = []
+
+    def add(raw) -> None:
+        if not raw:
+            return
+        try:
+            path = os.path.abspath(os.path.expanduser(str(raw)))
+            if os.path.isdir(path) and path not in found:
+                found.append(path)
+        except (OSError, TypeError, ValueError):
+            pass
+
+    env_dir = os.environ.get("LOCAL_ASR_CUBLAS_DIR", "").strip()
+    if env_dir:
+        add(env_dir)
+        add(os.path.join(env_dir, "bin"))
+    for key, value in os.environ.items():
+        if key.upper().startswith("CUDA_PATH") and value:
+            add(os.path.join(value, "bin"))
+            add(os.path.join(value, "bin", "x64"))
+    try:
+        import site
+
+        roots = list(site.getsitepackages())
+        user_site = site.getusersitepackages()
+        if user_site:
+            roots.append(user_site)
+    except Exception:  # noqa: BLE001 - 环境不支持 site 时只看 PATH
+        roots = []
+    for root in roots:
+        add(os.path.join(root, "nvidia", "cublas", "bin"))
+        add(os.path.join(root, "nvidia", "cudnn", "bin"))
+        add(os.path.join(root, "torch", "lib"))
+    return found
+
+
+def _prepare_cuda_dll_paths() -> None:
+    """把找到的 CUDA 运行时目录挂进 DLL 搜索路径（Windows），供 ctranslate2 加载。"""
+    if os.name != "nt":
+        return
+    dirs = _cuda_dll_search_dirs()
+    if not dirs:
+        return
+    path_env = os.environ.get("PATH", "")
+    parts = [item for item in path_env.split(os.pathsep) if item]
+    changed = False
+    for directory in dirs:
+        try:
+            if directory not in _CUDA_DLL_DIRS_ADDED:
+                _CUDA_DLL_DIRS_ADDED.add(directory)
+                handle = os.add_dll_directory(directory)
+                _CUDA_DLL_HANDLES.append(handle)
+        except (AttributeError, OSError):
+            pass
+        if directory not in parts:
+            parts.insert(0, directory)
+            changed = True
+    if changed:
+        os.environ["PATH"] = os.pathsep.join(parts)
+
+
+def _cuda_runtime_loadable() -> bool:
+    """CUDA 推理还需要系统能加载 cuBLAS 12；缺 DLL 时不该把设备判成 CUDA。"""
+    if os.name != "nt":
+        return True
+    _prepare_cuda_dll_paths()
+    try:
+        import ctypes
+
+        ctypes.WinDLL("cublas64_12.dll")
+    except Exception:  # noqa: BLE001 - 缺 DLL / 依赖缺失一律视为 CUDA 不可用
+        return False
+    return True
+
+
+def _cuda_usable() -> bool:
+    try:
+        ctranslate2 = importlib.import_module("ctranslate2")
+        if int(ctranslate2.get_cuda_device_count()) <= 0:
+            return False
+    except Exception:  # noqa: BLE001 - 没装 ctranslate2 / 驱动异常一律按 CPU
+        return False
+    return _cuda_runtime_loadable()
+
+
 def _resolve_device(device: str) -> str:
-    """解析设备：auto 优先 CUDA，没有可用 CUDA 就落 CPU。"""
+    """解析设备：auto 在 CUDA 设备与 cuBLAS 都可用时选 CUDA，否则落 CPU。"""
     value = str(device or "auto").strip().lower() or "auto"
     if value != "auto":
         return value
-    try:
-        ctranslate2 = importlib.import_module("ctranslate2")
-
-        if int(ctranslate2.get_cuda_device_count()) > 0:
-            return "cuda"
-    except Exception:  # noqa: BLE001 - 没装 ctranslate2 / 驱动异常一律按 CPU
-        pass
-    return "cpu"
+    return "cuda" if _cuda_usable() else "cpu"
 
 
 def _resolve_model_path(model_dir: str) -> str:
@@ -234,6 +319,23 @@ def parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], dic
     return fields, files
 
 
+#: 默认推理参数：贪心单 beam、不跨段续写、不出时间戳（延迟优先；VAD 仍开）
+_FAST_TRANSCRIBE_KWARGS = {
+    "beam_size": 1,
+    "condition_on_previous_text": False,
+    "without_timestamps": True,
+}
+
+
+def _transcribe_with_fast_kwargs(model, samples, lang):
+    """优先带延迟优化参数调用；旧版 faster-whisper/测试替身不认这些参数时退回基础调用。"""
+    kwargs = {"language": lang, "vad_filter": True, **_FAST_TRANSCRIBE_KWARGS}
+    try:
+        return model.transcribe(samples, **kwargs)
+    except TypeError:
+        return model.transcribe(samples, language=lang, vad_filter=True)
+
+
 def collect_text(result) -> str:
     """兼容 faster-whisper 的 ``(segments, info)`` 与测试替身的多种返回形态。"""
     if isinstance(result, tuple) and result:
@@ -293,6 +395,32 @@ class AsrEngine:
         thread.start()
         return thread
 
+    def _build_model(self, model_path: str, device: str):
+        import faster_whisper
+
+        if device == "cpu":
+            return faster_whisper.WhisperModel(
+                model_path, device="cpu", compute_type="int8")
+        try:
+            return faster_whisper.WhisperModel(
+                model_path, device=device, compute_type="int8_float16")
+        except (TypeError, ValueError):
+            # 旧版 faster-whisper 或该设备不支持 int8_float16 时退回默认 compute_type
+            return faster_whisper.WhisperModel(model_path, device=device)
+        except RuntimeError as exc:
+            if "compute" not in str(exc).lower():
+                raise
+            return faster_whisper.WhisperModel(model_path, device=device)
+
+    def _fallback_to_cpu(self, reason: str, model_path: str):
+        """auto 模式下 CUDA 不可用/出错时重建 CPU 模型（int8）。"""
+        self._log(f"[local-asr] CUDA 不可用（{reason}），自动回退 CPU")
+        model = self._build_model(model_path, "cpu")
+        with self._lock:
+            self._model = model
+            self._resolved_device = "cpu"
+        return model
+
     def load(self) -> bool:
         try:
             model_path = _resolve_model_path(self._model_dir)
@@ -300,9 +428,14 @@ class AsrEngine:
                 self._model_path = model_path
             device = _resolve_device(self._device)
             self._log(f"[local-asr] 加载模型：{model_path}（device={device}）")
-            import faster_whisper
-
-            model = faster_whisper.WhisperModel(model_path, device=device)
+            try:
+                model = self._build_model(model_path, device)
+            except Exception as exc:  # noqa: BLE001 - 仅 auto+cuda 时回退 CPU
+                if device != "cuda" or self._device != "auto":
+                    raise
+                device = "cpu"
+                model = self._build_model(model_path, "cpu")
+                self._log(f"[local-asr] CUDA 加载失败（{_describe(exc)}），自动回退 CPU")
         except Exception as exc:  # noqa: BLE001 - 加载失败要落成 /health 可读原因
             message = f"本地语音转写模型加载失败：{_describe(exc)}"
             with self._lock:
@@ -357,7 +490,14 @@ class AsrEngine:
         if lang.lower() in ("", "auto"):
             lang = None
         with self._infer_lock:
-            result = model.transcribe(samples, language=lang, vad_filter=True)
+            try:
+                result = _transcribe_with_fast_kwargs(model, samples, lang)
+                return collect_text(result)
+            except Exception as exc:  # noqa: BLE001 - auto+cuda 的 CUDA 运行时错误回退 CPU
+                if self._resolved_device != "cuda" or self._device != "auto":
+                    raise
+                cpu_model = self._fallback_to_cpu(_describe(exc), self._model_path)
+            result = _transcribe_with_fast_kwargs(cpu_model, samples, lang)
             return collect_text(result)
 
 
@@ -504,6 +644,7 @@ def serve(host: str, port: int, *, model_dir: str = "", device: str = "auto",
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="pet --local-asr-service")
     parser.add_argument("--local-asr-service", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--engine", default="whisper", help=argparse.SUPPRESS)
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--model-dir", default="")

@@ -34,14 +34,21 @@
 ; /DMyAppVersion=<版本> 从单一来源注入（见 build-windows.yml）。
 #define MyAppVersion "0.1.0"
 #endif
+#ifndef MyAppPublisher
+#define MyAppPublisher "realtime-voice-chat contributors"
+#endif
 
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppDisplay}
 AppVersion={#MyAppVersion}
-AppPublisher=merzlin
+AppPublisher={#MyAppPublisher}
 ; 安装包图标（待机封面帧生成，scripts/make_icon.py）
 SetupIconFile=..\assets\icon.ico
+; 许可与合规页：仓库根目录文件（相对 packaging/ 脚本目录），随安装向导展示。
+LicenseFile=..\LICENSE
+InfoBeforeFile=..\PRIVACY.md
+InfoAfterFile=..\THIRD_PARTY_BUNDLE.md
 ; Per-user install, no admin needed; user may pick any drive in the wizard
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\{#MyAppShortName}
@@ -66,11 +73,16 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; 覆盖安装前清掉旧版 _internal，避免残留已删除模块/旧 DLL（只清程序目录，不动用户数据）。
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "{#MyAppDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppShortName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autoprograms}\{#MyAppShortName} Stop"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--stop"; Flags: runminimized
 Name: "{autodesktop}\{#MyAppShortName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
@@ -86,15 +98,19 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppShortN
 [Code]
 { 卸载清理必须在删除 exe 之前跑：exe 一旦被删，清理实现就没了。
   usUninstall 是卸载流程里最早的步骤，此处的 Exec 先于文件删除。
-  清理只删本产品 own 的东西（自启项 / Claude hooks / DSH 桥接插件），
-  失败必须留痕：退出码写进卸载日志，交互式卸载还会弹一次提示。
-  注：本 .iss 是 UTF-8 无 BOM（Inno 按 ANSI 读取），因此**字符串字面量只用 ASCII**，
-  中文说明留在注释里；面向用户的详细结果由 Python 侧写进 uninstall-cleanup.log。}
+  顺序：先 --stop 停止应用与自有外置服务，再 --uninstall-cleanup 清理自启项 /
+  Claude hooks / DSH 桥接插件，最后 --uninstall-data 用中文询问是否保留配置、
+  记忆、服务包与模型（选择删除时由 Python helper 递归删除并写日志）。
+  清理只删本产品 own 的东西，失败必须留痕：退出码写进卸载日志，交互式卸载还会
+  弹一次提示。注：本 .iss 是 UTF-8 无 BOM（Inno 按 ANSI 读取），因此**字符串字面量
+  只用 ASCII**，中文说明留在注释里；面向用户的详细结果由 Python 侧写进日志。}
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   CleanupExe: String;
   WorkDir: String;
   ResultCode: Integer;
+  StopCode: Integer;
+  DataCode: Integer;
 begin
   if CurUninstallStep <> usUninstall then
     exit;
@@ -110,6 +126,18 @@ begin
   WorkDir := ExpandConstant('{%TEMP}');
   if (WorkDir = '') or (not DirExists(WorkDir)) then
     WorkDir := ExpandConstant('{app}');
+  { 第一步：有界停止应用与自有外置服务，必须在清理和删除文件之前。 }
+  if Exec(CleanupExe, '--stop', WorkDir,
+          SW_HIDE, ewWaitUntilTerminated, StopCode) then
+  begin
+    if StopCode = 0 then
+      Log('dsh-pet stop finished (exit 0)')
+    else
+      Log('dsh-pet stop returned exit ' + IntToStr(StopCode));
+  end
+  else
+    Log('dsh-pet stop could not start: ' + SysErrorMessage(StopCode));
+  { 第二步：卸载清理（自启项 / Claude hooks / DSH 桥接插件）。 }
   if Exec(CleanupExe, '--uninstall-cleanup', WorkDir,
           SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
@@ -130,5 +158,25 @@ begin
     Log('dsh-pet uninstall cleanup could not start: ' + SysErrorMessage(ResultCode));
     SuppressibleMsgBox('Could not run the dsh-pet uninstall cleanup program: '
       + SysErrorMessage(ResultCode), mbError, MB_OK, IDOK);
+  end;
+  { 第三步：中文询问是否保留配置、记忆、服务包与模型，按选择保留或删除。 }
+  if Exec(CleanupExe, '--uninstall-data', WorkDir,
+          SW_SHOWNORMAL, ewWaitUntilTerminated, DataCode) then
+  begin
+    if DataCode = 0 then
+      Log('dsh-pet uninstall data step finished (exit 0)')
+    else
+    begin
+      Log('dsh-pet uninstall data step failed (exit ' + IntToStr(DataCode) + ')');
+      SuppressibleMsgBox('dsh-pet uninstall data cleanup did not fully succeed (exit code '
+        + IntToStr(DataCode) + '). See dsh-pet-uninstall-data.log in the temporary'
+        + ' directory for details.', mbError, MB_OK, IDOK);
+    end;
+  end
+  else
+  begin
+    Log('dsh-pet uninstall data step could not start: ' + SysErrorMessage(DataCode));
+    SuppressibleMsgBox('Could not run the dsh-pet uninstall data step: '
+      + SysErrorMessage(DataCode), mbError, MB_OK, IDOK);
   end;
 end;

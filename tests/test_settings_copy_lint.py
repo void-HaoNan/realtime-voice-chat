@@ -47,7 +47,7 @@ _DOMAIN_WHITELIST: dict[str, frozenset[str]] = {
     # 模型与 API（2026-12-18 新增）：把模型/API/本地服务配置集中在一处，用户要处理的就是
     # 这些服务商名、地址与密钥对象本身；JSON/SSL 出现在高级生成参数里。
     "模型与 API": frozenset({"API", "AI", "JSON", "SSL"}),
-    # 语音域的用户在这里就要去服务商拿 Key：带上 Key 的后端（豆包 / MiMo）若不写
+    # 语音域的用户在这里就要去服务商拿 Key：带上 Key 的后端（豆包）若不写
     # 「API Key」，用户根本不知道该填什么、去哪儿找（2026-10-14 随 provider 注册表
     # 进来：凭据行按后端声明生成）。这是他要处理的对象，不是实现黑话。
     "语音": frozenset({"API"}),
@@ -72,8 +72,8 @@ _ROW_WHITELIST: dict[str, frozenset[str]] = {
     "voice_chat_tts_model_sovits": frozenset({"GPT"}),
     "voice_chat_tts_service_dir": frozenset({"GPT"}),
     # 注（2026-10-14）：`voice_chime_custom_times` / `festival_reminder_times` /
-    # `voice_chime_voice` / `festival_custom_quotes_west` 四条豁免已随文案重写而失效
-    # ——新文案不再出现 HH/MM、API、KJV 这些 token，所以按本文件「白名单不是垃圾桶」
+    # `festival_custom_quotes_west` 三条豁免已随文案重写而失效
+    # ——新文案不再出现 HH/MM、KJV 这些 token，所以按本文件「白名单不是垃圾桶」
     # 的口径把它们**删掉**（防腐烂用例会盯着失效条目）。
     # 免费视觉模型名：用户要按这个名字去服务商侧配置，删掉就无法照做。
     "proactive_free": frozenset({"GLM"}),

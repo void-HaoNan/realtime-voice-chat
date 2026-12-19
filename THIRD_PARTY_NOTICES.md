@@ -336,3 +336,68 @@ headless，本机两个发行名同版本并存、都提供 `cv2` 顶层模块�
   `scripts/export_android_assets.py::copy_notices`，2026-10-17 起）。
 - 手机使用的 WebP 动画与图标由第 2 节角色素材派生，继续保留其署名和
   个人非商业使用限制。工具与验收说明见 [Android 文档](docs/ANDROID.md)。
+
+---
+
+## 10. 记忆语义模型 bge-small-zh-v1.5（ONNX int8，随三端包分发）
+
+- **随包模型 Files**（`resources/memory_models/`，共 24.4 MB / 23.3 MiB）：
+
+  | 文件 | 字节 | sha256 |
+  | --- | ---: | --- |
+  | `bge-small-zh-v1.5-int8.onnx`（512 维语义向量权重） | 23,903,394 | `b9837c19ce154ff0726d398ee77abbc03a7faf0476c6f93016c84e531be7ebb5` |
+  | `tokenizer.json` | 439,125 | `48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26` |
+  | `config.json` | 776 | `3853a7979202c348751b753e36f579c41d8da7d36af617d3d907e1fc9b441f2a` |
+  | `tokenizer_config.json` | 367 | `e6f3b96db926a37d4039995fbf5ad17de158dfb8f6343d607e4dbaad18d75f5a` |
+  | `special_tokens_map.json` | 125 | `b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3` |
+  | `manifest.json`（本项目生成的摘要清单） | 1,173 | 由本项目生成 |
+  | `NOTICE.md`（本目录出处/许可说明） | 1,841 | 由本项目编写 |
+  | `LICENSE`（MIT 全文，随模型分发） | 1,106 | 上游 MIT 正文 |
+
+- **Origin / Source**：
+  - 基座模型 [BAAI/bge-small-zh-v1.5](https://hf-mirror.com/BAAI/bge-small-zh-v1.5)
+    （BAAI / FlagEmbedding，MIT License）；`tokenizer.json`、`config.json`、
+    `tokenizer_config.json`、`special_tokens_map.json` 逐字节取自该原仓。
+  - 官方 BAAI 仓库当前不提供 `onnx/` 目录；`bge-small-zh-v1.5-int8.onnx` 取自同源的
+    [Xenova/bge-small-zh-v1.5](https://hf-mirror.com/Xenova/bge-small-zh-v1.5)
+    的 `onnx/model_int8.onnx`（单文件 int8 转换权重，落盘更名），下载镜像
+    `https://hf-mirror.com/.../resolve/main/...`（2026-12-19 下载）。
+  - 权重 SHA256 与 HF LFS oid 一致：`b9837c19ce154ff0726d398ee77abbc03a7faf0476c6f93016c84e531be7ebb5`。
+- **License**: **MIT License**（`Copyright (c) 2023 Beijing Academy of Artificial Intelligence (BAAI)`）。
+  完整 MIT 正文见 `resources/memory_models/LICENSE`，随模型一起进包；本文件也保留正文（见下）。
+- **Used by**: `pet/memory/embedding.py` 的 `EmbeddingEncoder`——记忆 P1 语义召回
+  （`FTS5/BM25 + 向量 RRF`）。模型只在本机内存里推理，不联网、不下载；模型缺失、
+  清单校验失败或加载失败时自动退化为纯 BM25，不报错。
+- **校验**：`resources/memory_models/manifest.json` 记录逐文件大小与 SHA256；运行期
+  `EmbeddingEncoder` 校验清单，构建期 `scripts/verify_bundle_runtime.py` 在
+  `--environment`（源目录）与 `--app-dir`（产物载荷）两处按「存在 + 大小 + SHA256」
+  硬门校验（失败退出码 6），三端构建脚本通过 `--add-data` 打包该目录。
+- **运行时依赖**：`onnxruntime`（MIT，见第 7 节）、`tokenizers`（Apache-2.0，
+  `requirements.txt` 显式声明；PyInstaller 三端 `--collect-all tokenizers`）、
+  `numpy`（BSD-3-Clause，见第 7 节）。
+
+### MIT License Text
+
+```text
+MIT License
+
+Copyright (c) 2023 Beijing Academy of Artificial Intelligence (BAAI)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

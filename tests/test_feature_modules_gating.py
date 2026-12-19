@@ -1880,16 +1880,11 @@ _VOICE_BEHAVIOR_KEYS = frozenset({
     "voice_chat_enabled", "voice_chat_interrupt_enabled", "voice_chat_bubble_enabled",
     "pet_volume", "voice_chat_input_device", "voice_chat_output_device",
     "voice_chat_endpoint_short_ms", "voice_chat_endpoint_long_ms", "voice_chat_endpoint_rms",
-    "voice_chat_danmaku_enabled", "voice_chat_danmaku_platform",
-    "voice_chat_danmaku_room_id", "voice_chat_danmaku_bili_room_id",
-    "voice_chat_danmaku_douyin_live_id", "voice_chat_danmaku_batch_window_ms",
-    "voice_chat_danmaku_cooldown_ms", "voice_chat_danmaku_speak",
-    "voice_chat_danmaku_cli_path", "voice_chat_danmaku_douyinlive_dir",
 })
 
 
 def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypatch):
-    """激活态：「语音对话」域只挂 21 行行为行；识别/合成服务行归「模型与 API」域。"""
+    """激活态：「语音对话」域只挂 10 行行为行；识别/合成服务行归「模型与 API」域。"""
     from pet.modern_settings_dialog import SettingRow
 
     _freeze_with_voice_chat()
@@ -1903,7 +1898,7 @@ def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypa
         voice_page = _domain_page(dlg, "语音")
         model_page = _domain_page(dlg, "模型与 API")
         rows = _voice_chat_domain_rows(dlg)
-        assert len(rows) == 21, [row.objectName() for row in rows]
+        assert len(rows) == 10, [row.objectName() for row in rows]
         for row in rows:
             assert page.isAncestorOf(row), row.objectName()
             assert not voice_page.isAncestorOf(row), row.objectName()
@@ -1935,8 +1930,7 @@ def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypa
         assert "语音识别" not in behavior_titles and "语音合成" not in behavior_titles
         # 依赖显隐随行搬家仍成立：默认云后端下本地合成参数行保持收起
         hidden = [row.objectName() for row in rows if row.isHidden()]
-        assert "settingRow_voice_chat_danmaku_bili_room_id" in hidden, hidden
-        assert "settingRow_voice_chat_enabled" not in hidden, hidden
+        assert hidden == [], hidden
         # 保存写回行为键（模型键由模型与 API 域写回）
         writes = _write_keys(dlg, monkeypatch)
         assert dlg._write_config()

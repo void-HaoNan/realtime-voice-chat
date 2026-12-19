@@ -113,7 +113,7 @@ from PySide6.QtCore import QPointF, QRect
 
 from . import catalog, movement
 from .pet_sprite import INTERACTION_DRAG, INTERACTION_NORMAL, INTERACTION_THROWN
-from .predictive_prewarm import PredictivePrewarm
+from .predictive_prewarm import PredictivePrewarm, pick_from_pool
 
 logger = logging.getLogger(__name__)
 
@@ -1760,7 +1760,4 @@ class BehaviorController:
         return duration * clip_speed / sprite_speed
 
     def _pick(self, pool, exclude: str | None = None):
-        entries = [n for n in pool if n != exclude] or list(pool)
-        if not entries:
-            return None
-        return self.rng.choice(entries)
+        return pick_from_pool(pool, exclude, rng=self.rng)

@@ -101,6 +101,7 @@ class StreamPlayer:
         self._rate = 0
         self._volume = clamp_percent(volume)
         self._device_id = _normalize_device_id(device_id)
+        self._paused = False
         # 串行化所有 winmm 调用：waveOutReset（GUI 线程停服/打断）与 waveOutWrite
         # （播放线程）并发会触发 winmm 内部死锁（Reset 等 Write、Write 等缓冲）。
         # write 非阻塞 ~0.2ms，锁持有极短；RLock 因 open→close、close→reset 重入。
@@ -146,8 +147,10 @@ class StreamPlayer:
                         channels=channels, sample_rate=sample_rate, bits=bits)
             except Exception as exc:
                 self._handle = None
+                self._paused = False
                 raise PlayerError(f"waveOut 打开失败：{exc}") from exc
             self._rate = sample_rate
+            self._paused = False
 
     def write(self, pcm: bytes) -> None:
         with self._lock:
@@ -165,14 +168,66 @@ class StreamPlayer:
     def reset(self) -> None:
         """立即截断（打断）；设备未开时安全空操作。与 write 串行（防 winmm 死锁）。"""
         with self._lock:
+            self._paused = False
             if self._handle is not None:
                 self._api.reset(self._handle)
 
-    def busy(self) -> bool:
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def pause(self) -> bool:
+        """暂停播放（保留设备队列与播放头）；无句柄/后端不支持时安全空操作。"""
+        with self._lock:
+            if self._handle is None or self._paused:
+                return False
+            fn = getattr(self._api, "pause", None)
+            if not callable(fn):
+                return False
+            try:
+                fn(self._handle)
+            except Exception:
+                log.debug("waveOutPause 失败 handle=%s", self._handle, exc_info=True)
+                return False
+            self._paused = True
+            return True
+
+    def restart(self) -> bool:
+        """从暂停处恢复播放；未暂停/无句柄/后端不支持时安全空操作。"""
+        with self._lock:
+            if self._handle is None or not self._paused:
+                return False
+            self._paused = False
+            fn = getattr(self._api, "restart", None)
+            if not callable(fn):
+                return False
+            try:
+                fn(self._handle)
+            except Exception:
+                log.debug("waveOutRestart 失败 handle=%s", self._handle, exc_info=True)
+                return False
+            return True
+
+    def position_ms(self) -> int:
+        """当前播放头位置（毫秒）；未开设备或后端不支持时返回 0。"""
         with self._lock:
             if self._handle is None:
-                return False
-            return self._api.pending_count(self._handle) > 0
+                return 0
+            fn = getattr(self._api, "position_ms", None)
+            if not callable(fn):
+                return 0
+            try:
+                try:
+                    value = fn(self._handle, self._rate)
+                except TypeError:
+                    value = fn(self._handle)
+                return max(0, int(value or 0))
+            except Exception:
+                log.debug("waveOutGetPosition 失败 handle=%s", self._handle, exc_info=True)
+                return 0
+
+    def busy(self) -> bool:
+        return self.pending_count() > 0
 
     def pending_count(self) -> int:
         """设备在飞的 buffer 数（未 open 时为 0）。背压按它判断是否该等。"""
@@ -197,3 +252,6 @@ class StreamPlayer:
                 finally:
                     self._handle = None
                     self._rate = 0
+                    self._paused = False
+            else:
+                self._paused = False

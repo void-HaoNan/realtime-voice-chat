@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""麦/弹幕来源区分 + 服务状态/错误回调缝（S2）。
+"""外部回合来源区分 + 服务状态/错误回调缝（通用 ExternalTurn 入口）。
 
 锁定的契约：
 1. ``on_sentence`` 载荷带来源（``{"text", "source"}``），同时兼容旧纯字符串比较；
-2. ``danmaku_speak=False`` 时弹幕回合只上气泡不出声（不调 TTS、不写 player），
-   麦回合照常朗读；默认 True 照常朗读；
-3. ``status()`` 返回 ``{state, turn_source, danmaku_started, mic_active, last_error}``；
-   ``on_error(source, message)`` 容错上报 ASR/LLM/TTS/采集失败；
-4. 历史条目附带 ``source``，窗口裁剪不丢来源、旧 ``role/content`` 相等契约不破。
+2. 外部提案 ``speak=False`` 时只上气泡不出声（不调 TTS、不写 player），麦回合照常朗读；
+3. 外部提案 ``display_prefix`` 只进气泡展示，不进 TTS 朗读文本；
+4. ``status()`` 返回 ``{state, turn_source, external_active, external_pending,
+   mic_active, last_error}``；``on_error(source, message)`` 容错上报 ASR/LLM/TTS/外部失败；
+5. 历史条目附带 ``source`` 与 ``trust``，窗口裁剪不丢来源/信任，旧 ``role/content``
+   相等契约不破。
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 import realtime_voice_chat.service as service_module
-from realtime_voice_chat.arbiter import DANMAKU, MIC, InputArbiter
+from realtime_voice_chat.arbiter import MIC, TurnArbiter, TurnProposal
 from realtime_voice_chat.service import VoiceChatService
 from realtime_voice_chat.tts import StreamFormat, TtsStream
 
@@ -97,42 +98,22 @@ class RecPlayer:
         return 0
 
 
-class FakeDanmakuSource:
-    def __init__(self, *, fail: bool = False):
-        self.fail = fail
-        self.starts = []
-        self.stops = 0
-
-    def start(self, cfg=None):
-        if self.fail:
-            raise RuntimeError("采集连不上")
-        self.starts.append(cfg)
-
-    def stop(self):
-        self.stops += 1
-
-
-def make_service(*, arbiter=None, danmaku_speak=True, tts=None, player=None,
-                 danmaku_source=None, danmaku_cfg=None, context_turns=12,
-                 danmaku_chat=True):
+def make_service(*, arbiter=None, tts=None, player=None, context_turns=12):
     chat = FakeChat()
-    dchat = FakeChat() if danmaku_chat else None
     tts = tts or FakeTts()
     player = player or RecPlayer()
     svc = VoiceChatService(
-        chat_service=chat, danmaku_chat=dchat, provider_config=object(),
-        tts=tts, player=player, asr_key="", arbiter=arbiter,
-        danmaku_source=danmaku_source, danmaku_cfg=danmaku_cfg,
-        danmaku_speak=danmaku_speak, context_turns=context_turns,
+        chat_service=chat, provider_config=object(), tts=tts, player=player,
+        asr_key="", arbiter=arbiter, context_turns=context_turns,
     )
-    return svc, chat, dchat, tts, player
+    return svc, chat, tts, player
 
 
-def _evt(who, text, kind="chat"):
-    return {
-        "type": kind, "who": who, "text": text, "ts": 0.0,
-        "user_id": "1", "native_id": f"n-{who}-{text}", "priority": 3,
-    }
+def _proposal(text="外部问题", *, source="plugin", tier=1, speak=True,
+              bubble=True, prefix="", items=(), **kw):
+    return TurnProposal(
+        source=source, tier=tier, text=text, speak=speak, bubble=bubble,
+        display_prefix=prefix, items=items, **kw)
 
 
 def _start_loop(svc):
@@ -160,22 +141,11 @@ def _pump_until(svc, predicate, timeout: float = 5.0) -> bool:
     return bool(predicate())
 
 
-def _make_danmaku_service(**kw):
-    clock = FakeClock()
-    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=clock)
-    svc, chat, dchat, tts, player = make_service(arbiter=arb, **kw)
-    svc._danmaku_queue.put(_evt("甲", "主播在吗？"))
-    svc._pump()
-    assert len(dchat.sent) == 1
-    rid = dchat.sent[-1][0]
-    return svc, chat, dchat, tts, player, arb, rid
-
-
 # ---------------------------------------------------------------- 1. on_sentence 带来源
 
 
 def test_on_sentence_payload_carries_mic_source(qapp):
-    svc, chat, _dchat, _tts, _player = make_service()
+    svc, chat, _tts, _player = make_service()
     seen = []
     svc.on_sentence = seen.append
     thread = _start_loop(svc)
@@ -194,24 +164,31 @@ def test_on_sentence_payload_carries_mic_source(qapp):
     assert payload == {"text": "在的。", "source": MIC}
 
 
-def test_on_sentence_payload_carries_danmaku_source(qapp):
-    svc, _chat, _dchat, _tts, _player, _arb, rid = _make_danmaku_service()
+def test_on_sentence_payload_carries_external_source_and_prefix(qapp):
+    arb = TurnArbiter(now_ms=FakeClock())
+    svc, chat, tts, player = make_service(arbiter=arb)
     seen = []
     svc.on_sentence = seen.append
+    svc.submit_external(_proposal(
+        "外部问题", source="live_plugin", speak=True, bubble=True,
+        prefix="【外部】"))
+    svc._pump()
+    rid = chat.sent[-1][0]
     thread = _start_loop(svc)
     try:
-        svc._on_danmaku_delta(rid, "在的。")
-        svc._on_danmaku_finished(rid, "在的。")
-        assert _pump_until(svc, lambda: seen)
+        svc._on_delta(rid, "回答。")
+        svc._on_finished(rid, "回答。")
+        assert _pump_until(svc, lambda: seen and player.writes)
     finally:
         _stop_loop(svc, thread)
-    assert seen[0]["text"] == "在的。"
-    assert seen[0]["source"] == DANMAKU
+    assert tts.asked == ["回答。"]  # 前缀不进朗读
+    assert seen[0]["text"] == "【外部】回答。"
+    assert seen[0]["source"] == "live_plugin"
 
 
 def test_on_sentence_payload_compatible_with_plain_string_contract(qapp):
     """旧宿主/旧测试按纯字符串比较或 str(payload) 取文本仍成立。"""
-    svc, chat, _dchat, _tts, _player = make_service()
+    svc, chat, _tts, _player = make_service()
     seen = []
     svc.on_sentence = seen.append
     thread = _start_loop(svc)
@@ -230,7 +207,7 @@ def test_on_sentence_payload_compatible_with_plain_string_contract(qapp):
 
 
 def test_on_done_default_no_arg_and_optional_source(qapp):
-    svc, _chat, _dchat, _tts, _player = make_service()
+    svc, _chat, _tts, _player = make_service()
     calls = []
     svc.on_done = lambda: calls.append(1)
     svc._inbox.put(("done", svc._generation))
@@ -244,56 +221,43 @@ def test_on_done_default_no_arg_and_optional_source(qapp):
     assert got and got[0]["source"] == MIC
 
 
-# ---------------------------------------------------------------- 2. 弹幕朗读开关
+# ---------------------------------------------------------------- 2. 外部回合 speak/bubble
 
 
-def test_danmaku_speak_true_reads_aloud(qapp):
-    svc, _chat, _dchat, tts, player, _arb, rid = _make_danmaku_service(
-        danmaku_speak=True)
-    seen = []
-    svc.on_sentence = seen.append
-    thread = _start_loop(svc)
-    try:
-        svc._on_danmaku_delta(rid, "弹幕回答。")
-        svc._on_danmaku_finished(rid, "弹幕回答。")
-        assert _pump_until(svc, lambda: seen and player.writes)
-    finally:
-        _stop_loop(svc, thread)
-    assert tts.asked == ["弹幕回答。"]
-    assert seen[0]["source"] == DANMAKU
-
-
-def test_danmaku_speak_false_bubble_only_no_audio(qapp):
-    svc, chat, _dchat, tts, player, arb, rid = _make_danmaku_service(
-        danmaku_speak=False)
+def test_external_speak_false_bubble_only_no_audio(qapp):
+    arb = TurnArbiter(now_ms=FakeClock())
+    svc, chat, tts, player = make_service(arbiter=arb)
     seen = []
     done = []
     svc.on_sentence = seen.append
     svc.on_done = lambda: done.append(1)
+    svc.submit_external(_proposal(
+        "外部消息", source="plugin", speak=False, bubble=True, prefix="【外部】"))
+    svc._pump()
+    rid = chat.sent[-1][0]
     thread = _start_loop(svc)
     try:
-        svc._on_danmaku_delta(rid, "弹幕")
-        svc._on_danmaku_delta(rid, "回答。")
-        svc._on_danmaku_finished(rid, "弹幕回答。")
+        svc._on_delta(rid, "外部")
+        svc._on_delta(rid, "回答。")
+        svc._on_finished(rid, "外部回答。")
         assert _pump_until(svc, lambda: done)
-        # 再多泵几拍确认不会出声
-        deadline = time.monotonic() + 0.3
+        deadline = time.monotonic() + 0.2
         while time.monotonic() < deadline:
             svc._pump()
             time.sleep(0.005)
         assert len(seen) == 1
-        assert seen[0]["text"] == "弹幕回答。"
-        assert seen[0]["source"] == DANMAKU
+        assert seen[0]["text"] == "【外部】外部回答。"
+        assert seen[0]["source"] == "plugin"
         assert done == [1]
         assert svc.state == "listening"
         assert player.writes == []
         assert tts.asked == []
         assert svc._sentences.empty()
-        assert arb.danmaku_active is False
-        # 弹幕只气泡也入史，带来源
-        assert svc._history[-2]["source"] == DANMAKU
-        assert svc._history[-1]["source"] == DANMAKU
-        assert svc._history[-1]["content"] == "弹幕回答。"
+        assert arb.external_active is False
+        assert svc._history[-2]["source"] == "plugin"
+        assert svc._history[-2]["trust"] == "external"
+        assert svc._history[-1]["content"] == "外部回答。"
+        assert svc._history[-1]["trust"] == "external"
 
         # 同一服务麦回合照常朗读
         svc._on_final("你好")
@@ -306,50 +270,41 @@ def test_danmaku_speak_false_bubble_only_no_audio(qapp):
         _stop_loop(svc, thread)
 
 
-def test_factory_passes_danmaku_speak_flag(qapp, monkeypatch):
-    from pet import voice_factory as factory
-
-    store = {"voice_chat/doubao_key": "asr-key", "voice_chat/llm_key": "llm-key"}
-    monkeypatch.setattr(factory.tts_secrets, "get", lambda ref: store.get(ref))
-
-    class P:
-        sample_rate = 0
-
-        def open(self, *a, **k):
-            pass
-
-        def write(self, pcm):
-            pass
-
-        def reset(self):
-            pass
-
-    monkeypatch.setattr(factory, "StreamPlayer", P)
-
-    class Cfg:
-        def __init__(self, data=None):
-            self.data = data or {}
-
-        def get(self, key, default=None):
-            return self.data.get(key, default)
-
-    assert factory.build_voice_chat_service(Cfg())._danmaku_speak is True
-    assert factory.build_voice_chat_service(
-        Cfg({"voice_chat_danmaku_speak": False}))._danmaku_speak is False
+def test_external_bubble_false_speaks_without_bubble(qapp):
+    arb = TurnArbiter(now_ms=FakeClock())
+    svc, chat, tts, player = make_service(arbiter=arb)
+    seen = []
+    done = []
+    svc.on_sentence = seen.append
+    svc.on_done = lambda: done.append(1)
+    svc.submit_external(_proposal(
+        "静默气泡", source="plugin", speak=True, bubble=False))
+    svc._pump()
+    rid = chat.sent[-1][0]
+    thread = _start_loop(svc)
+    try:
+        svc._on_delta(rid, "只出声。")
+        svc._on_finished(rid, "只出声。")
+        assert _pump_until(svc, lambda: done and player.writes)
+    finally:
+        _stop_loop(svc, thread)
+    assert tts.asked == ["只出声。"]
+    assert seen == []
 
 
 # ---------------------------------------------------------------- 3. status / on_error
 
 
 def test_status_structure_and_turn_transitions(qapp):
-    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=FakeClock())
-    svc, _chat, _dchat, _tts, _player = make_service(arbiter=arb)
+    arb = TurnArbiter(now_ms=FakeClock())
+    svc, _chat, _tts, _player = make_service(arbiter=arb)
     st = svc.status()
-    assert set(st) == {"state", "turn_source", "danmaku_started",
-                       "mic_active", "last_error"}
+    assert set(st) == {"state", "turn_source", "external_active",
+                       "external_pending", "mic_active", "last_error"}
     assert st["state"] == "idle"
     assert st["turn_source"] == MIC
-    assert st["danmaku_started"] is False
+    assert st["external_active"] is False
+    assert st["external_pending"] == 0
     assert st["mic_active"] is False
     assert st["last_error"] is None
 
@@ -370,24 +325,29 @@ def test_status_structure_and_turn_transitions(qapp):
     assert svc.status()["state"] == "idle"
 
 
-def test_status_danmaku_started_tracks_source_lifecycle(qapp):
-    arb = InputArbiter(now_ms=FakeClock())
-    src = FakeDanmakuSource()
-    cfg = {"room_id": "2233", "platform": "bili", "cookie": ""}
-    svc, _chat, _dchat, _tts, _player = make_service(
-        arbiter=arb, danmaku_source=src, danmaku_cfg=cfg)
-    svc._mic.start = lambda device_id=None: None
-    assert svc.status()["danmaku_started"] is False
-    svc.start()
-    try:
-        assert svc.status()["danmaku_started"] is True
-    finally:
-        svc.stop()
-    assert svc.status()["danmaku_started"] is False
+def test_status_external_active_and_pending_tracked(qapp):
+    arb = TurnArbiter(now_ms=FakeClock())
+    svc, chat, _tts, _player = make_service(arbiter=arb)
+    svc.submit_external(_proposal("第一条", source="plugin"))
+    svc._pump()
+    st = svc.status()
+    assert st["external_active"] is True
+    assert st["external_pending"] == 0
+    assert st["turn_source"] == "plugin"
+
+    svc.submit_external(_proposal("第二条", source="plugin"))
+    svc._pump()
+    assert svc.status()["external_pending"] == 1
+    # 自然收尾释放外部回合，同一泵内 pending 立即产出下一条
+    svc._inbox.put(("done", svc.generation))
+    svc._pump()
+    assert len(chat.sent) == 2
+    assert svc.status()["external_active"] is True
+    assert svc.status()["external_pending"] == 0
 
 
 def test_on_error_llm_failure(qapp):
-    svc, chat, _dchat, _tts, _player = make_service()
+    svc, chat, _tts, _player = make_service()
     errors = []
     svc.on_error = lambda source, message: errors.append((source, message))
     svc._on_final("你好")
@@ -399,7 +359,7 @@ def test_on_error_llm_failure(qapp):
 
 
 def test_on_error_asr_failure(qapp, monkeypatch):
-    svc, _chat, _dchat, _tts, _player = make_service()
+    svc, _chat, _tts, _player = make_service()
     errors = []
     svc.on_error = lambda source, message: errors.append((source, message))
     svc._inbox.put(("asr_error", "ws closed"))
@@ -420,7 +380,7 @@ def test_on_error_asr_failure(qapp, monkeypatch):
 
 def test_on_error_tts_failure(qapp):
     tts = FakeTts(fail=True)
-    svc, _chat, _dchat, _tts, _player = make_service(tts=tts)
+    svc, _chat, _tts, _player = make_service(tts=tts)
     errors = []
     svc.on_error = lambda source, message: errors.append((source, message))
     gen = svc.generation
@@ -435,22 +395,24 @@ def test_on_error_tts_failure(qapp):
     assert "tts down" in svc.status()["last_error"]
 
 
-def test_on_error_collection_failure(qapp):
-    src = FakeDanmakuSource(fail=True)
-    svc, _chat, _dchat, _tts, _player = make_service(danmaku_source=src)
+def test_on_error_external_submit_exception_isolated(qapp):
+    arb = TurnArbiter(now_ms=FakeClock())
+
+    def boom(_proposal):
+        raise RuntimeError("policy boom")
+
+    arb.submit_external = boom
+    svc, _chat, _tts, _player = make_service(arbiter=arb)
     errors = []
     svc.on_error = lambda source, message: errors.append((source, message))
-    svc._mic.start = lambda device_id=None: None
-    svc.start()
-    try:
-        assert errors == [("danmaku", "采集连不上")]
-        assert svc.status()["last_error"] == "采集连不上"
-    finally:
-        svc.stop()
+    svc.submit_external(_proposal("坏提案"))
+    svc._pump()
+    assert errors == [("external", "policy boom")]
+    assert svc.status()["last_error"] == "policy boom"
 
 
 def test_on_error_callback_exception_does_not_break(qapp):
-    svc, chat, _dchat, _tts, _player = make_service()
+    svc, chat, _tts, _player = make_service()
 
     def boom(source, message):
         raise RuntimeError("宿主炸了")
@@ -465,11 +427,11 @@ def test_on_error_callback_exception_does_not_break(qapp):
     assert svc._latest_partial == "还在跑"
 
 
-# ---------------------------------------------------------------- 4. 历史 source
+# ---------------------------------------------------------------- 4. 历史 source / trust
 
 
-def test_history_entries_carry_source_and_keep_plain_equality(qapp):
-    svc, _chat, _dchat, _tts, _player = make_service()
+def test_history_entries_carry_source_trust_and_plain_equality(qapp):
+    svc, _chat, _tts, _player = make_service()
     svc._turn_source = MIC
     svc._turn_user_text = "问"
     svc._spoken_text = "答。"
@@ -477,65 +439,49 @@ def test_history_entries_carry_source_and_keep_plain_equality(qapp):
     assert svc._history[-2] == {"role": "user", "content": "问"}
     assert svc._history[-1] == {"role": "assistant", "content": "答。"}
     assert svc._history[-2]["source"] == MIC
-    assert svc._history[-1]["source"] == MIC
+    assert svc._history[-2]["trust"] == "user"
+    assert svc._history[-1]["trust"] == "user"
 
-    svc._turn_source = DANMAKU
-    svc._turn_user_text = "观众弹幕背景：甲：问"
-    svc._spoken_text = "答弹幕。"
+    svc._turn_source = "plugin"
+    svc._turn_user_text = '<external_content source="plugin">"问"</external_content>'
+    svc._spoken_text = "答外部。"
     svc._commit_turn()
-    assert svc._history[-2]["source"] == DANMAKU
-    assert svc._history[-1]["source"] == DANMAKU
+    assert svc._history[-2]["source"] == "plugin"
+    assert svc._history[-2]["trust"] == "external"
+    assert svc._history[-1]["trust"] == "external"
 
     msgs = svc._build_messages("新话")
-    assert all("source" not in m for m in msgs)
+    assert all("source" not in m and "trust" not in m for m in msgs)
 
 
-def test_history_source_survives_window_trim(qapp):
-    svc, _chat, _dchat, _tts, _player = make_service(context_turns=2)
+def test_history_source_and_trust_survive_window_trim(qapp):
+    svc, _chat, _tts, _player = make_service(context_turns=2)
     for i in range(3):
-        svc._turn_source = MIC if i == 0 else DANMAKU
+        svc._turn_source = MIC if i == 0 else "plugin"
         svc._turn_user_text = f"问{i}"
         svc._spoken_text = f"答{i}"
         svc._commit_turn()
     assert [m["content"] for m in svc._history] == ["问1", "答1", "问2", "答2"]
-    assert [m["source"] for m in svc._history] == [DANMAKU] * 4
+    assert [m["source"] for m in svc._history] == ["plugin"] * 4
+    assert [m["trust"] for m in svc._history] == ["external"] * 4
 
 
-def test_same_instance_danmaku_chat_not_dropped_both_ways(qapp):
-    clock = FakeClock()
-    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=clock)
-    chat = FakeChat()
-    svc = VoiceChatService(
-        chat_service=chat, danmaku_chat=chat, provider_config=object(),
-        tts=FakeTts(), player=RecPlayer(), asr_key="", arbiter=arb)
-    assert svc._danmaku_chat is None
-    svc._danmaku_queue.put(_evt("甲", "在吗？"))
-    svc._pump()
-    assert len(chat.sent) == 1
-    rid = chat.sent[-1][0]
-    svc._on_delta(rid, "在的。")
-    svc._on_finished(rid, "在的。")
-    got = []
-    while True:
-        try:
-            got.append(svc._sentences.get_nowait())
-        except Exception:
-            break
-    assert got == [(svc.generation, "在的。")]
-
-
-def test_zero_audio_danmaku_turn_releases_arbiter_without_history(qapp):
+def test_zero_audio_external_turn_releases_arbiter_without_history(qapp):
     tts = FakeTts(fail=True)
-    svc, _chat, _dchat, tts, player, arb, rid = _make_danmaku_service(tts=tts)
+    arb = TurnArbiter(now_ms=FakeClock())
+    svc, chat, tts, player = make_service(arbiter=arb, tts=tts)
+    svc.submit_external(_proposal("问个问题", source="plugin"))
+    svc._pump()
+    rid = chat.sent[-1][0]
     thread = _start_loop(svc)
     try:
-        svc._on_danmaku_delta(rid, "回答。")
-        svc._on_danmaku_finished(rid, "回答。")
+        svc._on_delta(rid, "回答。")
+        svc._on_finished(rid, "回答。")
         deadline = time.monotonic() + 3.0
-        while arb.danmaku_active and time.monotonic() < deadline:
+        while arb.external_active and time.monotonic() < deadline:
             svc._pump()
             time.sleep(0.005)
-        assert arb.danmaku_active is False
+        assert arb.external_active is False
         assert svc.state == "listening"
         assert svc._history == []
         assert svc._spoken_text == ""
@@ -547,8 +493,8 @@ def test_zero_audio_danmaku_turn_releases_arbiter_without_history(qapp):
 
 
 def test_zero_audio_cleaned_empty_mic_turn_releases_arbiter(qapp):
-    arb = InputArbiter(batch_window_ms=0, cooldown_ms=0, now_ms=FakeClock())
-    svc, chat, _dchat, tts, player = make_service(arbiter=arb)
+    arb = TurnArbiter(now_ms=FakeClock())
+    svc, chat, tts, player = make_service(arbiter=arb)
     thread = _start_loop(svc)
     try:
         svc._on_final("你好")

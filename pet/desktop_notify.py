@@ -24,17 +24,18 @@ class DesktopNotification(QWidget):
     _HEIGHT = 68
     _MARGIN = 16
     _GAP = 10
-    _MAX_MESSAGE_LINES = 4
 
     def __init__(self, title: str, message: str, *, on_click=None,
                  duration_ms: int = 5000, persistent: bool = False,
-                 progress: str = "", parent=None):
+                 progress: str = "", parent=None, max_message_lines: int = 4):
         super().__init__(parent)
         self._title = str(title or "")
         self._message = str(message or "")
         self._progress = str(progress or "")
         self._persistent = bool(persistent)
+        self._duration_ms = max(1500, int(duration_ms))
         self._on_click = on_click
+        self._max_lines = max(1, int(max_message_lines))
         self._display_message = self._message
         self._message_height = 0
         self._anchor_screen = None
@@ -58,7 +59,7 @@ class DesktopNotification(QWidget):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.close)
         if not self._persistent:
-            self._timer.start(max(1500, int(duration_ms)))
+            self._timer.start(self._duration_ms)
 
         self._resize_for_text()
 
@@ -72,6 +73,14 @@ class DesktopNotification(QWidget):
                 self.dismiss()
         else:
             self.dismiss()
+
+    def touch(self, duration_ms: int | None = None) -> None:
+        """重置限时通知的自动关闭计时（更新文案后保持可见；persistent 无操作）。"""
+        if self._persistent:
+            return
+        if duration_ms is not None:
+            self._duration_ms = max(1500, int(duration_ms))
+        self._timer.start(self._duration_ms)
 
     def dismiss(self) -> None:
         """手动关闭（persistent 通知的收尾入口；重复调用安全）。"""
@@ -115,7 +124,7 @@ class DesktopNotification(QWidget):
         if not self._message:
             return "", 0
         flags = int(Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextExpandTabs)
-        max_h = max(1, self._MAX_MESSAGE_LINES) * line_h
+        max_h = self._max_lines * line_h
         bounds = fm.boundingRect(0, 0, width, 100000, flags, self._message)
         if bounds.height() <= max_h:
             return self._message, int(bounds.height())

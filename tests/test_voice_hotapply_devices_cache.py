@@ -2,7 +2,7 @@
 """语音热生效签名扩展 / 输出设备枚举 / 首句音频缓存（审计 B 档三项）。
 
 覆盖：
-- 语音服务配置签名：tts/asr/端点/设备任一变更 → stop + 重建；弹幕键保持；音量 live 不重建
+- 语音服务配置签名：tts/asr/端点/设备任一变更 → stop + 重建；音量 live 不重建
 - waveOut 设备枚举（fake api/dll）+ 按设备 open + 设置页真实枚举
 - 首句缓存：命中跳过 TTS / 未命中写入 / LRU 上限 8 / >1.5s 不缓存 / 打断停服不清
 """
@@ -76,7 +76,7 @@ def _bare_shell(tmp_path, monkeypatch):
     shell.config = cfg
     shell.voice_chat_service = None
     shell._voice_chat_started = False
-    shell._voice_chat_danmaku_signature = None
+    shell._voice_chat_config_sig = None
     return shell, cfg
 
 
@@ -122,11 +122,6 @@ def _started_shell(tmp_path, monkeypatch):
         ("voice_chat_asr_model_dir", r"D:\models\asr"),
         ("voice_chat_asr_device", "cpu"),
         ("voice_chat_interrupt_enabled", False),
-        ("voice_chat_danmaku_speak", False),
-        ("voice_chat_danmaku_bili_room_id", "12345"),
-        ("voice_chat_danmaku_douyin_live_id", "722967869145"),
-        ("voice_chat_danmaku_cli_path", r"D:\bit.exe"),
-        ("voice_chat_danmaku_douyinlive_dir", r"D:\douyinLive"),
         ("voice_chat_endpoint_short_ms", 220),
         ("voice_chat_endpoint_long_ms", 600),
         ("voice_chat_endpoint_rms", 420),
@@ -175,22 +170,7 @@ def test_pet_volume_change_is_live_and_does_not_rebuild(tmp_path, monkeypatch):
     assert len(built) == 1, "音量走 live set_volume，不重建服务"
     assert old.stopped == 0
     assert old.volumes == [30]
-    assert shell._danmaku_config_signature() == shell._danmaku_config_signature()
-
-
-def test_danmaku_keys_still_in_signature(tmp_path, monkeypatch):
-    shell, cfg, built = _started_shell(tmp_path, monkeypatch)
-    old = built[0]
-
-    cfg.set("voice_chat_danmaku_enabled", True)
-    cfg.set("voice_chat_danmaku_platform", "bili")
-    cfg.set("voice_chat_danmaku_room_id", "12345")
-    cfg.set("voice_chat_danmaku_batch_window_ms", 1200)
-    cfg.set("voice_chat_danmaku_cooldown_ms", 4500)
-    shell._sync_voice_chat_service()
-
-    assert old.stopped == 1
-    assert len(built) == 2
+    assert shell._voice_chat_config_signature() == shell._voice_chat_config_signature()
 
 
 def test_persona_change_rebuilds_running_service(tmp_path, monkeypatch):
@@ -568,3 +548,20 @@ def test_first_sentence_cache_revision_invalidates_key(qapp):
         assert wait_until(lambda: not svc._playing.is_set())
     finally:
         stop_play(svc, thread)
+
+
+def test_llm_api_change_rebuilds_running_service(tmp_path, monkeypatch):
+    """共用模型 API 的模型切换也要热重建语音对话服务（不再沿用旧 API）。"""
+    shell, cfg, built = _started_shell(tmp_path, monkeypatch)
+    old = built[0]
+    chat = dict(cfg.data["chat"])
+    providers = {pid: dict(provider) for pid, provider in chat["providers"].items()}
+    providers["openai-main"]["model"] = "deepseek-v4-max"
+    chat["providers"] = providers
+    cfg.set("chat", chat)
+
+    shell._sync_voice_chat_service()
+
+    assert old.stopped == 1
+    assert len(built) == 2
+    assert built[1].started == 1

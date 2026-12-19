@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import re
 import uuid
@@ -1170,8 +1169,10 @@ class ChatWindow(QDialog):
         # 整会话冗余 save：与 widgets.py 同款——append_message 已原子落盘，
         # 此处仅作「会话被并发删除后本地兜底」的复活机制（R3 复审：保留）。
         self.store.save(self.session)
-        config = self.settings.active_config
-        config.api_key = self.config.resolve_api_key(config)
+        from .ai_context import resolve_provider
+
+        self.settings, provider = resolve_provider(self.config, self.settings)
+        config = provider
         history = self.session.messages[:-1]
         if user_message_id:
             for index, message in enumerate(self.session.messages):

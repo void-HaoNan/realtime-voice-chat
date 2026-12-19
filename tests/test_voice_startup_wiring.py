@@ -22,7 +22,7 @@ def _bare_shell(tmp_path, monkeypatch):
     shell.config = cfg
     shell.voice_chat_service = None
     shell._voice_chat_started = False
-    shell._voice_chat_danmaku_signature = None
+    shell._voice_chat_config_sig = None
     shell._voice_chat_failure_text = None
     shell._startup_orchestrator = None
     shell._startup_toast = None
@@ -58,10 +58,18 @@ class _FakeToast:
     def __init__(self):
         self._closed = False
         self.progress = []
+        self.messages = []
+        self.titles = []
         self.dismissed = 0
 
     def set_progress(self, text):
         self.progress.append(text)
+
+    def set_message(self, text):
+        self.messages.append(text)
+
+    def set_title(self, text):
+        self.titles.append(text)
 
     def dismiss(self):
         self._closed = True
@@ -75,8 +83,6 @@ def test_orchestrator_evaluates_before_should_show_for_seen_flag(tmp_path, monke
     cfg.set("voice_chat_enabled", True)
     cfg.set("voice_chat_startup_dialog_seen", True)
     cfg.set("voice_chat_tts_backend", "doubao_cloud")
-    cfg.set("voice_chat_danmaku_enabled", False)
-    cfg.set("voice_chat_danmaku_platform", "off")
     shell._voice_chat_failure_text = "语音对话启动失败：缺少 LLM 密钥"
     notified = []
     shell._startup_notify = lambda label, state, detail="": notified.append(
@@ -98,7 +104,8 @@ def test_orchestrator_evaluates_before_should_show_for_seen_flag(tmp_path, monke
     assert dismissed == []
 
 
-def test_seen_flag_all_ok_does_not_show_or_notify(tmp_path, monkeypatch):
+def test_seen_flag_all_ok_still_shows_startup_progress_bubble(tmp_path, monkeypatch):
+    """每次启动都展示「哪些服务正在启动」进度；只看过首启不再导致完全静默。"""
     shell, cfg = _bare_shell(tmp_path, monkeypatch)
     _voice_startup_env(monkeypatch)
     monkeypatch.setattr(
@@ -108,17 +115,19 @@ def test_seen_flag_all_ok_does_not_show_or_notify(tmp_path, monkeypatch):
     cfg.set("voice_chat_enabled", True)
     cfg.set("voice_chat_startup_dialog_seen", True)
     cfg.set("voice_chat_tts_backend", "doubao_cloud")
-    cfg.set("voice_chat_danmaku_enabled", False)
-    cfg.set("voice_chat_danmaku_platform", "off")
     shell.voice_chat_service = _VoiceOk()
     notified = []
+    dismissed = []
     shell._startup_notify = lambda *args: notified.append(args)
-    shell._startup_dismiss = lambda: None
+    shell._startup_dismiss = lambda: dismissed.append(1)
     shell._open_voice_chat_settings = lambda: None
 
     shell._start_voice_startup_orchestrator()
 
-    assert notified == []
+    assert notified, "已见标记后仍应发出启动进度，列出正在检查/启动的服务"
+    labels = {args[0] for args in notified if args}
+    assert "语音合成服务" in labels and "语音识别服务" in labels
+    assert dismissed == [1], "全部就绪后应结束气泡"
     assert cfg.get("voice_chat_startup_dialog_seen") is True
     assert shell._startup_orchestrator is None
 
@@ -167,6 +176,50 @@ def test_teardown_stops_orchestrator_and_dismisses_toast(tmp_path, monkeypatch):
     assert orch.stops == 1
     assert toast.dismissed == 1
     assert shell._startup_orchestrator is None
+    assert shell._startup_toast is None
+
+
+def test_startup_notify_renders_service_list_and_dismiss_marks_ready(tmp_path, monkeypatch):
+    shell, _cfg = _bare_shell(tmp_path, monkeypatch)
+    toast = _FakeToast()
+    shell._startup_toast = toast
+    shell._toast_windows = [toast]
+    shell._prune_toasts = lambda: None
+
+    class _Orch:
+        def should_show(self):
+            return True
+
+        def snapshot(self):
+            return {"steps": [
+                {"id": "voice", "label": "语音对话开关", "state": "ok", "detail": "已开启"},
+                {"id": "keys", "label": "模型与语音密钥", "state": "ok", "detail": "已配置"},
+                {"id": "tts", "label": "语音合成服务", "state": "pending",
+                 "detail": "正在启动本地合成服务…"},
+                {"id": "gpu", "label": "显卡探测", "state": "ok", "detail": "ok"},
+            ]}
+
+        def all_skipped(self):
+            return False
+
+        def is_finished(self):
+            return True
+
+    shell._startup_orchestrator = _Orch()
+    monkeypatch.setattr("pet.desktop_notify.position_stack", lambda *_a, **_k: None)
+    shell._startup_notify("语音合成服务", "pending", "正在启动本地合成服务…")
+    assert toast.messages, "启动通知必须列出正在启动的服务清单"
+    message = toast.messages[-1]
+    assert "语音对话开关" in message and "语音合成服务" in message
+    assert "正在启动本地合成服务" in message
+    assert "正在启动语音服务" in toast.progress[-1]
+
+    shell._startup_dismiss()
+    assert toast.progress[-1] == "✓ 全部服务已就绪"
+    assert toast.titles[-1] == "语音服务已就绪"
+    # 用直接收口避免测试里等待 1.5s 定时器
+    shell._startup_dismiss_now()
+    assert toast.dismissed == 1
     assert shell._startup_toast is None
 
 
@@ -273,7 +326,7 @@ def test_start_failure_cleans_half_started_service_and_reports_reason(tmp_path, 
 
     assert shell.voice_chat_service is None
     assert shell._voice_chat_started is False
-    assert shell._voice_chat_danmaku_signature is None
+    assert shell._voice_chat_config_sig is None
     assert service.stopped == 1
     assert manager.stopped == 1
     assert notices and "音频设备被占用" in notices[0]

@@ -26,18 +26,10 @@ class FakeConfig:
             "voice_chat_tts_service_dir": "",
             "voice_chat_tts_autostart": True,
             "voice_chat_tts_url": "http://127.0.0.1:9880",
-            "voice_chat_danmaku_enabled": False,
-            "voice_chat_danmaku_platform": "off",
-            "voice_chat_danmaku_room_id": "",
-            "voice_chat_danmaku_bili_room_id": "",
-            "voice_chat_danmaku_douyin_live_id": "",
-            "voice_chat_danmaku_cli_path": "",
-            "voice_chat_danmaku_douyinlive_dir": "",
             "voice_chat_hw_gpu_name": "NVIDIA GeForce RTX 4070",
             "voice_chat_hw_vram_mb": 12288,
             "voice_chat_hw_local_recommended": False,
             "voice_chat_startup_dialog_seen": False,
-            "voice_chat_danmaku_speak": True,
         }
         base.update(data or {})
         self.data = base
@@ -122,48 +114,6 @@ class FakeTTSManager:
         self.calls += 1
         return {"state": self.state, "reason": self.reason, "owned": False,
                 "pid": None, "url": "http://127.0.0.1:9880"}
-
-
-class FakeDouyinManager:
-    def __init__(self, *, installed=True, running=False, state="stopped",
-                 error="", hint="", reason="", account=""):
-        self.data = {
-            "state": state,
-            "installed": installed,
-            "running": running,
-            "owned": False,
-            "version": "1.0" if installed else "",
-            "error": error,
-            "hint": hint,
-            "reason": reason,
-        }
-        self.account = account
-        self.calls = 0
-
-    def status(self):
-        self.calls += 1
-        return dict(self.data)
-
-    def account_id(self):
-        return self.account
-
-
-class FakeLoginManager:
-    def __init__(self, **data):
-        self.data = {
-            "installed": True,
-            "logged_in": False,
-            "uid": "",
-            "uname": "",
-            "version": "",
-            "cli": "",
-            "error": "",
-            "hint": "",
-        }
-        self.data.update(data)
-
-    def status(self):
-        return dict(self.data)
 
 
 @pytest.fixture
@@ -251,7 +201,6 @@ def test_all_ok_dismisses_marks_seen_and_emits_progress(voice_active, hw_ready):
     assert steps["keys"]["state"] == "ok"
     assert steps["asr"]["state"] == "ok"
     assert steps["tts"]["state"] == "ok"
-    assert steps["danmaku"]["state"] == "skip"
     assert steps["gpu"]["state"] == "ok"
     assert events["dismissed"] == 1
     assert cfg.get("voice_chat_startup_dialog_seen") is True
@@ -259,17 +208,20 @@ def test_all_ok_dismisses_marks_seen_and_emits_progress(voice_active, hw_ready):
     assert orch.should_show() is False
     # 每一步都发过进度（label, state, detail）
     notified_labels = {label for label, _state, _detail in events["notify"]}
-    assert {"语音对话开关", "模型与语音密钥", "语音识别服务", "语音合成服务", "直播弹幕", "显卡探测"} <= notified_labels
+    assert {"语音对话开关", "模型与语音密钥", "语音识别服务", "语音合成服务", "显卡探测"} <= notified_labels
     # 全部就绪无需轮询
     assert orch._scheduler.starts == []
 
 
-def test_seen_flag_prevents_first_launch_display(voice_active, hw_ready):
+def test_seen_flag_still_shows_startup_progress_bubble(voice_active, hw_ready):
+    """每次启动都要展示启动进度气泡（列清正在启动的服务），全部就绪后收起。"""
     cfg = FakeConfig({"voice_chat_startup_dialog_seen": True})
     orch, events = make_orch(cfg)
-    assert orch.should_show() is False
+    assert orch.should_show() is True
     orch.start()
+    assert events["notify"], "已见首启标记后仍应展示启动进度"
     assert events["dismissed"] == 1
+    assert orch.should_show() is False
 
 
 # ---------------------------------------------------------------- 本地 TTS 轮询
@@ -538,168 +490,6 @@ def test_missing_keys_fail_with_settings_out(voice_active, hw_ready):
     assert events["settings"] == 1
 
 
-# ---------------------------------------------------------------- 弹幕
-def test_danmaku_disabled_is_skip(voice_active, hw_ready):
-    cfg = FakeConfig({"voice_chat_danmaku_enabled": False})
-    orch, _events = make_orch(cfg)
-    orch.start()
-    step = step_map(orch)["danmaku"]
-    assert step["state"] == "skip"
-    assert "未开启" in step["detail"]
-
-
-def test_danmaku_bili_missing_room_fails(voice_active, hw_ready):
-    cfg = FakeConfig({
-        "voice_chat_danmaku_enabled": True,
-        "voice_chat_danmaku_platform": "bili",
-        "voice_chat_danmaku_bili_room_id": "",
-        "voice_chat_danmaku_room_id": "",
-    })
-    orch, _events = make_orch(cfg, danmaku_manager=FakeLoginManager())
-    orch.start()
-    step = step_map(orch)["danmaku"]
-    assert step["state"] == "fail"
-    assert "缺少直播间号" in step["detail"]
-    assert "去设置安装/配置" in step["detail"]
-
-
-def test_danmaku_bili_anonymous_warns_with_out(voice_active, hw_ready):
-    cfg = FakeConfig({
-        "voice_chat_danmaku_enabled": True,
-        "voice_chat_danmaku_platform": "bili",
-        "voice_chat_danmaku_bili_room_id": "12345",
-    })
-    login = FakeLoginManager(installed=True, logged_in=False)
-    orch, events = make_orch(cfg, danmaku_manager=login)
-    orch.start()
-    assert step_map(orch)["danmaku"]["state"] == "pending"
-    steps = poll_until(orch, lambda s: s["danmaku"]["state"] != "pending")
-    step = steps["danmaku"]
-    assert step["state"] == "warn"
-    assert "未登录" in step["detail"]
-    assert "去设置安装/配置" in step["detail"]
-    assert step["action"] == "settings"
-    assert events["dismissed"] == 0
-    assert orch.needs_attention() is True
-
-
-def test_danmaku_bili_logged_in_ok(voice_active, hw_ready):
-    cfg = FakeConfig({
-        "voice_chat_danmaku_enabled": True,
-        "voice_chat_danmaku_platform": "bili",
-        "voice_chat_danmaku_bili_room_id": "12345",
-    })
-    login = FakeLoginManager(installed=True, logged_in=True, uname="测试用户")
-    orch, events = make_orch(cfg, danmaku_manager=login)
-    orch.start()
-    assert step_map(orch)["danmaku"]["state"] == "pending"
-    steps = poll_until(orch, lambda s: s["danmaku"]["state"] == "ok")
-    step = steps["danmaku"]
-    assert step["state"] == "ok"
-    assert "12345" in step["detail"]
-    assert events["dismissed"] == 1
-
-
-def test_danmaku_bili_status_query_runs_in_background(voice_active, hw_ready):
-    cfg = FakeConfig({
-        "voice_chat_danmaku_enabled": True,
-        "voice_chat_danmaku_platform": "bili",
-        "voice_chat_danmaku_bili_room_id": "12345",
-    })
-    started = threading.Event()
-    release = threading.Event()
-    threads = []
-
-    class BlockingLogin:
-        def status(self):
-            threads.append(threading.current_thread().name)
-            started.set()
-            assert release.wait(2.0)
-            return {"installed": True, "logged_in": True, "uname": "u"}
-
-    orch, _events = make_orch(cfg, danmaku_manager=BlockingLogin())
-    t0 = time.monotonic()
-    orch.start()
-    assert time.monotonic() - t0 < 0.5, "启动检查不得在 GUI 线程等待状态查询"
-    assert step_map(orch)["danmaku"]["state"] == "pending"
-    assert started.wait(2.0)
-    assert threads and threads[0] != threading.current_thread().name
-    release.set()
-    steps = poll_until(orch, lambda s: s["danmaku"]["state"] == "ok")
-    assert steps["danmaku"]["state"] == "ok"
-
-
-def test_danmaku_douyin_missing_account_fails(voice_active, hw_ready):
-    cfg = FakeConfig({
-        "voice_chat_danmaku_enabled": True,
-        "voice_chat_danmaku_platform": "douyin",
-        "voice_chat_danmaku_douyin_live_id": "722967869145",
-    })
-    douyin = FakeDouyinManager(installed=True, running=True, state="running")
-    orch, _events = make_orch(cfg, douyinlive_manager=douyin)
-    orch.start()
-    step = step_map(orch)["danmaku"]
-    assert step["state"] == "fail"
-    assert "缺少抖音登录账号" in step["detail"]
-    assert step["detail"].endswith("去设置安装/配置")
-
-
-def test_danmaku_douyin_missing_service_fails(voice_active, hw_ready):
-    cfg = FakeConfig({
-        "voice_chat_danmaku_enabled": True,
-        "voice_chat_danmaku_platform": "douyin",
-        "voice_chat_danmaku_douyin_live_id": "722967869145",
-    })
-    douyin = FakeDouyinManager(installed=False, running=False, state="stopped")
-    secrets = FakeSecrets({
-        "voice_chat/llm_key": "llm",
-        "voice_chat/doubao_key": "doubao",
-        "voice_chat/douyin_account_id": "acc-1",
-    })
-    orch, events = make_orch(cfg, secrets=secrets, douyinlive_manager=douyin)
-    orch.start()
-    assert step_map(orch)["danmaku"]["state"] == "pending"
-    steps = poll_until(orch, lambda s: s["danmaku"]["state"] != "pending")
-    step = steps["danmaku"]
-    assert step["state"] == "fail"
-    assert "缺少 douyinLive 服务" in step["detail"]
-    assert "去设置安装/配置" in step["detail"]
-    assert step["action"] == "settings"
-    assert events["dismissed"] == 0
-
-
-def test_danmaku_douyin_service_pending_then_running(voice_active, hw_ready):
-    cfg = FakeConfig({
-        "voice_chat_danmaku_enabled": True,
-        "voice_chat_danmaku_platform": "douyin",
-        "voice_chat_danmaku_douyin_live_id": "722967869145",
-    })
-    douyin = FakeDouyinManager(installed=True, running=False, state="starting")
-    secrets = FakeSecrets({
-        "voice_chat/llm_key": "llm",
-        "voice_chat/doubao_key": "doubao",
-        "voice_chat/douyin_account_id": "acc-1",
-    })
-    scheduler = FakeScheduler()
-    clock = FakeClock()
-    orch, events = make_orch(
-        cfg, secrets=secrets, douyinlive_manager=douyin,
-        scheduler=scheduler, clock=clock)
-    orch.start()
-    step = step_map(orch)["danmaku"]
-    assert step["state"] == "pending"
-    assert "抖音" in step["detail"]
-    assert events["dismissed"] == 0
-
-    douyin.data.update(state="running", running=True)
-    clock.advance(0.5)
-    steps = poll_until(orch, lambda s: s["danmaku"]["state"] == "ok")
-    step = steps["danmaku"]
-    assert step["state"] == "ok"
-    assert "722967869145" in step["detail"]
-    assert events["dismissed"] == 1
-
-
 # ---------------------------------------------------------------- 显卡探测
 def test_gpu_probe_inflight_pending_then_ready(voice_active, monkeypatch):
     cfg = FakeConfig({
@@ -780,7 +570,7 @@ def test_feature_inactive_skips_all(monkeypatch, hw_ready):
 def test_seen_flag_still_surfaces_failure(voice_active, hw_ready):
     cfg = FakeConfig({"voice_chat_startup_dialog_seen": True})
     orch, events = make_orch(cfg, secrets=FakeSecrets({}))
-    assert orch.should_show() is False
+    assert orch.should_show() is True
     orch.start()
     assert orch.needs_attention() is True
     assert orch.should_show() is True
@@ -862,12 +652,38 @@ def test_voice_service_status_exception_fails(voice_active, hw_ready):
 
 
 # ---------------------------------------------------------------- 配置键 / 准入登记
-def test_startup_and_danmaku_speak_keys_in_feature_spec():
+def test_startup_seen_key_in_feature_spec():
     from pet.features import FEATURES
 
     keys = FEATURES["voice_chat"].config_keys
     assert "voice_chat_startup_dialog_seen" in keys
-    assert "voice_chat_danmaku_speak" in keys
+
+
+# ---------------------------------------------------------------- 启动气泡清单
+def test_format_progress_lines_lists_active_services_and_skips_disabled():
+    steps = [
+        {"id": "voice", "label": "语音对话开关", "state": "ok", "detail": "语音对话已开启"},
+        {"id": "keys", "label": "模型与语音密钥", "state": "pending", "detail": "正在检查密钥"},
+        {"id": "asr", "label": "语音识别服务", "state": "pending", "detail": "正在启动本地语音识别服务…"},
+        {"id": "tts", "label": "语音合成服务", "state": "pending", "detail": "正在启动本地合成服务…"},
+        {"id": "gpu", "label": "显卡探测", "state": "ok", "detail": "ok"},
+    ]
+    lines = so.format_progress_lines(steps)
+    assert lines == [
+        "✓ 语音对话开关",
+        "… 模型与语音密钥：正在检查密钥",
+        "… 语音识别服务：正在启动本地语音识别服务…",
+        "… 语音合成服务：正在启动本地合成服务…",
+        "✓ 显卡探测",
+    ]
+    assert "正在启动语音服务" in so.format_progress_summary(steps)
+    steps[1]["state"] = steps[2]["state"] = steps[3]["state"] = "ok"
+    assert so.format_progress_summary(steps) == "✓ 全部服务已就绪"
+    steps[3]["state"] = "fail"
+    steps[3]["detail"] = "缺少 GPT-SoVITS 安装目录：去设置安装/配置"
+    lines2 = so.format_progress_lines(steps)
+    assert any(line.startswith("✗ 语音合成服务：") for line in lines2)
+    assert "需要处理" in so.format_progress_summary(steps)
 
 
 # ---------------------------------------------------------------- 通知组件扩展
@@ -930,3 +746,45 @@ def test_desktop_notification_non_persistent_still_auto_timer():
     finally:
         n.deleteLater()
         app.processEvents()
+
+
+def test_desktop_notification_touch_restarts_timer_and_updates_message():
+    app = _qapp()
+    n = DesktopNotification("语音对话", "第一句。", duration_ms=1500)
+    try:
+        n._timer.stop()
+        n.touch(2500)
+        assert n._timer.isActive() is True
+        assert n._timer.interval() == 2500
+        n.set_message("第二句。")
+        assert n.toolTip().endswith("第二句。")
+    finally:
+        n.dismiss()
+        n.deleteLater()
+        app.processEvents()
+
+
+def test_qwen3_asr_manager_uses_backend_defaults(voice_active, hw_ready, tmp_path, monkeypatch):
+    from realtime_voice_chat import asr_service as svc_mod
+
+    captured = {}
+
+    class FakeManager:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def status(self):
+            return {"state": "running"}
+
+    monkeypatch.setattr(svc_mod, "LocalAsrServiceManager", FakeManager)
+    cfg = FakeConfig({
+        "voice_chat_asr_backend": "qwen3",
+        "voice_chat_asr_url": "",
+    }, tmp_dir=tmp_path)
+    orch, _events = make_orch(cfg)
+    orch.start()
+    assert step_map(orch)["asr"]["state"] == "ok"
+    assert captured["backend"] == "qwen3"
+    assert captured["url"] == "http://127.0.0.1:8002"
+    assert captured["status_path"].replace("\\", "/").endswith(
+        "voice-qwen3-asr-service.json")

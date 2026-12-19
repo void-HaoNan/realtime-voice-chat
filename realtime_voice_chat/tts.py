@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""TTS provider：本地 GPT-SoVITS（HTTP 流式）+ 豆包云 2.0（SSE 流式），产 PCM16 直供播放。
+"""TTS provider：本地 GPT-SoVITS（HTTP 流式）+ 豆包云 3.0（JSONL 流式），产 PCM16 直供播放。
 
 本地（优先，显卡充足时）：GPT-SoVITS api_v2 `streaming_mode=true` → chunked audio/wav，
 首 44 字节标准 WAV 头（采样率从头解析，v2 权重实测 32000Hz），其后裸 PCM16（2026-12-17 探针实测）。
-云（兜底/显卡不足）：豆包 TTS 2.0 SSE unidirectional，resource seed-tts-2.0，
-audio_params.format=pcm 逐片 base64（协议照 pet/tts/doubao.py 2026-10-13 实测）。
+云（兜底/显卡不足）：豆包 TTS 3.0 HTTP 流式（JSONL 事件 ready/audio/final/error），
+audio 事件逐片 base64 PCM（2026-12-17 实测，详见 ``DoubaoCloudTts``）。
 资源按账号开通：未获授返回 45000030（2026-12-17 矩阵实测），availability 如实报。
 
-顶层只 import stdlib；不可用抛 TtsUnavailable(code)，不静默出空音频（同 pet/tts 红线）。
+顶层只 import stdlib；不可用抛 TtsUnavailable（消息附原因），不静默出空音频（同 pet/tts 红线）。
 """
 from __future__ import annotations
 

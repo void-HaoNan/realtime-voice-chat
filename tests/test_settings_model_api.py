@@ -120,8 +120,7 @@ def test_voice_chat_domain_only_holds_behavior_rows(tmp_path, monkeypatch):
         model_domain = _page(dialog, "模型与 API")
         ai_domain = _page(dialog, "AI 与对话")
         for key in ("voice_chat_enabled", "voice_chat_interrupt_enabled", "pet_volume",
-                    "voice_chat_input_device", "voice_chat_danmaku_enabled",
-                    "voice_chat_endpoint_short_ms", "voice_chat_danmaku_cli_path"):
+                    "voice_chat_input_device", "voice_chat_endpoint_short_ms"):
             row = _row(dialog, key)
             assert voice_domain.isAncestorOf(row), key
         for key in ("voice_chat_asr_backend", "voice_chat_asr_service_dir",
@@ -158,10 +157,10 @@ def test_ai_domain_keeps_behavior_sections(tmp_path, monkeypatch):
                 if label is not None:
                     titles.append(label.text())
         assert titles == [
-            "人设", "场景扮演", "系统通知", "助手回复朗读", "对话窗口", "记忆",
+            "人设", "场景扮演", "系统通知", "助手回复朗读", "对话窗口",
         ]
         for key in ("system_prompt", "roleplay_enabled", "system_notifications_enabled",
-                    "chat_reply_voice_enabled", "chat_ui_style", "chat_memory_enabled"):
+                    "chat_reply_voice_enabled", "chat_ui_style"):
             assert page.isAncestorOf(_row(dialog, key)), key
     finally:
         dialog.close()
@@ -174,6 +173,8 @@ def test_ai_domain_keeps_behavior_sections(tmp_path, monkeypatch):
     ("models", "模型与 API"),
     ("model_api", "模型与 API"),
     ("models_api", "模型与 API"),
+    ("memory", "记忆"),
+    ("memories", "记忆"),
     ("voice", "语音"),
     ("feature", "功能"),
     ("features", "功能"),
@@ -198,6 +199,41 @@ def test_no_chat_bundle_constructs_and_omits_chat_model_section(tmp_path, monkey
                   if label.objectName() == "sectionTitle"]
         assert "对话模型" not in titles
         assert "待分类（开发期）" not in [label.text() for label in dialog.findChildren(QLabel)]
+    finally:
+        dialog.close()
+        _qapp().processEvents()
+
+
+def test_memory_domain_is_independent_sidebar_domain(tmp_path, monkeypatch):
+    """2026-12-19 Q6 A：记忆四行迁出「AI 与对话」成独立侧栏域，说明按角色/本机/可管理。"""
+    dialog = _dialog(tmp_path, monkeypatch)
+    try:
+        labels = [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())]
+        assert "记忆" in labels
+        assert labels.index("记忆") == labels.index("模型与 API") + 1
+        memory_page = _page(dialog, "记忆")
+        ai_page = _page(dialog, "AI 与对话")
+        section = _section(dialog, "记忆", "记忆")
+        for key in ("chat_memory_enabled", "chat_memory_auto_extract",
+                    "chat_memory_extract_interval", "chat_memory_manage"):
+            row = _row(dialog, key)
+            assert memory_page.isAncestorOf(row), key
+            assert not ai_page.isAncestorOf(row), key
+            assert section.isAncestorOf(row), key
+        description = section.description_label.text()
+        assert "按角色" in description and "本机" in description
+        assert "查看与管理" in description
+        assert "待分类（开发期）" not in [lb.text() for lb in dialog.findChildren(QLabel)]
+    finally:
+        dialog.close()
+        _qapp().processEvents()
+
+
+def test_no_chat_bundle_hides_memory_domain(tmp_path, monkeypatch):
+    dialog = _dialog(tmp_path, monkeypatch, include_ai=False)
+    try:
+        labels = [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())]
+        assert "记忆" not in labels
     finally:
         dialog.close()
         _qapp().processEvents()

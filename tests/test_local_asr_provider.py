@@ -41,6 +41,7 @@ class Recorder:
     def __init__(self):
         self.health_status = 200
         self.health_body = {"ok": True, "ready": True}
+        self.health_sequence = []
         self.transcribe_status = 200
         self.transcribe_body = {"text": "你好世界"}
         self.health_calls = 0
@@ -72,7 +73,11 @@ def local_asr_server():
                 self._send(404, {"error": "not found"})
                 return
             rec.health_calls += 1
-            self._send(rec.health_status, rec.health_body)
+            if rec.health_sequence:
+                status, body = rec.health_sequence.pop(0)
+            else:
+                status, body = rec.health_status, rec.health_body
+            self._send(status, body)
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -167,13 +172,26 @@ def test_start_health_503_raises_unavailable(local_asr_server):
     asr = LocalWhisperAsr(url, timeout=3.0, on_error=errors.append,
                           log=lambda *_a, **_k: None)
     with pytest.raises(AsrUnavailable) as excinfo:
-        asr.start(timeout=2.0)
+        asr.start(timeout=0.3)
     assert "模型加载中" in str(excinfo.value)
     assert asr.is_closed() is True
     asr.stop()
     asr.join(1.0)
     assert rec.requests == []
     assert errors == []
+
+
+def test_start_waits_while_model_loading_then_succeeds(local_asr_server):
+    rec, url = local_asr_server
+    loading = (503, {"ok": False, "ready": False, "error": "模型加载中",
+                     "loading": True})
+    rec.health_sequence = [loading, loading, (200, {"ok": True, "ready": True})]
+    asr = LocalWhisperAsr(url, language="zh", timeout=5.0,
+                          on_error=lambda *_a: None, log=lambda *_a, **_k: None)
+    asr.start(timeout=2.0)
+    assert asr.is_closed() is False
+    assert rec.health_calls == 3
+    asr.stop()
 
 
 def test_start_health_200_not_ok_raises(local_asr_server):
@@ -302,11 +320,11 @@ def install_fake_faster_whisper(monkeypatch, *, load_error="", transcribe_error=
             self.calls = []
             created.append(self)
 
-        def transcribe(self, audio, language=None, vad_filter=False):
+        def transcribe(self, audio, language=None, vad_filter=False, **kwargs):
             if transcribe_error:
                 raise RuntimeError(transcribe_error)
             self.calls.append({"audio": audio, "language": language,
-                               "vad_filter": vad_filter})
+                               "vad_filter": vad_filter, **kwargs})
             return ([FakeSegment(" 你好"), FakeSegment("世界")], None)
 
     module = types.ModuleType("faster_whisper")
@@ -440,6 +458,9 @@ def test_worker_transcribe_multipart_and_raw(tmp_path, monkeypatch):
         call = model.calls[-1]
         assert call["language"] == "en"
         assert call["vad_filter"] is True
+        assert call["beam_size"] == 1
+        assert call["condition_on_previous_text"] is False
+        assert call["without_timestamps"] is True
         assert len(call["audio"]) == len(pcm) // 2
 
         # 裸 WAV 请求体，language 走引擎默认 zh
@@ -503,8 +524,140 @@ def test_worker_decode_audio_converts_stereo_and_rate():
         worker_mod.decode_audio(b"RIFF" + b"\x00" * 4 + b"WAVE" + b"\x00" * 8)
 
 
+def test_resolve_device_auto_uses_cuda_only_when_runtime_loadable(monkeypatch):
+    monkeypatch.setattr(worker_mod, "_cuda_usable", lambda: True)
+    assert worker_mod._resolve_device("auto") == "cuda"
+    monkeypatch.setattr(worker_mod, "_cuda_usable", lambda: False)
+    assert worker_mod._resolve_device("auto") == "cpu"
+    assert worker_mod._resolve_device("cpu") == "cpu"
+    assert worker_mod._resolve_device("cuda") == "cuda"
+
+
+def test_worker_auto_cuda_load_error_falls_back_to_cpu(tmp_path, monkeypatch):
+    attempts = []
+
+    class FakeWhisperModel:
+        def __init__(self, model_path, device="auto", **kwargs):
+            attempts.append(device)
+            if device == "cuda":
+                raise RuntimeError("CUDA driver init failed")
+            self.device = device
+
+        def transcribe(self, audio, language=None, vad_filter=False):
+            return ([FakeSegment("你好")], None)
+
+    module = types.ModuleType("faster_whisper")
+    module.WhisperModel = FakeWhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+    monkeypatch.setattr(
+        worker_mod, "_resolve_device", lambda d: "cuda" if d == "auto" else d)
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "model.bin").write_bytes(b"model")
+    logs = []
+    engine = worker_mod.AsrEngine(model_dir=str(model_dir), device="auto",
+                                  language="zh", log=logs.append)
+    assert engine.load() is True
+    code, payload = engine.health()
+    assert code == 200
+    assert payload["device"] == "cpu"
+    assert attempts == ["cuda", "cpu"]
+    assert any("回退 CPU" in line for line in logs)
+
+
+def test_worker_auto_cuda_transcribe_error_falls_back_to_cpu(tmp_path, monkeypatch):
+    created = []
+
+    class FakeWhisperModel:
+        def __init__(self, model_path, device="auto", **kwargs):
+            self.device = device
+            self.kwargs = kwargs
+            created.append(self)
+
+        def transcribe(self, audio, language=None, vad_filter=False, **kwargs):
+            if self.device == "cuda":
+                raise RuntimeError(
+                    "Library cublas64_12.dll is not found or cannot be loaded")
+            return ([FakeSegment("你好"), FakeSegment("世界")], None)
+
+    module = types.ModuleType("faster_whisper")
+    module.WhisperModel = FakeWhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+    monkeypatch.setattr(
+        worker_mod, "_resolve_device", lambda d: "cuda" if d == "auto" else d)
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "model.bin").write_bytes(b"model")
+    logs = []
+    engine = worker_mod.AsrEngine(model_dir=str(model_dir), device="auto",
+                                  language="zh", log=logs.append)
+    assert engine.load() is True
+    wav = build_wav(b"\x00\x01" * 100)
+    assert engine.transcribe(wav) == "你好世界"
+    code, payload = engine.health()
+    assert code == 200
+    assert payload["device"] == "cpu"
+    assert [model.device for model in created] == ["cuda", "cpu"]
+    assert any("回退 CPU" in line for line in logs)
+    # 后续请求直接用 CPU 模型，不再重复重建
+    assert engine.transcribe(wav) == "你好世界"
+    assert len(created) == 2
+
+
+def test_worker_explicit_cuda_error_is_not_swallowed(tmp_path, monkeypatch):
+    class FakeWhisperModel:
+        def __init__(self, model_path, device="auto", **kwargs):
+            pass
+
+        def transcribe(self, audio, language=None, vad_filter=False):
+            raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+
+    module = types.ModuleType("faster_whisper")
+    module.WhisperModel = FakeWhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "model.bin").write_bytes(b"model")
+    engine = worker_mod.AsrEngine(model_dir=str(model_dir), device="cuda",
+                                  language="zh", log=lambda *_a, **_k: None)
+    assert engine.load() is True
+    with pytest.raises(RuntimeError):
+        engine.transcribe(build_wav(b"\x00\x01" * 100))
+
+
 def test_worker_collect_text_variants():
     assert worker_mod.collect_text(([FakeSegment(" 你"), FakeSegment("好")], None)) == "你好"
     assert worker_mod.collect_text(([{"text": "a"}, {"text": " b"}], None)) == "a b"
     assert worker_mod.collect_text("直接文本") == "直接文本"
     assert worker_mod.collect_text(([], None)) == ""
+
+
+def test_low_information_transcript_is_dropped_before_on_final(local_asr_server):
+    rec, url = local_asr_server
+    rec.transcribe_body = {"text": "嗯。"}
+    finals, errors, logs = [], [], []
+    asr = LocalWhisperAsr(url, timeout=3.0, on_final=finals.append,
+                          on_error=errors.append, log=logs.append)
+    asr.start()
+    asr.feed(b"\x10\x00" * 800)  # 50ms 低能量片段
+    asr.stop()
+    asr.join(5.0)
+    assert finals == []
+    assert errors == []
+    assert len(rec.requests) == 1
+    assert any("丢弃低信息量转写" in line for line in logs)
+
+
+def test_punctuation_only_transcript_is_dropped_before_on_final(local_asr_server):
+    rec, url = local_asr_server
+    rec.transcribe_body = {"text": "。"}
+    finals, errors, logs = [], [], []
+    asr = LocalWhisperAsr(url, timeout=3.0, on_final=finals.append,
+                          on_error=errors.append, log=logs.append)
+    asr.start()
+    asr.feed(b"\x10\x00" * 800)
+    asr.stop()
+    asr.join(5.0)
+    assert finals == []
+    assert errors == []
+    assert any("丢弃低信息量转写" in line for line in logs)

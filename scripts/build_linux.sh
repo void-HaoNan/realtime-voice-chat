@@ -27,7 +27,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "$ROOT"
-"$PYTHON_BIN" scripts/verify_bundle_tts.py --environment
+"$PYTHON_BIN" scripts/verify_bundle_runtime.py --environment
 
 # 仅当要构建 gif 变体时才生成 GIF 素材（convert_to_gif 默认幂等：只转换
 # 缺失/过期的，CI 只构建 webm 变体时不会触发；与 build_macos.sh 一致）。
@@ -123,15 +123,16 @@ for variant in "${variant_list[@]}"; do
     #
     # keyring（2026-10-17）：四个变体都收集。no-chat 变体排掉了 pet.chat，静态分析因此
     # 摸不到 keyring（chat 的 SecretStore 是它原来的唯一入口），而语音报时的收费后端
-    # （pet/tts/mimo、pet/tts/doubao）照旧收 API Key——少了它，凭据只能留在写它的进程
+    # （pet/tts/doubao）照旧收 API Key——少了它，凭据只能留在写它的进程
     # 内存里，设置页（独立进程）报「已保存」而主程序永远读不到。
     #
     # LICENSE / THIRD_PARTY_NOTICES.md：assets/sounds 下的内置点击音是 MeteorNOX 的
     # MIT 素材，许可正文写在仓根 THIRD_PARTY_NOTICES.md 第 1 节。只打素材不打声明，
     # 等于分发复制件却不带许可正文。两份落在产物根（Linux 的 _MEIPASS 就是产物根）。
-    # 本地语音转写（faster-whisper）工作进程：faster_whisper / ctranslate2 / tokenizers
-    # 有动态加载与 native 扩展，PyInstaller 静态分析收不全，显式 collect-all；工作进程
-    # 模块由 `--local-asr-service` 命令路由拉起，同时 hidden-import 兜底。
+    # 本地语音转写（faster-whisper）工作进程：核心包只带工作进程模块本身
+    # （`--local-asr-service` 命令路由），语音 ML 依赖（faster_whisper / ctranslate2 /
+    # torch / transformers / qwen_asr）一律排除，改由独立语音服务包或用户确认后的
+    # 外部组件提供；tokenizers 仍随包（记忆语义编码器直接使用）。
     args=(
         --noconfirm
         --clean
@@ -143,11 +144,43 @@ for variant in "${variant_list[@]}"; do
         --collect-all imageio_ffmpeg
         --collect-all certifi
         --collect-all PySide6.QtMultimedia
-        --collect-all edge_tts
-        --collect-all faster_whisper
-        --collect-all ctranslate2
         --collect-all tokenizers
+        --exclude-module torch
+        --exclude-module torchaudio
+        --exclude-module torchvision
+        --exclude-module transformers
+        --exclude-module faster_whisper
+        --exclude-module ctranslate2
+        --exclude-module qwen_asr
+        --exclude-module accelerate
+        --exclude-module safetensors
+        --exclude-module bitsandbytes
         --hidden-import realtime_voice_chat.asr_worker
+        --hidden-import realtime_voice_chat.qwen3_asr_worker
+        --hidden-import realtime_voice_chat.gpu_gate
+        --hidden-import realtime_voice_chat.asr_filter
+        --hidden-import pet.onboarding_wizard
+        --hidden-import pet.voice_components \
+        --hidden-import pet.voice_fallback
+        --hidden-import pet.voice_fallback_dialog
+        --hidden-import pet.settings_environment
+        --hidden-import pet.settings_draft
+        --hidden-import pet.settings_memory_domain
+        --hidden-import realtime_voice_chat.service_pack_manifest
+        --hidden-import realtime_voice_chat.service_pack
+        --hidden-import pet.service_pack_host
+        --hidden-import pet.service_pack_ui
+        --hidden-import pet.memory.service
+        --hidden-import pet.memory.store
+        --hidden-import pet.memory.migrate
+        --hidden-import pet.memory.policy
+        --hidden-import pet.memory.retrieval
+        --hidden-import pet.memory.embedding
+        --hidden-import pet.memory.extract
+        --hidden-import pet.memory.consolidate
+        --hidden-import pet.memory.scheduler \
+        --hidden-import pet.memory.sinks \
+        --hidden-import pet.memory.voice_adapter \
         --collect-all psutil
         --collect-all keyring
         --add-binary "$FCITX5_PLUGIN:PySide6/Qt/plugins/platforminputcontexts"
@@ -158,9 +191,14 @@ for variant in "${variant_list[@]}"; do
         --add-data "assets/big_blue_fat_fish:assets/big_blue_fat_fish"
         --add-data "pet/menu_templates:pet/menu_templates"
         --add-data "pet/persona_presets:pet/persona_presets"
+        --add-data "packs:packs"
         --add-data "integrations:integrations"
         --add-data "LICENSE:."
         --add-data "THIRD_PARTY_NOTICES.md:."
+        --add-data "PRIVACY.md:."
+        --add-data "TRADEMARK.md:."
+        --add-data "THIRD_PARTY_BUNDLE.md:."
+        --add-data "resources/memory_models:resources/memory_models"
         --add-data "resources/rapidocr_models:resources/rapidocr_models"
         --add-data "$RAPIDOCR_DIR/config.yaml:rapidocr"
         --add-data "$RAPIDOCR_DIR/default_models.yaml:rapidocr"
@@ -185,7 +223,8 @@ for variant in "${variant_list[@]}"; do
     # （pet.screen_capture.ocr，动态 seam 的目标，只有 --hidden-import 能把它拉进包）
     # 与 rapidocr 的两份配置数据。三者缺一「截图提取文字」都不可用，所以一并判。
     "$PYTHON_BIN" scripts/verify_rapidocr_models.py --app-dir "$DIST_DIR/$name"
-    "$PYTHON_BIN" scripts/verify_bundle_tts.py --app-dir "$DIST_DIR/$name"
+    "$PYTHON_BIN" scripts/verify_bundle_runtime.py --app-dir "$DIST_DIR/$name"
+    "$PYTHON_BIN" scripts/audit_dist.py --app-dir "$DIST_DIR/$name"
     # 中文编码自检（issue #26）：字节码/资源/文件名被编码污染即中止。
     "$PYTHON_BIN" scripts/check_bundle_encoding.py --dir "$DIST_DIR/$name"
     # Bridge 零依赖防线（2026-09 事故：缺 @deepseek-ai/dsh-llm 导致用户整个

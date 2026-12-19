@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """AI 对话全局记忆（档 A：手动钉记忆）测试。
 
-覆盖设计稿 CHAT-GLOBAL-MEMORY.md §7 验收要点：
-- 存储：写入/读取往返、文本去重 hits+1、容量淘汰（101 条 → 100，hits 少 + 最老先走）、
-  损坏 JSON 降级空、读失败时 add 不写回空快照、跨进程锁（同文件两个实例互斥）；
-- 注入：有记忆时 system 含「关于用户的记忆」段且有硬字符上限；
+覆盖设计稿 CHAT-GLOBAL-MEMORY.md §7 验收要点（统一 SQLite 后端）：
+- 存储：SQLite 往返、文本去重 hits+1、容量淘汰（101 条 → 100，hits 少 + 最老先走）、
+  旧 memory.json 一次性迁移与损坏保留、写库失败如实返回 None、两实例共享 SQLite；
+- 注入：user 快照进最新 user 尾部动态块且有硬字符上限；
   chat_memory_enabled=False / 无记忆时 build_messages 输出与现状逐字节一致；
 - 指令：「记住：我不吃辣」→ 入记忆 + 确认气泡 + 不发网络；空指令 → 不入记忆有提示；
-- 钉为记忆：modern 工具按钮 / legacy 右键菜单入口钉入后 memory.json 有条目（source=manual）；
+- 钉为记忆：modern 工具按钮 / legacy 右键菜单入口钉入后 SQLite 有条目（source=manual）；
 - 设置组：chat_memory_enabled 开启/关闭写回 + reload 白名单采纳、清空走确认。
 """
 
@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from PySide6.QtCore import QLockFile
 from PySide6.QtWidgets import QApplication
 
 from pet.chat.memory import (
@@ -37,6 +37,26 @@ from pet.chat.memory import (
 )
 from pet.chat.memory_recall import TOPIC_ARCHIVE_DAYS, is_archived, recall
 from pet.chat.prompt import PromptBuilder
+
+
+class _UnavailableEncoder:
+    model_name = "unavailable"
+
+    def available(self):
+        return False
+
+    def encode_document(self, value):
+        raise AssertionError("不可用编码器不应被调用")
+
+    def encode_query(self, value):
+        raise AssertionError("不可用编码器不应被调用")
+
+
+@pytest.fixture(autouse=True)
+def _bm25_only(monkeypatch):
+    from pet.chat import memory as memory_mod
+
+    monkeypatch.setattr(memory_mod, "_shared_encoder", lambda: _UnavailableEncoder())
 
 
 def _qapp():
@@ -67,10 +87,17 @@ def test_add_and_load_round_trip(tmp_path):
     assert entry["id"]
     entries = mem.load()
     assert [e["text"] for e in entries] == ["我不吃辣"]
-    # 落盘结构：{version, entries:[...]}
-    raw = json.loads((tmp_path / "memory.json").read_text(encoding="utf-8"))
-    assert raw["version"] == 1
-    assert isinstance(raw["entries"], list)
+    # 统一落同目录 SQLite（memory.json → memory.db），不再生成 JSON 文件
+    from pet.memory.store import MemoryStore
+
+    assert mem.db_path == tmp_path / "memory.db"
+    assert mem.db_path.exists()
+    assert not (tmp_path / "memory.json").exists()
+    with MemoryStore(mem.db_path) as store:
+        stored = store.list_entries("default")
+        assert [item.text for item in stored] == ["我不吃辣"]
+        assert stored[0].source_type == "manual"
+        assert stored[0].trust == "user"
 
 
 def test_add_dedup_bumps_hits_and_refreshes_updated_at(tmp_path):
@@ -89,8 +116,9 @@ def test_add_rejects_empty_text(tmp_path):
     mem = ChatMemory(tmp_path / "memory.json", clock=_clock())
     assert mem.add("") is None
     assert mem.add("   ") is None
-    assert mem.load() == []
     assert not (tmp_path / "memory.json").exists()
+    assert not (tmp_path / "memory.db").exists()
+    assert mem.load() == []
 
 
 def test_entry_count_cap_evicts_low_hits_then_oldest(tmp_path):
@@ -118,60 +146,64 @@ def test_total_char_cap_evicts_until_budget(tmp_path):
     assert len(entries) < MAX_ENTRIES
 
 
-def test_corrupt_json_degrades_to_empty(tmp_path):
+def test_corrupt_legacy_json_is_preserved_and_db_usable(tmp_path):
     path = tmp_path / "memory.json"
     path.write_text("{not json", encoding="utf-8")
     mem = ChatMemory(path, clock=_clock())
+    assert path.exists()
+    assert not path.with_name("memory.json.migrated").exists()
+    assert mem.migration_report is not None and mem.migration_report.ok is False
     assert mem.load() == []
+    assert mem.add("新记忆") is not None
+    assert [entry["text"] for entry in mem.load()] == ["新记忆"]
 
 
-def test_add_aborts_on_read_failure_without_writing_empty_snapshot(tmp_path):
-    """读失败（I/O 错误）与"没有记忆"是两个事实：add 放弃修改，绝不把
-    只含新条目的快照盖到盘上旧记忆头上（沿用 proactive_memory 的三层锁口径）。"""
-    path = tmp_path / "memory.json"
-    mem = ChatMemory(path, clock=_clock())
-    mem.add("旧记忆")
-    before = path.read_text(encoding="utf-8")
-
-    def boom(*_args, **_kwargs):
-        raise OSError(28, "No space left on device")  # 非瞬时冲突：不重试、如实失败
-
-    mem._retry_with_narrow_lock = boom
-    assert mem.add("新记忆") is None
-    mem2 = ChatMemory(path, clock=_clock())
-    assert [e["text"] for e in mem2.load()] == ["旧记忆"]
-    assert path.read_text(encoding="utf-8") == before
-
-
-def test_add_returns_none_when_write_fails(tmp_path, monkeypatch):
-    """写盘失败必须如实返回 None（不能把未落盘的条目当成功返回）。"""
+def test_add_returns_none_when_store_unavailable_and_preserves_existing(tmp_path, monkeypatch):
+    """数据库不可用时 add 如实返回 None，已有记忆不受影响。"""
     path = tmp_path / "memory.json"
     mem = ChatMemory(path, clock=_clock())
     assert mem.add("旧记忆") is not None
-    before = path.read_text(encoding="utf-8")
 
-    monkeypatch.setattr(mem, "_write", lambda entries: False)
+    @contextmanager
+    def boom():
+        raise RuntimeError("db unavailable")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(mem, "_memory_service", boom)
     assert mem.add("新记忆") is None
-    assert mem.add("旧记忆") is None
-    assert path.read_text(encoding="utf-8") == before
+    mem2 = ChatMemory(path, clock=_clock())
+    assert [e["text"] for e in mem2.load()] == ["旧记忆"]
 
 
-def test_cross_process_lock_file_blocks_second_writer(tmp_path):
-    """跨进程锁存在性：旁路 .lock 被持有时，另一个实例的 add 放弃修改。"""
+def test_add_returns_none_when_write_fails(tmp_path, monkeypatch):
+    """写库失败必须如实返回 None（不能把未落盘的条目当成功返回）。"""
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
-    first = ChatMemory(path, clock=_clock(), lock_timeout_ms=50)
-    second = ChatMemory(path, clock=_clock(), lock_timeout_ms=50)
-    assert first._lock_file == second._lock_file
-    assert first._lock_file.name == "memory.json.lock"
-    held = QLockFile(str(first._lock_file))
-    assert held.tryLock(100)
-    try:
-        assert second.add("抢锁写入") is None
-        assert not path.exists()  # 没拿到锁：无锁写入绝不发生
-    finally:
-        held.unlock()
-    # 锁释放后同一实例可正常写入
-    assert second.add("释放后写入") is not None
+    mem = ChatMemory(path, clock=_clock())
+    assert mem.add("旧记忆") is not None
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MemoryStore, "add_entry", boom)
+        patch.setattr(MemoryStore, "update_entry", boom)
+        assert mem.add("新记忆") is None
+        assert mem.add("旧记忆") is None
+    assert [e["text"] for e in ChatMemory(path, clock=_clock()).load()] == ["旧记忆"]
+
+
+def test_sqlite_backend_has_no_json_or_lock_sidecars(tmp_path):
+    """旧 JSON 读写与 QLockFile 旁路锁已删除：只生成 SQLite 库文件。"""
+    path = tmp_path / "memory.json"
+    mem = ChatMemory(path, clock=_clock())
+    assert mem.add("写入") is not None
+    assert mem.db_path == tmp_path / "memory.db"
+    assert mem.db_path.exists()
+    assert not path.exists()
+    assert not (tmp_path / "memory.json.lock").exists()
+    assert not (tmp_path / "memory.db.lock").exists()
 
 
 def test_two_instances_interleaved_adds_keep_both(tmp_path):
@@ -185,15 +217,20 @@ def test_two_instances_interleaved_adds_keep_both(tmp_path):
 
 
 def test_memory_file_is_never_listed_or_renamed_as_session(tmp_path):
-    """memory.json 与会话文件同目录：会话列表必须跳过它——否则 load() 会把它
-    当损坏会话改名成 .corrupt-<ts>.json，记忆文件直接消失（真实缺陷路径）。"""
+    """记忆与会话同目录布局：会话列表不得把记忆当会话/损坏会话改名。
+
+    P1 桥接后记忆写入同一数据根的 SQLite 库（旧 memory.json 仅作为迁移来源），
+    因此断言库文件存在、旧 JSON 不再生成且没有 .corrupt-* 文件。
+    """
     from pet.chat.session_store import SessionStore
+    from pet.memory.schema import memory_db_path
 
     path = memory_path(tmp_path, "", "shenshen")
     ChatMemory(path).add("我不吃辣")
     store = SessionStore(tmp_path, "")
     assert store.list("shenshen") == []
-    assert path.exists()  # 没被当损坏会话改名
+    assert memory_db_path(tmp_path, "").exists()
+    assert not path.exists()
     assert list(path.parent.glob("memory.corrupt-*.json")) == []
 
 
@@ -205,58 +242,65 @@ def test_remove_entry(tmp_path):
     assert mem.remove("不存在的-id") is True  # 目标状态已达成
 
 
-def test_clear_removes_file(tmp_path):
+def test_clear_removes_entries(tmp_path):
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
     mem = ChatMemory(path, clock=_clock())
     mem.add("a")
     mem.add("b")
     assert mem.clear() is True
+    assert mem.load() == []
+    with MemoryStore(mem.db_path) as store:
+        assert store.list_entries("default") == []
     assert not path.exists()
-    assert mem.clear() is True  # 本来就不存在 = 已清空
+    assert mem.clear() is True  # 本来就没有条目 = 已清空
 
 
 # ---------------------------------------------------------------- v2f L4/L5/L6
-def test_apply_ops_noop_does_not_rewrite_file(tmp_path):
-    """v2f L4：FORGET 未命中 = 空操作，不写盘且返回 False（mtime 不变）。"""
+def test_apply_ops_noop_does_not_write_store(tmp_path):
+    """v2f L4：FORGET 未命中 = 空操作，不写库且返回 False。"""
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
     mem = ChatMemory(path, clock=_clock())
     mem.add("周三有课")
-    before_mtime = path.stat().st_mtime_ns
-    before_text = path.read_text(encoding="utf-8")
+    with MemoryStore(mem.db_path) as store:
+        before_events = len(store.list_events(limit=None))
+        before = [(e.id, e.updated_at, e.hits) for e in store.list_entries("default")]
 
     assert mem.apply_ops(
         [{"op": "FORGET", "text": "不存在的记忆"}], source="auto") is False
-    assert path.stat().st_mtime_ns == before_mtime
-    assert path.read_text(encoding="utf-8") == before_text
+    with MemoryStore(mem.db_path) as store:
+        assert len(store.list_events(limit=None)) == before_events
+        after = [(e.id, e.updated_at, e.hits) for e in store.list_entries("default")]
+    assert after == before
 
 
 def test_add_dedup_refresh_enforces_budget(tmp_path):
-    """v2f L5：盘上 12 条共 6000 字符时，去重刷新也要收敛到 4000 预算内。"""
+    """v2f L5：库里 12 条共 6000 字符时，去重刷新也要收敛到 4000 预算内。"""
+    from pet.memory.models import Entry
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
     base = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
     texts = [f"{index:02d}-" + "长" * 497 for index in range(12)]
     assert sum(len(text) for text in texts) == 6000
-    path.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "entries": [
-                    {
-                        "id": f"old-{index}",
-                        "text": text,
-                        "source": "manual",
-                        "layer": "fact",
-                        "created_at": (base - timedelta(minutes=index)).isoformat(),
-                        "updated_at": (base - timedelta(minutes=index)).isoformat(),
-                        "hits": 1,
-                    }
-                    for index, text in enumerate(texts)
-                ],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    db_path = tmp_path / "memory.db"
+    with MemoryStore(db_path) as store:
+        for index, text in enumerate(texts):
+            stamp = (base - timedelta(minutes=index)).isoformat()
+            store.add_entry(Entry(
+                id=f"old-{index}",
+                character_id="default",
+                layer="fact",
+                text=text,
+                source_type="manual",
+                trust="user",
+                created_at=stamp,
+                updated_at=stamp,
+                hits=1,
+            ))
     mem = ChatMemory(path, clock=_clock())
     refreshed, created = mem.add(texts[0])
     assert created is False
@@ -268,22 +312,23 @@ def test_add_dedup_refresh_enforces_budget(tmp_path):
 
 def test_note_recalled_hit_increments_persisted_hits(tmp_path):
     """v2f L6：命中落盘同时 hits += 1（淘汰/注入排序都看 hits）。"""
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
     mem = ChatMemory(path, clock=lambda: datetime.now().astimezone())
     topic, _ = mem.add("那个 Bug", layer="topic")
     assert topic["hits"] == 1
     mem.note_recalled([topic["id"]])
     assert mem.flush_hits(5.0) is True
-    persisted = next(
-        e for e in json.loads(path.read_text(encoding="utf-8"))["entries"]
-        if e["id"] == topic["id"])
-    assert persisted["hits"] == 2
+    with MemoryStore(mem.db_path) as store:
+        persisted = store.get_entry(topic["id"])
+    assert persisted.hits == 2
 
 
-def test_missing_id_entry_hit_uses_memory_recall_fallback_key(tmp_path):
-    """旧条目缺 id：召回上报 text:<sha1>，命中回填也必须按同一键生效。"""
+def test_legacy_entry_without_id_migrates_with_stable_sqlite_id(tmp_path):
+    """旧 JSON 条目缺 id：迁移分配稳定 id，召回命中回填按同一 id 生效。"""
     from pet.chat.models import ChatMessage
-    from pet.chat.memory_recall import _entry_key
+    from pet.memory.store import MemoryStore
 
     path = tmp_path / "memory.json"
     now = datetime.now().astimezone()
@@ -301,47 +346,46 @@ def test_missing_id_entry_hit_uses_memory_recall_fallback_key(tmp_path):
         encoding="utf-8",
     )
     mem = ChatMemory(path, clock=lambda: now)
-    payload = memory_payload(mem, True)
+    assert not path.exists()
+    assert path.with_name("memory.json.migrated").exists()
+    loaded = mem.load()
+    assert len(loaded) == 1 and loaded[0]["id"]
+    payload = memory_payload(mem, True, now=now)
     builder = PromptBuilder()
     messages = builder.build_messages(
         _settings(),
         "cat",
         [ChatMessage("user", "上一轮"), ChatMessage("assistant", "回复")],
         "周三有课吗",
+        now=now,
         memory_payload=payload,
     )
-    assert "周三有课" in messages[0]["content"]
-    assert _entry_key(legacy).startswith("text:")
+    assert "- 周三有课" in messages[-1]["content"]
+    assert "周三有课" not in messages[0]["content"]
     assert mem.flush_hits(5.0) is True
-    persisted = json.loads(path.read_text(encoding="utf-8"))["entries"][0]
-    assert persisted["hits"] == 2
+    with MemoryStore(mem.db_path) as store:
+        persisted = store.get_entry(loaded[0]["id"])
+    assert persisted.hits == 2
 
 
-def test_missing_id_topic_cached_hit_is_visible_before_flush(tmp_path):
-    from pet.chat.memory_recall import _entry_key
+def test_topic_cached_hit_is_visible_before_flush(tmp_path):
+    from pet.memory.store import MemoryStore
 
     path = tmp_path / "memory.json"
     now = datetime.now().astimezone()
-    legacy = {
-        "text": "旧话题",
-        "source": "manual",
-        "layer": "topic",
-        "keywords": ["旧话", "话题"],
-        "created_at": now.isoformat(),
-        "updated_at": now.isoformat(),
-        "hits": 1,
-    }
-    path.write_text(
-        json.dumps({"version": 1, "entries": [legacy]}, ensure_ascii=False),
-        encoding="utf-8",
-    )
     mem = ChatMemory(path, clock=lambda: now)
+    topic, _ = mem.add("旧话题", layer="topic")
     hit_at = now + timedelta(seconds=30)
-    mem.note_recalled([_entry_key(legacy)], now=hit_at)
+    mem.note_recalled([topic["id"]], now=hit_at)
+    assert mem.load()[0]["last_hit_at"] == hit_at.isoformat()
     assert mem.flush_hits(5.0) is True
     loaded = mem.load()[0]
     assert loaded["last_hit_at"] == hit_at.isoformat()
     assert loaded["hits"] == 2
+    with MemoryStore(mem.db_path) as store:
+        stored = store.get_entry(topic["id"])
+    assert stored.last_hit_at == hit_at.isoformat()
+    assert stored.hits == 2
 
 
 # ---------------------------------------------------------------- v2c M1/M3
@@ -361,35 +405,37 @@ def test_auto_apply_ops_cannot_unarchive_topic_by_changing_layer(tmp_path):
     assert loaded["layer"] == "topic"  # explicit_layer 被忽略
     assert loaded["archived"] is True  # 归档态未丢
     assert is_archived(loaded) is True
-    assert recall([loaded], "token", turn_index=2).entries == ()
+    assert recall([loaded], "token").entries == ()
 
 
 def test_auto_apply_ops_does_not_refresh_implicit_stale_topic(tmp_path):
-    """M3：盘上还没有 archived 键的隐式超期 topic，自动重申也不得复活。"""
+    """M3：库里还没有 archived 状态的隐式超期 topic，自动重申也不得复活。"""
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
-    stale_at = datetime.now().astimezone() - timedelta(days=TOPIC_ARCHIVE_DAYS + 1)
+    current = datetime.now().astimezone()
+    stale_at = current - timedelta(days=TOPIC_ARCHIVE_DAYS + 1)
     old = ChatMemory(path, clock=lambda: stale_at)
     topic, _ = old.add("那个鉴权 bug 用 token", layer="topic")
-    before = next(
-        e for e in json.loads(path.read_text(encoding="utf-8"))["entries"]
-        if e["id"] == topic["id"])
-    assert "archived" not in before  # 隐式超期：盘上没有 archived 键
+    with MemoryStore(old.db_path) as store:
+        before = store.get_entry(topic["id"])
+    assert before.status == "active" and before.archived_at is None
 
-    later = ChatMemory(path, clock=lambda: datetime.now().astimezone())
+    later = ChatMemory(path, clock=lambda: current)
     assert later.apply_ops(
         [{"op": "ADD", "text": "那个鉴权 bug 用 token", "layer": "fact"}],
         source="auto",
     ) is True
 
-    after = next(
-        e for e in json.loads(path.read_text(encoding="utf-8"))["entries"]
-        if e["id"] == topic["id"])
-    assert after["layer"] == "topic"
-    assert after["last_hit_at"] == before["last_hit_at"]
-    assert after["updated_at"] == before["updated_at"]
-    assert "archived" not in after
-    assert is_archived(after) is True
-    assert recall([later.load()[0]], "token", turn_index=2).entries == ()
+    with MemoryStore(later.db_path) as store:
+        after = store.get_entry(topic["id"])
+    assert after.layer == "topic"
+    assert after.last_hit_at == before.last_hit_at
+    assert after.updated_at == before.updated_at
+    assert after.status == "active" and after.archived_at is None
+    loaded = later.load()[0]
+    assert is_archived(loaded, current) is True
+    assert recall([loaded], "token", now=current).entries == ()
 
 
 def test_auto_apply_ops_can_still_forget_archived_topic(tmp_path):
@@ -404,9 +450,7 @@ def test_auto_apply_ops_can_still_forget_archived_topic(tmp_path):
 
 
 def test_auto_reaffirm_never_demotes_manual_user_layer(tmp_path):
-    """发版终审（高）：自动重申带 layer=fact 也不得把手动 user 偏好降级。
-
-    降级后该偏好不再恒定注入——render_user_snapshot 立即变空。"""
+    """发版终审（高）：自动重申带 layer=fact 也不得把手动 user 偏好降级。"""
     path = tmp_path / "memory.json"
     mem = ChatMemory(path, clock=_clock())
     entry, created = mem.add("我不吃辣", layer="user")
@@ -429,6 +473,8 @@ def test_auto_reaffirm_never_demotes_manual_user_layer(tmp_path):
 # ---------------------------------------------------------------- v2f N1/N3
 def test_auto_reaffirm_never_renews_topic_activity(tmp_path):
     """v2f N1：第 13/26/39 天自动重申只 +hits，第 15 天仍归档、recall 不命中。"""
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
     state = {"now": datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)}
     mem = ChatMemory(path, clock=lambda: state["now"])
@@ -440,40 +486,44 @@ def test_auto_reaffirm_never_renews_topic_activity(tmp_path):
         assert mem.apply_ops(
             [{"op": "ADD", "text": "那个鉴权 bug 用 token"}], source="auto"
         ) is True
-        persisted = next(
-            e for e in json.loads(path.read_text(encoding="utf-8"))["entries"]
-            if e["id"] == topic["id"])
-        assert persisted["last_hit_at"] == topic["last_hit_at"]
-        assert persisted["updated_at"] == topic["updated_at"]
+        with MemoryStore(mem.db_path) as store:
+            persisted = store.get_entry(topic["id"])
+        assert persisted.last_hit_at == topic["last_hit_at"]
+        assert persisted.updated_at == topic["updated_at"]
 
     day15 = datetime.fromisoformat(created) + timedelta(days=15)
     loaded = mem.load()
     assert is_archived(loaded[0], day15) is True
-    assert recall(loaded, "token", now=day15, turn_index=2).entries == ()
+    assert recall(loaded, "token", now=day15).entries == ()
 
     day52 = datetime.fromisoformat(created) + timedelta(days=52)
     assert is_archived(loaded[0], day52) is True
-    assert recall(loaded, "token", now=day52, turn_index=2).entries == ()
+    assert recall(loaded, "token", now=day52).entries == ()
     assert topic_at > day15  # 重申确实发生在第 15 天之后
 
 
 def test_auto_add_near_duplicate_of_archived_memory_is_discarded(tmp_path):
     """v2f N3：换说法新建会被归档 Jaccard 挡住；手动来源不受限。"""
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
     mem = ChatMemory(path, clock=lambda: datetime.now().astimezone())
     archived, _ = mem.add("我在准备十月底的考试", layer="topic")
     assert mem.set_archived(archived["id"], True) is True
-    before = path.read_text(encoding="utf-8")
+    with MemoryStore(mem.db_path) as store:
+        before_events = len(store.list_events(limit=None))
 
     assert ARCHIVE_DUP_RATIO == 0.6
     assert mem.apply_ops(
         [{"op": "ADD", "text": "在准备十月底的考试（考完要复盘）"}],
         source="auto",
     ) is False
-    assert path.read_text(encoding="utf-8") == before
+    with MemoryStore(mem.db_path) as store:
+        assert len(store.list_entries("default")) == 1
+        assert len(store.list_events(limit=None)) == before_events
     loaded = mem.load()
     assert len(loaded) == 1
-    assert recall(loaded, "十月底的考试", turn_index=2).entries == ()
+    assert recall(loaded, "十月底的考试").entries == ()
     assert "考完要复盘" not in render_injection(loaded)
 
     # 手动来源不受归档去重限制（手动钉仍是恢复/新建的合法入口）。
@@ -576,7 +626,7 @@ def _settings():
     return ChatSettings()
 
 
-def test_build_messages_appends_memory_section():
+def test_build_messages_appends_memory_section_to_final_user():
     builder = PromptBuilder()
     now = datetime(2026, 10, 21, 12, 0).astimezone()
     messages = builder.build_messages(
@@ -584,7 +634,28 @@ def test_build_messages_appends_memory_section():
         memory_text="【关于用户的记忆】\n- 我不吃辣",
     )
     system = messages[0]["content"]
-    assert system.endswith("【关于用户的记忆】\n- 我不吃辣")
+    assert "【关于用户的记忆】" not in system
+    final_user = messages[-1]["content"]
+    assert final_user.startswith("你好\n\n<memory_context>\n【时间信息】")
+    assert "【关于用户的记忆】\n- 我不吃辣" in final_user
+    assert final_user.endswith("</memory_context>")
+
+
+def test_build_messages_empty_dynamic_keeps_raw_user_text(monkeypatch):
+    """动态段全空时最后一条 user 消息退化为 user_text.strip()（向后兼容）。"""
+    import pet.chat.prompt as prompt_mod
+    from pet.chat.models import ChatMessage
+
+    monkeypatch.setattr(prompt_mod, "time_context", lambda history, now: "")
+    history = [ChatMessage("user", "上一条"), ChatMessage("assistant", "回复")]
+    messages = PromptBuilder().build_messages(
+        _settings(), "cat", history, "  你好  ",
+        now=datetime(2026, 10, 21, 12, 0).astimezone(),
+        memory_text="  ",
+    )
+    assert messages[-1] == {"role": "user", "content": "你好"}
+    assert messages[1]["content"].endswith("上一条")
+    assert messages[2] == {"role": "assistant", "content": "回复"}
 
 
 @pytest.mark.parametrize("memory_text", [None, "", "   "])
@@ -724,8 +795,11 @@ def test_legacy_window_remember_command_and_pin(tmp_path, monkeypatch):
         window.deleteLater()
 
 
-def test_begin_generation_injects_memory_into_system(tmp_path, monkeypatch):
-    """真实生成路径：首轮只注 user 快照；第二轮起 fact 按需命中；关开关回到基线。"""
+def test_begin_generation_injects_memory_into_final_user(tmp_path, monkeypatch):
+    """真实生成路径：首轮只注 user 快照；第二轮起 fact 按需命中；关开关回到基线。
+
+    记忆只进最后一条 user 消息的动态块，system 保持静态可缓存。
+    """
     window, sent = _modern_window(tmp_path, monkeypatch)
     try:
         _win_memory(window).add("我不吃辣", layer="user")
@@ -734,16 +808,20 @@ def test_begin_generation_injects_memory_into_system(tmp_path, monkeypatch):
         window.send_message()
         assert len(sent) == 1
         system = sent[0][0][0]["content"]
-        assert "关于用户的记忆" in system
-        assert "我不吃辣" in system
-        assert "周三有课" not in system  # 首轮不命中 fact
+        final_user = sent[0][0][-1]["content"]
+        assert "关于用户的记忆" not in system
+        assert "我不吃辣" not in system
+        assert "关于用户的记忆" in final_user
+        assert "我不吃辣" in final_user
+        assert "周三有课" not in final_user  # 首轮不命中 fact
         # 第二轮：带历史，fact 命中注入
         window.input.setPlainText("周三有课吗")
         window.send_message()
         assert len(sent) == 2
-        second = sent[1][0][0]["content"]
-        assert "周三有课" in second
-        # 关开关：注入段为空，与无记忆逐字节一致
+        second_user = sent[1][0][-1]["content"]
+        assert "周三有课" in second_user
+        assert "周三有课" not in sent[1][0][0]["content"]
+        # 关开关：注入段为空，system 与无记忆逐字节一致
         window.config.set("chat_memory_enabled", False)
         baseline = window.prompt_builder.build_messages(
             window.settings, window.character_id, [], "晚上吃什么"
@@ -753,6 +831,7 @@ def test_begin_generation_injects_memory_into_system(tmp_path, monkeypatch):
         assert len(sent) == 3
         assert sent[2][0][0]["content"] == baseline[0]["content"]
         assert "关于用户的记忆" not in sent[2][0][0]["content"]
+        assert "关于用户的记忆" not in sent[2][0][-1]["content"]
     finally:
         window.close()
         window.deleteLater()
@@ -808,8 +887,8 @@ def test_settings_key_adopted_on_reload(tmp_path, monkeypatch):
     assert config.get("chat_memory_enabled") is True  # 显式 null 不被采纳（不被覆盖成 None/关）
 
 
-def test_settings_memory_rows_claimed_in_ai_domain(tmp_path, monkeypatch):
-    """「AI 与对话」域「记忆」组：两行进 claim 清单、挂在域页上，不掉「待分类」。"""
+def test_settings_memory_rows_claimed_in_memory_domain(tmp_path, monkeypatch):
+    """「记忆」独立侧栏域（2026-12-19 Q6 A）：四行都挂在记忆域页，不掉「待分类」。"""
     import pet.modern_settings_dialog as settings_mod
     from pet.config import Config
     from pet.modern_settings_dialog import ModernSettingsDialog, SettingRow
@@ -818,11 +897,14 @@ def test_settings_memory_rows_claimed_in_ai_domain(tmp_path, monkeypatch):
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
     dlg = ModernSettingsDialog(Config(tmp_path), include_ai=True)
     try:
-        pages = [dlg.pages.widget(i) for i in range(dlg.pages.count())]
-        for key in ("chat_memory_enabled", "chat_memory_auto_extract", "chat_memory_manage"):
+        index = next(i for i in range(dlg.sidebar.count())
+                     if dlg.sidebar.item(i).text() == "记忆")
+        memory_page = dlg.pages.widget(index)
+        for key in ("chat_memory_enabled", "chat_memory_auto_extract",
+                    "chat_memory_extract_interval", "chat_memory_manage"):
             row = dlg.findChild(SettingRow, f"settingRow_{key}")
             assert row is not None, key
-            assert any(page.isAncestorOf(row) for page in pages), key
+            assert memory_page.isAncestorOf(row), key
         from PySide6.QtWidgets import QLabel
 
         labels = [lb.text() for lb in dlg.findChildren(QLabel)]
@@ -919,18 +1001,20 @@ def test_memory_manager_groups_layers_changes_layer_and_restores_topic(tmp_path,
 
 # ---------------------------------------------------------------- v2c L1/L2
 def test_hit_write_failure_keeps_pending_and_retries(tmp_path, monkeypatch):
-    """L1：写盘失败不置 _last_write（不进 60s 去抖），批次留在 _pending 重试。"""
+    """L1：写库失败不置 _last_write（不进 60s 去抖），批次留在 _pending 重试。"""
+    from pet.memory.store import MemoryStore
+
     path = tmp_path / "memory.json"
     mem = ChatMemory(path, clock=_clock())
     topic, _ = mem.add("那个 Bug", layer="topic")
     hit_at = datetime.now().astimezone()
 
-    real_write = ChatMemory._write
+    real_apply = ChatMemory._apply_hit_batch
 
-    def broken(self, entries):
-        return False
+    def broken(self, hits, sweep):
+        return None
 
-    monkeypatch.setattr(ChatMemory, "_write", broken)
+    monkeypatch.setattr(ChatMemory, "_apply_hit_batch", broken)
     mem.note_recalled([topic["id"]], now=hit_at)
     assert mem.flush_hits(0.5) is False
 
@@ -939,12 +1023,11 @@ def test_hit_write_failure_keeps_pending_and_retries(tmp_path, monkeypatch):
         assert topic["id"] in queue._pending
         assert topic["id"] not in queue._last_write
 
-    monkeypatch.setattr(ChatMemory, "_write", real_write)
+    monkeypatch.setattr(ChatMemory, "_apply_hit_batch", real_apply)
     assert mem.flush_hits(5.0) is True
-    persisted = next(
-        e for e in json.loads(path.read_text(encoding="utf-8"))["entries"]
-        if e["id"] == topic["id"])
-    assert persisted["last_hit_at"] == hit_at.isoformat()
+    with MemoryStore(mem.db_path) as store:
+        persisted = store.get_entry(topic["id"])
+    assert persisted.last_hit_at == hit_at.isoformat()
 
 
 def test_hit_write_gives_up_after_five_failures_with_one_warning(
@@ -956,7 +1039,8 @@ def test_hit_write_gives_up_after_five_failures_with_one_warning(
     path = tmp_path / "memory.json"
     mem = ChatMemory(path, clock=_clock())
     topic, _ = mem.add("那个 Bug", layer="topic")
-    monkeypatch.setattr(ChatMemory, "_write", lambda self, entries: False)
+    monkeypatch.setattr(
+        ChatMemory, "_apply_hit_batch", lambda self, hits, sweep: None)
     # 把退避压到毫秒级：仍走同一套指数退避/放弃逻辑，避免测试真等 15s。
     monkeypatch.setattr(memory_mod, "_FAIL_RETRY_SECONDS", 0.01)
     assert MAX_HIT_WRITE_ATTEMPTS == 5

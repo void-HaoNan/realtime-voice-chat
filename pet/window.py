@@ -64,6 +64,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+# 兼容 re-export（勿删）：测试 monkeypatch `pet.window.autostart_mod`。
 from . import autostart as autostart_mod
 from . import catalog
 from . import feature_activation as feature_activation_mod
@@ -74,7 +75,7 @@ from .config import (
     DEFAULT_SELF_TALK_DURATION_SECONDS,
     DEFAULT_SELF_TALK_MAX_INTERVAL,
     DEFAULT_SELF_TALK_MIN_INTERVAL,
-    DEFAULT_SELF_TALK_TEXTS,
+    DEFAULT_SELF_TALK_TEXTS,  # 兼容 re-export：pet/window_alerts.py 从本模块读取
     Config,
     _float_or_default,
 )
@@ -3498,16 +3499,19 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._look_busy = True
         self.show_bubble("让我看看…", 6000)
 
-        # 在主线程解析好快照，避免后台 worker 线程改写共享配置对象
-        import copy
-        settings = self.cfg.chat_settings()
-        provider = copy.copy(settings.active_config)
-        provider.api_key = self.cfg.resolve_api_key(provider)
-        system_prompt = settings.default_system_prompt
+        # 在主线程解析好统一 AI 上下文快照（同一 API + 同一人设），避免后台
+        # worker 线程改写共享配置对象
+        try:
+            from .chat.ai_context import resolve_ai_context
+            ctx = resolve_ai_context(self.cfg)
+        except Exception as exc:  # noqa: BLE001 - 缺配置/服务关闭走可见提示
+            self._look_busy = False
+            self.show_bubble(f"看不清啊…{str(exc)[:60]}", 5000)
+            return
+        provider = ctx.provider
+        system_prompt = ctx.persona
         # 自我识别提示用的角色显示名（截图里的桌宠就是它自己）；别名优先
-        pet_name = self.cfg.character_display_name(
-            str(self.cfg.get('character', catalog.DEFAULT_CHARACTER))
-        )
+        pet_name = self.cfg.character_display_name(ctx.character_id)
 
         threading.Thread(
             target=self._look_worker,
@@ -4475,8 +4479,8 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         exit_fn = getattr(self, "on_exit_window", None)
         menu = getattr(self, "_active_context_menu", None)
         app = QApplication.instance()
-        # 批5.2：右键「退出」→ 窗级「退出这只」（on_exit_window 由 app 注入）。
-        # flag 关时 on_exit_window 未注入 → 回退到原「退出应用」语义（逐位一致）。
+        # 右键「退出」= 退出应用（on_exit_window 由 app 注入为 request_app_quit）；
+        # 旧宿主/测试替身未注入时回退 app.quit；「关闭这只」另有托盘逐只入口。
         if exit_fn is not None and callable(exit_fn):
             if menu is not None:
                 menu.close()

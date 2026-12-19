@@ -6,7 +6,7 @@
 - 默认后端切换：推荐 + 有参考音频 → 本地；缺参考音频 → 云 + 日志
 - 探测失败/无卡 → 保持豆包云
 - 设置页 GPU 推荐文案 + 安装指引按钮（os.startfile 打桩）
-- ASR 本地选项标注「待接入，暂走豆包云」且弹窗置灰
+- ASR 本地选项 whisper / qwen3 均可选（不再置灰或标注待接入）
 - 云 TTS language_code 消费 voice_chat_tts_language
 - 权重路径行 hint 如实写「服务端配置，仅记录」
 - 未接入的本地 ASR 回退豆包云时同样要求豆包密钥；云 ASR 仍要求
@@ -327,7 +327,7 @@ def test_hw_install_guide_button_opens_markdown(page_factory, monkeypatch):
     assert settings_page.install_guide_path().exists()
 
 
-def test_asr_local_options_whisper_enabled_and_qwen3_pending(page_factory):
+def test_asr_local_options_whisper_and_qwen3_enabled(page_factory):
     page, _ = page_factory({})
     select = page.asr_backend_select
     assert select.currentData() == "doubao_cloud"
@@ -340,16 +340,20 @@ def test_asr_local_options_whisper_enabled_and_qwen3_pending(page_factory):
     assert select.isItemDisabled(whisper_index) is False
     qwen_index = select.findData("qwen3")
     assert qwen_index >= 0
-    assert "待接入" in select.itemText(qwen_index)
-    assert select.isItemDisabled(qwen_index) is True
+    assert "Qwen3-ASR" in select.itemText(qwen_index)
+    assert "本地" in select.itemText(qwen_index)
+    assert "待接入" not in select.itemText(qwen_index)
+    assert select.isItemDisabled(qwen_index) is False
 
 
-def test_weight_path_hints_say_server_managed_record_only(page_factory):
+def test_weight_path_hints_explain_model_selection(page_factory):
+    """2026-12-19 Q15：权重路径不再写成「仅记录」，而是明确可选/填写并与音色相关。"""
     page, _ = page_factory({"voice_chat_tts_backend": "gpt_sovits"})
     for key in ("voice_chat_tts_model_gpt", "voice_chat_tts_model_sovits"):
         hint = page.rows[key].hint_label.text()
-        assert "服务端配置" in hint
-        assert "仅记录" in hint
+        assert "权重文件" in hint
+        assert "选择或填写" in hint
+        assert "仅记录" not in hint
 
 
 def test_cloud_tts_consumes_configured_language(qapp, keys, monkeypatch):
@@ -421,7 +425,7 @@ def test_local_asr_with_local_tts_builds_without_doubao_key(
     })
     svc = factory.build_voice_chat_service(cfg)
     assert svc._asr_backend == asr_backend
-    assert svc._asr_url == "http://127.0.0.1:8001"
+    assert svc._asr_url == factory.default_local_asr_url(asr_backend)
     assert svc._asr_key == ""
 
 

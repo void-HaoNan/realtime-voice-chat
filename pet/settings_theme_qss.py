@@ -21,6 +21,7 @@ QStackedWidget { background: #202024; }
 QLineEdit#settingsSearch { background: #2e2e35; color: #e4e4e9; }
 QPushButton#saveAndExit { color: #e4e4e9; }
 QPushButton#saveAndExit:hover { background: #33333c; }
+QPushButton#saveAndExit[unsavedChanges="true"] { border: 1px solid #e0a020; border-radius: 8px; }
 QListWidget#settingsSidebar::item { color: #b8b8c0; }
 QListWidget#settingsSidebar::item:hover { background: #2e2e36; color: #f0f0f5; }
 /* 选中指示：3px 强调色左条（蓝色保留给选中，见视觉规范；色值由
@@ -115,6 +116,10 @@ QMenu { background: #2a2a30; color: #e4e4e9; border: 1px solid #45454f; }
 QMenu::item:selected { background: #3a3a46; }
 QPushButton { background: #3a3a42; border: 1px solid #4a4a54; color: #e4e4e9; }
 QPushButton:hover { background: #44444e; }
+QPushButton#settingDefaultReset {
+    min-height: 14px; max-height: 18px; padding: 0 6px; font-size: 11px; font-weight: 400;
+}
+QPushButton#settingDefaultReset:focus { padding: 0 5px; }
 QPushButton#advancedSectionToggle {
     min-height: 40px; padding: 0 38px 0 14px; text-align: left;
     background: #2a2a30; border: 1px solid #3a3a42; border-radius: 10px;
@@ -225,6 +230,7 @@ QPushButton#saveAndExit {
     font-weight: 500;
 }
 QPushButton#saveAndExit:hover { background: #e9eaec; }
+QPushButton#saveAndExit[unsavedChanges="true"] { border: 1px solid #e0a020; border-radius: 8px; }
 QLabel#searchStatus {
     padding: 0 5px;
     color: #777b80;
@@ -444,6 +450,10 @@ QPushButton:focus {
     border: 2px solid #0a84ff;
     padding: 0 11px;
 }
+QPushButton#settingDefaultReset {
+    min-height: 14px; max-height: 18px; padding: 0 6px; font-size: 11px; font-weight: 400;
+}
+QPushButton#settingDefaultReset:focus { padding: 0 5px; }
 QPushButton[settingsMenuButton="true"] { padding-right: 26px; }
 QPushButton[settingsMenuButton="true"]:focus { padding-right: 25px; }
 QPushButton#advancedSectionToggle {
