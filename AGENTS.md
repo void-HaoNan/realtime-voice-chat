@@ -81,6 +81,9 @@ classDiagram
   public core only has generic external `TurnProposal` / `submit_external` and
   `pet/plugin_api.py` / `pet/plugin_host.py`. `pet/` also owns the pet shell
   (window/animation/bubble/menus/character packs/packaging/updater).
+  Plugin keyring access is namespaced: a plugin may only read/write `plugin/<id>/…`;
+  manifest `legacy_keyring_refs` are read/clear-only; anything else is denied with a
+  `keyring_denied` diagnostic.
 - `python -m pet` enters through `pet/__main__.py`; `PetApp` owns application services,
   `PetWindow` owns legacy interactive pet behavior, `MovieLibrary` owns animation media.
   Keep Qt objects on their owning thread and communicate across threads with queued signals.

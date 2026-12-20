@@ -47,6 +47,9 @@
 - `plugin`（插件更新）：仅已安装且启用的插件；支持远程索引（设置「插件 → 更新与签名」的 `plugin_update_index_url`，https 地址或本地索引文件路径）与索引条目里的 `package {url, sha256, size}` 下载信息；安装/更新强制 Ed25519 签名与插件目录 SHA-256 完整性校验；公开核心不 import 私有插件包，插件安装到插件目录并由 `PluginHost` 加载。
 - 插件安装与管理：设置「插件」域提供「安装插件包…」「从文件夹安装…」、启用/停用、显式功能开关（如 `live_danmaku` 默认关闭）、运行状态/诊断/许可信息；`PluginHost` 通过 manifest 的 `features` 预声明在启动前就能展示功能目录。首次安装使用 `updater.install_plugin_package(..., allow_new=True, require_signature=True)`，旧版本目录保留用于回滚。
 - 插件签名口径：签名内容为去掉 `integrity.signature` 与 `integrity.signed` 后的 manifest 规范化 JSON（`sort_keys=True`、紧凑分隔、UTF-8）；`integrity.sha256` 覆盖插件目录内除根 `manifest.json` 外的文件内容；`integrity.algorithm` 固定为 `ed25519`；索引条目的 `package` 字段不参与 manifest 签名验证。官方公钥内置为 `pet.plugin_api.PLUGIN_TRUSTED_PUBLIC_KEY`。
+- 插件目录与状态路径（2026-12-20 收口）：代码目录单一来源 `plugin_host.default_plugins_dir()`（`DSH_PET_PLUGINS_DIR` 优先，否则 `%LOCALAPPDATA%`）；状态文件 `plugin_host.default_state_path(config_dir)`。`updater.resolve_plugins_root` 不再回落 `config.dir/plugins`；`updater.plugin_enabled` 只读宿主状态文件（不再认 `feature_activation` / `plugins` / `plugin_<id>_enabled` / 插件目录里的 `state.json`、`enabled.json`）。
+- 清单校验单一来源：`updater.parse_plugin_manifest` 是 `plugin_api.parse_manifest` + `check_compatibility` 的薄封装，验签委托 `plugin_host.verify_ed25519`，`updater.PluginManifestError` 即 `plugin_api.PluginManifestError`——更新通道与宿主对同一份 manifest 结论一致。
+- 插件钥匙串命名空间：插件只能读写 `plugin/<plugin_id>/…`；manifest 的 `legacy_keyring_refs` 声明的旧引用只放行读 / 清除 / persisted，写一律拒绝；其它引用全部拒绝并记 `keyring_denied` 诊断（宿主级 `keyring_*` 带 `plugin_id` 复核前缀）。
 
 本地语音组件由 `voice_components` 下载/安装，不参与更新通道。
 
