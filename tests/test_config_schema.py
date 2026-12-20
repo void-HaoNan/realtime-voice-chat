@@ -196,8 +196,6 @@ RELOAD_WHITELIST_SNAPSHOT = frozenset(
         "voice_chime_custom_quotes_en",
         "voice_chime_custom_quotes_zh",
         "voice_chime_custom_times",
-        "voice_chime_doubao_pitch",
-        "voice_chime_doubao_speaker",
         "voice_chime_enabled",
         "voice_chime_schedule",
         "voice_chime_show_bubble",

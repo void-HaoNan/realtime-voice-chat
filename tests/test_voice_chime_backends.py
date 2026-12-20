@@ -81,7 +81,6 @@ def test_cache_key_separates_backends_and_voices():
     doubao_cfg = normalize_chime_config({
         "voice_chat_tts_backend": "doubao_cloud",
         "voice_chat_tts_voice": "zh_female_peiqi_uranus_bigtts",
-        "voice_chime_doubao_pitch": 15,
     })
     gpt_cfg = normalize_chime_config({
         "voice_chat_tts_backend": "gpt_sovits",
@@ -94,18 +93,9 @@ def test_cache_key_separates_backends_and_voices():
     other_voice = normalize_chime_config({
         "voice_chat_tts_backend": "doubao_cloud",
         "voice_chat_tts_voice": "zh_female_vv_uranus_bigtts",
-        "voice_chime_doubao_pitch": 15,
     })
     assert cache_key(text, doubao_cfg, "doubao") != cache_key(text, other_voice, "doubao"), (
         "换豆包音色必须换缓存"
-    )
-    other_pitch = normalize_chime_config({
-        "voice_chat_tts_backend": "doubao_cloud",
-        "voice_chat_tts_voice": "zh_female_peiqi_uranus_bigtts",
-        "voice_chime_doubao_pitch": 5,
-    })
-    assert cache_key(text, doubao_cfg, "doubao") != cache_key(text, other_pitch, "doubao"), (
-        "换音调必须换缓存"
     )
 
 
@@ -319,3 +309,12 @@ def test_doubao_secret_ref_is_shared_with_voice_chat():
     specs = tts.secret_fields(doubao)
     assert [spec.secret_ref for spec in specs] == ["voice_chat/doubao_key"]
     assert tts_secrets.SERVICE_NAME == "dsh-pet-standalone"
+
+
+def test_doubao_provider_has_no_retired_chime_fields():
+    """退役键随 provider 字段一起删掉：豆包只剩密钥字段，音调固定 15。"""
+    doubao = tts.get("doubao")
+    assert [spec.name for spec in doubao.fields] == ["api_key"]
+    plan = doubao.plan(doubao.values({}))
+    assert plan["pitch"] == 15
+    assert plan["speaker"] == "zh_female_peiqi_uranus_bigtts"

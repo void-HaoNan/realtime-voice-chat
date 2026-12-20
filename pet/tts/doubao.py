@@ -19,7 +19,8 @@ body: {"user":{"uid":…},"req_params":{"text":…,"speaker":"<2.0 音色>",
 技术细节一律不上界面（机主原话：「现在语音界面的各种信息太复杂了」）。
 
 **音调**：2.0 接口不吃音调参数（`pitch_rate`/`pitch`/`pitch_ratio` 实测均被忽略），
-所以音调在本地用 ffmpeg 变调（`asetrate` + `aresample` + `atempo`，**时长不变**）。
+所以音调在本地用 ffmpeg 变调（`asetrate` + `aresample` + `atempo`，**时长不变**），
+固定为常量 15%（原 voice_chime_doubao_pitch 已退役，不再可配）。
 """
 
 from __future__ import annotations
@@ -70,17 +71,6 @@ class DoubaoTtsProvider(TtsProvider):
     availability_code = AVAILABILITY_CODE
     unavailable_message = MISSING_MESSAGE
     fields = (
-        TtsField(
-            "voice", "voice_chime_doubao_speaker", "音色",
-            "豆包 2.0 音色。",
-            kind="select", default="zh_female_peiqi_uranus_bigtts", options=VOICE_OPTIONS,
-            allow_custom=True,
-        ),
-        TtsField(
-            "pitch", "voice_chime_doubao_pitch", "音调",
-            "0 到 30，调太高会有金属感。",
-            kind="number", default=15, minimum=0, maximum=30, suffix="%",
-        ),
         TtsField(
             "api_key", "voice_chime_doubao_api_key", "API Key",
             "在「模型与 API → 语音合成」配置",

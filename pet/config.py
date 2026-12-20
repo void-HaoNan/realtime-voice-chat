@@ -1078,9 +1078,9 @@ class Config:
             # 的 _resolve_backend）；主后端失败时按 voice_chime_tts_fallback 自动回退
             # 另一个。旧报时后端键 voice_chime_tts_backend 已退役：读取旧 config.json
             # 时未知键直接忽略。只改仓库默认值，不动任何人本机 config.json 里的显式取值。
+            # 豆包音色/音调平铺键（voice_chime_doubao_speaker / _pitch）同样已退役：
+            # 音色跟随共享键 voice_chat_tts_voice，音调固定为 provider 常量 15。
             "voice_chime_tts_fallback": True,  # 主后端失败自动回退另一个新后端
-            "voice_chime_doubao_speaker": "zh_female_peiqi_uranus_bigtts",  # 豆包 2.0 音色
-            "voice_chime_doubao_pitch": 15,  # 豆包本地变调百分比（0–30）
             # —— 实时语音对话（蓝图 §5.1；全部**进程级全局键**）——
             # 麦克风、播放设备、后端与端点参数都只有一份，不随每宠不同（不进
             # PER_SLOT_SETTING_KEYS：每宠各存一份就是双真值）。
@@ -1440,8 +1440,6 @@ class Config:
             "voice_chime_custom_quotes_zh",
             "voice_chime_custom_quotes_en",
             "voice_chime_tts_fallback",
-            "voice_chime_doubao_speaker",
-            "voice_chime_doubao_pitch",
             # 实时语音对话（蓝图 §5.1；进程级全局键）
             "voice_chat_enabled",
             "voice_chat_asr_backend",

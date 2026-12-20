@@ -57,8 +57,6 @@ def test_default_chime_config_has_all_flat_keys():
         "voice_chime_custom_quotes_zh",
         "voice_chime_custom_quotes_en",
         "voice_chime_tts_fallback",
-        "voice_chime_doubao_pitch",
-        "voice_chime_doubao_speaker",
         "voice_chat_tts_url",
         "voice_chat_tts_ref_audio",
         "voice_chat_tts_ref_text",
@@ -821,13 +819,12 @@ def test_on_tick_uses_precached_bubble_text(monkeypatch, tmp_path):
 
 
 def test_cache_key_stable_and_content_sensitive():
-    cfg = {"voice": "zh_female_peiqi_uranus_bigtts", "pitch": 15}
+    cfg = {"voice_chat_tts_voice": "zh_female_peiqi_uranus_bigtts"}
     key = cache_key("现在是上午九点整", cfg)
     assert isinstance(key, str) and len(key) == 16
     assert cache_key("现在是上午九点整", cfg) == key  # 同文本同配置幂等
     assert cache_key("现在是上午十点整", cfg) != key  # 文本不同键不同
-    assert cache_key("现在是上午九点整", {**cfg, "pitch": 20}) != key  # 音调影响键
-    assert cache_key("现在是上午九点整", {**cfg, "voice": "zh_female_vv_uranus_bigtts"}) != key
+    assert cache_key("现在是上午九点整", {**cfg, "voice_chat_tts_voice": "zh_female_vv_uranus_bigtts"}) != key  # 换音色影响键
 
 
 def test_normalize_chime_config_enabled_string_false_is_off():
@@ -891,7 +888,6 @@ def test_normalize_maps_shared_doubao_voice_and_gpt_sovits_fields():
     cfg = normalize_chime_config({
         "voice_chat_tts_backend": "gpt_sovits",
         "voice_chat_tts_voice": "zh_female_vv_uranus_bigtts",
-        "voice_chime_doubao_pitch": 22,
         "voice_chat_tts_url": "http://127.0.0.1:9999/",
         "voice_chat_tts_ref_audio": "C:/ref.wav",
         "voice_chat_tts_ref_text": "参考文本",
@@ -899,7 +895,9 @@ def test_normalize_maps_shared_doubao_voice_and_gpt_sovits_fields():
     })
     doubao = cfg["providers"]["doubao"]
     assert doubao["voice"] == "zh_female_vv_uranus_bigtts", "豆包音色优先取共享 voice_chat_tts_voice"
-    assert doubao["pitch"] == 22
+    from pet import tts
+
+    assert tts.get("doubao").plan(doubao)["pitch"] == 15, "音调固定为 provider 常量默认"
     assert doubao["api_key"] == "", "凭据不由纯逻辑层读取"
     gpt = cfg["providers"]["gpt_sovits"]
     assert gpt["url"] == "http://127.0.0.1:9999/"

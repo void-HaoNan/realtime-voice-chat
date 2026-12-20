@@ -249,8 +249,6 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chime_custom_quotes_zh",
             "voice_chime_custom_quotes_en",
             "voice_chime_tts_fallback",
-            "voice_chime_doubao_speaker",
-            "voice_chime_doubao_pitch",
             "self_talk_speak_enabled",
             "click_show_self_talk",
             "self_talk_voice_precache_enabled",
