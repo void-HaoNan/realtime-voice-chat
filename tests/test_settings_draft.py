@@ -164,21 +164,23 @@ def test_reset_baseline_clears_dirty_flag(tmp_path, monkeypatch):
 def test_mark_saved_clears_dirty_for_that_row_only(tmp_path, monkeypatch):
     dialog = _dialog(tmp_path, monkeypatch)
     try:
-        # 用非即时写盘行验证 mark_saved 的行作用域语义：拨动 pet_opacity 不会写盘，
-        # 只让草稿变脏；mark_saved 只清掉指定行的基线条目。
+        # 用非即时写盘行验证 mark_saved 的行作用域语义：先把两行都改脏，再只标记
+        # pet_opacity 已保存——另一行的脏必须保留（整份 reset_baseline 过不了这条）。
         row = _row(dialog, "pet_opacity")
         original = row.control.value()
         row.control.setValue(original - 5 if original > 0 else original + 5)
-        assert settings_draft.refresh_save_button(dialog) is True
-
-        settings_draft.mark_saved(dialog, ("pet_opacity",))
-        assert settings_draft.has_unsaved_changes(dialog) is False, "该行基线已更新为当前值"
-        assert settings_draft.refresh_save_button(dialog) is False
-
         other = _row(dialog, "bubble_text_scale")
         other_original = other.control.value()
         other.control.setValue(other_original - 5 if other_original > 5 else other_original + 5)
-        assert settings_draft.refresh_save_button(dialog) is True, "其它未保存改动照常标脏"
+        assert settings_draft.refresh_save_button(dialog) is True
+
+        settings_draft.mark_saved(dialog, ("pet_opacity",))
+        assert settings_draft.has_unsaved_changes(dialog) is True, "其它未保存改动照常标脏"
+        assert settings_draft.refresh_save_button(dialog) is True
+
+        other.control.setValue(other_original)
+        assert settings_draft.has_unsaved_changes(dialog) is False, "两行都回到基线后应干净"
+        assert settings_draft.refresh_save_button(dialog) is False
 
         row.control.setValue(original)
         assert settings_draft.refresh_save_button(dialog) is True, "该行再改动仍会标脏"
