@@ -626,3 +626,192 @@ def test_update_manager_uses_plugin_fetcher(tmp_path):
     assert status.state == "update_available"
     assert status.details["items"][0]["package_url"] == candidate["package"]["url"]
     assert calls == ["https://example.invalid/plugin-index.json"]
+
+SCHEMA_PLUGIN_SOURCE = '''
+class Domain:
+    id = "live"
+    title = "直播弹幕"
+    order = 50
+    feature_id = "live_danmaku"
+    keywords = ("弹幕",)
+
+    def __init__(self):
+        self.data = {"enabled": True, "mode": "a", "room": "100",
+                     "delay": 2000, "actions": 0}
+        self.applied = []
+        self.fail_apply = None
+        self.fail_action = None
+
+    def field_groups(self):
+        return ({"id": "main", "title": "基本", "fields": (
+            {"key": "enabled", "label": "启用直播弹幕", "type": "bool",
+             "default": True, "hint": "总开关"},
+            {"key": "mode", "label": "平台", "type": "choice",
+             "choices": (("a", "B站"), ("b", "抖音")), "default": "a"},
+            {"key": "room", "label": "直播间号", "type": "text",
+             "default": "", "hint": "房间号"},
+            {"key": "delay", "label": "延迟", "type": "int",
+             "min": 0, "max": 5000, "default": 2000},
+            {"key": "probe", "label": "扫码登录", "type": "action",
+             "button_text": "扫码", "hint": "测试动作"},
+        )},)
+
+    def values(self):
+        return {key: self.data[key] for key in ("enabled", "mode", "room", "delay")}
+
+    def apply(self, values):
+        if self.fail_apply:
+            raise RuntimeError(self.fail_apply)
+        self.applied.append(dict(values))
+        self.data.update(values)
+        return dict(self.data)
+
+    def run_action(self, key, *, parent=None):
+        if self.fail_action:
+            raise RuntimeError(self.fail_action)
+        self.data["actions"] += 1
+        return {"ok": True, "message": f"已执行 {key}"}
+
+    def action_status(self):
+        return {"probe": "未登录"}
+
+
+class Plugin:
+    def __init__(self):
+        self.domain = Domain()
+
+    def start(self, ctx):
+        if not ctx.is_feature_active("live_danmaku"):
+            return
+        ctx.register_feature("live_danmaku", name="直播弹幕")
+        ctx.register_settings_domain(self.domain)
+
+    def stop(self):
+        pass
+
+
+def create_plugin():
+    return Plugin()
+'''
+
+
+def _schema_page(tmp_path, monkeypatch):
+    from pet import settings_plugins_domain as page_mod
+
+    monkeypatch.setattr(page_mod, "PLUGIN_TRUSTED_PUBLIC_KEY", TEST_PUBLIC)
+    root = tmp_path / "plugins"
+    _write_plugin_dir(root, _base_manifest(), source=SCHEMA_PLUGIN_SOURCE,
+                      sign_seed=TEST_SEED)
+    config = Config(tmp_path / "cfg")
+    host = PluginHost(
+        plugins_dir=root, state_path=config.dir / "plugins.json",
+        data_dir=config.dir / "plugin-data", core_version="0.1.0",
+        public_key=TEST_PUBLIC)
+    changes = []
+    page = page_mod.PluginsDomain(
+        None, config, host, on_changed=lambda: changes.append(1))
+    page.show()
+    return page, host, changes
+
+
+def test_plugins_domain_card_declarative_write_and_action(tmp_path, monkeypatch):
+    app = _qapp()
+    from PySide6.QtWidgets import QPushButton
+
+    page, host, changes = _schema_page(tmp_path, monkeypatch)
+    try:
+        card = page.plugin_cards["dsh-pet-live"]
+        assert card["settings_toggle"].isVisible() is False
+        assert "当前没有可用的插件设置" in card["card"].settings_hint.text()
+
+        card["enabled"].setChecked(True)
+        app.processEvents()
+        page.plugin_cards["dsh-pet-live"]["features"]["live_danmaku"].setChecked(True)
+        app.processEvents()
+        assert [d.id for d in host.settings_domains()] == ["live"]
+
+        card = page.plugin_cards["dsh-pet-live"]
+        assert card["settings_toggle"].isVisible() is True
+        domain = host.get_record("dsh-pet-live").runtime.plugin.domain
+        expected_rows = {
+            "plugin/dsh-pet-live/0/enabled",
+            "plugin/dsh-pet-live/0/mode",
+            "plugin/dsh-pet-live/0/room",
+            "plugin/dsh-pet-live/0/delay",
+            "plugin/dsh-pet-live/0/probe",
+            "plugin/dsh-pet-live/feature/live_danmaku",
+        }
+        assert set(card["rows"]) == expected_rows
+        assert card["settings_body"].isHidden() is True
+        card["settings_toggle"].setChecked(True)
+        app.processEvents()
+        assert card["settings_body"].isHidden() is False
+
+        # 展开态在重建后保持
+        page.refresh()
+        assert "dsh-pet-live" in page._expanded
+        assert page.plugin_cards["dsh-pet-live"]["settings_body"].isHidden() is False
+
+        card = page.plugin_cards["dsh-pet-live"]
+        card["rows"]["plugin/dsh-pet-live/0/enabled"].control.setChecked(False)
+        assert domain.applied[-1] == {"enabled": False}
+        card["rows"]["plugin/dsh-pet-live/0/mode"].control.setCurrentData("b")
+        assert domain.applied[-1] == {"mode": "b"}
+        room = card["rows"]["plugin/dsh-pet-live/0/room"].control
+        room.setText("200")
+        assert domain.applied[-1] == {"mode": "b"}
+        room.editingFinished.emit()
+        assert domain.applied[-1] == {"room": "200"}
+        card["rows"]["plugin/dsh-pet-live/0/delay"].control.setValue(1500)
+        assert domain.applied[-1] == {"delay": 1500}
+        assert domain.data["room"] == "200"
+        assert domain.data["delay"] == 1500
+        assert changes, "启停/功能/刷新必须通知对话框"
+
+        button = card["card"].findChild(
+            QPushButton, "pluginActionButton_dsh-pet-live_probe")
+        assert button is not None
+        button.click()
+        app.processEvents()
+        assert domain.data["actions"] == 1
+        card = page.plugin_cards["dsh-pet-live"]
+        assert card["message_label"].text() == "已执行 probe"
+
+        # 动作异常：消息行显示 操作失败：…
+        domain.fail_action = "no bit"
+        card["card"].findChild(
+            QPushButton, "pluginActionButton_dsh-pet-live_probe").click()
+        app.processEvents()
+        card = page.plugin_cards["dsh-pet-live"]
+        assert "操作失败" in card["message_label"].text()
+        assert "no bit" in card["message_label"].text()
+    finally:
+        page.shutdown()
+        page.deleteLater()
+        app.processEvents()
+
+
+def test_plugins_domain_field_write_failure_reverts_and_reports(tmp_path, monkeypatch):
+    app = _qapp()
+    page, host, _changes = _schema_page(tmp_path, monkeypatch)
+    try:
+        page.plugin_cards["dsh-pet-live"]["enabled"].setChecked(True)
+        app.processEvents()
+        page.plugin_cards["dsh-pet-live"]["features"]["live_danmaku"].setChecked(True)
+        app.processEvents()
+        domain = host.get_record("dsh-pet-live").runtime.plugin.domain
+
+        domain.fail_apply = "disk full"
+        card = page.plugin_cards["dsh-pet-live"]
+        toggle_row = card["rows"]["plugin/dsh-pet-live/0/enabled"]
+        assert toggle_row.control.isChecked() is True
+        toggle_row.control.setChecked(False)
+        app.processEvents()
+        assert toggle_row.control.isChecked() is True
+        assert "保存失败" in card["message_label"].text()
+        assert "disk full" in card["message_label"].text()
+    finally:
+        page.shutdown()
+        page.deleteLater()
+        app.processEvents()
+
