@@ -242,6 +242,26 @@ def test_signature_contract_matches_host_and_updater(tmp_path):
     assert "签名校验失败" in status["error"]
 
 
+def test_legacy_keyring_refs_are_covered_by_the_signature(tmp_path):
+    """新增字段进签名载荷：改它而不重签，更新通道与宿主都必须判签名失败。"""
+    doc = _base_manifest(version="1.0.0")
+    doc["legacy_keyring_refs"] = ["voice_chat/danmaku_cookie"]
+    signed_dir = _write_plugin_dir(tmp_path / "plugins", doc, sign_seed=TEST_SEED)
+    manifest_doc = json.loads((signed_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert updater.parse_plugin_manifest(
+        manifest_doc, public_key=TEST_PUBLIC, require_signature=True)["signature_verified"] is True
+
+    tampered = json.loads(json.dumps(manifest_doc))
+    tampered["legacy_keyring_refs"] = ["voice_chat/doubao_key"]
+    with pytest.raises(updater.PluginManifestError, match="签名校验失败"):
+        updater.parse_plugin_manifest(tampered, public_key=TEST_PUBLIC, require_signature=True)
+    (signed_dir / "manifest.json").write_text(
+        json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+    status = _new_host(tmp_path, state_path=tmp_path / "tampered.json").discover()[0]
+    assert status["state"] == "invalid"
+    assert "签名校验失败" in status["error"]
+
+
 def test_install_plugin_allows_new_and_enforces_signature_and_integrity(tmp_path):
     good_zip = _write_plugin_zip(
         tmp_path / "pkg" / "dsh-pet-live-1.0.0.zip",

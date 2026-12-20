@@ -748,6 +748,130 @@ def create_plugin():
     assert {"settings.domain", "keyring.read", "metrics.emit"} <= disabled_caps
 
 
+def test_manifest_parses_legacy_keyring_refs():
+    manifest = api.parse_manifest(_manifest_doc(
+        legacy_keyring_refs=["voice_chat/danmaku_cookie", "  voice_chat/x  ",
+                            "voice_chat/danmaku_cookie"]))
+    assert manifest.legacy_keyring_refs == ("voice_chat/danmaku_cookie", "voice_chat/x")
+    assert api.parse_manifest(_manifest_doc()).legacy_keyring_refs == ()
+    with pytest.raises(api.PluginManifestError):
+        api.parse_manifest(_manifest_doc(legacy_keyring_refs=["plugin/other/x"]))
+    with pytest.raises(api.PluginManifestError):
+        api.parse_manifest(_manifest_doc(legacy_keyring_refs="voice_chat/x"))
+
+
+def test_keyring_namespace_denies_refs_outside_the_plugin(tmp_path):
+    source = '''
+class Plugin:
+    def start(self, ctx):
+        results = {
+            "own_set": ctx.keyring.set("cookie", "mine"),
+            "own_get": ctx.keyring.get("cookie"),
+            "own_full_get": ctx.keyring.get("plugin/dsh-pet-live/cookie"),
+            "foreign_get": ctx.keyring.get("voice_chat/doubao_key"),
+            "foreign_set": ctx.keyring.set("voice_chat/doubao_key", "x"),
+            "foreign_persisted": ctx.keyring.persisted("voice_chat/doubao_key"),
+            "other_plugin_get": ctx.keyring.get("plugin/other-plugin/cookie"),
+        }
+        ctx.config.set("results", results)
+    def stop(self):
+        pass
+
+def create_plugin():
+    return Plugin()
+'''
+    _make_plugin(tmp_path / "plugins", source=source)
+    keyring = FakeKeyring()
+    keyring.data["voice_chat/doubao_key"] = "host-secret"
+    keyring.data["plugin/other-plugin/cookie"] = "theirs"
+    host = _new_host(tmp_path, keyring_backend=keyring)
+    host.discover()
+    host.enable("dsh-pet-live", start=True)
+
+    results = host.config_snapshot("dsh-pet-live")["results"]
+    assert results["own_set"] is True
+    assert results["own_get"] == "mine"
+    assert results["own_full_get"] == "mine"
+    assert results["foreign_get"] == ""
+    assert results["foreign_set"] is False
+    assert results["foreign_persisted"] is False
+    assert results["other_plugin_get"] == ""
+    assert keyring.data["voice_chat/doubao_key"] == "host-secret"
+    assert keyring.data["plugin/other-plugin/cookie"] == "theirs"
+    codes = {item["code"] for item in host.plugin_status("dsh-pet-live")["diagnostics"]}
+    assert "keyring_denied" in codes
+
+
+def test_declared_legacy_refs_are_read_and_clear_only(tmp_path):
+    source = '''
+class Plugin:
+    def start(self, ctx):
+        results = {
+            "legacy_get": ctx.keyring.get("voice_chat/danmaku_cookie"),
+            "legacy_persisted": ctx.keyring.persisted("voice_chat/danmaku_cookie"),
+            "legacy_set": ctx.keyring.set("voice_chat/danmaku_cookie", "new"),
+            "undeclared_get": ctx.keyring.get("voice_chat/douyin_account_id"),
+        }
+        ctx.config.set("results", results)
+        ctx.keyring.clear("voice_chat/danmaku_cookie")
+        ctx.config.set("after_clear", ctx.keyring.get("voice_chat/danmaku_cookie"))
+    def stop(self):
+        pass
+
+def create_plugin():
+    return Plugin()
+'''
+    _make_plugin(
+        tmp_path / "plugins",
+        source=source,
+        manifest_extra={"legacy_keyring_refs": ["voice_chat/danmaku_cookie"]},
+    )
+    keyring = FakeKeyring()
+    keyring.data["voice_chat/danmaku_cookie"] = "old-cookie"
+    keyring.data["voice_chat/douyin_account_id"] = "old-account"
+    host = _new_host(tmp_path, keyring_backend=keyring)
+    host.discover()
+    host.enable("dsh-pet-live", start=True)
+
+    snapshot = host.config_snapshot("dsh-pet-live")
+    results = snapshot["results"]
+    assert results["legacy_get"] == "old-cookie"
+    assert results["legacy_persisted"] is True
+    assert results["legacy_set"] is False, "声明的旧引用只读可清，写一律拒绝"
+    assert results["undeclared_get"] == "", "没声明的旧引用一律拒绝"
+    assert snapshot["after_clear"] == ""
+    assert "voice_chat/danmaku_cookie" not in keyring.data
+    assert keyring.data["voice_chat/douyin_account_id"] == "old-account"
+
+
+def test_host_keyring_rechecks_prefix_for_plugin_calls(tmp_path):
+    source = (
+        "class Plugin:\n    def start(self, ctx):\n        pass\n\n"
+        "    def stop(self):\n        pass\n\n\ndef create_plugin():\n    return Plugin()\n"
+    )
+    _make_plugin(
+        tmp_path / "plugins",
+        source=source,
+        manifest_extra={"legacy_keyring_refs": ["voice_chat/danmaku_cookie"]},
+    )
+    keyring = FakeKeyring()
+    keyring.data["voice_chat/doubao_key"] = "host-secret"
+    keyring.data["voice_chat/danmaku_cookie"] = "old-cookie"
+    keyring.data["plugin/dsh-pet-live/cookie"] = "mine"
+    host = _new_host(tmp_path, keyring_backend=keyring)
+    host.discover()
+
+    assert host.keyring_get("plugin/dsh-pet-live/cookie", plugin_id="dsh-pet-live") == "mine"
+    assert host.keyring_get("voice_chat/danmaku_cookie", plugin_id="dsh-pet-live") == "old-cookie"
+    assert host.keyring_get("voice_chat/doubao_key", plugin_id="dsh-pet-live") == ""
+    assert host.keyring_set("voice_chat/doubao_key", "x", plugin_id="dsh-pet-live") is False
+    assert host.keyring_set("voice_chat/danmaku_cookie", "x", plugin_id="dsh-pet-live") is False
+    host.keyring_clear("voice_chat/doubao_key", plugin_id="dsh-pet-live")
+    assert keyring.data["voice_chat/doubao_key"] == "host-secret"
+    codes = {item["code"] for item in host.plugin_status("dsh-pet-live")["diagnostics"]}
+    assert "keyring_denied" in codes
+
+
 def test_keyring_namespace_config_and_metrics_isolated_from_config_json(tmp_path):
     source = '''
 class Plugin:
@@ -1348,7 +1472,11 @@ class Plugin:
 def create_plugin():
     return Plugin()
 '''
-    _make_plugin(tmp_path / "plugins", source=source)
+    _make_plugin(
+        tmp_path / "plugins",
+        source=source,
+        manifest_extra={"legacy_keyring_refs": ["voice_chat/old_cookie"]},
+    )
     keyring = FakeKeyring()
     keyring.data["voice_chat/old_cookie"] = "legacy-cookie"
     data_dir = tmp_path / "custom-data"

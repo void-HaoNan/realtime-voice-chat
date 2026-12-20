@@ -1316,27 +1316,57 @@ class PluginRegistry:
                 return {}
             return copy.deepcopy(rec.config)
 
-    def keyring_get(self, ref: str) -> str:
+    def _keyring_ref_allowed(self, ref: str, plugin_id: str | None, *, write: bool) -> bool:
+        """纵深防御：带 ``plugin_id`` 的调用只放行该插件自己的命名空间。
+
+        ``plugin_id`` 为 None 时是宿主内部调用（无插件上下文），不做前缀限制。
+        manifest 声明的 ``legacy_keyring_refs`` 只放行读/清除/persisted，写一律拒绝。
+        """
+        if plugin_id is None:
+            return True
+        text = str(ref or "").strip()
+        if text.startswith(f"plugin/{plugin_id}/"):
+            return True
+        with self._lock:
+            rec = self._records.get(plugin_id)
+            manifest = getattr(rec, "manifest", None)
+            legacy = tuple(getattr(manifest, "legacy_keyring_refs", ()) or ())
+        if text in legacy and not write:
+            return True
+        self._add_diagnostic_by_id(
+            plugin_id, "keyring_denied",
+            f"宿主拒绝插件命名空间之外的钥匙串引用：{text}", ref=text)
+        return False
+
+    def keyring_get(self, ref: str, *, plugin_id: str | None = None) -> str:
+        if not self._keyring_ref_allowed(ref, plugin_id, write=False):
+            return ""
         try:
             return str(self.keyring_backend.get(ref) or "")
         except Exception as exc:  # noqa: BLE001
             log.warning("读取 keyring 失败：%s", exc)
             return ""
 
-    def keyring_set(self, ref: str, value: str) -> bool:
+    def keyring_set(self, ref: str, value: str, *, plugin_id: str | None = None) -> bool:
+        if not self._keyring_ref_allowed(ref, plugin_id, write=True):
+            return False
         try:
             return bool(self.keyring_backend.set(ref, value))
         except Exception as exc:  # noqa: BLE001
             log.warning("写入 keyring 失败：%s", exc)
             return False
 
-    def keyring_clear(self, ref: str) -> None:
+    def keyring_clear(self, ref: str, *, plugin_id: str | None = None) -> None:
+        if not self._keyring_ref_allowed(ref, plugin_id, write=False):
+            return
         try:
             self.keyring_backend.clear(ref)
         except Exception as exc:  # noqa: BLE001
             log.warning("清除 keyring 失败：%s", exc)
 
-    def keyring_persisted(self, ref: str) -> bool:
+    def keyring_persisted(self, ref: str, *, plugin_id: str | None = None) -> bool:
+        if not self._keyring_ref_allowed(ref, plugin_id, write=False):
+            return False
         try:
             persisted = getattr(self.keyring_backend, "persisted", None)
             if callable(persisted):

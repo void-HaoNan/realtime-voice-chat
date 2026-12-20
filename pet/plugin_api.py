@@ -410,6 +410,8 @@ class PluginManifest:
     license: LicenseInfo = field(default_factory=LicenseInfo)
     description: str = ""
     features: tuple[dict, ...] = ()
+    #: 允许只读/清除的旧命名空间钥匙串引用（一次性迁移用；写一律拒绝）
+    legacy_keyring_refs: tuple[str, ...] = ()
     raw_doc: dict = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
@@ -431,6 +433,7 @@ class PluginManifest:
             "license": license_to_dict(self.license),
             "description": self.description,
             "features": [dict(item) for item in self.features],
+            "legacy_keyring_refs": list(self.legacy_keyring_refs),
         }
 
     def check_compatibility(
@@ -475,6 +478,26 @@ def _parse_features(value) -> tuple[dict, ...]:
     return tuple(result)
 
 
+def _parse_legacy_keyring_refs(value) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise PluginManifestError("manifest 的 legacy_keyring_refs 必须是字符串数组")
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise PluginManifestError("manifest 的 legacy_keyring_refs 必须是字符串数组")
+        text = item.strip()
+        if not text:
+            continue
+        if text.startswith("plugin/"):
+            raise PluginManifestError(
+                f"legacy_keyring_refs 只能声明旧命名空间引用（plugin/ 前缀由宿主自动补全）：{text!r}")
+        if text not in result:
+            result.append(text)
+    return tuple(result)
+
+
 def parse_manifest(doc) -> PluginManifest:
     """校验并解析插件 manifest；未知字段忽略，非法值抛 ``PluginManifestError``。"""
     if not isinstance(doc, dict):
@@ -510,6 +533,7 @@ def parse_manifest(doc) -> PluginManifest:
         raise PluginManifestError(str(exc)) from exc
     description = str(doc.get("description") or "").strip()
     features = _parse_features(doc.get("features"))
+    legacy_refs = _parse_legacy_keyring_refs(doc.get("legacy_keyring_refs"))
     return PluginManifest(
         id=plugin_id,
         name=name,
@@ -524,6 +548,7 @@ def parse_manifest(doc) -> PluginManifest:
         license=license_info,
         description=description,
         features=features,
+        legacy_keyring_refs=legacy_refs,
         raw_doc=copy.deepcopy(doc),
     )
 
@@ -913,33 +938,56 @@ class PluginConfigNamespace:
 class PluginKeyringNamespace:
     """插件 keyring 命名空间：``plugin/<plugin_id>/<key>``，密钥永不进配置。
 
-    兼容私有插件的完整引用写法：``plugin/<plugin_id>/...`` 原样使用；
-    旧公开仓 ``voice_chat/*`` 引用原样透传，仅用于一次性迁移读取/清理。
+    三类引用：
+    - 自有：``plugin/<plugin_id>/…`` 或裸键（补全前缀）——读 / 写 / 清除 / persisted 全放行；
+    - manifest ``legacy_keyring_refs`` 声明的旧引用：**只放行读、清除与 persisted**，写一律拒绝
+      （旧引用只用于一次性迁移读取与清理）；
+    - 其它任何引用（含 ``voice_chat/doubao_key``、别的插件命名空间）：全部拒绝并记
+      ``keyring_denied`` 诊断。
     """
 
     def __init__(self, ctx: "PluginContext"):
         self._ctx = ctx
 
-    def ref(self, key: str) -> str:
+    def _resolve(self, key: str) -> tuple[str, str]:
+        """返回 ``(完整引用, 类别)``；类别取值 ``own`` / ``legacy`` / ``denied``。"""
         text = str(key or "").strip()
+        if not text:
+            return "", "denied"
         own_prefix = f"plugin/{self._ctx.plugin_id}/"
-        if text.startswith(own_prefix) or text.startswith("voice_chat/"):
-            return text
-        return f"plugin/{self._ctx.plugin_id}/{text}"
+        if text.startswith(own_prefix):
+            return text, "own"
+        if "/" not in text:
+            return f"{own_prefix}{text}", "own"
+        if text in self._ctx.manifest.legacy_keyring_refs:
+            return text, "legacy"
+        return text, "denied"
 
-    def _allowed(self) -> bool:
+    def ref(self, key: str) -> str:
+        """完整钥匙串引用（插件自省用）；权限判定在四个访问方法里做。"""
+        return self._resolve(key)[0]
+
+    def _allowed(self, ref: str, kind: str, *, write: bool) -> bool:
         if not self._ctx._ensure_open():
             return False
         if not self._ctx.has_capability(Capability.KEYRING_READ):
             self._ctx._note_disabled(Capability.KEYRING_READ, "keyring")
             return False
+        if kind == "denied" or (write and kind == "legacy"):
+            self._ctx._note_diagnostic(
+                "keyring_denied",
+                f"拒绝访问插件命名空间之外的钥匙串引用：{ref}",
+                ref=ref,
+            )
+            return False
         return True
 
     def get(self, key: str, default: Any = "") -> Any:
-        if not key or not self._allowed():
+        ref, kind = self._resolve(key)
+        if not ref or not self._allowed(ref, kind, write=False):
             return default
         try:
-            value = self._ctx._backend.keyring_get(self.ref(key))
+            value = self._ctx._backend.keyring_get(ref, plugin_id=self._ctx.plugin_id)
             return str(value) if value else default
         except Exception as exc:  # noqa: BLE001
             self._ctx.log.exception("读取插件凭据失败：%s", key)
@@ -947,29 +995,33 @@ class PluginKeyringNamespace:
             return default
 
     def set(self, key: str, value: str) -> bool:  # noqa: A003 - 与 SecretStore 命名对齐
-        if not key or not self._allowed():
+        ref, kind = self._resolve(key)
+        if not ref or not self._allowed(ref, kind, write=True):
             return False
         try:
-            return bool(self._ctx._backend.keyring_set(self.ref(key), str(value or "")))
+            return bool(self._ctx._backend.keyring_set(
+                ref, str(value or ""), plugin_id=self._ctx.plugin_id))
         except Exception as exc:  # noqa: BLE001
             self._ctx.log.exception("写入插件凭据失败：%s", key)
             self._ctx._note_diagnostic("keyring_error", f"写入插件凭据失败：{exc}")
             return False
 
     def clear(self, key: str) -> None:
-        if not key or not self._allowed():
+        ref, kind = self._resolve(key)
+        if not ref or not self._allowed(ref, kind, write=False):
             return
         try:
-            self._ctx._backend.keyring_clear(self.ref(key))
+            self._ctx._backend.keyring_clear(ref, plugin_id=self._ctx.plugin_id)
         except Exception as exc:  # noqa: BLE001
             self._ctx.log.exception("清除插件凭据失败：%s", key)
             self._ctx._note_diagnostic("keyring_error", f"清除插件凭据失败：{exc}")
 
     def persisted(self, key: str) -> bool:
-        if not key or not self._allowed():
+        ref, kind = self._resolve(key)
+        if not ref or not self._allowed(ref, kind, write=False):
             return False
         try:
-            return bool(self._ctx._backend.keyring_persisted(self.ref(key)))
+            return bool(self._ctx._backend.keyring_persisted(ref, plugin_id=self._ctx.plugin_id))
         except Exception:  # noqa: BLE001
             return False
 
