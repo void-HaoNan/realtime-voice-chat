@@ -10,7 +10,7 @@
 - ``remember_turn`` / ``remember`` 只把用户说出口的文本写入记忆（``source_type=
   voice``），忽略助手回复，避免模型输出回写为用户事实；
 - 所有调用加进程内可重入锁并兜底异常：失败返回空串/``None``，绝不打断语音链路；
-- 配置开关 ``voice_chat_memory_enabled`` 默认关闭（显式 true 才构建，且受
+- 配置开关 ``voice_chat_memory_enabled`` 默认开启（缺键按开，且受
   ``chat_memory_enabled`` 总开关约束），构建失败只记日志并返回 ``None``。
 """
 
@@ -224,14 +224,14 @@ class VoiceMemoryAdapter:
 
 
 def voice_memory_enabled(config: Any) -> bool:
-    """语音记忆开关：``voice_chat_memory_enabled`` 默认关闭，受总开关约束。"""
+    """语音记忆开关：voice_chat_memory_enabled 缺键按开，受 chat_memory_enabled 总开关约束。"""
     try:
-        raw = config.get("voice_chat_memory_enabled", None)
+        raw = config.get("voice_chat_memory_enabled", True)
     except Exception:  # noqa: BLE001 - 配置异常按关闭处理
-        raw = None
-    if raw is None:
         return False
-    if not _bool_value(raw, False):
+    if raw is None:
+        raw = True
+    if not _bool_value(raw, True):
         return False
     try:
         master = config.get("chat_memory_enabled", True)

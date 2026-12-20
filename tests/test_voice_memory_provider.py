@@ -7,7 +7,7 @@
 2. 只有真正播出过的麦回合才把用户说出口的文本写入记忆（投机作废/错误/未播不入）；
 3. ``pet.memory.voice_adapter.VoiceMemoryAdapter``：通道归一、异常兜底、线程安全、
    只写用户文本不写助手回复；
-4. ``pet/voice_factory`` 按配置开关可选注入适配器（默认关闭、构建失败不阻断）；
+4. ``pet/voice_factory`` 按配置开关可选注入适配器（默认开启、构建失败不阻断）；
 5. 核心包 import 隔离：``realtime_voice_chat.service`` 不得拉起 ``pet`` / PySide6。
 """
 from __future__ import annotations
@@ -350,6 +350,27 @@ def test_adapter_is_thread_safe():
     assert len(service.recalls) == 40
 
 
+def test_voice_memory_enabled_defaults_on_and_respects_switches():
+    """缺键按开（与 config 默认值、设置页默认一致）；显式假值与总开关仍能关掉。"""
+    from pet.memory.voice_adapter import voice_memory_enabled
+
+    assert voice_memory_enabled({}) is True
+    assert voice_memory_enabled({"voice_chat_memory_enabled": None}) is True
+    assert voice_memory_enabled({"voice_chat_memory_enabled": "false"}) is False
+    assert voice_memory_enabled({"voice_chat_memory_enabled": False}) is False
+    assert voice_memory_enabled({"voice_chat_memory_enabled": True,
+                                 "chat_memory_enabled": False}) is False
+
+
+def test_voice_memory_default_is_on_in_config_and_adapter(tmp_path):
+    """缺省口径两处一致：Config 默认值与适配器缺键。"""
+    from pet.config import Config
+    from pet.memory.voice_adapter import voice_memory_enabled
+
+    assert Config(base=tmp_path).data["voice_chat_memory_enabled"] is True
+    assert voice_memory_enabled({}) is True
+
+
 # ---------------------------------------------------------------- factory 接线
 
 
@@ -403,13 +424,20 @@ def factory_fake_player(monkeypatch):
     return P
 
 
-def test_factory_memory_provider_default_off(qapp, factory_keys, factory_fake_player, tmp_path):
+def test_factory_memory_provider_defaults_and_switches(
+        qapp, factory_keys, factory_fake_player, tmp_path):
     from pet import voice_factory as factory
+    from pet.memory.voice_adapter import VoiceMemoryAdapter
 
-    cfg = StubConfig()
+    cfg = StubConfig({"memory_semantic_enabled": False})  # 缺键 = 默认开
     cfg.dir = tmp_path
     svc = factory.build_voice_chat_service(cfg)
-    assert svc._memory_provider is None
+    try:
+        assert isinstance(svc._memory_provider, VoiceMemoryAdapter)
+    finally:
+        service = getattr(svc._memory_provider, "memory_service", None)
+        if service is not None:
+            service.close()
 
     cfg_off = StubConfig({"voice_chat_memory_enabled": "false"})
     cfg_off.dir = tmp_path
