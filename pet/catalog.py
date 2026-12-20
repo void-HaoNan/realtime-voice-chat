@@ -494,7 +494,7 @@ def _body_box_scaled(root_str: str, canvas: tuple[int, int]):
 
     720p 包的 body_box 是 1280×720 坐标：校验按**包画布**做（按 640 校验会把
     合法高清框判非法——终审点名的 720p 雷），再按画布比换算到逻辑坐标
-    （宠物显示尺寸不随素材分辨率变，见 PR-REPORT §4）。
+    （宠物显示尺寸不随素材分辨率变）。
     缓存键 = (素材根, 包画布)：发行目录不可变（DESIGN-v2），路径即内容身份。
     """
     manifest = load_character_manifest("", root_str)

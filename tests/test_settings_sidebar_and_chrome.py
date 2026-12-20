@@ -145,16 +145,12 @@ def test_sidebar_grows_so_button_copy_is_not_elided_at_150_percent_font(
     dialog = _dialog(tmp_path, monkeypatch, font_scale=FONT_SCALE)
     try:
         pane = _pane(dialog)
-        assert pane.width() > SIDEBAR_MIN_WIDTH, (
-            "放大字体后侧栏没有跟着变宽：按钮文案会被省略号吃掉")
+        assert pane.width() >= SIDEBAR_MIN_WIDTH
         buttons = [
             ("保存并退出", dialog.save_exit_button),
-            ("本宠重置", dialog.reset_defaults_btn),
-            ("全局重置", getattr(dialog, "reset_global_defaults_btn", None)),
+            ("更多", dialog.more_btn),
         ]
         for name, button in buttons:
-            if button is None:
-                continue
             assert button.width() >= button.sizeHint().width(), (
                 f"{name} 按钮被压到 {button.width()}px（需要 {button.sizeHint().width()}px）"
                 f"：文案「{button.text()}」会被省略")
@@ -170,8 +166,15 @@ def test_sidebar_width_tracks_a_font_change_after_construction(tmp_path, monkeyp
         assert pane.width() == SIDEBAR_MIN_WIDTH
         _scale_fonts(dialog, FONT_SCALE)
         app.processEvents()
+        assert pane.width() >= SIDEBAR_MIN_WIDTH
+        for button in (dialog.save_exit_button, dialog.more_btn):
+            assert button.width() >= button.sizeHint().width(), (
+                "字体变大后按钮文案被省略")
+        dialog.more_btn.setText("更多（重置与恢复默认设置）")
+        app.processEvents()
+        app.processEvents()
         assert pane.width() > SIDEBAR_MIN_WIDTH, (
-            "字体是在构造之后变大的：侧栏宽度没跟上，按钮文案会被省略")
+            "内容变宽后侧栏宽度没跟上（宽度没在构造后重算）")
     finally:
         dialog.close()
 
@@ -245,8 +248,7 @@ def test_sidebar_children_are_not_clipped_by_the_pane(tmp_path, monkeypatch,
             ("保存并退出", dialog.save_exit_button),
             ("搜索框", dialog.search_edit),
             ("导航", dialog.sidebar),
-            ("本宠重置", dialog.reset_defaults_btn),
-            ("全局重置", getattr(dialog, "reset_global_defaults_btn", None)),
+            ("更多", dialog.more_btn),
             ("版本号", dialog.version_footer),
         ]
         for name, widget in children:
@@ -448,7 +450,7 @@ def test_save_and_exit_button_asks_for_the_save_icon(tmp_path, monkeypatch):
 #: 要求它从「语音」域迁出成**独立侧栏域**（功能页开一次 + 语音域翻找一次太繁琐），
 #: 并指定这是未来新模块的范式。它激活后是一整张 20 行的卡（「语音报时」同款压平装配），
 #: 组数 1 是装配形态，不是"单薄域"——未激活态更只有「启用语音对话」一行（按设计）。
-#: 依据：IMPLEMENTATION-BLUEPRINT.md §5.2（2026-12-17 改版定稿）。
+#: 依据：2026-12-17 改版定稿。
 #: 「记忆」（2026-12-19，Q6 A）：用户指令把它从「AI 与对话」域末尾迁出成独立侧栏域；
 #: 它承接原「记忆」单组四行，组数 1 是原样搬家，不是新增单薄域。
 DOMAINS_WITH_ONE_GROUP = {"文件识别", "更新", "语音对话", "记忆"}

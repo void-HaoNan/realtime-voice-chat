@@ -101,7 +101,6 @@ def format_progress_summary(steps) -> str:
         return f"正在启动语音服务（{done}/{len(relevant)} 项已完成）"
     return "✓ 全部服务已就绪"
 
-_SECRET_LLM = "voice_chat/llm_key"
 _SECRET_DOUBAO = "voice_chat/doubao_key"
 
 _VOICE_SERVICE_UNSET = object()
@@ -531,7 +530,7 @@ class StartupOrchestrator:
             return voice_factory.resolve_llm_key(self.config, secrets=self._secrets)
         except Exception:
             log.exception("解析模型密钥失败")
-            return self._secret(_SECRET_LLM)
+            return ""
 
     def _check_keys(self):
         gate = self._enabled_gate()
@@ -695,7 +694,7 @@ class StartupOrchestrator:
         if raw:
             return raw
         try:
-            from .service_pack_host import resolve_tts_service_dir
+            from .voice_components import resolve_tts_service_dir
 
             return resolve_tts_service_dir(self.config)
         except Exception:

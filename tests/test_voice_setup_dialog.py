@@ -29,7 +29,10 @@ class FakeConfig:
         return self.data.get(key, default)
 
     def chat_settings(self):
-        return self._chat_settings
+        if self._chat_settings is not None:
+            return self._chat_settings
+        return SimpleNamespace(active_config=SimpleNamespace(
+            api_key_ref="provider/openai-main", api_key=""))
 
 
 class FakeSecrets:
@@ -67,7 +70,7 @@ def _base_config(**overrides):
 
 def _all_keys():
     return FakeSecrets({
-        "voice_chat/llm_key": "llm-key",
+        "provider/openai-main": "llm-key",
         "voice_chat/doubao_key": "doubao-key",
     })
 
@@ -117,7 +120,7 @@ def test_llm_key_uses_active_chat_provider_without_legacy():
 def test_missing_doubao_key_when_cloud_backend():
     issues = vsd.collect_voice_setup_issues(
         _base_config(),
-        secrets=FakeSecrets({"voice_chat/llm_key": "llm"}),
+        secrets=FakeSecrets({"provider/openai-main": "llm"}),
     )
     by_id = {i["id"]: i for i in issues}
     assert "doubao_key" in by_id
@@ -139,7 +142,7 @@ def test_local_asr_and_local_tts_do_not_require_doubao_key(tmp_path):
     )
     issues = vsd.collect_voice_setup_issues(
         cfg,
-        secrets=FakeSecrets({"voice_chat/llm_key": "llm"}),
+        secrets=FakeSecrets({"provider/openai-main": "llm"}),
         asr_manager=FakeManager(state="running"),
         tts_manager=FakeManager(state="running"),
     )

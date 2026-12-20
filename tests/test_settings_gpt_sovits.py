@@ -10,11 +10,12 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget  # noqa: E402
 
 import pet.modern_settings_dialog as settings_mod  # noqa: E402
 from pet.config import Config  # noqa: E402
 from pet.modern_settings_dialog import ModernSettingsDialog, SettingRow  # noqa: E402
+from pet.settings_widgets import SettingsSection  # noqa: E402
 
 
 def _qapp():
@@ -134,7 +135,7 @@ def test_user_can_override_model_weights_and_reference_and_save_roundtrip():
         page.close()
 
 
-def test_model_api_tts_section_shows_local_guide_only_for_gpt_sovits(tmp_path, monkeypatch):
+def test_model_api_tts_section_uses_short_hints_and_component_card(tmp_path, monkeypatch):
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
     config = Config(tmp_path)
     config.set("voice_chat_tts_backend", "gpt_sovits")
@@ -142,26 +143,35 @@ def test_model_api_tts_section_shows_local_guide_only_for_gpt_sovits(tmp_path, m
     dialog = ModernSettingsDialog(config, include_ai=True)
     try:
         page = dialog.voice_chat_page
-        guide = dialog.findChild(QLabel, "ttsLocalGuide")
-        assert guide is not None
-        assert "权重" in guide.text()
-        assert "参考音频" in guide.text() and "逐字对齐" in guide.text()
-        assert guide.isHidden() is False
-        for key in (
-            "voice_chat_tts_model_gpt", "voice_chat_tts_model_sovits",
-            "voice_chat_tts_ref_audio", "voice_chat_tts_ref_text",
-            "voice_chat_tts_url", "voice_chat_tts_service_dir",
+        # 旧长段说明与旧服务包卡不再挂载
+        assert dialog.findChild(QLabel, "ttsLocalGuide") is None
+        assert dialog.findChild(QLabel, "asrLocalGuide") is None
+        assert dialog.findChild(QWidget, "servicePackCard") is None
+        for key, needle in (
+            ("voice_chat_tts_ref_audio", "参考音频"),
+            ("voice_chat_tts_ref_text", "逐字对齐"),
+            ("voice_chat_tts_model_gpt", "权重"),
+            ("voice_chat_tts_model_sovits", "权重"),
         ):
             row = dialog.findChild(SettingRow, f"settingRow_{key}")
             assert row is not None and not row.isHidden(), key
+            assert needle in row.hint_label.text(), key
+        # 服务地址/目录/自启收进高级折叠，默认收起
+        row = dialog.findChild(SettingRow, "settingRow_voice_chat_tts_service_dir")
+        assert row is not None and not row.isHidden()
+        extra_section = row.parentWidget()
+        while extra_section is not None and not isinstance(extra_section, SettingsSection):
+            extra_section = extra_section.parentWidget()
+        assert extra_section is not None and extra_section.advanced is True
+        assert extra_section.card.isHidden() is True
+        assert dialog.tts_component is not None
+        assert dialog.tts_component.component_id == "tts-gpt-sovits"
 
         page.tts_backend_select.setCurrentData("doubao_cloud")
         _qapp().processEvents()
-        # 说明标签固定存在且高度固定，只切换文案，不再显隐导致页面高度跳动
-        assert guide.isHidden() is False
-        assert "豆包云" in guide.text()
         assert dialog.findChild(SettingRow, "settingRow_voice_chat_tts_model_gpt").isHidden()
         assert not dialog.findChild(SettingRow, "settingRow_voice_chat_tts_voice").isHidden()
+        assert dialog.tts_component.isHidden() is True
     finally:
         dialog.close()
         _qapp().processEvents()

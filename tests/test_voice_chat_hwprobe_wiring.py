@@ -62,6 +62,18 @@ class FakeConfig:
     def get(self, key, default=None):
         return self.data.get(key, default)
 
+    def chat_settings(self):
+        from types import SimpleNamespace
+
+        from pet.chat.models import ProviderConfig
+
+        return SimpleNamespace(active_config=ProviderConfig(
+            "openai-main", name="DeepSeek", base_url="https://api.deepseek.com",
+            chat_path="/v1/chat/completions", model="deepseek-flash",
+            api_key_ref="provider/openai-main", api_key="",
+            timeout=60.0, temperature=0.7, max_tokens=512,
+        ))
+
     def set(self, key, value):
         self.writes.append((key, value))
         self.data[key] = value
@@ -73,7 +85,7 @@ class FakeConfig:
 
 @pytest.fixture
 def keys(monkeypatch):
-    store = {"voice_chat/doubao_key": "doubao-key", "voice_chat/llm_key": "llm-key"}
+    store = {"voice_chat/doubao_key": "doubao-key", "provider/openai-main": "llm-key"}
     from pet import voice_factory as factory
 
     monkeypatch.setattr(factory.tts_secrets, "get", lambda ref: store.get(ref))
@@ -397,7 +409,7 @@ def test_local_asr_with_cloud_tts_requires_doubao_key(
 
     monkeypatch.setattr(
         factory.tts_secrets, "get",
-        lambda ref: "llm-key" if ref == "voice_chat/llm_key" else None,
+        lambda ref: "llm-key" if ref == "provider/openai-main" else None,
     )
     cfg = FakeConfig({
         **CACHED_NEGATIVE,
@@ -415,7 +427,7 @@ def test_local_asr_with_local_tts_builds_without_doubao_key(
 
     monkeypatch.setattr(
         factory.tts_secrets, "get",
-        lambda ref: "llm-key" if ref == "voice_chat/llm_key" else None,
+        lambda ref: "llm-key" if ref == "provider/openai-main" else None,
     )
     cfg = FakeConfig({
         **CACHED_NEGATIVE,
@@ -434,7 +446,7 @@ def test_cloud_asr_still_requires_doubao_key(qapp, monkeypatch):
 
     monkeypatch.setattr(
         factory.tts_secrets, "get",
-        lambda ref: "llm-key" if ref == "voice_chat/llm_key" else None,
+        lambda ref: "llm-key" if ref == "provider/openai-main" else None,
     )
     cfg = FakeConfig({
         **CACHED_NEGATIVE,

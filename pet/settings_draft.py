@@ -151,7 +151,10 @@ def refresh_save_button(dialog) -> bool:
         button.setText(SAVE_TEXT_CLEAN)
         button.setToolTip(
             base_tooltip + SAVE_DIRTY_TOOLTIP_SUFFIX if dirty else base_tooltip)
-        if button.property("unsavedChanges") != dirty:
+        set_dirty = getattr(button, "set_dirty", None)
+        if callable(set_dirty):
+            set_dirty(dirty)
+        elif button.property("unsavedChanges") != dirty:
             button.setProperty("unsavedChanges", dirty)
             style = button.style()
             if style is not None:

@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
 """GPU 空闲显存门：本地 ASR/TTS 默认后端与回退决策（纯逻辑，stdlib，Qt-free）。
 
-决策矩阵（用户 2026-12-19 定稿，见 docs/OPTIMIZATION-PLAN-2026-12-19.md §3.1）：
-- NVIDIA、总显存 >=8GB 且空闲 >=6GB -> 本地 ASR（Qwen3-ASR）+ 本地 TTS（GPT-SoVITS）
-- NVIDIA、总显存 >=6GB 且空闲 >=4GB（未达上档）-> 本地 ASR + 豆包云 TTS
-- 空闲 <4GB / 总显存 <6GB / 无 NVIDIA / 探测失败 -> 已装 whisper 则 whisper，
+决策矩阵（2026-12-20 预算化修订：按实测模型占用而非固定 6GB 空闲）：
+- NVIDIA、总显存 >=8GB 且空闲 >=5GB（容差 256MiB）-> 本地 ASR + 本地 TTS
+- NVIDIA、总显存 >=6GB 且空闲 >=3GB（容差 256MiB，未达上档）-> 本地 ASR + 豆包云 TTS
+- 空闲低于 3GB / 总显存 <6GB / 无 NVIDIA / 探测失败 -> 已装 whisper 则 whisper，
   否则豆包云；TTS 一律豆包云
+
+空闲预算依据（RTX 5060 Laptop 8GB，nvidia-smi total=8151 MiB 实测）：
+Qwen3-ASR ≈ 1953 MiB、GPT-SoVITS ≈ 2685 MiB、合计 ≈ 4639 MiB；5GB/3GB 有效门槛
+= 实测占用 + 约 0.5–1.1GB 峰值/碎片余量。旧 6GB/4GB 硬阈值在 8GB 卡上要求 75%
+空闲，桌面正常占用 2GB 后实测空闲 6129 MiB 就会误报「显存不足 6GB」。
 
 显式选择语义（``explicit_asr`` / ``explicit_tts``）：
 - 用户显式选择的后端**永远保留**（``asr_backend`` / ``tts_backend`` 字段返回原选择），
@@ -37,18 +42,37 @@ CLOUD_ASR_BACKEND = "doubao_cloud"
 CLOUD_TTS_BACKEND = "doubao_cloud"
 
 LOCAL_BOTH_TOTAL_MB = 8 * 1024
-LOCAL_BOTH_FREE_MB = 6 * 1024
+#: 空闲显存有效门槛（判定用 free + 容差 >= 门槛）：
+#: 实测 ASR ≈1953 MiB / GPT-SoVITS ≈2685 MiB / 合计 ≈4639 MiB；
+#: ASR 3GB、两者 5GB = 实测占用 + 峰值/碎片余量（不是旧 6GB/4GB 硬阈值）。
+LOCAL_BOTH_FREE_MB = 5 * 1024
 LOCAL_ASR_TOTAL_MB = 6 * 1024
-LOCAL_ASR_FREE_MB = 4 * 1024
+LOCAL_ASR_FREE_MB = 3 * 1024
 
 #: 显卡标称显存与实际可用总量之间的容差（MiB）：驱动会预留一小段显存，
 #: 8GB 卡常见报告 8151 / 8188 MiB（RTX 5060 Laptop 实测 8151），6GB 卡也会
 #: 略低于 6144；按硬阈值 8192/6144 判断会把标称 8GB/6GB 卡误判为下一档。
 TOTAL_VRAM_TOLERANCE_MB = 256
 
+#: 空闲显存采样容差（MiB）：nvidia-smi 短时抖动约百 MiB，差几十 MiB 不应判失败；
+#: 与总显存同口径（free + 容差 >= 门槛），避免 6129 vs 6144 这类边界误报。
+FREE_VRAM_TOLERANCE_MB = 256
+
 
 def _meets_total(total_mb: int, threshold_mb: int) -> bool:
     return int(total_mb or 0) >= int(threshold_mb) - TOTAL_VRAM_TOLERANCE_MB
+
+
+def _meets_free(free_mb: int, threshold_mb: int) -> bool:
+    return int(free_mb or 0) >= int(threshold_mb) - FREE_VRAM_TOLERANCE_MB
+
+
+def _gb_label(mb: int) -> str:
+    gib = float(mb) / 1024.0
+    if abs(gib - round(gib)) < 1e-9:
+        return f"{int(round(gib))}GB"
+    return f"{gib:.2f}".rstrip("0").rstrip(".") + "GB"
+
 
 TIER_LOCAL_BOTH = "local_both"
 TIER_LOCAL_ASR = "local_asr_cloud_tts"
@@ -69,7 +93,7 @@ _REASON_TEXT = {
     REASON_NO_NVIDIA: "未检测到 NVIDIA 显卡",
     REASON_FREE_UNKNOWN: "无法获取 NVIDIA 空闲显存",
     REASON_TOTAL_LOW: f"NVIDIA 总显存不足 {LOCAL_ASR_TOTAL_MB // 1024}GB",
-    REASON_FREE_LOW: f"NVIDIA 空闲显存不足 {LOCAL_ASR_FREE_MB // 1024}GB",
+    REASON_FREE_LOW: f"NVIDIA 空闲显存不足 {_gb_label(LOCAL_ASR_FREE_MB)}",
 }
 
 #: 缓存 TTL 常量从 hwprobe 透出，调用方可按门禁需要引用
@@ -112,6 +136,9 @@ class GateDecision:
     warnings: tuple[str, ...] = ()
     kept_explicit_asr: bool = False
     kept_explicit_tts: bool = False
+    #: 分后端阻塞原因（纯原因，不含降档建议；供回退弹窗生成清晰文案）
+    asr_block_reason: str = ""
+    tts_block_reason: str = ""
 
 
 def _safe_int(value, default: int = 0) -> int:
@@ -169,14 +196,14 @@ def evaluate_gpu_gate(
         reason = REASON_TOTAL_LOW
     elif info.free_mb is None:
         reason = REASON_FREE_UNKNOWN
-    elif info.free_mb < LOCAL_ASR_FREE_MB:
+    elif not _meets_free(info.free_mb, LOCAL_ASR_FREE_MB):
         reason = REASON_FREE_LOW
 
     if reason == REASON_NONE:
         can_asr = True
         if (_meets_total(info.total_mb, LOCAL_BOTH_TOTAL_MB)
                 and info.free_mb is not None
-                and info.free_mb >= LOCAL_BOTH_FREE_MB):
+                and _meets_free(info.free_mb, LOCAL_BOTH_FREE_MB)):
             can_tts = True
             tier = TIER_LOCAL_BOTH
             rec_asr = LOCAL_ASR_BACKEND
@@ -199,7 +226,7 @@ def evaluate_gpu_gate(
             return (f"NVIDIA 总显存不足 {LOCAL_ASR_TOTAL_MB // 1024}GB"
                     f"（实测总显存 {info.total_mb} MiB）")
         if reason_code == REASON_FREE_LOW and info is not None:
-            return (f"NVIDIA 空闲显存不足 {LOCAL_ASR_FREE_MB // 1024}GB"
+            return (f"NVIDIA 空闲显存不足 {_gb_label(LOCAL_ASR_FREE_MB)}"
                     f"（实测空闲 {info.free_mb} MiB）")
         return _REASON_TEXT.get(reason_code, reason_code)
 
@@ -208,7 +235,7 @@ def evaluate_gpu_gate(
             return (f"NVIDIA 总显存不足 {LOCAL_BOTH_TOTAL_MB // 1024}GB"
                     f"（实测总显存 {info.total_mb} MiB）")
         free = getattr(info, "free_mb", None) if info is not None else None
-        return (f"NVIDIA 空闲显存不足 {LOCAL_BOTH_FREE_MB // 1024}GB"
+        return (f"NVIDIA 空闲显存不足 {_gb_label(LOCAL_BOTH_FREE_MB)}"
                 f"（实测空闲 {free if free is not None else '未知'} MiB）")
 
     warnings: list[str] = []
@@ -264,6 +291,8 @@ def evaluate_gpu_gate(
         warnings=tuple(warnings),
         kept_explicit_asr=kept_asr,
         kept_explicit_tts=kept_tts,
+        asr_block_reason="" if can_asr else asr_block_text,
+        tts_block_reason="" if can_tts else tts_block_text,
     )
 
 

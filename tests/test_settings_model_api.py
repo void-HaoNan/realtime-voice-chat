@@ -66,16 +66,21 @@ def test_model_api_domain_sits_after_ai_and_contains_six_sections(tmp_path, monk
         assert "模型与 API" in labels
         assert labels.index("模型与 API") == labels.index("AI 与对话") + 1
 
-        titles = []
         page = _page(dialog, "模型与 API")
-        for section in page.findChildren(SettingsSection):
-            if section.toggle is not None:
-                titles.append(section.toggle.text())
-            else:
-                label = section.findChild(QLabel, "sectionTitle")
-                if label is not None:
-                    titles.append(label.text())
-        assert titles[:6] == [
+        content = page.findChild(QWidget, "settingsDomain_model_api")
+        assert content is not None
+        titles = []
+        layout = content.layout()
+        for index in range(layout.count()):
+            widget = layout.itemAt(index).widget()
+            if isinstance(widget, SettingsSection):
+                if widget.toggle is not None:
+                    titles.append(widget.toggle.text())
+                else:
+                    label = widget.findChild(QLabel, "sectionTitle")
+                    if label is not None:
+                        titles.append(label.text())
+        assert titles == [
             "对话模型", "深度思考与联网", "视觉能力", "生成参数（高级）", "语音识别", "语音合成",
         ]
 
@@ -106,8 +111,25 @@ def test_model_api_domain_sits_after_ai_and_contains_six_sections(tmp_path, monk
                     "voice_chat_doubao_api_key"):
             assert tts.isAncestorOf(_row(dialog, key)), key
         from pet.settings_voice_chat_domain import ServiceStatusBanner
+        from pet.voice_component_ui import VoiceComponentStatus
 
         assert tts.findChild(ServiceStatusBanner) is not None
+        assert asr.findChild(VoiceComponentStatus) is dialog.local_asr_component
+        assert tts.findChild(VoiceComponentStatus) is dialog.tts_component
+        # 低频的本地服务地址/目录收进各自的「高级」折叠，不占主视线
+        for section, expected in (
+            (asr, "本地识别服务（高级）"),
+            (tts, "本地合成服务（高级）"),
+        ):
+            nested = [child for child in section.findChildren(SettingsSection)
+                      if child.toggle is not None]
+            assert [child.toggle.text() for child in nested] == [expected]
+            assert nested[0].advanced is True
+            assert nested[0].card.isHidden() is True
+        # 旧长段说明已移除，改由行内「?」承载短说明
+        assert page.findChild(QLabel, "asrLocalGuide") is None
+        assert page.findChild(QLabel, "ttsLocalGuide") is None
+        assert page.findChild(QWidget, "servicePackCard") is None
     finally:
         dialog.close()
         _qapp().processEvents()

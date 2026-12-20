@@ -45,6 +45,8 @@ app = QApplication.instance() or QApplication([])
 SIZE = 16
 REST_LIGHT = "#595959"
 REST_DARK = "#d6d6d6"
+#: 实心强调色主按钮上的保存图标固定白色（两档主题一致）。
+PRIMARY_ICON = "#ffffff"
 #: 规范强调色：焦点环、菜单语义色、深色档的选中态都是它。
 ACCENT = "#0a84ff"
 LIGHT_PANE = "#f7f7f8"
@@ -475,7 +477,10 @@ def test_theme_switch_repaints_the_settings_surface_icons(
         assert dialog.property("settingsDark") is expect_dark, (
             "前提：窗口主题真值已经落到目标档")
         inks = _settings_surface_inks(dialog)
-        wrong = {name: ink for name, ink in inks.items() if ink != expected}
+        wrong = {
+            name: ink for name, ink in inks.items()
+            if ink != (PRIMARY_ICON if name == "保存并退出" else expected)
+        }
         assert not wrong, f"切到 {theme}（系统{'深' if system_dark else '浅'}）后这些图标没重画：{wrong}"
     finally:
         dialog.close()
@@ -487,7 +492,11 @@ def test_theme_round_trip_brings_the_icons_back(tmp_path, monkeypatch):
     try:
         original = _settings_surface_inks(dialog)
         _select_theme(dialog, "dark")
-        assert set(_settings_surface_inks(dialog).values()) == {REST_DARK}
+        expected_dark = {
+            name: (PRIMARY_ICON if name == "保存并退出" else REST_DARK)
+            for name in original
+        }
+        assert _settings_surface_inks(dialog) == expected_dark
         _select_theme(dialog, "light")
         assert _settings_surface_inks(dialog) == original
     finally:
@@ -553,14 +562,16 @@ def test_every_recorded_consumer_is_drawn_with_the_settings_ink(tmp_path, monkey
     for dark, expected in ((False, REST_LIGHT), (True, REST_DARK)):
         dialog = _switchable_dialog(tmp_path, monkeypatch, system_dark=dark)
         try:
-            inks = {
-                f"{type(widget).__name__}:{request[0]}": _ink(
+            inks = {}
+            for widget, request in _recorded_consumers(dialog):
+                ink = _ink(
                     widget.icon() if callable(getattr(widget, "icon", None))
                     else widget.actions()[0].icon())
-                for widget, request in _recorded_consumers(dialog)
-            }
-            wrong = {name: ink for name, ink in inks.items()
-                     if not _close_enough(ink, expected)}
+                want = (PRIMARY_ICON if widget.property("settingsIconOnAccent")
+                        else expected)
+                inks[f"{type(widget).__name__}:{request[0]}"] = (ink, want)
+            wrong = {name: ink for name, (ink, want) in inks.items()
+                     if not _close_enough(ink, want)}
             assert not wrong, f"这些图标还是调色板墨色（期望 {expected}）：{wrong}"
         finally:
             dialog.close()

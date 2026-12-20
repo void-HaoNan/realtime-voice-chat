@@ -175,7 +175,7 @@ def _tts_service_dir(config) -> str:
     if raw:
         return raw
     try:
-        from .service_pack_host import resolve_tts_service_dir
+        from .voice_components import resolve_tts_service_dir
 
         return resolve_tts_service_dir(config)
     except Exception:

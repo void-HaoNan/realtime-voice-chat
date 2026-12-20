@@ -259,7 +259,7 @@ class ServiceStatusBanner(QWidget):
         value = str(raw or "").strip()
         if key == SERVICE_DIR_KEY and not value and config is not None:
             try:
-                from .service_pack_host import resolve_tts_service_dir
+                from .voice_components import resolve_tts_service_dir
 
                 value = str(resolve_tts_service_dir(config) or "").strip()
             except Exception:  # noqa: BLE001 - 解析失败按未配置目录展示

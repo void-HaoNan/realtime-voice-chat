@@ -465,6 +465,24 @@ def test_dirty_voice_chat_keys_are_normalized(tmp_path):
     assert cfg.data["hotkey_voice_chat"] == "", "无修饰键不得注册成全局热键"
 
 
+def test_voice_chat_language_normalizes_legacy_codes_to_zh_en_ja(tmp_path):
+    cfg = _load_with(
+        tmp_path,
+        voice_chat_tts_language="  zh-CN-x-shanghai  ",
+        voice_chat_asr_language="  en-GB  ",
+    )
+    assert cfg.data["voice_chat_tts_language"] == "zh"
+    assert cfg.data["voice_chat_asr_language"] == "en"
+
+    cfg2 = _load_with(
+        tmp_path / "two",
+        voice_chat_tts_language="  JA  ",
+        voice_chat_asr_language="  yue  ",
+    )
+    assert cfg2.data["voice_chat_tts_language"] == "ja"
+    assert cfg2.data["voice_chat_asr_language"] == "zh"
+
+
 def test_voice_chat_legal_values_are_kept(tmp_path):
     """合法取值原样保留（归一化不得顺手吃掉用户真正选的东西）。"""
     cfg = _load_with(

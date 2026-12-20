@@ -10,8 +10,7 @@
 基准用真 PetWindow 而不是替身，正是为了防"两边都少同一项"的自证：基准里出现
 什么，由注册表 + 用户编排 + 真实窗口面决定；facade 缺任何一面都会在这里红。
 
-旧版扁平布局及模板切换已于 2026-10-08 全量退役，本文件随之收成单树 parity
-（见 docs/PR-REPORT-LEGACY-MENU-RETIREMENT-2026-10-08.md）。
+旧版扁平布局及模板切换已于 2026-10-08 全量退役，本文件随之收成单树 parity。
 
 覆盖：
 1. overlay 树 ≡ build_modern_menu(PetWindow)（注册表 + 用户编排 + 图标分组）；

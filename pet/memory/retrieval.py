@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """记忆系统 P1 的文本检索与注入层（纯函数 + 可注入向量回调）。
 
-对齐 ``docs/OPTIMIZATION-PLAN-2026-12-19.md`` §3.2：
+检索与注入口径：
 - 词法召回：Python BM25（k1=1.2 / b=0.6，idf 基于全部未归档条目），或注入的
   FTS5 检索回调（默认实现 ``fts5_search`` 用内存 FTS5 + CJK bigram 预分词，
   FTS5 不可用/失败自动回退 BM25）；

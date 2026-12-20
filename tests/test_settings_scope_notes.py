@@ -293,9 +293,9 @@ def test_annotation_does_not_add_a_line_to_the_row():
         with_note = _row_size(rows[1], 454)
         assert with_note == baseline, (
             f"带标注的行高 {with_note}px 比同款无标注行 {baseline}px 高：标注占了额外一行")
-        # 标注与标签同一行（视觉上也确认一次：标注的纵向位置在灰说明之上）。
-        assert rows[1].scope_note.y() < rows[1].hint_label.y(), (
-            "标注应当和标签在同一行，不该跑到说明下面")
+        # 说明文字已收进 ? 浮层；标注挂在标题行里（与标题同一行，不独占一行）。
+        assert rows[1].scope_note.parentWidget() is rows[1]._title_row
+        assert rows[1]._title_row.rect().contains(rows[1].scope_note.geometry())
     finally:
         for row in rows:
             row.deleteLater()

@@ -23,13 +23,16 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from realtime_voice_chat.language_options import GPT_SOVITS_LANGUAGE_OPTIONS
+
 from .base import TtsField, TtsProvider, TtsUnavailable, register
 
 PROVIDER_ID = "gpt_sovits"
 LABEL = "本地 GPT-SoVITS（需本地服务）"
 DEFAULT_URL = "http://127.0.0.1:9880"
 DEFAULT_LANGUAGE = "zh"
-LANGUAGES = ("zh", "ja", "en")
+LANGUAGE_OPTIONS = tuple(GPT_SOVITS_LANGUAGE_OPTIONS)
+LANGUAGES = tuple(code for code, _label in LANGUAGE_OPTIONS)
 AVAILABILITY_CODE = "gpt_sovits_unavailable"
 MISSING_MESSAGE = (
     "本地 GPT-SoVITS 不可用：请在「模型与 API → 语音合成」填写参考音频路径，"
@@ -62,9 +65,9 @@ class GptSovitsTtsProvider(TtsProvider):
         ),
         TtsField(
             "language", "voice_chat_tts_language", "合成语言",
-            "zh / ja / en",
+            "支持中文、英语、日语",
             kind="select", default=DEFAULT_LANGUAGE,
-            options=(("zh", "中文"), ("ja", "日语"), ("en", "英语")),
+            options=LANGUAGE_OPTIONS,
             allow_custom=False,
         ),
     )

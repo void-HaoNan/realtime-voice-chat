@@ -482,10 +482,9 @@ class LocalAsrServiceManager:
                  language: str = "zh", popen=None, health_probe=None,
                  dependency_check=None, probe_timeout: float = 0.6,
                  poll_interval_s: float = 0.5, start_timeout_s: float = 120.0,
-                 adopt=None, backend: str = BACKEND_WHISPER, pack_dir: str = ""):
+                 adopt=None, backend: str = BACKEND_WHISPER):
         self._backend = normalize_local_asr_backend(backend)
         self._service_dir = str(service_dir or "").strip()
-        self._explicit_pack_dir = str(pack_dir or "").strip()
         self._url = (str(url or "").strip()
                      or default_url_for_backend(self._backend)).rstrip("/")
         self._config_dir = str(config_dir or "").strip()
@@ -511,51 +510,6 @@ class LocalAsrServiceManager:
         self._monitor_thread: threading.Thread | None = None
         self._monitor_stop = threading.Event()
         self._host, self._port = _split_host_port(self._url)
-        self._pack_dir = (self._explicit_pack_dir or self._discover_pack_dir())
-        self._pack = self._pack_layout(self._pack_dir)
-
-    # ------------------------------------------------------------------ 服务包（独立运行时）
-
-    def _discover_pack_dir(self) -> str:
-        """数据目录下已安装的服务包目录：``<config_dir>/packs/asr-<backend>``。"""
-        if not self._config_dir:
-            return ""
-        return str(Path(self._config_dir) / "packs" / f"asr-{self._backend}")
-
-    @staticmethod
-    def _pack_layout(directory: str) -> dict:
-        """读取服务包布局：包内 ``manifest.json`` 声明入口，入口文件必须真实存在。"""
-        if not directory:
-            return {}
-        try:
-            base = Path(directory)
-            if not base.is_dir():
-                return {}
-            manifest_file = base / "manifest.json"
-            if not manifest_file.is_file():
-                return {}
-            doc = json.loads(manifest_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            return {}
-        if not isinstance(doc, dict):
-            return {}
-        install = doc.get("install") if isinstance(doc.get("install"), dict) else {}
-        default_entry = "runtime/python.exe" if os.name == "nt" else "runtime/python"
-        entry = str(install.get("entry") or default_entry).replace("\\", "/")
-        raw_args = install.get("args")
-        if isinstance(raw_args, (list, tuple)) and raw_args:
-            args = [str(item) for item in raw_args]
-        else:
-            args = ["server.py", "--host", "{host}", "--port", "{port}",
-                    "--model-dir", "{model_dir}", "--device", "{device}",
-                    "--language", "{language}"]
-        python_path = base / entry
-        try:
-            if not python_path.is_file():
-                return {}
-        except OSError:
-            return {}
-        return {"python": str(python_path), "args": args, "dir": str(base)}
 
     # ------------------------------------------------------------------ 默认路径
 
@@ -580,12 +534,7 @@ class LocalAsrServiceManager:
             service_dir=self._service_dir,
             backend=self._backend,
         )
-        if hit or not self._pack:
-            return hit
-        models_root = Path(self._pack["dir"]) / "models"
-        if self._backend == BACKEND_QWEN3:
-            return _qwen3_model_under(models_root)
-        return _model_dir_from_candidate(models_root)
+        return hit
 
     @property
     def status_path(self) -> str:
@@ -625,9 +574,6 @@ class LocalAsrServiceManager:
                 return bool(self._dependency_check_impl())
             except Exception:  # noqa: BLE001
                 return False
-        if self._pack:
-            # 服务包自带独立 Python 运行时与依赖，不看当前解释器里装了没有
-            return True
         modules = (("torch", "transformers", "qwen_asr")
                    if self._backend == BACKEND_QWEN3 else ("faster_whisper",))
         try:
@@ -1066,21 +1012,6 @@ class LocalAsrServiceManager:
         return self._find_model()
 
     def _build_command(self, model_path: str) -> list[str]:
-        if self._pack:
-            values = {
-                "{host}": self._host or "127.0.0.1",
-                "{port}": str(self._port or 8001),
-                "{model_dir}": str(model_path),
-                "{device}": self._device,
-                "{language}": self._language,
-            }
-            args: list[str] = []
-            for arg in self._pack.get("args") or []:
-                text = str(arg)
-                for token, value in values.items():
-                    text = text.replace(token, value)
-                args.append(text)
-            return [str(self._pack["python"]), *args]
         args = [
             "--engine", self._backend,
             "--host", self._host or "127.0.0.1",
@@ -1094,9 +1025,7 @@ class LocalAsrServiceManager:
         return [sys.executable, "-m", "pet", "--local-asr-service", *args]
 
     def _working_dir(self) -> str | None:
-        if self._pack:
-            candidate = str(self._pack["dir"])
-        elif getattr(sys, "frozen", False):
+        if getattr(sys, "frozen", False):
             candidate = os.path.dirname(os.path.abspath(sys.executable))
         else:
             candidate = str(Path(__file__).resolve().parent.parent)
@@ -1106,11 +1035,7 @@ class LocalAsrServiceManager:
         env = os.environ.copy()
         frozen = bool(getattr(sys, "frozen", False))
         repo_root = str(Path(__file__).resolve().parent.parent)
-        if self._pack:
-            # 独立运行时隔离：不吃仓库 PYTHONPATH / 用户 site-packages
-            env.pop("PYTHONPATH", None)
-            env["PYTHONNOUSERSITE"] = "1"
-        elif not frozen:
+        if not frozen:
             current = env.get("PYTHONPATH", "")
             parts = [part for part in current.split(os.pathsep) if part]
             if repo_root not in parts:

@@ -8,8 +8,7 @@
 - 组装核心的 player/tts/arbiter 组件并调用核心 VoiceChatService（外部回合由插件提交）。
 
 密钥走 keyring（tts_secrets）：豆包云 ASR/TTS 共用 voice_chat/doubao_key；
-LLM 统一复用「模型与 API → 对话模型」当前 active provider 的密钥（空则回退
-遗留 voice_chat/llm_key + DeepSeek deepseek-flash，老用户无感）。
+LLM 统一复用「模型与 API → 对话模型」当前 active provider 的密钥。
 本地 ASR（whisper / qwen3）不要求豆包密钥，走本机 HTTP 服务。
 缺失抛 VoiceChatUnavailable（消息含原因），宿主走可见提示，不崩不静默。
 chat 重 import 放函数内（核心包顶层轻 import 红线）。
@@ -23,6 +22,12 @@ from pet import tts_secrets
 from realtime_voice_chat.arbiter import TurnArbiter
 from realtime_voice_chat.context import context_file_path
 from realtime_voice_chat.hwprobe import empty_result, probe_gpu
+from realtime_voice_chat.language_options import (
+    asr_language_options,
+    canonical_tts_language,
+    resolve_language_option,
+    tts_language_options,
+)
 from realtime_voice_chat.player import StreamPlayer
 from realtime_voice_chat.service import (
     DEFAULT_SYSTEM_PROMPT,
@@ -45,8 +50,6 @@ LOCAL_ASR_URLS = {
     "whisper": DEFAULT_LOCAL_ASR_URL,
     "qwen3": QWEN3_LOCAL_ASR_URL,
 }
-#: 兼容老用户的遗留 LLM 密钥（模型与 API 未配置时的回退）
-LEGACY_LLM_SECRET = "voice_chat/llm_key"
 DEFAULT_LLM_BASE_URL = "https://api.deepseek.com"
 DEFAULT_LLM_CHAT_PATH = "/v1/chat/completions"
 DEFAULT_LLM_MODEL = "deepseek-flash"
@@ -93,12 +96,53 @@ def resolve_asr_url(config, backend: str = "whisper") -> str:
     return str(raw or "").strip() or default_local_asr_url(backend)
 
 
-def resolve_asr_language(config) -> str:
+def local_endpoint_alive(url: str, *, timeout: float = 0.05) -> bool:
+    """回环地址上的本地语音端点是否在监听（启动前预检用；非回环地址不探测）。
+
+    仅用于显存门判定该本地后端不可用时：若端口已在监听（外部自启/残留服务），
+    说明服务已在运行，不应再弹「显存不足不可用」。超时默认 50ms——本机实测
+    开放端口 <1ms 返回，未监听端口 Windows 回环会等到超时，只在少数降级预检
+    才会走到这里。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        import socket
+        from urllib.parse import urlparse
+
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        host = str(parsed.hostname or "").strip().lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, int(port)), timeout=float(timeout)):
+            return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def resolve_asr_language(config, backend: str = DEFAULT_ASR_BACKEND) -> str:
+    """按识别后端收口语言码：云端仅中英，本地支持中/英/日，未知值回落 zh。"""
     try:
         raw = config.get("voice_chat_asr_language")
     except Exception:
         raw = ""
-    return str(raw or "").strip() or "zh"
+    return resolve_language_option(
+        asr_language_options(backend), raw, "zh")
+
+
+def resolve_tts_language(config, backend: str = DEFAULT_TTS_BACKEND) -> str:
+    """按合成后端解析语言码：本地只收 GPT-SoVITS 支持的语种，云端纠正大小写。"""
+    try:
+        raw = config.get("voice_chat_tts_language")
+    except Exception:
+        raw = ""
+    key = str(backend or DEFAULT_TTS_BACKEND).strip().lower()
+    if key == "gpt_sovits":
+        return resolve_language_option(
+            tts_language_options("gpt_sovits"), raw, "zh")
+    return canonical_tts_language(raw)
 
 
 def _chat_active_provider(config):
@@ -131,8 +175,7 @@ def _provider_api_key(config, provider, secrets=None) -> str:
     if not key:
         key = str(getattr(provider, "api_key", "") or "").strip()
     if not key:
-        # 统一凭据解析：同端点其它 Provider 共用密钥 / 遗留 voice_chat/llm_key，
-        # 与聊天窗、快速对话、看看屏幕、截图问答同一口径。
+        # 统一凭据解析：同端点其它 Provider 共用密钥，与聊天窗/快速对话等同一口径。
         try:
             from pet.chat.ai_context import resolve_api_key
 
@@ -144,21 +187,11 @@ def _provider_api_key(config, provider, secrets=None) -> str:
 
 
 def resolve_llm_key(config, *, secrets=None) -> str:
-    """统一解析语音对话使用的 LLM 密钥（与 AI 对话共用当前 provider）。
-
-    优先当前 chat active provider 的密钥（keyring + provider.api_key），
-    空则回退遗留 ``voice_chat/llm_key``（老用户兼容）。
-    """
+    """统一解析语音对话使用的 LLM 密钥（与 AI 对话共用当前 provider）。"""
     provider = _chat_active_provider(config)
     if provider is not None:
-        key = _provider_api_key(config, provider, secrets)
-        if key:
-            return key
-    try:
-        store = secrets if secrets is not None else tts_secrets
-        return str(store.get(LEGACY_LLM_SECRET) or "").strip()
-    except Exception:
-        return ""
+        return _provider_api_key(config, provider, secrets)
+    return ""
 
 
 def _safe_float(value, default: float) -> float:
@@ -209,22 +242,8 @@ def resolve_llm_provider(config, *, secrets=None, log=print):
                     getattr(provider, "reasoning_effort", "high"),
                     REASONING_EFFORTS, "high"),
             )
-    legacy_key = ""
-    try:
-        store = secrets if secrets is not None else tts_secrets
-        legacy_key = str(store.get(LEGACY_LLM_SECRET) or "").strip()
-    except Exception:
-        legacy_key = ""
-    if not legacy_key:
-        raise VoiceChatUnavailable(
-            "缺少模型 API Key：请在设置页「模型与 API → 对话模型」配置")
-    return ProviderConfig(
-        "deepseek", name="DeepSeek", base_url=DEFAULT_LLM_BASE_URL,
-        chat_path=DEFAULT_LLM_CHAT_PATH, model=DEFAULT_LLM_MODEL,
-        api_key_ref=LEGACY_LLM_SECRET, api_key=legacy_key,
-        temperature=0.7, max_tokens=512,
-        thinking="auto", reasoning_effort="high",
-    )
+    raise VoiceChatUnavailable(
+        "缺少模型 API Key：请在设置页「模型与 API → 对话模型」配置")
 
 
 def configured_gpu_gate(config, *, memory_probe=None, explicit_asr: bool = True,
@@ -548,9 +567,10 @@ def build_voice_chat_service(config, *, log=print, memory_service=None,
     asr_backend = resolve_asr_backend(config, log=log)
     is_local_asr = is_local_asr_backend(asr_backend)
     asr_url = resolve_asr_url(config, asr_backend)
-    asr_language = resolve_asr_language(config)
+    asr_language = resolve_asr_language(config, asr_backend)
 
     backend = resolve_tts_backend(config, log=log)
+    tts_language = resolve_tts_language(config, backend)
     doubao_key = tts_secrets.get("voice_chat/doubao_key")
     needs_doubao_key = asr_backend == DEFAULT_ASR_BACKEND or backend == "doubao_cloud"
     if needs_doubao_key and not doubao_key:
@@ -571,12 +591,12 @@ def build_voice_chat_service(config, *, log=print, memory_service=None,
             url=config.get("voice_chat_tts_url") or "http://127.0.0.1:9880",
             ref_audio=ref_audio,
             prompt_text=config.get("voice_chat_tts_ref_text") or "",
-            text_lang=config.get("voice_chat_tts_language") or "zh",
+            text_lang=tts_language,
         )
     else:
         tts = DoubaoCloudTts(
             asr_key, voice_id=config.get("voice_chat_tts_voice") or _DEFAULT_CLOUD_VOICE,
-            language=config.get("voice_chat_tts_language") or "zh")
+            language=tts_language)
 
     # 人设入口：与聊天窗/快速对话/看看屏幕共用同一个有效人设（角色 manifest
     # 人设优先，其次「AI 与对话 → 人设」全局提示词）。自定义人设 + 恒定语音

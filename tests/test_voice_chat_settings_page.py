@@ -475,12 +475,62 @@ def test_persona_row_removed_from_voice_chat_page(make_page):
     assert cfg.data["chat"]["default_system_prompt"] == "你是傲娇的猫娘小咪"
 
 
-def test_asr_language_hint_does_not_promise_auto_mixed_language(make_page):
-    page, _ = make_page()
+def _combo_codes(select):
+    return [select.itemData(i) for i in range(select.count())]
+
+
+def test_asr_language_options_follow_backend_and_hint(make_page):
+    page, cfg = make_page()
+    assert _combo_codes(page.asr_language_select) == ["zh", "en"]
     hint = page.rows["voice_chat_asr_language"].hint_label.text()
-    assert "自动识别" not in hint and "中英夹杂" not in hint
-    assert [page.asr_language_select.itemData(i)
-            for i in range(page.asr_language_select.count())] == ["zh", "en"]
+    assert hint == "支持中文、英语。"
+
+    page.asr_backend_select.setCurrentData("qwen3")
+    QApplication.processEvents()
+    qwen_codes = _combo_codes(page.asr_language_select)
+    assert qwen_codes == ["zh", "en", "ja"]
+    assert "中文、英语、日语" in page.rows["voice_chat_asr_language"].hint_label.text()
+    page.asr_language_select.setCurrentData("ja")
+    page.apply_model_to_config()
+    assert cfg.data["voice_chat_asr_language"] == "ja"
+
+    page.asr_backend_select.setCurrentData("doubao_cloud")
+    QApplication.processEvents()
+    assert _combo_codes(page.asr_language_select) == ["zh", "en"]
+    assert page.asr_language_select.currentData() == "zh", "ja 不在云端实时列表 → 回落默认"
+
+    page.asr_backend_select.setCurrentData("whisper")
+    QApplication.processEvents()
+    assert _combo_codes(page.asr_language_select) == ["zh", "en", "ja"]
+    assert "中文、英语、日语" in page.rows["voice_chat_asr_language"].hint_label.text()
+
+
+def test_tts_language_options_are_complete_and_follow_backend(make_page):
+    page, cfg = make_page()
+    cloud_codes = _combo_codes(page.tts_language_select)
+    assert cloud_codes == ["zh", "en", "ja"]
+    assert page.rows["voice_chat_tts_language"].hint_label.text() == "支持中文、英语、日语。"
+    page.tts_language_select.setCurrentData("ja")
+    page.apply_model_to_config()
+    assert cfg.data["voice_chat_tts_language"] == "ja"
+
+    page.tts_backend_select.setCurrentData("gpt_sovits")
+    QApplication.processEvents()
+    local_codes = _combo_codes(page.tts_language_select)
+    assert local_codes == ["zh", "en", "ja"]
+    assert "GPT-SoVITS" in page.rows["voice_chat_tts_language"].hint_label.text()
+    assert page.tts_language_select.currentData() == "ja"
+    page.tts_language_select.setCurrentData("ja")
+    page.apply_model_to_config()
+    assert cfg.data["voice_chat_tts_language"] == "ja"
+
+
+def test_saved_legacy_dialect_code_falls_back_to_chinese(make_page):
+    page, cfg = make_page({"voice_chat_tts_language": "zh-cn-x-beijing"})
+    assert page.tts_language_select.currentData() == "zh"
+    assert page.tts_language_select.currentText() == "中文"
+    page.apply_model_to_config()
+    assert cfg.data["voice_chat_tts_language"] == "zh"
 
 
 def test_clear_context_button_clears_saved_history_and_is_ui_only(make_page, tmp_path, monkeypatch):
@@ -589,7 +639,7 @@ def test_legacy_llm_key_ui_removed_and_not_written(make_page, monkeypatch):
         assert not hasattr(page, "llm_key_edit")
         assert not hasattr(page, "llm_secret_edit")
         page.apply_to_config()
-        assert settings_page.LLM_KEY_REF not in saved
+        assert "voice_chat/llm_key" not in saved
         assert "voice_chat_llm_api_key" not in cfg.data
     finally:
         page.close()

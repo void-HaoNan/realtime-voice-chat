@@ -346,7 +346,6 @@ class ModernSettingsDialog(QDialog):
         sidebar_layout.setSpacing(3)
         # 「保存并退出」的图标 / 保存时机 tooltip / 焦点旗标都在控件库里（本文件有行数预算）。
         self.save_exit_button = settings_save_exit_button(sidebar_pane, self._save)
-        sidebar_layout.addWidget(self.save_exit_button)
         self.search_edit = QLineEdit(sidebar_pane)
         self.search_edit.setObjectName("settingsSearch")
         self.search_edit.setPlaceholderText("搜索设置…")
@@ -368,8 +367,9 @@ class ModernSettingsDialog(QDialog):
         # 导航行距 1px：与上面的侧栏间距一起把能力域收进默认窗口高度。
         self.sidebar.setSpacing(1)
         sidebar_layout.addWidget(self.sidebar, 1)
-        # 全局兜底入口（命令而非偏好项，故放侧栏底部；实现在 settings_reset_defaults.py）。
-        settings_reset_defaults.create_reset_button(self, sidebar_layout)
+        # 侧栏底部：唯一主按钮「保存并退出」→「更多」菜单（重置动作）→ 版本号。
+        sidebar_layout.addWidget(self.save_exit_button)
+        settings_reset_defaults.create_more_menu(self, sidebar_layout)
         self.version_footer = QLabel(f"版本 v{__version__}", sidebar_pane)
         self.version_footer.setObjectName("settingsVersion")
         self.version_footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -629,8 +629,8 @@ class ModernSettingsDialog(QDialog):
                     ),
                     SettingRow(
                         "dialogue_scope",
-                        "专属文案对象(仅在自定义模式生效)",
-                        "下方逐事件编辑针对的对象：默认（全局文案）或某 Agent 的专属文案。留空的事件自动沿用全局（或默认模式）文案。",
+                        "专属文案对象",
+                        "仅「自定义台词」模式生效；选择逐事件文案针对的对象。",
                         self.dialogue_scope_select,
                         stacked=True,
                     ),
@@ -1606,6 +1606,7 @@ class ModernSettingsDialog(QDialog):
                 return
 
     def _page_shell(self, title: str, content: QWidget) -> QWidget:
+        settings_page_guide.hide_duplicate_page_heading(content, title)
         # 默认最大阅读宽度见 CONTENT_READING_MAX_WIDTH；「菜单」域的内容自己声明更宽的值。
         content_max_width = int(content.property("contentMaxWidth") or CONTENT_READING_MAX_WIDTH)
         page = _SettingsPageShell(content_max_width, self.pages)
@@ -1614,6 +1615,7 @@ class ModernSettingsDialog(QDialog):
         layout.setSpacing(12)
         heading_host = QWidget(page)
         heading_host.setObjectName("pageHeader")
+        heading_host.setProperty("scrolled", False)
         heading_host.setMaximumWidth(content_max_width)
         heading_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         heading_layout = QVBoxLayout(heading_host)

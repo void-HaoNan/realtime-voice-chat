@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """记忆写入策略与信任隔离（P1-M3，纯函数层）。
 
-对齐 ``docs/OPTIMIZATION-PLAN-2026-12-19.md`` §3.2「写入管线 / 信任 / 触达」：
+写入管线 / 信任 / 触达口径：
 
 - 操作：``ADD / UPDATE / SUPERSEDE / FORGET / NOOP``；冲突更新旧条
   ``status=superseded, valid_to=now, superseded_by=new.id``；只有用户明确要求

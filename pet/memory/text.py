@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """记忆系统 P1 的纯文本工具层：关键词、衰减/重要性、时间感知与渲染。
 
-纯标准库、零 Qt、零第三方依赖；不 import ``pet.chat``。对齐
-``docs/OPTIMIZATION-PLAN-2026-12-19.md`` §3.2：
+纯标准库、零 Qt、零第三方依赖；不 import ``pet.chat``。
 - 关键词：CJK bigram + 拉丁/数字 token（版本号整串 + 相邻段 bigram）；
 - 衰减：14 天半衰期（``0.5 ** (age_days / 14)``）；
 - importance：显式数值优先，否则 manual=1.2 / 其他=1.0，lesson 层恒 ×1.3；
@@ -335,12 +334,6 @@ def archive_stale_topics(entries: list[dict[str, Any]], now: datetime | None = N
             entry["archived"] = True
             changed = True
     return changed
-
-
-# 旧 ``pet.chat.memory_recall`` 符号兼容别名（供迁移期 re-export / 测试对齐）。
-_entry_key = entry_key
-_now = now_of
-_entry_time = entry_time
 
 
 def render_entry_text(

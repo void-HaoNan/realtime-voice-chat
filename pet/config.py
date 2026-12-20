@@ -457,7 +457,7 @@ def _default_chat_data():
                 "name": "DeepSeek",
                 "base_url": "https://api.deepseek.com",
                 "chat_path": "/v1/chat/completions",
-                "model": "deepseek-v4-flash",
+                "model": "deepseek-flash",
                 "api_key_ref": "provider/openai-main",
                 "api_key": "",
                 "timeout": 60.0,
@@ -682,8 +682,10 @@ def _clean_voice_chat_choice(value, allowed, default: str) -> str:
 
 
 def _clean_voice_chat_language(value) -> str:
-    """语言码：空/非字符串回 ``zh``（本项目的既定对话语言）。"""
-    return _clean_voice_chat_text(value, 16).lower() or "zh"
+    """语言码：只保留中文/英文/日语；旧方言码与未知值回落中文。"""
+    from realtime_voice_chat.language_options import normalize_language_code
+
+    return normalize_language_code(value, "zh")
 
 
 def _clean_character_profiles(value) -> dict:
@@ -1154,7 +1156,7 @@ class Config:
             "festival_custom_quotes_cn": "",  # 自定义中文文案（一行一条，追加到内置库）
             "festival_custom_quotes_west": "",  # 自定义西文文案（一行一条，追加到内置库）
             # 每日一签（设置页在「互动 · 趣味」标签）。**纯日期驱动、零个人信息**：签只跟
-            # 日期有关，不碰生日/坐标这类字段，因此不需要隐私守卫（见 DEV-HANDOVER 的隐私铁律）。
+            # 日期有关，不碰生日/坐标这类字段，因此不需要隐私守卫（见 PRIVACY.md）。
             # 总开关**默认开**：与报时/节日不同，它是用户主动拉取的（不点不出声、
             # 不主动冒泡），默认关只会让第一次点击撞上一句"功能已关闭"（天气同口径）。
             "divination_enabled": True,

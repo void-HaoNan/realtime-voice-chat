@@ -5,8 +5,7 @@
 编排 + 图标/分组）以 PetWindow 的方法面为输入；本类把这套面映射到 OverlayShell
 + 被点 sprite + 行为控制器，使**同一个建造器原样复用**——菜单结构只写一次
 （在 context_menus 里），窗口路径与 overlay 路径语义逐点一致，overlay 不再自带
-一份会漂移的硬编码布局。旧版扁平布局及它的模板分发已于 2026-10-08 全量退役
-（见 docs/PR-REPORT-LEGACY-MENU-RETIREMENT-2026-10-08.md）。
+一份会漂移的硬编码布局。
 
 样式安装与 ``pet/context_menu.py::populate_context_menu`` 逐条对齐（现代外观 /
 勾选指示 / 响应式样式 / 停留交互），两条路径出的菜单因此长得一样。

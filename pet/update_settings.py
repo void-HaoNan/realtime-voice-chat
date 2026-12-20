@@ -79,20 +79,18 @@ def build_update_manager(
     config=None,
     *,
     cache_dir=None,
-    packs_index=None,
     plugins_dir=None,
     plugin_index=None,
     include_chat: bool = True,
     **kwargs,
 ) -> updater.UpdateManager:
-    """构造三通道更新管理器（应用/服务包/插件）。"""
+    """构造两通道更新管理器（应用/插件）。"""
     if cache_dir is None:
         base = getattr(config, "dir", None) if config is not None else None
         cache_dir = updater.update_cache_dir(base)
     return updater.UpdateManager(
         config=config,
         cache_dir=cache_dir,
-        packs_index=packs_index,
         plugins_dir=plugins_dir,
         plugin_index=plugin_index,
         include_chat=include_chat,
@@ -173,7 +171,7 @@ def load_channel_statuses(
     include_chat: bool = True,
     **manager_kwargs,
 ) -> dict:
-    """查询三通道更新状态（应用/服务包/插件），返回 ``{channel: UpdateChannelStatus}``。"""
+    """查询更新通道状态（应用/插件），返回 ``{channel: UpdateChannelStatus}``。"""
     manager = build_update_manager(config, include_chat=include_chat, **manager_kwargs)
     return manager.check_all(force=force)
 
@@ -270,7 +268,7 @@ class UpdatePage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(16)
         intro = QLabel(
-            f"当前版本 v{__version__}。更新检查会优先使用 GitHub API，连接失败时自动切换到 CDN 镜像。",
+            f"当前版本 v{__version__}。检查更新会优先使用 GitHub，失败时切到 CDN 镜像。",
             self,
         )
         intro.setWordWrap(True)
@@ -326,7 +324,7 @@ class UpdatePage(QWidget):
         channels_layout = QVBoxLayout(channels_card)
         channels_layout.setContentsMargins(16, 14, 16, 14)
         channels_layout.setSpacing(6)
-        channels_title = QLabel("更新通道状态（应用 / 服务包 / 插件）", channels_card)
+        channels_title = QLabel("更新通道状态（应用 / 插件）", channels_card)
         channels_title.setObjectName("updateChannelsTitle")
         channels_layout.addWidget(channels_title)
         self.channel_labels: dict[str, QLabel] = {}
@@ -346,16 +344,11 @@ class UpdatePage(QWidget):
         self.check_all_button = QPushButton("检查全部通道", channels_card)
         self.check_all_button.setObjectName("checkAllChannelsButton")
         self.check_all_button.clicked.connect(self.check_all_channels)
-        self.update_service_pack_button = QPushButton("更新服务包", channels_card)
-        self.update_service_pack_button.setObjectName("updateServicePackButton")
-        self.update_service_pack_button.setEnabled(False)
-        self.update_service_pack_button.clicked.connect(self.update_service_packs)
         self.update_plugin_button = QPushButton("更新插件", channels_card)
         self.update_plugin_button.setObjectName("updatePluginButton")
         self.update_plugin_button.setEnabled(False)
         self.update_plugin_button.clicked.connect(self.choose_and_update_plugin)
         channel_actions.addWidget(self.check_all_button)
-        channel_actions.addWidget(self.update_service_pack_button)
         channel_actions.addWidget(self.update_plugin_button)
         channel_actions.addStretch(1)
         channels_layout.addLayout(channel_actions)
@@ -548,7 +541,7 @@ class UpdatePage(QWidget):
             kwargs["app_fetcher"] = self._app_fetcher
         return build_update_manager(self.config, include_chat=self.include_chat, **kwargs)
 
-    # ------------------------------------------------------------ 三通道状态/操作
+    # ------------------------------------------------------------ 更新通道状态/操作
     def _load_cached_channels(self) -> None:
         try:
             manager = self.update_manager()
@@ -594,26 +587,6 @@ class UpdatePage(QWidget):
                 return None
         return status
 
-    def _service_pack_update_ids(self, status=None) -> list[str]:
-        status = self._normalize_status(
-            "service_pack", status if status is not None else self._channel_statuses.get("service_pack"))
-        if status is None:
-            return []
-        details = getattr(status, "details", None)
-        items = details.get("items") if isinstance(details, dict) else None
-        ids: list[str] = []
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            if item.get("state") != "update_available":
-                continue
-            if item.get("installed") is False or item.get("can_update") is False:
-                continue
-            pack_id = str(item.get("pack_id") or "").strip()
-            if pack_id and pack_id not in ids:
-                ids.append(pack_id)
-        return ids
-
     def _plugin_update_ready_items(self, status=None) -> list[dict]:
         status = self._normalize_status(
             "plugin", status if status is not None else self._channel_statuses.get("plugin"))
@@ -643,8 +616,6 @@ class UpdatePage(QWidget):
     def _update_channel_buttons(self) -> None:
         busy = self._channels_busy or self._channel_action_busy
         self.check_all_button.setEnabled(not busy)
-        self.update_service_pack_button.setEnabled(
-            not busy and bool(self._service_pack_update_ids()))
         self.update_plugin_button.setEnabled(
             not busy and bool(self._plugin_update_ready_items()))
 
@@ -723,43 +694,6 @@ class UpdatePage(QWidget):
         if accepts:
             kwargs["progress"] = progress
         return fn(*args, **kwargs)
-
-    def update_service_packs(self) -> bool:
-        if self._channels_busy or self._channel_action_busy:
-            return False
-        pack_ids = self._service_pack_update_ids()
-        if not pack_ids:
-            self.channels_action_label.setText("没有可更新的服务包。")
-            return False
-        self._set_channel_action_busy(True, "正在更新服务包…")
-        try:
-            manager = self.update_manager()
-        except Exception as exc:  # noqa: BLE001
-            self._on_channel_action_finished(exc)
-            return False
-
-        def report_progress(payload) -> None:
-            _safe_emit(self, "channel_progress", payload)
-
-        def worker() -> None:
-            try:
-                results = []
-                for pack_id in pack_ids:
-                    result = self._call_with_optional_progress(
-                        manager.update_service_pack, pack_id, consent=True,
-                        progress=report_progress)
-                    if isinstance(result, dict):
-                        results.append(result)
-                    else:
-                        results.append({"message": str(result or "")})
-                outcome = {"channel": "service_pack", "results": results, "ok": True}
-            except Exception as exc:  # noqa: BLE001
-                logging.exception("设置页更新服务包失败")
-                outcome = exc
-            _safe_emit(self, "channel_action_finished", outcome)
-
-        threading.Thread(target=worker, daemon=True, name="pet-settings-update-packs").start()
-        return True
 
     def choose_and_update_plugin(self) -> bool:
         if self._channels_busy or self._channel_action_busy:

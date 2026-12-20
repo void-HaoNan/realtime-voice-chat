@@ -87,9 +87,8 @@ def _make_wizard(config):
 
 
 def _goto_provider_page(wizard):
-    wizard.next_button.click()  # welcome -> template
-    wizard.next_button.click()  # template -> provider
-    assert wizard.stack.currentIndex() == 2
+    wizard.next_button.click()  # welcome -> 服务商与 API Key（合并页）
+    assert wizard.stack.currentIndex() == 1
 
 
 def _close_wizard(wizard):
@@ -136,7 +135,7 @@ def test_template_selection_changes_defaults(tmp_path, app):
     try:
         assert wizard.current_template_id() == "deepseek"
         assert wizard.url_edit.text() == "https://api.deepseek.com"
-        assert wizard.model_edit.text() == "deepseek-v4-flash"
+        assert wizard.model_edit.text() == "deepseek-flash"
         assert wizard.name_edit.text() == "DeepSeek"
 
         assert wizard.select_template("openai") is True
@@ -151,7 +150,7 @@ def test_template_selection_changes_defaults(tmp_path, app):
         # 通过下拉框切换同样生效
         wizard.template_combo.setCurrentIndex(wizard.template_combo.findData("deepseek"))
         assert wizard.url_edit.text() == "https://api.deepseek.com"
-        assert wizard.model_edit.text() == "deepseek-v4-flash"
+        assert wizard.model_edit.text() == "deepseek-flash"
     finally:
         _close_wizard(wizard)
 
@@ -168,11 +167,11 @@ def test_save_writes_provider_and_key_to_secret_store_without_plaintext(tmp_path
         wizard.model_edit.setText("gpt-4o-mini")
         wizard.api_key_edit.setText("sk-secret-12345")
         _goto_provider_page(wizard)
-        assert wizard.stack.currentIndex() == 2
+        assert wizard.stack.currentIndex() == 1
 
         wizard.next_button.click()
         assert wizard.completed is True
-        assert wizard.stack.currentIndex() == 3
+        assert wizard.stack.currentIndex() == 2
 
         settings = cfg.chat_settings()
         provider = settings.active_config
@@ -209,8 +208,10 @@ def test_keyring_failure_keeps_key_in_memory_only(tmp_path, monkeypatch, app):
         _goto_provider_page(wizard)
         wizard.next_button.click()
         assert wizard.completed is True
-        assert wizard.stack.currentIndex() == 3  # 语音配置页
-        wizard.next_button.click()  # 语音默认豆包云（Key 留空）→ 摘要
+        assert wizard.stack.currentIndex() == 2  # 语音输入页
+        wizard.next_button.click()  # 语音输入默认豆包云（Key 留空）→ 语音合成
+        assert wizard.stack.currentIndex() == 3
+        wizard.next_button.click()  # 语音合成默认豆包云（Key 留空）→ 摘要
         assert wizard.stack.currentIndex() == 4
         provider = cfg.chat_settings().active_config
         assert provider.api_key == "sk-memory-only"
@@ -265,7 +266,7 @@ def test_test_connection_uses_provisional_draft_without_saving(tmp_path, monkeyp
         assert draft.api_key == "sk-draft"
         # 测试连接不落盘、不改配置
         assert cfg.get("onboarding_version") == 0
-        assert cfg.chat_settings().active_config.model == "deepseek-v4-flash"
+        assert cfg.chat_settings().active_config.model == "deepseek-flash"
         assert not (cfg.dir / "config.json").exists()
     finally:
         _close_wizard(wizard)
@@ -306,8 +307,10 @@ def test_test_failure_allows_save_with_warning_and_retry_or_later(tmp_path, monk
         # 失败后仍可保存（Q3 A）
         wizard.next_button.click()
         assert wizard.completed is True
-        assert wizard.stack.currentIndex() == 3  # 进入语音配置页
-        wizard.next_button.click()  # 语音默认豆包云（Key 留空）→ 摘要
+        assert wizard.stack.currentIndex() == 2  # 进入语音输入页
+        wizard.next_button.click()  # 语音输入默认豆包云（Key 留空）→ 语音合成
+        assert wizard.stack.currentIndex() == 3
+        wizard.next_button.click()  # 语音合成默认豆包云（Key 留空）→ 摘要
         assert wizard.stack.currentIndex() == 4
         assert "连接测试未通过" in wizard.summary_label.text()
         assert cfg.get("onboarding_version") == ONBOARDING_VERSION
@@ -368,8 +371,10 @@ def test_chat_unavailable_graceful_path(tmp_path, monkeypatch, app):
         assert wizard.next_button.text() == "完成并跳过模型配置"
         wizard.next_button.click()
         assert wizard.completed is True
-        assert wizard.stack.currentIndex() == 3  # 进入语音配置页
-        wizard.next_button.click()  # 语音配置（可跳过）→ 摘要
+        assert wizard.stack.currentIndex() == 2  # 进入语音输入页
+        wizard.next_button.click()  # 语音输入（可跳过）→ 语音合成
+        assert wizard.stack.currentIndex() == 3
+        wizard.next_button.click()  # 语音合成（可跳过）→ 摘要
         assert wizard.stack.currentIndex() == 4
         assert "未包含 AI 对话模块" in wizard.summary_label.text()
         assert cfg.get("onboarding_version") == ONBOARDING_VERSION
@@ -410,3 +415,287 @@ def test_startup_schedule_respects_flag_and_enable_chat(tmp_path, monkeypatch, a
     cfg.set("onboarding_version", ONBOARDING_VERSION)
     assert onboarding.schedule_onboarding_on_startup(
         FakeShell(cfg), enable_chat=True, delay_ms=0) is False
+
+# ---------------------------------------------------------------- 获取模型列表
+def test_provider_page_fetch_models_uses_draft_and_fills_model_without_saving(
+    tmp_path, monkeypatch, app
+):
+    seen = []
+
+    def fake_fetch(provider, *, capability="chat", timeout=10.0):
+        seen.append(
+            (
+                provider.name,
+                provider.base_url,
+                provider.api_key,
+                provider.model,
+                capability,
+                timeout,
+            )
+        )
+        return chat_providers.ModelListResult(
+            True, ["gpt-4o-mini", "gpt-4o"], "", capability
+        )
+
+    monkeypatch.setattr(chat_providers, "fetch_model_list", fake_fetch)
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        assert wizard.select_template("openai") is True
+        wizard.name_edit.setText("我的兼容服务")
+        wizard.url_edit.setText("https://relay.example.com/v1")
+        wizard.model_edit.setText("old-model")
+        wizard.api_key_edit.setText("sk-draft-1234")
+        _goto_provider_page(wizard)
+        assert wizard.fetch_models_button.isEnabled() is True
+        assert wizard.fetch_models_button.text() == "获取模型列表"
+        wizard.fetch_models_button.click()
+        dialog = wizard._model_dialog
+        assert dialog is not None
+        assert _wait_until(lambda: dialog.list_widget.count() == 2)
+        assert seen == [
+            (
+                "我的兼容服务",
+                "https://relay.example.com/v1",
+                "sk-draft-1234",
+                "old-model",
+                "chat",
+                chat_providers.MODELS_TIMEOUT,
+            )
+        ]
+        assert dialog.list_widget.item(0).text() == "gpt-4o-mini"
+        assert dialog.apply_button.isEnabled() is True
+        dialog.list_widget.setCurrentRow(1)
+        dialog.apply_button.click()
+        assert wizard.model_edit.text() == "gpt-4o"
+        assert "已选择模型：gpt-4o" in wizard.test_result_label.text()
+        # 拉取与选择都用草稿，不落盘、不改已保存配置
+        assert cfg.get("onboarding_version") == 0
+        assert cfg.chat_settings().active_config.model == "deepseek-flash"
+        assert not (cfg.dir / "config.json").exists()
+    finally:
+        _close_wizard(wizard)
+
+
+def test_fetch_models_failure_keeps_manual_model_and_allows_cancel(
+    tmp_path, monkeypatch, app
+):
+    def failing_fetch(provider, *, capability="chat", timeout=10.0):
+        return chat_providers.ModelListResult(
+            False,
+            [],
+            "API Key 无效或无权限（HTTP 401），请检查 API Key 是否正确",
+            capability,
+        )
+
+    monkeypatch.setattr(chat_providers, "fetch_model_list", failing_fetch)
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        assert wizard.select_template("openai") is True
+        wizard.url_edit.setText("https://relay.example.com/v1")
+        wizard.model_edit.setText("manual-model")
+        wizard.api_key_edit.setText("sk-bad")
+        _goto_provider_page(wizard)
+        wizard.fetch_models_button.click()
+        dialog = wizard._model_dialog
+        assert dialog is not None
+        assert _wait_until(lambda: dialog.retry_button.isEnabled())
+        assert "API Key 无效或无权限" in dialog.status_label.text()
+        assert dialog.apply_button.isEnabled() is False
+        dialog.cancel_button.click()
+        assert wizard.model_edit.text() == "manual-model"
+    finally:
+        _close_wizard(wizard)
+
+
+def test_fetch_models_without_key_reports_missing_key_in_dialog(
+    tmp_path, monkeypatch, app
+):
+    _install_fake_secret_store(monkeypatch)
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        assert wizard.select_template("openai") is True
+        wizard.url_edit.setText("https://relay.example.com/v1")
+        wizard.api_key_edit.setText("")
+        _goto_provider_page(wizard)
+        wizard.fetch_models_button.click()
+        dialog = wizard._model_dialog
+        assert dialog is not None
+        assert _wait_until(lambda: dialog.retry_button.isEnabled())
+        assert "未配置 API Key" in dialog.status_label.text()
+        assert dialog.apply_button.isEnabled() is False
+        assert "向导" in dialog.manual_hint.text()
+        dialog.cancel_button.click()
+    finally:
+        _close_wizard(wizard)
+
+
+def test_fetch_models_button_disabled_when_chat_module_missing(tmp_path, monkeypatch, app):
+    monkeypatch.setattr(onboarding, "_load_chat_models", lambda: None)
+    monkeypatch.setattr(onboarding, "_resolve_fetch_model_list", lambda: (None, 10.0))
+    monkeypatch.setattr(onboarding, "_resolve_model_list_dialog_cls", lambda: None)
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        assert wizard.fetch_models_button.isEnabled() is False
+        _goto_provider_page(wizard)
+        assert wizard._open_model_list_dialog() is None
+        assert wizard._model_dialog is None
+        assert "无法获取模型列表" in wizard.test_result_label.text()
+    finally:
+        _close_wizard(wizard)
+
+# ---------------------------------------------------------------- UI 重构（步骤条 / 卡片 / 链接 / 清单）
+def test_wizard_stepper_states_follow_pages_and_click_back(tmp_path, app):
+    from PySide6.QtCore import Qt as _Qt
+    from PySide6.QtTest import QTest
+
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        assert len(wizard._step_buttons) == 5
+        assert [b.label.text() for b in wizard._step_buttons] == [
+            "欢迎", "服务商与 API Key", "语音输入", "语音合成", "完成"]
+
+        def states():
+            return [b.property("state") for b in wizard._step_buttons]
+
+        assert states() == ["active", "todo", "todo", "todo", "todo"]
+        _goto_provider_page(wizard)
+        assert wizard.stack.currentIndex() == 1
+        assert states() == ["done", "active", "todo", "todo", "todo"]
+        # 还没走到的步骤不能跳过去
+        wizard._on_step_clicked(4)
+        assert wizard.stack.currentIndex() == 1
+        # 已走过的步骤可真实点击返回
+        QTest.mouseClick(wizard._step_buttons[0], _Qt.MouseButton.LeftButton)
+        app.processEvents()
+        assert wizard.stack.currentIndex() == 0
+        assert states() == ["active", "todo", "todo", "todo", "todo"]
+    finally:
+        _close_wizard(wizard)
+
+
+def test_provider_and_template_share_one_page_with_five_steps(tmp_path, app):
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        assert wizard.provider_page is wizard.stack.widget(1)
+        merged = wizard.provider_page
+        # 模板卡片与表单控件在同一页面（沿父链能找到 merged）
+        for widget in (wizard._template_cards["deepseek"], wizard.name_edit,
+                       wizard.url_edit, wizard.model_edit, wizard.api_key_edit,
+                       wizard.fetch_models_button, wizard.test_button):
+            parent = widget
+            while parent is not None and parent is not merged:
+                parent = parent.parentWidget()
+            assert parent is merged, f"{widget} 不在合并页内"
+        wizard.next_button.click()  # welcome -> 合并页
+        assert wizard.stack.currentIndex() == 1
+        wizard._template_cards["openai"].click()
+        assert wizard.current_template_id() == "openai"
+        assert wizard.model_edit.text() == "gpt-4o-mini"
+    finally:
+        _close_wizard(wizard)
+
+
+def test_wizard_template_cards_select_provider_and_sync(tmp_path, app):
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        wizard.next_button.click()  # welcome -> 服务商与 API Key 合并页
+        assert wizard.stack.currentIndex() == 1
+        assert set(wizard._template_cards) == {"deepseek", "openai", "custom"}
+        assert wizard._template_cards["deepseek"].isChecked() is True
+        wizard._template_cards["openai"].click()
+        assert wizard.current_template_id() == "openai"
+        assert wizard.url_edit.text() == "https://api.openai.com"
+        assert wizard.model_edit.text() == "gpt-4o-mini"
+        assert wizard._template_cards["openai"].isChecked() is True
+        assert wizard._template_cards["deepseek"].isChecked() is False
+        assert wizard.select_template("custom") is True
+        assert wizard._template_cards["custom"].isChecked() is True
+        assert wizard.model_edit.text() == ""
+    finally:
+        _close_wizard(wizard)
+
+
+def test_wizard_api_key_visibility_toggle(tmp_path, app):
+    from PySide6.QtWidgets import QLineEdit
+
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        _goto_provider_page(wizard)
+        assert wizard.api_key_edit.echoMode() == QLineEdit.EchoMode.Password
+        wizard.api_key_visible_button.click()
+        assert wizard.api_key_edit.echoMode() == QLineEdit.EchoMode.Normal
+        assert wizard.api_key_visible_button.isChecked() is True
+        wizard.api_key_visible_button.click()
+        assert wizard.api_key_edit.echoMode() == QLineEdit.EchoMode.Password
+    finally:
+        _close_wizard(wizard)
+
+
+def test_voice_cards_click_and_official_site_link(tmp_path, app):
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        _goto_provider_page(wizard)
+        wizard.next_button.click()
+        assert wizard.stack.currentIndex() == 2
+        link = wizard.asr_doubao_link
+        assert "https://www.volcengine.com/product/voice-tech" in link.text()
+        assert link.openExternalLinks() is True
+        # 默认豆包卡片选中；改选“稍后配置”隐藏输入区；点豆包卡片可重新选中
+        wizard.asr_later_radio.setChecked(True)
+        app.processEvents()
+        assert wizard.asr_doubao_box.isHidden() is True
+        wizard.asr_doubao_card.clicked.emit()
+        app.processEvents()
+        assert wizard.asr_doubao_radio.isChecked() is True
+        assert wizard.asr_doubao_box.isHidden() is False
+        # 语音合成页：同样的豆包官网外链与卡片显隐
+        wizard.next_button.click()
+        assert wizard.stack.currentIndex() == 3
+        assert "https://www.volcengine.com/product/voice-tech" in wizard.tts_doubao_link.text()
+        assert wizard.tts_doubao_link.openExternalLinks() is True
+        wizard.tts_later_radio.setChecked(True)
+        app.processEvents()
+        assert wizard.tts_doubao_box.isHidden() is True
+        wizard.tts_doubao_card.clicked.emit()
+        app.processEvents()
+        assert wizard.tts_doubao_radio.isChecked() is True
+        assert wizard.tts_doubao_box.isHidden() is False
+    finally:
+        _close_wizard(wizard)
+
+
+def test_summary_page_renders_checklist_and_summary_label(tmp_path, app):
+    from PySide6.QtWidgets import QLabel
+
+    cfg = Config(base=tmp_path)
+    wizard = _make_wizard(cfg)
+    try:
+        wizard._populate_summary(
+            name="DeepSeek", base_url="https://api.deepseek.com", model="deepseek-flash")
+        wizard._voice_summary_lines = ["语音：豆包云（已保存豆包语音 Key）"]
+        wizard._go_to_summary()
+        assert wizard.stack.currentIndex() == 4
+        assert [b.property("state") for b in wizard._step_buttons] == [
+            "done", "done", "done", "done", "active"]
+        layout = wizard._summary_checklist_layout
+        assert layout.count() == 3  # 模型行 + API 地址行 + 语音行（空行被跳过）
+        texts = []
+        for i in range(layout.count()):
+            row = layout.itemAt(i).widget()
+            labels = row.findChildren(QLabel, "onboardingSummaryText")
+            assert labels, "每行应有说明文字"
+            texts.append(labels[0].text())
+        assert any("已完成文字聊天配置：DeepSeek（deepseek-flash）" in t for t in texts)
+        assert any("语音：豆包云" in t for t in texts)
+        assert "已保存豆包语音 Key" in wizard.summary_label.text()
+    finally:
+        _close_wizard(wizard)

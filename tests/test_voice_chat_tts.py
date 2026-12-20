@@ -235,5 +235,27 @@ def test_cloud_stream_close_before_iter_closes_response(monkeypatch):
     stream.close()
     assert resp.closed
 
+def test_cloud_tts_normalizes_legacy_language_code(monkeypatch):
+    captured = {}
+
+    class FakeResp:
+        closed = False
+
+        def __iter__(self):
+            return iter([json.dumps({"event": "final"}).encode("utf-8")])
+
+        def close(self):
+            self.closed = True
+
+    def fake_urlopen(req, timeout=None):
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return FakeResp()
+
+    monkeypatch.setattr(tts_mod.urllib.request, "urlopen", fake_urlopen)
+    prov = DoubaoCloudTts("k", language="zh-cn-x-beijing")
+    list(prov.open_stream("你好"))
+    assert captured["body"]["language_code"] == "zh"
+
+
 # 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
 pytestmark = pytest.mark.core

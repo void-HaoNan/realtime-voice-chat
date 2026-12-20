@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -33,6 +32,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import ROLEPLAY_CAST_MAX_CHARS, ROLEPLAY_SCENE_MAX_CHARS
+from ..onboarding_style import make_icon
+from ..provider_templates import PROVIDER_TEMPLATES, TEMPLATE_CARD_TITLES, template_by_id
 from ..settings_widgets import (
     ModernSelect,
     _line_edit,
@@ -41,24 +42,30 @@ from ..settings_widgets import (
     ToggleSwitch,
     ResourcePathPicker,
     ResponsiveActionRow,
+    SettingsPopupMenu,
     SettingsSection,
     SettingRow,
     SettingsCard,
+    configure_settings_action_popup,
 )
+from ..ui_tokens import palette as ui_palette, system_dark as ui_system_dark
 from ..memory.models import LAYERS, normalize_layer
 from ..memory.text import LAYER_LABELS, entry_status, is_archived, layer_of
 from .memory import ChatMemory, memory_path
 from .themes import CHAT_UI_STYLE_LABELS, CHAT_UI_VIEW_ASPECT, theme_names
 from .utils import _safe_emit
+from .model_list_dialog import ModelListDialog
 
 
-def _key_input_box(edit, button, parent) -> QWidget:
-    """密码输入框 + 独立「清除」按钮（密钥三态：空=保留、输入=覆盖、清除=删除）。"""
+def _key_input_box(edit, button, parent, reveal=None) -> QWidget:
+    """密码输入框 + 可选显隐按钮 + 独立「清除」按钮（密钥三态：空=保留、输入=覆盖、清除=删除）。"""
     box = QWidget(parent)
     layout = QHBoxLayout(box)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(8)
-    layout.addWidget(edit)
+    layout.addWidget(edit, 1)
+    if reveal is not None:
+        layout.addWidget(reveal)
     layout.addWidget(button)
     return box
 
@@ -69,172 +76,9 @@ def _model_input_box(edit, button, parent) -> QWidget:
     layout = QHBoxLayout(box)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(8)
-    layout.addWidget(edit)
+    layout.addWidget(edit, 1)
     layout.addWidget(button)
     return box
-
-
-class ModelListDialog(QDialog):
-    """获取 OpenAI 兼容 /models 列表并选择模型；只读草稿，不写配置。"""
-
-    fetch_done = Signal(int, bool, object, str)
-
-    def __init__(
-        self,
-        parent,
-        *,
-        capability: str,
-        provider,
-        fetch_models,
-        timeout: float,
-        title: str,
-    ):
-        super().__init__(parent)
-        self.setObjectName("modelListDialog")
-        self.setWindowTitle(title)
-        self.setModal(False)
-        self.setMinimumWidth(460)
-        self._capability = "vision" if capability == "vision" else "chat"
-        self._provider = provider
-        self._fetch_models = fetch_models
-        self._timeout = timeout
-        self._thread = None
-        self._request_id = 0
-        self.models: list[str] = []
-        self.selected_model = ""
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 18, 18, 18)
-        root.setSpacing(10)
-        self.hint_label = QLabel(
-            "只显示接口实际返回且支持视觉理解的模型；当前模型会保留到选择成功。"
-            if self._capability == "vision"
-            else "只显示接口实际返回的可用对话模型；当前模型会保留到选择成功。",
-            self,
-        )
-        self.hint_label.setWordWrap(True)
-        root.addWidget(self.hint_label)
-        self.status_label = QLabel("正在获取模型列表…", self)
-        self.status_label.setObjectName("modelListStatus")
-        self.status_label.setWordWrap(True)
-        root.addWidget(self.status_label)
-        self.list_widget = QListWidget(self)
-        self.list_widget.setObjectName("modelListWidget")
-        self.list_widget.setMinimumHeight(220)
-        root.addWidget(self.list_widget, 1)
-        self.manual_hint = QLabel(
-            "失败或列表不全时可在设置页手动填写模型 ID；取消不会修改当前模型。", self)
-        self.manual_hint.setWordWrap(True)
-        root.addWidget(self.manual_hint)
-
-        actions = QHBoxLayout()
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(8)
-        self.retry_button = QPushButton("重新获取", self)
-        self.retry_button.setObjectName("modelListRetry")
-        self.retry_button.clicked.connect(self.start_fetch)
-        self.apply_button = QPushButton("使用所选模型", self)
-        self.apply_button.setObjectName("modelListApply")
-        self.apply_button.setEnabled(False)
-        self.apply_button.clicked.connect(self._accept_selection)
-        self.cancel_button = QPushButton("取消", self)
-        self.cancel_button.setObjectName("modelListCancel")
-        self.cancel_button.clicked.connect(self.reject)
-        actions.addWidget(self.retry_button)
-        actions.addStretch(1)
-        actions.addWidget(self.apply_button)
-        actions.addWidget(self.cancel_button)
-        root.addLayout(actions)
-
-        self.list_widget.itemDoubleClicked.connect(lambda *_: self._accept_selection())
-        self.list_widget.currentItemChanged.connect(self._on_current_item_changed)
-        self.fetch_done.connect(self._on_fetch_done)
-        self.start_fetch()
-
-    def _on_current_item_changed(self, current, _previous=None) -> None:
-        self.apply_button.setEnabled(current is not None)
-
-    def start_fetch(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._request_id += 1
-        request_id = self._request_id
-        self.models = []
-        self.list_widget.clear()
-        self.apply_button.setEnabled(False)
-        self.retry_button.setEnabled(False)
-        self.status_label.setText("正在获取模型列表…")
-        self.status_label.setStyleSheet("")
-        self._thread = threading.Thread(
-            target=self._worker,
-            args=(
-                request_id,
-                self._provider,
-                self._capability,
-                self._fetch_models,
-                self._timeout,
-            ),
-            daemon=True,
-            name="pet-model-list-fetch",
-        )
-        self._thread.start()
-
-    def _worker(self, request_id, provider, capability, fetch_models, timeout) -> None:
-        try:
-            result = fetch_models(provider, capability=capability, timeout=timeout)
-            ok = bool(getattr(result, "ok", False))
-            models = list(getattr(result, "models", []) or [])
-            error = str(getattr(result, "error", "") or "")
-        except Exception as exc:  # noqa: BLE001 - 网络/解析/替身异常统一转为可读结果
-            message = str(exc)
-            key = str(getattr(provider, "api_key", "") or "")
-            if key and key in message:
-                message = message.replace(key, "***")
-            ok, models, error = False, [], f"获取模型列表失败：{message}"
-        key = str(getattr(provider, "api_key", "") or "")
-        if key and key in error:
-            error = error.replace(key, "***")
-        _safe_emit(self, "fetch_done", request_id, ok, models, error)
-
-    def _on_fetch_done(self, request_id: int, ok: bool, models, error: str) -> None:
-        if request_id != self._request_id:
-            return
-        self._thread = None
-        self.retry_button.setEnabled(True)
-        if not ok:
-            self.status_label.setText(error or "获取模型列表失败")
-            self.status_label.setStyleSheet("color: #c9362b;")
-            self.apply_button.setEnabled(False)
-            return
-        ids = [str(model) for model in (models or []) if str(model).strip()]
-        self.models = ids
-        self.list_widget.clear()
-        if not ids:
-            empty = (
-                "未获取到支持视觉理解的模型，请检查服务商、API 地址与密钥"
-                if self._capability == "vision"
-                else "未获取到模型，请检查服务商、API 地址与密钥"
-            )
-            self.status_label.setText(empty)
-            self.status_label.setStyleSheet("color: #c9362b;")
-            self.apply_button.setEnabled(False)
-            return
-        for model in ids:
-            self.list_widget.addItem(model)
-        self.list_widget.setCurrentRow(0)
-        self.apply_button.setEnabled(True)
-        self.status_label.setText(f"已获取 {len(ids)} 个模型，选择一个后点「使用所选模型」。")
-        self.status_label.setStyleSheet("color: #16843b;")
-
-    def _accept_selection(self) -> None:
-        item = self.list_widget.currentItem()
-        if item is None:
-            return
-        model = str(item.text() or "").strip()
-        if not model:
-            return
-        self.selected_model = model
-        self.accept()
 
 
 class _AiSettingsPage(QWidget):
@@ -289,12 +133,22 @@ class _AiSettingsPage(QWidget):
         self.key = _line_edit(password=True)
         self.key.setPlaceholderText("留空保留已有 Key；输入新值覆盖")
         self._key_clear_pending = False
+        self.key_visible_btn = QPushButton(self)
+        self.key_visible_btn.setObjectName("aiKeyVisibility")
+        self.key_visible_btn.setCheckable(True)
+        self.key_visible_btn.setFixedSize(32, 32)
+        self.key_visible_btn.setIcon(self._eye_icon(False))
+        self.key_visible_btn.setIconSize(QSize(16, 16))
+        self.key_visible_btn.setToolTip("显示 API Key")
+        self.key_visible_btn.setAccessibleName("显示或隐藏 API Key")
+        self.key_visible_btn.toggled.connect(self._toggle_key_visibility)
         self.clear_key_btn = QPushButton("清除", self)
         self.clear_key_btn.setObjectName("aiClearApiKey")
         self.clear_key_btn.setAccessibleName("清除 API Key")
         self.clear_key_btn.setToolTip("清除已保存的 API Key（保存后生效）")
         self.clear_key_btn.clicked.connect(self._on_clear_key)
-        self.key_box = _key_input_box(self.key, self.clear_key_btn, self)
+        self.key_box = _key_input_box(
+            self.key, self.clear_key_btn, self, self.key_visible_btn)
         self.prompt = QPlainTextEdit(self.settings.default_system_prompt)
         self.prompt.setMinimumSize(240, 80)
         self._prompt_dirty = False
@@ -460,8 +314,21 @@ class _AiSettingsPage(QWidget):
         self.background_fill.currentIndexChanged.connect(self._update_background_visibility)
         self.test_button = QPushButton("测试连接")
         self.test_button.clicked.connect(self._run_test)
-        self.test_result = QLabel("验证当前 Provider、API 地址和凭据是否可用。")
+        self.test_result = QLabel("未测试")
+        self.test_result.setObjectName("aiTestResult")
+        self.test_result.setProperty("tone", "")
         self.test_result.setWordWrap(True)
+        self.test_result.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.test_result.setAccessibleName("连接测试结果")
+        self.test_result.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.test_box = QWidget(self)
+        test_layout = QHBoxLayout(self.test_box)
+        test_layout.setContentsMargins(0, 0, 0, 0)
+        test_layout.setSpacing(8)
+        test_layout.addWidget(self.test_button)
+        test_layout.addWidget(self.test_result, 1)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -470,25 +337,39 @@ class _AiSettingsPage(QWidget):
             self.provider_combo,
             [self.add_provider_btn, self.delete_provider_btn],
         )
-        root.addWidget(SettingsSection("API 列表", [
+        # 对话模型：向导式表单（与首次向导服务商页同一套字段顺序与样式）。
+        root.addWidget(SettingsSection("对话模型", [
             SettingRow(
-                "provider_list", "API 列表",
-                "选择要编辑/切换的模型服务；保存后当前选中项会作为 active_provider 生效。"
-                "添加的副本会沿用当前服务的 API Key，同一地址的模型服务共用 API Key 与「人设」。",
-                provider_row,
+                "provider_list", "服务商", "选择要编辑的服务商；保存后生效。",
+                provider_row, self, form=True,
             ),
-        ], self))
-        root.addWidget(SettingsSection("模型与连接", [
-            SettingRow("provider_name", "Provider 名称", "用于区分当前使用的模型服务。", self.name),
-            SettingRow("api_url", "API 地址", "OpenAI Chat Completions 兼容服务地址。", self.url),
-            SettingRow("model", "模型", "发送请求时使用的模型标识；可手动填写或点「获取模型列表」选择。", self.model_box),
+            SettingRow(
+                "provider_name", "服务商名称", "用于区分不同的模型服务。",
+                self.name, self, form=True,
+            ),
+            SettingRow(
+                "api_url", "API 地址", "兼容 OpenAI 协议的接口地址。",
+                self.url, self, form=True,
+            ),
+            SettingRow(
+                "model", "模型", "模型标识；可手填或点「获取模型列表」选择。",
+                self.model_box, self, form=True,
+            ),
             SettingRow(
                 "api_key", "API Key",
-                "凭据优先保存到系统钥匙串；留空保留已有 Key，点「清除」保存后删除。",
-                self.key_box,
+                "只存系统钥匙串；留空保留，点「清除」可删除。",
+                self.key_box, self, form=True,
             ),
-            SettingRow("system_prompt", "System Prompt", "定义桌宠对话时的身份、语气和行为。", self.prompt, stacked=True),
-            SettingRow("connection_test", "连接测试", self.test_result.text(), self.test_button),
+            SettingRow(
+                "connection_test", "连接测试", "验证地址、模型与 Key 是否可用。",
+                self.test_box, self, form=True,
+            ),
+        ], self))
+        root.addWidget(SettingsSection("人设", [
+            SettingRow(
+                "system_prompt", "人设提示词", "定义它对话时的身份、语气和行为。",
+                self.prompt, stacked=True,
+            ),
         ], self))
         root.addWidget(SettingsSection("场景扮演", [
             SettingRow(
@@ -507,24 +388,23 @@ class _AiSettingsPage(QWidget):
         thinking_web_rows = [
             SettingRow(
                 "thinking_mode", "深度思考",
-                "DeepSeek V4 等思考模型会先推理再回答，思考过程显示在回复上方（可折叠）。"
-                "「跟随模型默认」不额外发送参数；开启后建议把「最大输出 Token」调到 8192 以上。",
+                "开启后模型先推理再回答；「跟随模型默认」不额外传参。",
                 self.thinking_mode,
             ),
-            SettingRow("reasoning_effort", "思考强度", "仅在「开启深度思考」时发送；强度越高越慢、越耗 Token。", self.reasoning_effort),
+            SettingRow("reasoning_effort", "思考强度", "深度思考开启时生效；越高越慢。", self.reasoning_effort),
             SettingRow(
                 "web_search_enabled", "联网搜索",
-                "回答前先由模型判断是否需要查资料，需要时自动搜索并阅读网页，再结合结果回答；闲聊不会触发搜索。",
+                "需要查资料时自动搜索并阅读网页。",
                 self.web_search_enabled,
             ),
             SettingRow(
                 "web_search_engine", "搜索引擎",
-                "百度适合国内直连，DuckDuckGo 通常需要代理，两者互为备用；免 Key 引擎搜索过于频繁会被要求人机验证。需要稳定联网请选博查或 Tavily（付费 API）。",
+                "国内直连用百度；要稳定可选博查或 Tavily（需 Key）。",
                 self.web_search_engine,
             ),
-            SettingRow("web_search_key", "搜索 API Key", "博查 / Tavily 的 API Key，优先保存到系统钥匙串。", self.web_search_key),
-            SettingRow("web_search_max_results", "每次搜索结果数", "单次搜索交给模型的结果条数。", self.web_search_results),
-            SettingRow("web_search_fetch_pages", "允许阅读网页正文", "搜索摘要不够时，允许模型打开网页读取正文（更准，但更慢）。", self.web_search_fetch),
+            SettingRow("web_search_key", "搜索 API Key", "博查 / Tavily 的 API Key，优先存系统钥匙串。", self.web_search_key),
+            SettingRow("web_search_max_results", "结果条数", "每次搜索交给模型的结果条数。", self.web_search_results),
+            SettingRow("web_search_fetch_pages", "阅读网页正文", "打开网页读正文，更准但更慢。", self.web_search_fetch),
         ]
         root.addWidget(SettingsSection("深度思考与联网", thinking_web_rows, self))
         self._reasoning_effort_row = thinking_web_rows[1]
@@ -602,12 +482,12 @@ class _AiSettingsPage(QWidget):
             ),
         ], self))
         vision_rows = [
-            SettingRow("vision_same", "视觉模型复用聊天模型", "开启后自动选择兼容的视觉模型，用于“看看屏幕”。", self.vision_same, parent=self),
-            SettingRow("vision_model", "视觉模型", "关闭复用后使用的多模态模型标识；留空则自动推导，也可点「获取模型列表」筛选。", self.vision_model_box, parent=self),
+            SettingRow("vision_same", "复用聊天模型", "「看看屏幕」自动选兼容视觉模型。", self.vision_same, parent=self),
+            SettingRow("vision_model", "视觉模型", "多模态模型标识；留空自动推导。", self.vision_model_box, parent=self),
             SettingRow("vision_url", "视觉 API 地址", "留空复用聊天服务地址。", self.vision_url, parent=self),
             SettingRow(
                 "vision_key", "视觉 API Key",
-                "留空保留已有视觉 Key（或复用聊天服务凭据）；点「清除」保存后删除。",
+                "留空保留已有 Key；点「清除」保存后删除。",
                 self.vision_key_box,
                 parent=self,
             ),
@@ -619,21 +499,22 @@ class _AiSettingsPage(QWidget):
         # 用户拨动系统通知开关才置脏；连接晚于构造期 setChecked，程序化赋值不置脏。
         self.system_notify_check.toggled.connect(self._on_system_notify_edited)
         self._test_row = self.findChild(SettingRow, "settingRow_connection_test")
-        if self._test_row is not None:
-            self.test_result = self._test_row.hint_label
         root.addWidget(SettingsSection("生成参数（高级）", [
-            SettingRow("timeout", "请求超时", "等待模型服务响应的最长时间。", self.timeout),
-            SettingRow("temperature", "Temperature", "数值越高，回答越随机。", self.temperature),
-            SettingRow("max_tokens", "最大输出 Token", "限制模型单次回复的最大长度；开启深度思考时思考过程也计入，建议 8192 以上。", self.tokens),
+            SettingRow("timeout", "请求超时", "等待模型服务响应的时间。", self.timeout),
+            SettingRow("temperature", "随机程度", "数值越高，回答越随机。", self.temperature),
+            SettingRow("max_tokens", "最大输出 Token", "单次回复最大长度；深度思考建议 8192 以上。", self.tokens),
             SettingRow("skip_ssl", "跳过 SSL 证书验证", "仅用于本地网关或自签名证书。", self.skip_ssl),
         ], self, advanced=True))
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
-        self.add_provider_btn.clicked.connect(self._add_provider)
+        self.add_provider_btn.setToolTip("新建服务商（可选模板或复制当前服务）")
+        self.add_provider_btn.clicked.connect(self._on_add_provider_clicked)
         self.delete_provider_btn.clicked.connect(self._delete_provider)
         self.name.textChanged.connect(lambda *_: self._mark_provider_dirty("name"))
+        self.name.textChanged.connect(lambda *_: self._update_provider_combo_label())
         self.url.textChanged.connect(lambda *_: self._mark_provider_dirty("base_url"))
         self.url.textChanged.connect(lambda *_: self._update_model_fetch_buttons())
         self.model.textChanged.connect(lambda *_: self._mark_provider_dirty("model"))
+        self.model.textChanged.connect(lambda *_: self._update_provider_combo_label())
         self.key.textChanged.connect(self._on_key_text_changed)
         self.key.textChanged.connect(lambda *_: self._update_model_fetch_buttons())
         self.timeout.valueChanged.connect(lambda *_: self._mark_provider_dirty("timeout"))
@@ -831,6 +712,47 @@ class _AiSettingsPage(QWidget):
         model = str(p.model or '').strip()
         return f"{name} · {model}" if model else name
 
+    @staticmethod
+    def _eye_icon(visible: bool):
+        color = ui_palette(ui_system_dark())["text_2"]
+        return make_icon("eye_off" if visible else "eye", color, 16)
+
+    def _toggle_key_visibility(self, checked: bool = False) -> None:
+        visible = bool(checked)
+        self.key.setEchoMode(
+            QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
+        self.key_visible_btn.setIcon(self._eye_icon(visible))
+        self.key_visible_btn.setToolTip("隐藏 API Key" if visible else "显示 API Key")
+
+    def _update_provider_combo_label(self) -> None:
+        if self._loading_provider:
+            return
+        pid = self.provider_combo.currentData()
+        if not pid or pid not in self.settings.providers:
+            return
+        index = self.provider_combo.findData(pid)
+        if index < 0:
+            return
+        name = self.name.text().strip() or str(pid)
+        model = self.model.text().strip()
+        label = f"{name} · {model}" if model else name
+        if self.provider_combo.itemText(index) != label:
+            self.provider_combo.setItemText(index, label)
+
+    def _on_add_provider_clicked(self) -> None:
+        menu = SettingsPopupMenu(self)
+        configure_settings_action_popup(menu)
+        for template in PROVIDER_TEMPLATES:
+            title = TEMPLATE_CARD_TITLES.get(template["id"], template["label"])
+            action = menu.addAction(f"{title} 模板")
+            action.triggered.connect(
+                lambda _checked=False, tid=template["id"]: self._add_provider(tid))
+        menu.addSeparator()
+        copy_action = menu.addAction("复制当前服务")
+        copy_action.triggered.connect(lambda _checked=False: self._add_provider())
+        menu.popup(self.add_provider_btn.mapToGlobal(
+            self.add_provider_btn.rect().bottomLeft()))
+
     def _mark_provider_dirty(self, field: str) -> None:
         if not self._loading_provider:
             self._provider_dirty_fields.add(field)
@@ -969,12 +891,23 @@ class _AiSettingsPage(QWidget):
         self._reset_test_result()
         self._update_provider_buttons()
 
+    def _set_test_tone(self, tone: str) -> None:
+        tone = str(tone or "")
+        if self.test_result.property("tone") == tone:
+            return
+        self.test_result.setProperty("tone", tone)
+        style = self.test_result.style()
+        if style is not None:
+            style.unpolish(self.test_result)
+            style.polish(self.test_result)
+        self.test_result.update()
+
     def _reset_test_result(self) -> None:
         if self._test_thread is not None and self._test_thread.is_alive():
             self.test_result.setText("正在连接模型服务…")
         else:
-            self.test_result.setText("验证当前 Provider、API 地址和凭据是否可用。")
-        self.test_result.setStyleSheet("")
+            self.test_result.setText("未测试")
+        self._set_test_tone("")
 
     def _on_prompt_edited(self) -> None:
         self._prompt_dirty = True
@@ -995,16 +928,27 @@ class _AiSettingsPage(QWidget):
             if candidate not in used:
                 return candidate
 
-    def _add_provider(self) -> None:
+    def _add_provider(self, template_id: str | None = None) -> None:
         self._capture_current_draft()
         base = self.settings.active_config
         new_id = self._new_provider_id()
+        template = template_by_id(template_id) if template_id else None
+        if template is not None:
+            name = str(template.get("name") or base.name)
+            base_url = str(template.get("base_url") or "")
+            model = str(template.get("model") or "")
+            chat_path = str(template.get("chat_path") or base.chat_path)
+        else:
+            name = f"{base.name} 副本"
+            base_url = base.base_url
+            model = base.model
+            chat_path = base.chat_path
         new = self._provider_config_type(
             new_id,
-            name=f"{base.name} 副本",
-            base_url=base.base_url,
-            chat_path=base.chat_path,
-            model=base.model,
+            name=name,
+            base_url=base_url,
+            chat_path=chat_path,
+            model=model,
             api_key_ref=f"provider/{new_id}",
             timeout=base.timeout,
             temperature=base.temperature,
@@ -1020,14 +964,16 @@ class _AiSettingsPage(QWidget):
         # 副本与源 Provider 共用同一套 API 凭据：复制到新 Provider 自己的钥匙串
         # 条目（草稿随保存落盘），否则复制出空 Key 的副本并切为 active 后，聊天窗 /
         # 快速对话/识屏全部 401，只有回退遗留 Key 的语音对话还能用。
-        base_key = str(base.api_key or "").strip()
-        if not base_key:
-            ref = str(base.api_key_ref or "").strip()
-            if ref:
-                try:
-                    base_key = str(self._secret_store_type().get(ref) or "").strip()
-                except Exception:  # noqa: BLE001 - 钥匙串读取失败按无 Key 处理
-                    base_key = ""
+        base_key = ""
+        if template is None:
+            base_key = str(base.api_key or "").strip()
+            if not base_key:
+                ref = str(base.api_key_ref or "").strip()
+                if ref:
+                    try:
+                        base_key = str(self._secret_store_type().get(ref) or "").strip()
+                    except Exception:  # noqa: BLE001 - 钥匙串读取失败按无 Key 处理
+                        base_key = ""
         self.settings.providers[new_id] = new
         self._added_provider_ids.add(new_id)
         self._provider_drafts[new_id] = {
@@ -1403,7 +1349,7 @@ class _AiSettingsPage(QWidget):
         self.test_button.setEnabled(False)
         self.test_button.setText("测试中…")
         self.test_result.setText("正在连接模型服务…")
-        self.test_result.setStyleSheet("")
+        self._set_test_tone("")
         self._test_thread = threading.Thread(
             target=self._run_test_worker,
             args=(provider,),
@@ -1428,11 +1374,11 @@ class _AiSettingsPage(QWidget):
         self.test_button.setEnabled(True)
         self.test_button.setText("测试连接")
         if target is not None and target != self.settings.active_provider:
-            self.test_result.setText("已切换 Provider，本次测试结果已忽略，请重新测试。")
-            self.test_result.setStyleSheet("")
+            self.test_result.setText("已切换服务，本次测试结果已忽略。")
+            self._set_test_tone("")
             return
         self.test_result.setText(message)
-        self.test_result.setStyleSheet("color: #16843b;" if ok else "color: #c9362b;")
+        self._set_test_tone("ok" if ok else "err")
 
     def _edit_roleplay_scene(self) -> None:
         """打开场景卡编辑窗；结果先留在本页，随宿主的 save() 一起按每宠键落盘。"""

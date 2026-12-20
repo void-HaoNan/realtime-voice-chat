@@ -145,15 +145,11 @@ def test_verify_environment_reports_missing_module(verify_runtime, monkeypatch):
 
 
 def _seed_bundle_assets(verify_runtime, root: Path) -> None:
-    """给临时产物种上随包合规文件、服务包索引与桥接插件清单。"""
+    """给临时产物种上随包合规文件与桥接插件清单。"""
     internal = root / "_internal"
     internal.mkdir(parents=True, exist_ok=True)
     for name in verify_runtime.REQUIRED_BUNDLE_DOCS:
         (internal / name).write_text("placeholder\n", encoding="utf-8")
-    packs = internal / "packs"
-    packs.mkdir(parents=True, exist_ok=True)
-    (packs / "index.json").write_text(
-        json.dumps({"schema": 1, "packs": []}), encoding="utf-8")
     bridge = internal / "integrations" / "dsh-pet-bridge"
     bridge.mkdir(parents=True, exist_ok=True)
     (bridge / "package.json").write_text(
@@ -443,15 +439,15 @@ def test_bundle_missing_compliance_assets_fails_with_exit_6(
                for problem in summary["assets"]["problems"])
 
 
-def test_bundle_missing_packs_or_bridge_manifest_fails(
+def test_bundle_missing_bridge_manifest_or_bad_deps_fails(
         verify_runtime, monkeypatch, tmp_path):
     code, summary = _gate_with(verify_runtime, monkeypatch, tmp_path, "linux",
                                set(verify_runtime.MINIMUM_MODULES))
     assert code == 0, summary
-    (tmp_path / "_internal" / "packs" / "index.json").unlink()
+    (tmp_path / "_internal" / "integrations" / "dsh-pet-bridge" / "package.json").unlink()
     code, summary = verify_runtime.verify(tmp_path, tmp_path / "pet")
     assert code == 6, summary
-    assert any("服务包索引" in problem
+    assert any("桥接插件清单" in problem
                for problem in summary["assets"]["problems"])
 
     other = tmp_path / "other"

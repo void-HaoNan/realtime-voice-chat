@@ -27,6 +27,8 @@ _CUSTOM_ICON_CACHE_LIMIT = 64
 #: SETTINGS_SELECTION_ACCENT``，与侧栏那条 3px 左条同一个真值，浅色档为对比度压深过一档）。
 #: 只有设置窗表面（``modernStyle`` 标记）才拿三态；菜单与聊天窗仍拿单态，颜色不变。
 _SETTINGS_ICON_REST: dict[bool, str] = {False: "#595959", True: "#d6d6d6"}
+#: 实心强调色主按钮（保存并退出）上的图标墨色：两档主题都用白色。
+_SETTINGS_ICON_ON_ACCENT = "#ffffff"
 _SETTINGS_ICON_DISABLED: dict[bool, str] = {False: "#a6a8ac", True: "#7e7e82"}
 #: 静息态是画布本身（QIcon 的 Normal 图元），只有这两态是额外覆色出来的。
 _SETTINGS_ICON_MODES = (
@@ -185,12 +187,31 @@ def _settings_system_dark() -> bool:
     return settings_system_dark()
 
 
+def _icon_on_accent(widget) -> bool:
+    """主按钮（实心强调色底）上的图标固定用白色墨，不跟随深浅主题。"""
+    current = widget
+    while current is not None:
+        try:
+            if current.property("settingsIconOnAccent"):
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+        current = current.parent()
+    return False
+
+
 def _settings_icon_states(widget) -> dict[str, str] | None:
     """设置窗内的图标要三态取色；菜单与聊天窗返回 None（保持单态、颜色不变）。"""
     style, dark, settings_surface = _theme_signals(widget)
     if style != "modern" or not settings_surface:
         return None
     dark = bool(dark)
+    if _icon_on_accent(widget):
+        return {
+            "rest": _SETTINGS_ICON_ON_ACCENT,
+            "selected": _SETTINGS_ICON_ON_ACCENT,
+            "disabled": "#a8d1ff",
+        }
     return {
         "rest": _SETTINGS_ICON_REST[dark],
         "selected": _settings_selection_accent(dark),
@@ -265,11 +286,12 @@ def _new_icon_canvas(widget, requested_size: int | None = None):
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.scale(size / 16.0, size / 16.0)
     style, dark = _icon_theme(widget)
-    color = (
-        QColor("#d6d6d6" if dark else "#595959")
-        if style == "modern"
-        else widget.palette().color(widget.foregroundRole())
-    )
+    if _icon_on_accent(widget):
+        color = QColor(_SETTINGS_ICON_ON_ACCENT)
+    elif style == "modern":
+        color = QColor("#d6d6d6" if dark else "#595959")
+    else:
+        color = widget.palette().color(widget.foregroundRole())
     painter.setPen(QPen(color, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     return pixmap, painter, color

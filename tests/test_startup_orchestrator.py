@@ -41,7 +41,13 @@ class FakeConfig:
         return self.data.get(key, default)
 
     def chat_settings(self):
-        return getattr(self, "_chat_settings", None)
+        from types import SimpleNamespace
+
+        custom = getattr(self, "_chat_settings", None)
+        if custom is not None:
+            return custom
+        return SimpleNamespace(active_config=SimpleNamespace(
+            api_key_ref="provider/openai-main", api_key=""))
 
     def set(self, key, value):
         self.data[key] = value
@@ -134,7 +140,7 @@ def make_orch(config=None, *, secrets=None, notify=None, open_settings=None,
               dismiss=None, scheduler=None, clock=None, **kwargs):
     cfg = config if config is not None else FakeConfig()
     secrets = secrets if secrets is not None else FakeSecrets({
-        "voice_chat/llm_key": "llm-key",
+        "provider/openai-main": "llm-key",
         "voice_chat/doubao_key": "doubao-key",
     })
     events = {
@@ -429,7 +435,7 @@ def test_local_asr_does_not_require_doubao_key_when_tts_local(voice_active, hw_r
         "voice_chat_tts_ref_audio": r"D:\ref.wav",
         "voice_chat_tts_service_dir": r"D:\GPT-SoVITS-v5",
     })
-    secrets = FakeSecrets({"voice_chat/llm_key": "llm-key"})
+    secrets = FakeSecrets({"provider/openai-main": "llm-key"})
     orch, _events = make_orch(
         cfg,
         secrets=secrets,

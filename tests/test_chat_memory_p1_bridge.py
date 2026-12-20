@@ -28,7 +28,7 @@ from pet.chat.memory import (
     memory_path,
     memory_payload,
 )
-from pet.chat.memory_recall import TOPIC_ARCHIVE_DAYS
+from pet.memory.text import TOPIC_ARCHIVE_DAYS
 from pet.chat.models import ChatMessage, ChatSettings
 from pet.chat.prompt import PromptBuilder
 from pet.memory import MemoryService
@@ -333,33 +333,6 @@ def test_sqlite_note_recalled_and_sweep_archive_persist(tmp_path):
 
 
 # ---------------------------------------------------------------- memory_recall re-export
-def test_memory_recall_reexports_pet_memory_text_and_retrieval():
-    from pet.chat import memory_recall
-    from pet.memory import retrieval as memory_retrieval
-    from pet.memory import text as memory_text
-
-    for name in (
-        "extract_keywords",
-        "decay",
-        "importance",
-        "is_archived",
-        "archive_stale_topics",
-        "layer_of",
-        "normalize_layer",
-    ):
-        assert getattr(memory_recall, name) is getattr(memory_text, name), name
-    assert memory_recall._entry_key is memory_text.entry_key
-    assert memory_recall._now is memory_text.now_of
-    assert memory_recall.LAYERS == memory_text.LAYERS
-    assert memory_recall.LAYER_LABELS is memory_text.LAYER_LABELS
-    assert memory_recall.MAX_KEYWORDS == memory_text.MAX_KEYWORDS
-    assert memory_recall.recall is memory_retrieval.recall
-    assert memory_recall.render_user_snapshot is memory_retrieval.render_user_snapshot
-    assert memory_recall.build_injection is memory_retrieval.build_injection
-    assert memory_recall.bm25_search is memory_retrieval.bm25_search
-    assert memory_recall.hybrid_search is memory_retrieval.hybrid_search
-    assert not hasattr(memory_recall, "augment_for_turn")
-    assert not hasattr(memory_recall, "rank_entries")
 
 
 # ---------------------------------------------------------------- PromptBuilder 布局

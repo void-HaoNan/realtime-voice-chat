@@ -4,7 +4,7 @@
 纯 stdlib + ``pet`` 内部模块（零 Qt），不 import 任何私有插件包；**未手动启用前
 绝不 import 插件代码**（发现阶段只读 ``manifest.json`` 与文件哈希）。
 
-目录约定（见 docs/OPTIMIZATION-PLAN-2026-12-19.md §3.3）：
+目录约定：
 
 - 插件目录：``%LOCALAPPDATA%\\dsh-pet-standalone\\plugins\\<id>\\<version>\\``，
   开发可用环境变量 ``DSH_PET_PLUGINS_DIR`` 覆盖；

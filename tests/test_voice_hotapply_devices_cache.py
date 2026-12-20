@@ -312,11 +312,14 @@ def test_factory_passes_output_device_to_player(monkeypatch):
     monkeypatch.setattr(factory, "StreamPlayer", FakePlayer)
     monkeypatch.setattr(
         factory.tts_secrets, "get",
-        lambda ref: "k" if ref in ("voice_chat/doubao_key", "voice_chat/llm_key") else None,
+        lambda ref: "k" if ref in ("voice_chat/doubao_key", "provider/openai-main") else None,
     )
-    cfg = SimpleNamespace(data={"voice_chat_output_device": 2}, get=lambda k, d=None: {
-        "voice_chat_output_device": 2,
-    }.get(k, d))
+    cfg = SimpleNamespace(
+        data={"voice_chat_output_device": 2},
+        get=lambda k, d=None: {"voice_chat_output_device": 2}.get(k, d),
+        chat_settings=lambda: SimpleNamespace(active_config=SimpleNamespace(
+            api_key_ref="provider/openai-main", api_key="")),
+    )
     factory.build_voice_chat_service(cfg)
     assert captured["kwargs"].get("device_id") == 2
 

@@ -35,7 +35,8 @@ from pet.chat.memory import (
     parse_remember_command,
     render_injection,
 )
-from pet.chat.memory_recall import TOPIC_ARCHIVE_DAYS, is_archived, recall
+from pet.memory.retrieval import recall
+from pet.memory.text import TOPIC_ARCHIVE_DAYS, is_archived
 from pet.chat.prompt import PromptBuilder
 
 
@@ -462,7 +463,7 @@ def test_auto_reaffirm_never_demotes_manual_user_layer(tmp_path):
     loaded = next(e for e in mem.load() if e["id"] == entry["id"])
     assert loaded["layer"] == "user"
     assert loaded["hits"] == 2
-    from pet.chat.memory_recall import render_user_snapshot
+    from pet.memory.retrieval import render_user_snapshot
     assert "我不吃辣" in render_user_snapshot(mem.load())
     # 手动通道仍然可以改层（语义不变）。
     assert mem.apply_ops(
@@ -960,7 +961,7 @@ def test_memory_manager_groups_layers_changes_layer_and_restores_topic(tmp_path,
     from PySide6.QtWidgets import QComboBox, QLabel, QPushButton
 
     from pet.chat.memory import LAYERS
-    from pet.chat.memory_recall import is_archived
+    from pet.memory.text import is_archived
 
     config, page = _settings_page(tmp_path, monkeypatch)
     try:

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """记忆语义向量层：bge-small-zh-v1.5 int8 ONNX 编码器封装 + 向量/RRF 纯函数。
 
-设计约束（docs/OPTIMIZATION-PLAN-2026-12-19.md §3.2）：
+设计约束：
 - 纯标准库；``onnxruntime`` / ``tokenizers`` / ``numpy`` 只在真正加载/推理时
   惰性导入，缺失即降级；
 - 模型目录默认 ``resources/memory_models/``（冻结包取 ``sys._MEIPASS`` 为根），

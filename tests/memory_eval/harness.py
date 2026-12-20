@@ -79,7 +79,7 @@ def _is_cjk(token: str) -> bool:
 
 
 def extract_keywords(text: Any, limit: int = 64) -> list[str]:
-    """与 ``pet/chat/memory_recall.py`` 同口径的纯函数副本：CJK bigram + 拉丁词。"""
+    """与 ``pet/memory/text.py`` 同口径的纯函数副本：CJK bigram + 拉丁词。"""
     if limit <= 0:
         return []
     raw = str(text or "")

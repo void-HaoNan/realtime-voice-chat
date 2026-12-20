@@ -45,7 +45,7 @@ classDiagram
 ### Core package red line (`realtime_voice_chat/`)
 
 - **Dependencies: Python standard library + `aiohttp` only** (aiohttp imported lazily inside
-  ASR / danmaku session threads). No `PySide6`, no `import pet.*`, no Qt event loop.
+  ASR / TTS session threads). No `PySide6`, no `import pet.*`, no Qt event loop.
 - Everything host-specific is injected by the caller:
   - `scheduler=` — `start(interval_ms, callback) / stop()`; default
     `realtime_voice_chat.scheduler.ThreadScheduler` (stdlib daemon thread, headless-safe);
@@ -56,21 +56,31 @@ classDiagram
   - `secrets` (`realtime_voice_chat.secrets` protocol) — the pet adapter passes
     `pet.tts_secrets` (keyring).
 - Keep top-level imports light: heavy dependencies load at use points. Pure logic
-  (endpoint, barge-in, arbiter, relevance, speech splitting, context window) must stay
-  unit-testable without audio hardware or network.
+  (endpoint, barge-in, arbiter, relevance, speech splitting, context window, language
+  options, speech text) must stay unit-testable without audio hardware or network.
 - Module map: audio chain `mic / endpoint / asr / tts / tts_service / player / winmm /
-  barge_in`; orchestration `service / context / arbiter / relevance / hwprobe`;
-  utilities `scheduler /
-  speech_text / secrets`.
+  barge_in`; orchestration `service / context / arbiter / relevance / hwprobe /
+  gpu_gate / trace`; local engines `asr_worker / qwen3_asr_worker / asr_service /
+  asr_filter`; utilities `scheduler / speech_text / secrets / language_options`.
 
 ### Desktop pet adapter (`pet/`)
 
-- `pet/voice_factory.py` builds `VoiceChatService` from pet config + keyring + DeepSeek
-  provider and injects Qt seams. `pet/voice_chat/` holds the Qt settings page. Live-danmaku
-  sources/login/policy/UI live in the private `dsh-pet-live` plugin repo; public core only has
-  generic external `TurnProposal`/`submit_external` and `pet/plugin_api.py`/`plugin_host.py`.
-  login dialog. The rest of `pet/` is the pet shell (window/animation/bubble/menus/packaging/
-  updater) inherited from `MerZlin/dsh-pet-indesktop` v4.4.0.
+- `pet/voice_factory.py` builds `VoiceChatService` from pet config + keyring + current
+  chat provider and injects Qt seams. `pet/voice_chat/` holds the voice behavior settings
+  page; `pet/settings_model_api.py` assembles the 「模型与 API」 domain.
+- **Local voice components**: `pet/voice_components.py` is the single source of truth for
+  readiness and installation (faster-whisper / Qwen3 models under `<data>/models/`;
+  GPT-SoVITS under `<data>/packs/tts-gpt-sovits` or user-configured
+  `voice_chat_tts_service_dir`). `pet/voice_component_ui.py` + `pet/voice_component_consent.py`
+  render the status card, consent dialog and background install job.
+- **Chat providers**: `pet/chat/` holds the shared AI context (`ai_context`), providers,
+  model list dialog, chat windows (modern + classic style), memory, and the settings page.
+  Provider templates live in `pet/provider_templates.py` (shared with the onboarding wizard).
+  LLM keys always come from the active chat provider (or a same-endpoint provider).
+- Live-danmaku sources/login/policy/UI live in the private `dsh-pet-live` plugin repo; the
+  public core only has generic external `TurnProposal` / `submit_external` and
+  `pet/plugin_api.py` / `pet/plugin_host.py`. `pet/` also owns the pet shell
+  (window/animation/bubble/menus/character packs/packaging/updater).
 - `python -m pet` enters through `pet/__main__.py`; `PetApp` owns application services,
   `PetWindow` owns legacy interactive pet behavior, `MovieLibrary` owns animation media.
   Keep Qt objects on their owning thread and communicate across threads with queued signals.
@@ -92,30 +102,59 @@ classDiagram
   shows exactly one `<module>_activate` row editing the pending feature set — never a
   second `feature_activation` writer.
 - **Data directory compatibility**: `APP_DIR_NAME` in `pet/config.py` stays
-  `dsh-pet-standalone` (variant suffix in packaged builds). It is a historical data-dir
-  name kept so existing users keep their `config.json`, sessions, voice caches and
-  autostart entry. Do not rename it with the repository.
+  `dsh-pet-standalone` (variant suffix in packaged builds) so existing users keep their
+  `config.json`, sessions, memory DB, voice caches and autostart entry. Do not rename it.
+- **No dual-track compatibility**: when a feature is replaced, delete the old implementation,
+  old UI entry and its tests instead of keeping a compatibility branch. Config loading still
+  normalizes / ignores retired config keys so existing `config.json` files never crash.
 
 ## Behavior invariants (do not change without user direction)
 
-1. **Microphone always wins**: while a mic turn is active, danmaku accumulate in pending,
-   never preempt.
-2. **Mic interrupts danmaku**: user speech cancels the running danmaku turn and collects
-   pending danmaku into a mixed reply prompt.
-3. **Danmaku relevance**: only reply to questions / interactions / gifts / superchats;
-   batch window aggregates from the first event (default 2000ms), cooldown 3000ms;
-   gifts/guards/superchats pass at full relevance.
+1. **Microphone always wins**: while a mic turn is active, external/danmaku turns accumulate
+   in pending and never preempt.
+2. **Mic interrupts external turns**: user speech cancels the running external turn and
+   collects pending text into a mixed reply prompt.
+3. **Relevance gate**: external turns only reply to questions / interactions / gifts /
+   superchats; batch window aggregates from the first event (default 2000ms), cooldown
+   3000ms; gifts/guards/superchats pass at full relevance.
 4. **Barge-in**: energy threshold ×3 during playback, 200ms consecutive, 300ms tail guard;
    interrupt does `gen++` → cancel turn → reset player → asynchronously re-arm ASR.
 5. **Multi-turn context**: in-memory rolling window 12 turns / 2000 chars, pair-trimmed;
    only **spoken** text enters history; persona system prompt stays first.
 6. **Master volume**: `pet_volume` (0–100) scales PCM samples in `StreamPlayer`; never
    touches system volume.
-7. **External services**: an already-running GPT-SoVITS or douyinLive service is a client
-   target only — never take over, never kill unless this process started it. `bit` CLI is
-   referenced, never bundled, installed or logged out.
+7. **External services**: an already-running GPT-SoVITS local service is a client target only —
+   never take over, never kill unless this process started it. `bit` CLI is referenced, never
+   bundled, installed or logged out.
 8. **Secrets**: Doubao/LLM keys and danmaku cookies live in keyring only — never in
    `config.json`, never in logs.
+9. **Languages**: the product supports only Chinese / English / Japanese (Doubao cloud ASR
+   supports Chinese / English). Options come from `realtime_voice_chat/language_options.py`.
+
+## Design & documentation
+
+- **UI design spec**: `docs/DESIGN-SPEC.html` is the visual/interaction baseline for the
+  wizard, bubbles and settings window. Design tokens in `pet/ui_tokens.py` and theme QSS in
+  `pet/settings_theme_qss.py` / `pet/onboarding_style.py` are the code source of truth; read
+  the spec before changing UI so spacing/colors/hierarchy do not drift.
+- **Current docs only**: `docs/INDEX.md` lists the active documents. Do not add historical
+  reports, handover logs, archived plans or old research to `docs/`; replace outdated
+  statements in place instead. Do not leave links to removed project documents in docs; code comments should describe current behavior.
+- **Settings rules**: read `docs/SETTINGS-CHANGE-GATES.md` before adding/moving/changing any
+  setting row, config key or feature module. Settings rows show title + control only; full
+  hint text lives in the 「?」 popover (`SettingRow.hint_label` stays hidden, `text()` keeps
+  the full copy for search/lint/screen readers). The chat-model section uses
+  `SettingRow(form=True)` wizard-style rows.
+- **Packaging / updates**: read `docs/ONEDIR_PACKAGING.md` before touching build scripts,
+  bundled modules, updater channels, installer or release gates.
+- **Domain vocabulary**: `CONTEXT.md`. **Local engine guides**:
+  `LOCAL-ASR-安装指引.md`, `GPT-SOVITS-安装指引.md` (opened from in-app buttons).
+- **Technical references**: `docs/ADDING-A-TTS-PROVIDER.md`,
+  `docs/AGENT_LINK_PROTOCOL.md`, `docs/DSH-REQUEST-EVENT-CATALOG.md`,
+  `docs/NETWORK-PROXY-AND-VPN-2026-09-22.md`, `docs/WINDOW_PY_SPLIT_GUIDE.md`.
+- **Compliance**: `PRIVACY.md`, `TRADEMARK.md`, `THIRD_PARTY_NOTICES.md`,
+  `THIRD_PARTY_BUNDLE.md` are packaged/validated by the release gate; keep them in sync with
+  bundled assets and dependencies.
 
 ## Change discipline
 
@@ -132,74 +171,17 @@ classDiagram
   record why the full suite was skipped.
 - Keep QLocal test server names short (POSIX socket path length limit).
 
-### Docs-first documentation discipline
-
-修改任何实际行为之前，先更新相关文档；改完立即回写。接管入口是 `HANDOFF-PROMPT.md`
-（「当前进度」= 唯一状态入口）；新文档必须按 `docs/INDEX.md` 的入场规则登记并互链。
-旧仓历史报告统一放 `docs/history/`，不再往 `docs/` 根新增历史文档。
-
-### Delivery evidence discipline (2026-09-22 起，硬要求)
-
-每个 PR / 功能批次必须交付**三份证据**，缺一即视为未完成（模板：
-`docs/PR-REPORT-TEMPLATE.md`；细则：`docs/DEV-HANDOVER.md` §8.2/§8.3）：
-
-1. **修改文件说明**：逐文件写「改了什么 + 为什么」，含增删行数与新增/删除文件。
-2. **性能分析**：受影响路径的**实测**数字（命令 + 环境 + 样本量），逐条回答稳态开销、
-   新增路径成本与触发频率、有无新的系统调用/网络/磁盘/线程、内存有无增长。形容词不算分析。
-3. **实机运行记录或报告**：本机真实环境（不是 CI、不是 mock）跑过的命令、真实输出与
-   用户可见行为确认；无法自动验证的能力必须给出排查证据，不许用沉默代替结论。
-
-报告写入 `docs/PR-REPORT-<主题>-<YYYY-MM-DD>.md`，在 `docs/INDEX.md` 登记。
-`tests/test_pr_report_discipline.py` 对 2026-09-22 之后的报告强制校验三节与索引登记
-（旧仓归档在 `docs/history/` 的报告同样纳入扫描）。**豁免**：纯文档/文案/依赖版本号这类
-不改变运行行为的改动可只保留第 1 条，但须在说明里写明豁免理由。
-
 ### CI cost discipline
 
 - **推送前必过三道本地门**：ruff、全量 pytest、受影响时序测试族高负载复跑（3 遍）。
 - **门禁按合并批跑**：连续开发多个功能时，每个功能只做聚焦红→绿 + 相关族复跑，攒批后跑
-  一次总门禁再合并推送；批内证据照常进各自报告。
+  一次总门禁再合并推送。
 - **写时序测试 = CI 优先纪律**：真实线程/Qt 事件循环用事件同步（Event/Condition）+ 宽预算，
   禁止固定 sleep 猜时序、禁止赌目录枚举顺序、禁止用 monotonic 绝对值做回拨算术。
 - **CI 红先读日志再动手**：连续两轮修同一族不绿，停止重试并隔离该族。
 - Run focused tests before `python -m pytest -q`. Set `QT_QPA_PLATFORM=offscreen` in headless
   environments. A restricted macOS sandbox may deny Unix socket creation; rerun QLocalServer
   tests with local IPC permission rather than treating errno 1 as a product failure.
-
-## Context pointers
-
-找文档先查 `docs/INDEX.md`（活跃文档已合并精简；历史/详细材料在 `docs/history/`）。
-
-- **主线方案/决策/阶段计划**：`docs/OPTIMIZATION-PLAN-2026-12-19.md`
-- **当前进度与下一步交接**：`HANDOFF-PROMPT.md`（当前唯一状态入口）
-- **设置准入 / 新模块接入 / 设置边界**：`docs/SETTINGS-CHANGE-GATES.md`（改设置/加模块必读）
-- **打包 / 服务包 / 更新 / 发布与商业化**：`docs/ONEDIR_PACKAGING.md`
-- **开发流程与交付证据**：`docs/DEV-HANDOVER.md`、`docs/PR-REPORT-TEMPLATE.md`、`docs/PR-REPORT-2026-12-19.md`
-- **领域词表**：`CONTEXT.md`；**本机语音指南**：`LOCAL-ASR-安装指引.md`、`GPT-SOVITS-安装指引.md`
-- **保留的高频技术参考**：`docs/ADDING-A-TTS-PROVIDER.md`、`docs/AGENT_LINK_PROTOCOL.md`、`docs/DSH-REQUEST-EVENT-CATALOG.md`、`docs/NETWORK-PROXY-AND-VPN-2026-09-22.md`、`docs/WINDOW_PY_SPLIT_GUIDE.md`
-- **历史/旧报告/旧计划**：`docs/history/README.md`（`docs/history/reports/` 与 `docs/history/archive/`）；旧桌宠设置/菜单/人设研究、旧 PR 合并教训等均已归档于此。
-
-## Agent skills
-
-### Issue tracker
-
-Issues and specs use Local Markdown under `.scratch/<feature-slug>/`. See
-`docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Use the five canonical local triage states. See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Use the single-context layout: root `CONTEXT.md` and system ADRs under `docs/adr/`. See
-`docs/agents/domain.md`.
-
-### Work handoff
-
-For unfinished multi-ticket work, read and refresh the feature's
-`.scratch/<feature-slug>/HANDOFF.md` before ending or resuming work. Keep the exact
-breakpoint there; see `docs/agents/handoff.md`.
 
 ## 验证流程（2026-12-18 用户指令：实测先行，避免返工）
 
@@ -209,8 +191,8 @@ breakpoint there; see `docs/agents/handoff.md`.
 
 ## 测试分层（快门禁）
 
-- **核心层** `pytest -m core`：纯逻辑无 Qt（realtime_voice_chat 的端点/仲裁/弹幕codec/TTS协议/
-  播放器/服务管理等 10 文件 158 例，~6s）。日常开发改核心先跑这个。
-- **全量** `pytest -q`：含桌宠 Qt 层（~7852 例，~20min），发版前跑。
+- **核心层** `pytest -m core`：纯逻辑无 Qt（realtime_voice_chat 的端点/仲裁/TTS 协议/
+  播放器/语言选项/显存门等）。日常开发改核心先跑这个。
+- **全量** `pytest -q`：含桌宠 Qt 层，发版前跑。
 - 循环 GC 已在 conftest 永久关闭（缓解 Qt 析构竞态堆腐蚀）；xdist 实测更慢+时序假红，不采用。
-- test_chat_themes 等重 Qt 族若套件中崩，隔离单跑（单跑全绿属环境性，非代码缺陷）。
+- 重 Qt 族若套件中崩，隔离单跑（单跑全绿属环境性，非代码缺陷）。

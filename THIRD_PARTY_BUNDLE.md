@@ -38,7 +38,6 @@
 |---|---|---|---|---|
 | 记忆语义模型 bge-small-zh-v1.5（int8 ONNX） | `resources/memory_models/bge-small-zh-v1.5-int8.onnx` 及 tokenizer/config | BAAI/bge-small-zh-v1.5（MIT）；ONNX int8 转换权重来自 Xenova/bge-small-zh-v1.5 | MIT | 随三端包分发；`manifest.json` 记录大小与 SHA256，`LICENSE`/`NOTICE.md` 同目录 |
 | 本地 OCR 模型 PP-OCRv6_det_small / PP-OCRv6_rec_small / ch_ppocr_mobile_v2.0_cls_mobile | `resources/rapidocr_models/*.onnx` | PaddleOCR 官方模型，经 RapidOCR 转为 ONNX；逐字节取自 `rapidocr` wheel | Apache-2.0 | 随三端包分发；`LICENSE.txt`/`MODEL_LICENSES.md`/`NOTICE.md` 同目录 |
-| 服务包索引与清单 | `packs/index.json` | 本项目维护 | MIT | 随包；三包当前 `published=false`，不随包分发语音 ML 权重 |
 | 桥接插件 | `integrations/dsh-pet-bridge/` | 本项目 | MIT | 随包；零运行时依赖（无 `node_modules`） |
 
 ## 3. 素材与第三方资产
@@ -55,7 +54,7 @@
 
 | 组件 / 模型 | 分发方式 | 许可提示 |
 |---|---|---|
-| faster-whisper large-v3-turbo 模型与运行时 | 用户在首次向导/设置页确认后从 `hf-mirror.com` / `huggingface.co` 下载；或通过独立服务包 | 模型与 faster-whisper 上游许可（MIT / CTranslate2 MIT 等） |
+| faster-whisper large-v3-turbo 模型与运行时 | 用户在首次向导/设置页确认后从 `hf-mirror.com` / `huggingface.co` 下载（模型存用户数据目录） | 模型与 faster-whisper 上游许可（MIT / CTranslate2 MIT 等） |
 | Qwen3-ASR-0.6B 模型与 torch / transformers / qwen-asr 运行时 | 仅当用户环境已具备或自行安装；不随核心包 | Apache-2.0（模型）；各库按其上游许可 |
 | GPT-SoVITS v5 整合包 | 用户确认后外部下载，解压到数据目录或使用已有服务目录 | 以 GPT-SoVITS 上游许可为准；参考音频/文本需用户确认许可 |
 | 私有直播插件 `dsh-pet-live` | 独立私有仓/插件包渠道分发，默认不安装不启用 | 独立专有许可与 7 天试用说明，见插件内 `LICENSE` 与 manifest `license` |

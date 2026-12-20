@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """本地语音服务回退决策（纯逻辑，stdlib，Qt-free）。
 
-Q10 B / Q12 A（docs/OPTIMIZATION-PLAN-2026-12-19.md §3.1）：
+回退策略：
 - 显存不足（GPU 门判定本地后端不可运行）或本地服务启动失败时，收集回退候选，
   由宿主弹窗让用户选择「切到豆包云 / 重试本地」；
 - 切到豆包云时把原先后端写入 pending 重试键（``voice_chat_local_retry_asr`` /
@@ -125,7 +125,12 @@ def _gate_blocks(decision, can_attr: str, kept_attr: str, label: str) -> bool:
     return False
 
 
-def _gate_detail(decision) -> str:
+def _gate_detail(decision, kind: str = "") -> str:
+    if kind:
+        field = "asr_block_reason" if kind == KIND_ASR else "tts_block_reason"
+        detail = _clean_text(_field(decision, field, ""))
+        if detail:
+            return detail
     message = _clean_text(_field(decision, "user_message", ""))
     if message:
         return message
@@ -252,7 +257,8 @@ def collect_local_fallback_candidates(
                 and _clean_text(status.get("state")).lower() == "running")
 
     if gate_decision is not None:
-        gate_detail = _gate_detail(gate_decision)
+        gate_asr_detail = _gate_detail(gate_decision, KIND_ASR)
+        gate_tts_detail = _gate_detail(gate_decision, KIND_TTS)
         gate_reason = _clean_text(_field(gate_decision, "fallback_reason", ""))
         gate_code = gate_reason or "gpu_gate"
         # 本地服务已在运行说明当前显存足够承载该后端；空闲显存低常是本服务自身
@@ -264,7 +270,7 @@ def collect_local_fallback_candidates(
             candidates.append({
                 "kind": KIND_ASR,
                 "reason_code": gate_code,
-                "detail": gate_detail,
+                "detail": gate_asr_detail,
             })
         if (tts_backend == LOCAL_TTS_BACKEND
                 and not _status_running(tts_status)
@@ -273,7 +279,7 @@ def collect_local_fallback_candidates(
             candidates.append({
                 "kind": KIND_TTS,
                 "reason_code": gate_code,
-                "detail": gate_detail,
+                "detail": gate_tts_detail,
             })
 
     if asr_backend in LOCAL_ASR_BACKENDS:

@@ -19,7 +19,7 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from pet.chat.memory import ChatMemory, memory_path
-from pet.chat.memory_recall import is_archived
+from pet.memory.text import is_archived
 from pet.chat.memory_extract import (
     EXTRACT_INTERVAL_SECONDS,
     parse_ops,

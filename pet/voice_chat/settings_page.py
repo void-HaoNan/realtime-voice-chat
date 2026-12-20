@@ -50,6 +50,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from realtime_voice_chat.language_options import (
+    asr_language_hint,
+    asr_language_options,
+    resolve_language_option,
+    tts_language_hint,
+    tts_language_options,
+)
+
 from .. import tts_secrets
 from ..settings_widgets import (
     BrowserSpinBox,
@@ -63,8 +71,6 @@ from ..settings_widgets import (
 DOUBAO_KEY_REF = "voice_chat/doubao_key"
 #: 旧版语音对话 LLM 密钥的钥匙串引用：UI/保存已迁到「模型与 API · 对话模型」的当前服务商
 #: 配置；常量保留供运行期兼容读取老用户的钥匙串值（不再有界面入口）。
-LLM_KEY_REF = "voice_chat/llm_key"
-LLM_API_KEY_REF = LLM_KEY_REF
 #: 清空对话记忆行键（UI-only，不是 config 键）
 VOICE_CONTEXT_CLEAR_ROW_KEY = "voice_chat_clear_context"
 #: 跨进程清空上下文后的通知标记（配置目录内运行时文件，不写 config 键）
@@ -106,15 +112,8 @@ TTS_BACKENDS = (
     ("doubao_cloud", "豆包云（免安装）"),
     ("gpt_sovits", "GPT-SoVITS（本地）"),
 )
-ASR_LANGUAGES = (
-    ("zh", "中文"),
-    ("en", "英文"),
-)
-TTS_LANGUAGES = (
-    ("zh", "中文"),
-    ("ja", "日文"),
-    ("en", "英文"),
-)
+ASR_LANGUAGES = asr_language_options("doubao_cloud")
+TTS_LANGUAGES = tts_language_options("doubao_cloud")
 
 SECRET_HINT = "只存系统凭据库，不写进设置文件"
 def clean_choice(value, choices, default: str) -> str:
@@ -155,15 +154,12 @@ def hw_recommendation_text(config) -> str:
     except (TypeError, ValueError):
         vram_mb = -1
     if vram_mb < 0 and not name:
-        return "显卡探测中/未探测（首次启用语音对话后自动探测）"
+        return "未探测显卡（启用语音对话后自动探测）"
     if bool(get("voice_chat_hw_local_recommended", False)):
         gb = ""
         if vram_mb > 0:
             gb = f" {max(1, int(round(vram_mb / 1024)))}GB"
-        text = f"检测到 {name}{gb}，推荐本地 GPT-SoVITS v5"
-        if bool(get("voice_chat_hw_nvidia50", False)):
-            text += "（50 系请用 nvidia50 版安装包）"
-        return text
+        return f"检测到 {name}{gb}，推荐本地 GPT-SoVITS v5"
     return "未检测到满足条件的 NVIDIA 显卡（≥6GB），默认使用豆包云"
 
 
@@ -271,16 +267,15 @@ class VoiceChatSettingsPage(QWidget):
             self.asr_backend_select.addItem(label, key)
         self.asr_backend_select.currentIndexChanged.connect(self._refresh_dependencies)
         self.asr_url_edit = QLineEdit(self)
-        self.asr_url_edit.setPlaceholderText("如 http://127.0.0.1:8001（本地引擎）")
+        self.asr_url_edit.setPlaceholderText("如 http://127.0.0.1:8001")
         self.asr_language_select = ModernSelect(self, width=170)
         for key, label in ASR_LANGUAGES:
             self.asr_language_select.addItem(label, key)
         self.asr_service_dir_edit = QLineEdit(self)
-        self.asr_service_dir_edit.setPlaceholderText(
-            "本地识别服务目录（留空＝用桌宠自带的服务）")
+        self.asr_service_dir_edit.setPlaceholderText("本地识别服务目录（留空用自带）")
         self.asr_autostart_check = ToggleSwitch(self)
         self.asr_model_dir_edit = QLineEdit(self)
-        self.asr_model_dir_edit.setPlaceholderText("模型目录（留空＝自动查找缓存）")
+        self.asr_model_dir_edit.setPlaceholderText("模型目录（留空自动查找）")
         self.asr_device_select = ModernSelect(self, width=170)
         for key, label in ASR_DEVICES:
             self.asr_device_select.addItem(label, key)
@@ -291,21 +286,20 @@ class VoiceChatSettingsPage(QWidget):
             self.tts_backend_select.addItem(label, key)
         self.tts_backend_select.currentIndexChanged.connect(self._refresh_dependencies)
         self.tts_url_edit = QLineEdit(self)
-        self.tts_url_edit.setPlaceholderText("http://127.0.0.1:9880（GPT-SoVITS api_v2）")
+        self.tts_url_edit.setPlaceholderText("如 http://127.0.0.1:9880")
         self.tts_autostart_check = ToggleSwitch(self)
         self.tts_service_dir_edit = QLineEdit(self)
-        self.tts_service_dir_edit.setPlaceholderText(
-            "GPT-SoVITS 整合包目录，如 D:/GPT-SoVITS-v5（留空＝不管理服务）")
+        self.tts_service_dir_edit.setPlaceholderText("GPT-SoVITS 整合包目录（留空不管理）")
         self.tts_model_gpt_edit = QLineEdit(self)
-        self.tts_model_gpt_edit.setPlaceholderText("选择或填写 GPT 权重文件，如 D:/GPT-SoVITS/…/m.ckpt")
+        self.tts_model_gpt_edit.setPlaceholderText("选择 .ckpt 文件")
         self.tts_model_sovits_edit = QLineEdit(self)
-        self.tts_model_sovits_edit.setPlaceholderText("选择或填写 SoVITS 权重文件，如 D:/GPT-SoVITS/…/m.pth")
+        self.tts_model_sovits_edit.setPlaceholderText("选择 .pth 文件")
         self.tts_ref_audio_edit = QLineEdit(self)
-        self.tts_ref_audio_edit.setPlaceholderText("3–10 秒清晰人声 wav（选择或填写路径）")
+        self.tts_ref_audio_edit.setPlaceholderText("3–10 秒人声 wav")
         self.tts_ref_text_edit = QPlainTextEdit(self)
         self.tts_ref_text_edit.setMinimumSize(280, 56)
         self.tts_ref_text_edit.setMaximumHeight(110)
-        self.tts_ref_text_edit.setPlaceholderText("参考音频里说的那句话（逐字对齐）")
+        self.tts_ref_text_edit.setPlaceholderText("参考音频里说的那句话")
         self.tts_model_gpt_box, self.tts_model_gpt_browse = self._make_path_picker(
             self.tts_model_gpt_edit, "选择 GPT 权重文件",
             "GPT 权重 (*.ckpt);;所有文件 (*)", "voiceChatTtsModelGptBrowse")
@@ -319,7 +313,7 @@ class VoiceChatSettingsPage(QWidget):
         for key, label in TTS_LANGUAGES:
             self.tts_language_select.addItem(label, key)
         self.tts_voice_edit = QLineEdit(self)
-        self.tts_voice_edit.setPlaceholderText("豆包音色 ID，留空用默认音色")
+        self.tts_voice_edit.setPlaceholderText("豆包音色 ID，留空用默认")
 
         # ---- 云密钥（只进钥匙串）----
         self.secret_edit = QLineEdit(self)
@@ -428,25 +422,25 @@ class VoiceChatSettingsPage(QWidget):
         self._section("语音识别", model)
         for row in (
             self._row("voice_chat_asr_backend", "识别引擎",
-                      "把你说的转成文字：豆包云免安装；本地 faster-whisper / Qwen3 需备好模型、不用云凭据。",
+                      "豆包云免安装；本地识别需先备好模型，不用云凭据。",
                       self.asr_backend_select),
             self._row("voice_chat_asr_url", "识别服务地址",
-                      "本地识别服务的地址；豆包云走官方接口，不用填。",
+                      "本地识别服务地址；豆包云不用填。",
                       self.asr_url_edit),
             self._row("voice_chat_asr_language", "识别语言",
-                      "你说的主要语言（当前支持中文 / 英文）。",
+                      asr_language_hint(DEFAULT_ASR_BACKEND),
                       self.asr_language_select),
             self._row("voice_chat_asr_service_dir", "本地服务目录",
-                      "本地识别服务所在目录；留空用桌宠自带的服务。",
+                      "本地识别服务目录；留空用桌宠自带服务。",
                       self.asr_service_dir_edit),
             self._row("voice_chat_asr_autostart", "服务随桌宠启停",
-                      "开启语音对话时自动拉起本地识别服务，退出时一并停掉。",
+                      "开启语音对话时自动拉起本地识别服务，退出时停掉。",
                       self.asr_autostart_check),
             self._row("voice_chat_asr_model_dir", "模型目录",
-                      "识别模型存放的目录；留空自动查找缓存目录。",
+                      "识别模型目录；留空自动查找缓存。",
                       self.asr_model_dir_edit),
             self._row("voice_chat_asr_device", "识别设备",
-                      "自动优先用显卡；也可以只用处理器或指定显卡加速。",
+                      "自动优先用显卡；也可只用处理器或指定显卡。",
                       self.asr_device_select),
         ):
             self._mount(row, model)
@@ -454,35 +448,35 @@ class VoiceChatSettingsPage(QWidget):
         self._section("语音合成", model)
         for row in (
             self._row("voice_chat_tts_backend", "合成引擎",
-                      "桌宠用哪副嗓子；选本地合成后，在下面填权重文件、参考音频与参考文本。",
+                      "桌宠用哪副嗓子；本地合成需备好权重与参考音频。",
                       self.tts_backend_select),
             self._row("voice_chat_tts_voice", "豆包音色",
                       "云合成的音色 ID；留空用默认音色。", self.tts_voice_edit),
             self._row("voice_chat_tts_url", "合成服务地址",
-                      "本地 GPT-SoVITS 的 api_v2 地址（它得先在跑，或由桌宠自动启动）。", self.tts_url_edit),
+                      "本地 GPT-SoVITS 服务地址（api_v2）。", self.tts_url_edit),
             self._row("voice_chat_tts_autostart", "服务随桌宠启停",
-                      "开启语音对话时自动拉起本地合成服务，退出时带走（外部自启的服务不接管）。",
+                      "开启语音对话时自动拉起；外部自启的不接管。",
                       self.tts_autostart_check),
             self._row("voice_chat_tts_service_dir", "GPT-SoVITS 安装目录",
-                      "GPT-SoVITS 整合包根目录（含 runtime 与 api_v2.py）；填好后桌宠可替你启动服务。",
+                      "GPT-SoVITS 整合包根目录（含 runtime 与 api_v2.py）。",
                       self.tts_service_dir_edit),
             self._row("voice_chat_tts_ref_audio", "参考音频（3–10 秒清晰人声）",
-                      "参考音频：选择或填写 3–10 秒清晰人声的音频文件；它决定桌宠说话的音色。",
+                      "参考音频选 3–10 秒清晰人声，决定桌宠说话音色。",
                       self.tts_ref_audio_box),
             self._row("voice_chat_tts_ref_text", "参考文本（逐字对齐）",
-                      "参考音频里说的那句话，必须逐字对齐，可先核对再粘贴。",
+                      "参考音频里说的那句话，需逐字对齐。",
                       self.tts_ref_text_edit, stacked=True),
             self._row("voice_chat_tts_language", "合成语言",
-                      "参考音频与文本用什么语言就选哪种；中文参考音频配中文。",
+                      tts_language_hint(DEFAULT_TTS_BACKEND),
                       self.tts_language_select),
             self._row("voice_chat_tts_model_gpt", "GPT 权重文件",
-                      "选择或填写 GPT 权重文件（.ckpt）；和 SoVITS 权重一起决定音色。",
+                      "选择或填写 GPT 权重文件（.ckpt），与 SoVITS 权重配套决定音色。",
                       self.tts_model_gpt_box),
             self._row("voice_chat_tts_model_sovits", "SoVITS 权重文件",
-                      "选择或填写 SoVITS 权重文件（.pth）；与 GPT 权重配套使用。",
+                      "选择或填写 SoVITS 权重文件（.pth），与 GPT 权重配套。",
                       self.tts_model_sovits_box),
             self._row(HW_RECOMMEND_ROW_KEY, "显卡探测",
-                      "首次启用语音对话后自动探测显卡；推荐本地时需填好参考音频才会启用本地合成。",
+                      "自动探测显卡；选本地合成需填好参考音频。",
                       hw_box, stacked=True),
             self._row("voice_chat_doubao_api_key", "豆包 API Key",
                       SECRET_HINT, secret_box),
@@ -632,11 +626,17 @@ class VoiceChatSettingsPage(QWidget):
             self._set_row_visible(key, local_asr)
         if asr_backend == "qwen3":
             self.asr_model_dir_edit.setPlaceholderText(
-                "Qwen3-ASR 模型目录（留空＝自动查找缓存）")
-            self.asr_url_edit.setPlaceholderText("如 http://127.0.0.1:8002（Qwen3-ASR 本地服务）")
+                "Qwen3-ASR 模型目录（留空自动查找）")
+            self.asr_url_edit.setPlaceholderText("如 http://127.0.0.1:8002")
         else:
-            self.asr_model_dir_edit.setPlaceholderText("模型目录（留空＝自动查找缓存）")
-            self.asr_url_edit.setPlaceholderText("如 http://127.0.0.1:8001（faster-whisper 本地服务）")
+            self.asr_model_dir_edit.setPlaceholderText("模型目录（留空自动查找）")
+            self.asr_url_edit.setPlaceholderText("如 http://127.0.0.1:8001")
+        self._sync_language_row(
+            self.asr_language_select, "voice_chat_asr_language",
+            asr_language_options(asr_backend), asr_language_hint(asr_backend))
+        self._sync_language_row(
+            self.tts_language_select, "voice_chat_tts_language",
+            tts_language_options(tts_backend), tts_language_hint(tts_backend))
         self._set_row_visible(
             "voice_chat_doubao_api_key", cloud_tts or asr_backend == "doubao_cloud")
         self.tts_backend_changed.emit(tts_backend)
@@ -644,6 +644,32 @@ class VoiceChatSettingsPage(QWidget):
             self._last_asr_backend = asr_backend
             self.asr_backend_changed.emit(asr_backend)
         self._refresh_secret_state()
+
+    def _sync_language_row(self, select, row_key: str, options, hint: str) -> None:
+        """后端变化时重建语言选项并同步该行说明（不可用的旧值回落 zh）。"""
+        self._reload_language_select(select, options, select.currentData() or "zh")
+        row = self.rows.get(row_key)
+        if row is not None:
+            row.hint_label.setText(hint)
+            row.hint_label.setToolTip(hint)
+            control = getattr(row, "control", None)
+            if control is not None:
+                control.setAccessibleDescription(hint)
+
+    @staticmethod
+    def _reload_language_select(select, options, current) -> None:
+        code = resolve_language_option(options, current, "zh")
+        select.blockSignals(True)
+        select.clear()
+        for key, label in options:
+            select.addItem(label, key)
+        select.setCurrentData(code)
+        select.blockSignals(False)
+        try:
+            width = max(170, min(int(select.suggestedWidth()), 236))
+        except Exception:  # noqa: BLE001 - 测试替身/未安装字体时保持默认宽度
+            width = 170
+        select.setFixedWidth(width)
 
     def _set_row_visible(self, key: str, visible: bool) -> None:
         row = self.rows.get(key)
@@ -700,11 +726,18 @@ class VoiceChatSettingsPage(QWidget):
         self.pet_volume_spin.setValue(
             clean_int(get("pet_volume", DEFAULT_PET_VOLUME), DEFAULT_PET_VOLUME, PET_VOLUME_RANGE))
 
-        self.asr_backend_select.setCurrentData(
-            clean_choice(get("voice_chat_asr_backend", DEFAULT_ASR_BACKEND), ASR_BACKENDS, DEFAULT_ASR_BACKEND))
+        asr_backend = clean_choice(
+            get("voice_chat_asr_backend", DEFAULT_ASR_BACKEND),
+            ASR_BACKENDS, DEFAULT_ASR_BACKEND)
+        self.asr_backend_select.blockSignals(True)
+        self.asr_backend_select.setCurrentData(asr_backend)
+        self.asr_backend_select.blockSignals(False)
         self.asr_url_edit.setText(clean_text(get("voice_chat_asr_url", "")))
-        self.asr_language_select.setCurrentData(
-            clean_choice(get("voice_chat_asr_language", DEFAULT_ASR_LANGUAGE), ASR_LANGUAGES, DEFAULT_ASR_LANGUAGE))
+        self._reload_language_select(
+            self.asr_language_select,
+            asr_language_options(asr_backend),
+            get("voice_chat_asr_language", DEFAULT_ASR_LANGUAGE),
+        )
         self.asr_service_dir_edit.setText(clean_text(get("voice_chat_asr_service_dir", "")))
         self.asr_autostart_check.setChecked(
             clean_flag(get("voice_chat_asr_autostart", True), True))
@@ -712,8 +745,12 @@ class VoiceChatSettingsPage(QWidget):
         self.asr_device_select.setCurrentData(
             clean_choice(get("voice_chat_asr_device", "auto"), ASR_DEVICES, "auto"))
 
-        self.tts_backend_select.setCurrentData(
-            clean_choice(get("voice_chat_tts_backend", DEFAULT_TTS_BACKEND), TTS_BACKENDS, DEFAULT_TTS_BACKEND))
+        tts_backend = clean_choice(
+            get("voice_chat_tts_backend", DEFAULT_TTS_BACKEND),
+            TTS_BACKENDS, DEFAULT_TTS_BACKEND)
+        self.tts_backend_select.blockSignals(True)
+        self.tts_backend_select.setCurrentData(tts_backend)
+        self.tts_backend_select.blockSignals(False)
         self.tts_url_edit.setText(clean_text(get("voice_chat_tts_url", DEFAULT_TTS_URL)))
         self.tts_autostart_check.setChecked(clean_flag(get("voice_chat_tts_autostart", True), True))
         self.tts_service_dir_edit.setText(clean_text(get("voice_chat_tts_service_dir", "")))
@@ -721,8 +758,11 @@ class VoiceChatSettingsPage(QWidget):
         self.tts_model_sovits_edit.setText(clean_text(get("voice_chat_tts_model_sovits", "")))
         self.tts_ref_audio_edit.setText(clean_text(get("voice_chat_tts_ref_audio", "")))
         self.tts_ref_text_edit.setPlainText(clean_text(get("voice_chat_tts_ref_text", "")))
-        self.tts_language_select.setCurrentData(
-            clean_choice(get("voice_chat_tts_language", DEFAULT_TTS_LANGUAGE), TTS_LANGUAGES, DEFAULT_TTS_LANGUAGE))
+        self._reload_language_select(
+            self.tts_language_select,
+            tts_language_options(tts_backend),
+            get("voice_chat_tts_language", DEFAULT_TTS_LANGUAGE),
+        )
         self.tts_voice_edit.setText(clean_text(get("voice_chat_tts_voice", "")))
 
         self._reload_device_select(

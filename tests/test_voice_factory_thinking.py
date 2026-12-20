@@ -89,12 +89,10 @@ def test_active_provider_invalid_thinking_values_normalized():
     assert result.reasoning_effort == "high"
 
 
-def test_legacy_provider_keeps_default_thinking_and_effort():
+def test_legacy_only_key_without_active_provider_raises():
     secrets = _Secrets({"voice_chat/llm_key": "llm-key"})
-    result = factory.resolve_llm_provider(_LegacyConfig(), secrets=secrets)
-    assert result.model == "deepseek-flash"
-    assert result.thinking == "auto"
-    assert result.reasoning_effort == "high"
+    with pytest.raises(factory.VoiceChatUnavailable, match="模型 API Key"):
+        factory.resolve_llm_provider(_LegacyConfig(), secrets=secrets)
 
 
 def test_missing_key_still_raises():

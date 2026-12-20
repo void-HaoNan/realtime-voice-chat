@@ -8,14 +8,12 @@
 1. 有的功能读「人设」只看全局 ``default_system_prompt``，忽略角色 manifest 里
    的角色人设（``PromptBuilder.effective_system_prompt`` 的优先级更完整）；
 2. 当前 Provider 的 Key 为空（例如「添加副本」生成的新 Provider）时，聊天面直接
-   拿到空 Key 失败，而语音对话会回退旧 ``voice_chat/llm_key``，同一台机器像是有
-   两套 API；
+   拿到空 Key 失败，各功能表现不一致；
 3. 切换模型 API / 人设后，各功能刷新时机不一致（快速对话在气泡已创建时沿用旧快照）。
 
 本模块是**唯一**解析入口：
 - :func:`resolve_ai_context` → ``(settings, provider 副本, persona, character_id)``；
-- :func:`resolve_api_key` → 自身凭据 → 同端点其它 Provider 共用凭据 → 遗留
-  ``voice_chat/llm_key``，所有功能同一口径；
+- :func:`resolve_api_key` → 自身凭据 → 同端点其它 Provider 共用凭据，所有功能同一口径；
 - :func:`provider_fingerprint` / :func:`persona_fingerprint` → 给语音对话等
   长生命周期服务判断是否需要热重建（只输出哈希，不落明文 Key）。
 
@@ -31,7 +29,6 @@ from pathlib import Path
 
 from .prompt import PromptBuilder
 
-LEGACY_LLM_SECRET = "voice_chat/llm_key"
 GENERIC_DEFAULT_PERSONA = "你是一只可爱的桌面宠物，请用自然、友善的中文和用户交流。"
 
 
@@ -137,11 +134,7 @@ def _endpoint(provider) -> tuple[str, str]:
 
 
 def resolve_api_key(config, settings, provider, *, secrets=None) -> str:
-    """统一凭据解析：自身凭据 → 同端点其它 Provider 共用的凭据。
-
-    遗留 ``voice_chat/llm_key`` 仅供语音对话在「完全没配过对话模型」时兜底，
-    聊天窗/快速对话/识屏/翻译等不再各自读取它，避免同一台机器出现两套 API。
-    """
+    """统一凭据解析：自身凭据 → 同端点其它 Provider 共用的凭据。"""
     key = _own_provider_key(config, provider, secrets=secrets)
     if key:
         return key
@@ -259,7 +252,6 @@ __all__ = [
     "AiContext",
     "AiContextError",
     "GENERIC_DEFAULT_PERSONA",
-    "LEGACY_LLM_SECRET",
     "characters_root",
     "effective_persona",
     "persona_fingerprint",

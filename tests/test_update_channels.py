@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from pet import updater
-from realtime_voice_chat.service_pack import PackError, ServicePackManager
 
 APP_ASSET_NAME = "dsh-pet-standalone-webm-chat-setup.exe"
 
@@ -274,131 +273,6 @@ def pack_http_server():
         server.server_close()
 
 
-def _make_pack_zip(files: dict[str, bytes]) -> bytes:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name, data in files.items():
-            zf.writestr(name, data)
-    return buffer.getvalue()
-
-
-def _pack_manifest_doc(version, *, url="", sha="", size=0, published=True, pack_id="asr-demo"):
-    return {
-        "schema": 1,
-        "id": pack_id,
-        "kind": "asr",
-        "version": version,
-        "title": "示例本地语音包",
-        "description": "测试用",
-        "archive": {
-            "name": f"{pack_id}-{version}.zip",
-            "size": size,
-            "sha256": sha,
-            "urls": [url] if url else [],
-            "published": published,
-        },
-        "license": {"name": "MIT", "url": "https://example.com/license", "accept_required": True},
-        "install": {"dir": pack_id, "entry": "runtime/python.exe", "args": []},
-        "models": [],
-        "requires": {"disk_mb": 1},
-        "resume": True,
-        "rollback": {"keep_previous": True},
-    }
-
-
-def _pack_manager(tmp_path):
-    return ServicePackManager(
-        tmp_path / "packs",
-        core_version=updater.APP_VERSION,
-        platform_tag="win-x64",
-        disk_probe=lambda: 100 * 1024 ** 3,
-    )
-
-
-def _write_index(path: Path, doc: dict) -> None:
-    path.write_text(json.dumps({"schema": 1, "packs": [doc]}, ensure_ascii=False), encoding="utf-8")
-
-
-def test_service_pack_channel_update_backup_and_failure_recovery(tmp_path, pack_http_server):
-    base, handler = pack_http_server
-    v1_zip = _make_pack_zip({
-        "runtime/python.exe": b"py",
-        "server.py": b"print(1)",
-        "old-marker.txt": b"v1",
-    })
-    handler.routes["/v1.zip"] = v1_zip
-    doc_v1 = _pack_manifest_doc(
-        "1.0.0", url=base + "/v1.zip",
-        sha=hashlib.sha256(v1_zip).hexdigest(), size=len(v1_zip))
-    index = tmp_path / "index.json"
-    _write_index(index, doc_v1)
-    manager = _pack_manager(tmp_path)
-
-    summary = updater.service_pack_updates(index_path=index, manager=manager)
-    assert summary["state"] == "up_to_date"
-    assert summary["items"][0]["state"] == "not_installed"
-
-    stopped = []
-    status = updater.update_service_pack(
-        "asr-demo", index_path=index, manager=manager, consent=True,
-        stop_service=lambda: stopped.append("stop"))
-    assert status["state"] == "installed" and status["version"] == "1.0.0"
-    assert stopped == ["stop"]
-    pack_dir = Path(status["dir"])
-
-    v2_zip = _make_pack_zip({
-        "runtime/python.exe": b"py",
-        "server.py": b"print(2)",
-        "new-marker.txt": b"v2",
-    })
-    handler.routes["/v2.zip"] = v2_zip
-    doc_v2 = _pack_manifest_doc(
-        "2.0.0", url=base + "/v2.zip",
-        sha=hashlib.sha256(v2_zip).hexdigest(), size=len(v2_zip))
-    _write_index(index, doc_v2)
-    summary = updater.service_pack_updates(index_path=index, manager=manager)
-    assert summary["state"] == "update_available"
-    assert "发现服务包" in summary["message"]
-    assert "2.0.0" in summary["message"]
-
-    with pytest.raises(updater.UpdateChannelError) as excinfo:
-        updater.update_service_pack("asr-demo", index_path=index, manager=manager, consent=False)
-    assert excinfo.value.code == "consent_required"
-
-    stopped.clear()
-    status = updater.update_service_pack(
-        "asr-demo", index_path=index, manager=manager, consent=True,
-        stop_service=lambda: stopped.append("stop"))
-    assert status["version"] == "2.0.0"
-    assert stopped == ["stop"]
-    assert (pack_dir / "new-marker.txt").is_file()
-    backup = manager.packs_dir / "asr-demo.backup-1.0.0"
-    assert backup.is_dir() and (backup / "old-marker.txt").is_file()
-
-    v3_zip = _make_pack_zip({
-        "runtime/python.exe": b"py",
-        "server.py": b"print(3)",
-        "v3-marker.txt": b"v3",
-    })
-    handler.routes["/v3.zip"] = v3_zip
-    doc_v3 = _pack_manifest_doc(
-        "3.0.0", url=base + "/v3.zip",
-        sha=hashlib.sha256(v3_zip).hexdigest(), size=len(v3_zip))
-    _write_index(index, doc_v3)
-    with pytest.raises(PackError) as excinfo:
-        updater.update_service_pack(
-            "asr-demo", index_path=index, manager=manager, consent=True,
-            health_check=lambda _dir: (_ for _ in ()).throw(RuntimeError("冒烟失败")))
-    assert excinfo.value.code == "health_failed"
-    # 失败恢复旧版目录，新版本内容不残留
-    assert (pack_dir / "new-marker.txt").is_file()
-    assert not (pack_dir / "v3-marker.txt").exists()
-    assert "冒烟失败" in manager.status("asr-demo")["reason"]
-
-
-# ------------------------------------------------------------------ 插件通道
-
-
 def _plugin_doc(version="1.0.0", *, plugin_id="dsh-pet-live", **overrides):
     doc = {
         "id": plugin_id,
@@ -602,7 +476,7 @@ def test_plugin_zip_package_update_and_zip_slip_rejected(tmp_path):
     assert not (root / "dsh-pet-live" / "4.0.0").exists()
 
 
-# ------------------------------------------------------------------ 三通道统一管理器
+# ------------------------------------------------------------------ 双通道统一管理器
 
 
 def test_update_manager_channels_isolated_cache_and_backoff(tmp_path):
@@ -617,15 +491,10 @@ def test_update_manager_channels_isolated_cache_and_backoff(tmp_path):
             raise RuntimeError("offline")
         return _app_release(updater.APP_VERSION, b"same")
 
-    index = tmp_path / "index.json"
-    _write_index(index, _pack_manifest_doc("1.0.0", published=False))
-    pack_manager = _pack_manager(tmp_path)
     plugin_root = tmp_path / "plugins"
     manager = updater.UpdateManager(
         config={},
         cache_dir=cache,
-        packs_index=index,
-        packs_manager=pack_manager,
         plugins_dir=plugin_root,
         clock=lambda: now[0],
         app_fetcher=app_fetcher,
@@ -635,10 +504,9 @@ def test_update_manager_channels_isolated_cache_and_backoff(tmp_path):
     )
 
     statuses = manager.check_all(force=True)
-    assert set(statuses) == {"app", "service_pack", "plugin"}
+    assert set(statuses) == {"app", "plugin"}
     assert statuses["app"].state == "up_to_date"
     assert "已是最新版本" in statuses["app"].message
-    assert statuses["service_pack"].state == "up_to_date"
     assert statuses["plugin"].state == "up_to_date"
     assert calls["app"] == 1
 
@@ -648,7 +516,7 @@ def test_update_manager_channels_isolated_cache_and_backoff(tmp_path):
     assert cached["app"].cached is True
     assert cached["app"].state == "up_to_date"
 
-    # 只有应用通道失败：服务包/插件缓存不被覆盖
+    # 只有应用通道失败：插件缓存不被覆盖
     fail_app[0] = True
     now[0] += 101.0
     app_error = manager.check("app")
@@ -656,8 +524,8 @@ def test_update_manager_channels_isolated_cache_and_backoff(tmp_path):
     assert "检查失败" in app_error.message or "无法连接" in app_error.message
     assert app_error.retry_after == 50.0
     assert calls["app"] == 2
-    sp_cached = manager.cached_status("service_pack")
-    assert sp_cached is not None and sp_cached.state == "up_to_date"
+    plugin_cached = manager.cached_status("plugin")
+    assert plugin_cached is not None and plugin_cached.state == "up_to_date"
 
     # 退避窗口内直接返回缓存错误与剩余等待时间
     now[0] += 10.0
@@ -682,12 +550,12 @@ def test_update_manager_channels_isolated_cache_and_backoff(tmp_path):
     assert calls["app"] == 4
 
     data = json.loads((cache / "update_channels.json").read_text(encoding="utf-8"))
-    assert set(data["channels"]) == {"app", "service_pack", "plugin"}
+    assert set(data["channels"]) == {"app", "plugin"}
     # 单独失效某个通道不会清掉其它通道
     manager.invalidate("app")
     data = json.loads((cache / "update_channels.json").read_text(encoding="utf-8"))
     assert "app" not in data["channels"]
-    assert "service_pack" in data["channels"] and "plugin" in data["channels"]
+    assert "plugin" in data["channels"]
 
 
 def test_update_manager_reports_update_available_and_readable_text(tmp_path):

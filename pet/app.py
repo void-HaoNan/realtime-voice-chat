@@ -378,7 +378,6 @@ class PetInstance:
         self.chat_window = None
         self.legacy_chat_window = None
         self.modern_chat_window = None
-        self.chat_settings_dialog = None
         self.modern_settings_dialog = None
         self.quick_chat = None
         self._pending_dialog_opens: set[str] = set()
@@ -914,21 +913,10 @@ class PetInstance:
 
     # ------------------------------------------------------------ 设置
     def open_chat_settings(self) -> None:
-        """Open settings without blocking the desktop pet window.
-
-        Kept as the single entry for tray/menu/hotkey callbacks; delegates to
-        the modern settings dialog at the model/API page instead of the legacy
-        ChatSettingsDialog (which duplicated model configuration).
-        """
+        """Open settings at the model/API page without blocking the desktop pet window."""
         if not self.enable_chat:
             return
         self.open_modern_settings(initial_page="models")
-
-    def _chat_settings_finished(self, result: int) -> None:
-        self.chat_settings_dialog = None
-        self._update_bubble_suppression_for_settings()
-        if result:
-            self._refresh_chat_windows()
 
     def _refresh_chat_windows(self) -> None:
         """Refresh both independently styled chat windows after shared settings change."""
@@ -951,7 +939,6 @@ class PetInstance:
         external_settings = bool(getattr(shell, "_settings_child_active", False)) if shell is not None else False
         any_open = (
             getattr(self, "modern_settings_dialog", None) is not None
-            or getattr(self, "chat_settings_dialog", None) is not None
             or external_settings
         )
         setter = getattr(target, "set_bubble_suppressed", None)
@@ -1615,12 +1602,6 @@ class AppShell:
         """转发主窗实例的设置对话框引用（TodoReminderService 气泡抑制判定用）。"""
         inst = getattr(self, 'instance', None)
         return getattr(inst, 'modern_settings_dialog', None) if inst is not None else None
-
-    @property
-    def chat_settings_dialog(self):
-        """转发主窗实例的对话设置引用（TodoReminderService 气泡抑制判定用）。"""
-        inst = getattr(self, 'instance', None)
-        return getattr(inst, 'chat_settings_dialog', None) if inst is not None else None
 
     # ------------------------------------------------------------ 功能门控（待办提醒）
     def _todo_wanted(self) -> bool:
@@ -2810,6 +2791,24 @@ class AppShell:
 
         asr_status = None
         tts_status = None
+        if (include_gate and gate_decision is not None
+                and not include_status and has_local_gpu):
+            try:
+                if (asr_backend == "qwen3"
+                        and not getattr(gate_decision, "can_run_local_asr", True)):
+                    asr_url = (str(_get("voice_chat_asr_url", "") or "").strip()
+                               or voice_factory.default_local_asr_url(asr_backend))
+                    if voice_factory.local_endpoint_alive(asr_url):
+                        asr_status = {"state": "running", "reason": ""}
+                if (tts_backend == "gpt_sovits"
+                        and not getattr(gate_decision, "can_run_local_tts", True)):
+                    tts_url = str(_get("voice_chat_tts_url", "http://127.0.0.1:9880")
+                                  or "http://127.0.0.1:9880").strip()
+                    if voice_factory.local_endpoint_alive(tts_url):
+                        tts_status = {"state": "running", "reason": ""}
+            except Exception:
+                logging.debug("本地语音端点探测失败（忽略）", exc_info=True)
+
         if include_status:
             asr_mgr = getattr(self, "_asr_service_manager", None)
             if asr_mgr is not None:
@@ -3417,14 +3416,14 @@ class AppShell:
             str(self.config.get("voice_chat_tts_url") or "http://127.0.0.1:9880").strip(),
             str(self.config.get("voice_chat_tts_ref_audio") or "").strip(),
             str(self.config.get("voice_chat_tts_ref_text") or "").strip(),
-            str(self.config.get("voice_chat_tts_language") or "zh").strip().lower(),
+            str(self.config.get("voice_chat_tts_language") or "zh").strip(),
             str(self.config.get("voice_chat_tts_voice") or "").strip(),
             bool(self.config.get("voice_chat_tts_autostart", True)),
             str(self.config.get("voice_chat_tts_service_dir") or "").strip(),
             bool(self.config.get("voice_chat_hw_local_recommended", False)),
             str(self.config.get("voice_chat_asr_backend") or "doubao_cloud").strip().lower(),
             str(self.config.get("voice_chat_asr_url") or "").strip(),
-            str(self.config.get("voice_chat_asr_language") or "zh").strip().lower(),
+            str(self.config.get("voice_chat_asr_language") or "zh").strip(),
             str(self.config.get("voice_chat_asr_service_dir") or "").strip(),
             bool(self.config.get("voice_chat_asr_autostart", True)),
             str(self.config.get("voice_chat_asr_model_dir") or "").strip(),
@@ -3603,7 +3602,7 @@ class AppShell:
         service_dir = str(self.config.get("voice_chat_tts_service_dir") or "").strip()
         if not service_dir:
             try:
-                from .service_pack_host import resolve_tts_service_dir
+                from .voice_components import resolve_tts_service_dir
 
                 service_dir = resolve_tts_service_dir(self.config)
             except Exception:
@@ -5910,8 +5909,7 @@ class AppShell:
         才发现就晚了——那时位置已存、预热已停、Agent 已关、会话写盘 worker 已关，父窗随即
         销毁，草稿窗成孤儿跟着消失（那里也**没法**在中途安全退出：留下的是半死的宠物）。
 
-        只认 ``modern_settings_dialog``（有保存闸门的那一个）；ChatSettingsDialog 的
-        closeEvent 没有闸门，仍由 ``_close_instance_subwindows`` 收。
+        只认 ``modern_settings_dialog``（有保存闸门的那一个）。
         """
         dialog = getattr(instance, "modern_settings_dialog", None)
         if dialog is None:
@@ -5960,7 +5958,7 @@ class AppShell:
         （那条闸门只覆盖用户显式退出入口，不覆盖程序内直接调用本方法的老路径）。
         """
         for attr in ('legacy_chat_window', 'modern_chat_window', 'quick_chat',
-                     'chat_settings_dialog', 'modern_settings_dialog'):
+                     'modern_settings_dialog'):
             dialog = getattr(instance, attr, None)
             if dialog is None:
                 continue

@@ -28,21 +28,19 @@ from pet.chat.memory import (
     memory_payload,
     parse_remember_command,
 )
-from pet.chat.memory_recall import (
+from pet.memory.retrieval import bm25_search, recall, render_user_snapshot
+from pet.memory.text import (
     HALF_LIFE_DAYS,
     MAX_KEYWORDS,
     RECALL_TOP_K,
     RELATIVE_MIN_RATIO,
     TOPIC_ARCHIVE_DAYS,
-    _entry_key,
-    _now,
     archive_stale_topics,
-    bm25_search,
     decay,
+    entry_key,
     extract_keywords,
     is_archived,
-    recall,
-    render_user_snapshot,
+    now_of,
 )
 from pet.chat.models import ChatMessage, ChatSettings
 from pet.chat.prompt import PromptBuilder
@@ -269,8 +267,8 @@ def test_now_dead_branch_merged():
     """H：naive 与 aware 都按本地时区归一，语义不变。"""
     naive = datetime(2026, 10, 21, 12, 0)
     aware = naive.astimezone()
-    assert _now(naive) == aware
-    assert _now(aware) == aware
+    assert now_of(naive) == aware
+    assert now_of(aware) == aware
 
 
 # ---------------------------------------------------------------- v2c M2：BM25
@@ -528,7 +526,7 @@ def test_missing_id_entries_get_distinct_seen_keys():
         )
         entry.pop("id")
         entries.append(entry)
-    assert len({_entry_key(entry) for entry in entries}) == 4
+    assert len({entry_key(entry) for entry in entries}) == 4
     query = "kw0 kw1 kw2 kw3"
     first = recall(entries, query, now=NOW)
     assert [entry["text"] for entry in first.entries] == ["e0", "e1", "e2"]

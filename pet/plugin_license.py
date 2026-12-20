@@ -2,8 +2,7 @@
 """插件许可元数据与本地试用/授权状态（纯 stdlib、零 Qt、不联网）。
 
 公开核心只负责**解析、记录与展示**许可信息，不包含支付逻辑、私有密钥或强 DRM，
-运行期不做在线心跳/强校验（见 docs/OPTIMIZATION-PLAN-2026-12-19.md §3.3 与
-docs/ONEDIR_PACKAGING.md §3.4）。
+运行期不做在线心跳/强校验。
 
 - :func:`parse_license`：解析 manifest 的 ``license`` 对象，缺省值对齐计划：
   ``trial_days=7``、``edition="buyout"``、``includes_updates="all"``、

@@ -37,21 +37,21 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from ..memory.retrieval import recall, render_user_snapshot
 from ..memory.schema import memory_db_path
-from ..memory.text import clean_keyword_list, parse_timestamp
-from .memory_recall import (
+from ..memory.text import (
     DEFAULT_LAYER,
     LAYERS,
     MAX_KEYWORDS,
     TOPIC_ARCHIVE_DAYS,
     USER_CHAR_LIMIT,
-    _entry_key,
+    clean_keyword_list,
+    entry_key,
     extract_keywords,
     is_archived,
     layer_of,
     normalize_layer,
-    recall,
-    render_user_snapshot,
+    parse_timestamp,
 )
 from .session_store import SessionStore
 
@@ -841,7 +841,7 @@ class ChatMemory:
         loaded: list[dict[str, Any]] = []
         for data in raw_entries:
             item = _public_entry(data)
-            hit = cached.get(_entry_key(item))
+            hit = cached.get(entry_key(item))
             if hit is not None and layer_of(item) == "topic":
                 item["last_hit_at"] = hit.isoformat()
             loaded.append(_normalized_entry(item, now=moment))

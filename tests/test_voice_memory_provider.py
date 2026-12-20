@@ -360,12 +360,25 @@ class StubConfig:
     def get(self, key, default=None):
         return self.data.get(key, default)
 
+    def chat_settings(self):
+        from types import SimpleNamespace
+
+        from pet.chat.models import ProviderConfig
+
+        return SimpleNamespace(active_config=ProviderConfig(
+            "openai-main", name="DeepSeek", base_url="https://api.deepseek.com",
+            chat_path="/v1/chat/completions", model="deepseek-flash",
+            api_key_ref="provider/openai-main", api_key="",
+            timeout=60.0, temperature=0.7, max_tokens=512,
+        ))
+
+
 
 @pytest.fixture
 def factory_keys(monkeypatch):
     from pet import voice_factory as factory
 
-    store = {"voice_chat/doubao_key": "asr-key", "voice_chat/llm_key": "llm-key"}
+    store = {"voice_chat/doubao_key": "asr-key", "provider/openai-main": "llm-key"}
     monkeypatch.setattr(factory.tts_secrets, "get", lambda ref: store.get(ref))
     return store
 

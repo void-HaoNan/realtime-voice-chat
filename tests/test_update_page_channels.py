@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""更新页三通道（应用/服务包/插件）状态与操作 UI 回归（注入 manager/fetcher 不联网）。"""
+"""更新页两通道（应用/插件）状态与操作 UI 回归（注入 manager/fetcher 不联网）。"""
 from __future__ import annotations
 
 import os
@@ -40,7 +40,7 @@ def _wait_until(app, predicate, timeout=5.0):
     return bool(predicate())
 
 
-def _statuses(*, plugin_items=None, service_items=None):
+def _statuses(*, plugin_items=None):
     return {
         "app": updater.UpdateChannelStatus(
             channel="app",
@@ -48,24 +48,6 @@ def _statuses(*, plugin_items=None, service_items=None):
             message="已是最新版本（v0.1.0）",
             current_version=updater.APP_VERSION,
             latest_version=updater.APP_VERSION,
-        ),
-        "service_pack": updater.UpdateChannelStatus(
-            channel="service_pack",
-            state="update_available",
-            message="发现服务包「本地识别」新版本 v2.0.0（当前 v1.0.0）",
-            current_version="1.0.0",
-            latest_version="2.0.0",
-            update_available=True,
-            can_update=True,
-            details={"items": list(service_items if service_items is not None else [{
-                "pack_id": "asr-whisper",
-                "title": "本地识别",
-                "state": "update_available",
-                "installed": True,
-                "can_update": True,
-                "current_version": "1.0.0",
-                "latest_version": "2.0.0",
-            }])},
         ),
         "plugin": updater.UpdateChannelStatus(
             channel="plugin",
@@ -88,12 +70,10 @@ def _statuses(*, plugin_items=None, service_items=None):
 
 
 class _FakeManager:
-    def __init__(self, statuses=None, *, on_pack_progress=None):
+    def __init__(self, statuses=None):
         self.statuses = dict(statuses or _statuses())
         self.check_all_calls = []
-        self.pack_updates = []
         self.plugin_updates = []
-        self._on_pack_progress = on_pack_progress
 
     def cached_status(self, channel):
         return None
@@ -101,21 +81,6 @@ class _FakeManager:
     def check_all(self, force=False):
         self.check_all_calls.append(bool(force))
         return dict(self.statuses)
-
-    def update_service_pack(self, pack_id, **kwargs):
-        self.pack_updates.append((pack_id, kwargs))
-        progress = kwargs.get("progress")
-        if callable(progress):
-            if self._on_pack_progress is not None:
-                self._on_pack_progress(progress)
-            else:
-                progress({"progress": 0.5, "message": "正在更新服务包…"})
-        return {
-            "ok": True,
-            "status": "updated",
-            "version": "2.0.0",
-            "message": "服务包「本地识别」已更新到 v2.0.0",
-        }
 
     def update_plugin(self, package_path, **kwargs):
         self.plugin_updates.append((str(package_path), kwargs))
@@ -127,16 +92,15 @@ class _FakeManager:
         }
 
 
-def test_update_page_has_three_channel_rows_buttons_and_default_off(tmp_path):
+def test_update_page_has_two_channel_rows_buttons_and_default_off(tmp_path):
     page = UpdatePage(Config(tmp_path), include_chat=False, manager=_FakeManager())
     try:
-        for channel in ("app", "service_pack", "plugin"):
+        for channel in ("app", "plugin"):
             row = page.channel_labels[channel]
             assert row.objectName() == f"updateChannelRow_{channel}"
             assert "尚未检查" in row.text()
         assert page.findChild(type(page.check_all_button), "checkAllChannelsButton") is not None
         assert page.check_all_button.text() == "检查全部通道"
-        assert page.update_service_pack_button.isEnabled() is False
         assert page.update_plugin_button.isEnabled() is False
         assert page.auto_update_checkbox.isChecked() is False
         assert page.findChild(type(page.check_button), "checkUpdateButton") is not None
@@ -175,23 +139,16 @@ def test_update_page_check_all_channels_updates_rows_and_buttons(tmp_path):
         assert _wait_until(app, lambda: bool(finished) and not page._channels_busy)
         assert manager.check_all_calls == [True]
         assert "应用更新" in page.channel_labels["app"].text()
-        assert "服务包更新" in page.channel_labels["service_pack"].text()
-        assert "2.0.0" in page.channel_labels["service_pack"].text()
         assert "插件更新" in page.channel_labels["plugin"].text()
         assert "2.0.0" in page.channel_labels["plugin"].text()
-        assert page.update_service_pack_button.isEnabled() is True
         assert page.update_plugin_button.isEnabled() is True
         assert "已检查全部通道" in page.channels_action_label.text()
     finally:
         page.close()
 
 
-def test_update_page_buttons_disabled_when_not_installed_or_not_enabled(tmp_path):
+def test_update_page_plugin_button_disabled_when_not_enabled(tmp_path):
     statuses = _statuses(
-        service_items=[{
-            "pack_id": "asr-whisper", "state": "update_available",
-            "installed": False, "can_update": False,
-        }],
         plugin_items=[{
             "plugin_id": "dsh-pet-live", "state": "disabled",
             "enabled": False, "installed": True,
@@ -200,37 +157,9 @@ def test_update_page_buttons_disabled_when_not_installed_or_not_enabled(tmp_path
     page = UpdatePage(Config(tmp_path), include_chat=False, manager=_FakeManager(statuses))
     try:
         page._on_channels_finished(statuses)
-        assert page.update_service_pack_button.isEnabled() is False
         assert page.update_plugin_button.isEnabled() is False
         assert page.choose_and_update_plugin() is False
         assert "没有可更新的插件" in page.channels_action_label.text()
-        assert page.update_service_packs() is False
-        assert "没有可更新的服务包" in page.channels_action_label.text()
-    finally:
-        page.close()
-
-
-def test_update_page_service_pack_update_calls_manager_and_reports_progress(tmp_path):
-    app = _qapp()
-    manager = _FakeManager()
-    page = UpdatePage(Config(tmp_path), include_chat=False, manager=manager)
-    progress = []
-    finished = []
-    page.channel_progress.connect(progress.append)
-    page.channel_action_finished.connect(finished.append)
-    try:
-        page._on_channels_finished(_statuses())
-        assert page.update_service_pack_button.isEnabled() is True
-        assert page.update_service_packs() is True
-        assert _wait_until(app, lambda: bool(finished) and not page._channel_action_busy)
-        assert len(manager.pack_updates) == 1
-        pack_id, kwargs = manager.pack_updates[0]
-        assert pack_id == "asr-whisper"
-        assert kwargs.get("consent") is True
-        assert progress and isinstance(progress[0], dict)
-        assert "已更新到 v2.0.0" in page.channels_action_label.text()
-        assert "服务包更新" in page.channel_labels["service_pack"].text()
-        assert page.update_service_pack_button.isEnabled() is False
     finally:
         page.close()
 

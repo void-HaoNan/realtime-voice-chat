@@ -893,6 +893,15 @@ class ModernSelect(QAbstractButton):
     def itemText(self, index: int) -> str:  # noqa: N802
         return self._items[index][0] if 0 <= index < len(self._items) else ""
 
+    def setItemText(self, index: int, text: str) -> None:  # noqa: N802
+        """原地改一项文案（当前项同步刷新显示），供服务商改名实时回显。"""
+        if 0 <= index < len(self._items):
+            _old, data = self._items[index]
+            self._items[index] = (str(text), data)
+            if index == self._index:
+                self.setText(str(text))
+            self.update()
+
     def setItemData(self, index: int, value, role=None) -> None:  # noqa: N802
         # Foreground roles are unnecessary because the custom popup owns its
         # palette; other calls update the stored data payload.
@@ -1011,23 +1020,152 @@ class BrowserDoubleSpinBox(QDoubleSpinBox):
         _draw_chevron(self, self.height() * 0.29, down=False)
         _draw_chevron(self, self.height() * 0.71, down=True)
 
+#: 设置行右侧表单控件列的固定宽度（设计稿 .frow：控件列定宽、左对齐）。
+#: 窄控件（下拉、开关、数字框等）统一落在这个列里，标签列宽度因此不会随控件宽度抖动。
+FORM_CONTROL_COLUMN_WIDTH = 220
+#: 向导式表单行（SettingRow(form=True)）左侧标签列固定宽度（对齐首次向导表单）。
+FORM_LABEL_COLUMN_WIDTH = 104
+
+#: 说明超过这个字数就把完整原文收进标题行的「?」浮层，行内只留单行省略。
+HINT_HELP_THRESHOLD = 24
+
+#: 「?」浮层的固定宽度（设计稿 .pop：320px）。
+HINT_POPOVER_WIDTH = 320
+
+
+class HintPopover(QFrame):
+    """设置行完整说明浮层（点标题行的「?」打开；点击别处自动关闭）。"""
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(parent, Qt.WindowType.Popup)
+        self.setObjectName("hintPopover")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(0)
+        self.label = QLabel(text, self)
+        self.label.setObjectName("hintPopoverText")
+        self.label.setWordWrap(True)
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+        self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.label)
+        self.setFixedWidth(HINT_POPOVER_WIDTH)
+        self.adjustSize()
+
+
+class ElidedHintLabel(QLabel):
+    """单行省略的设置行说明；text() 始终返回完整原文。
+
+    行内只显示一行（超长尾部省略），完整说明由标题行的「?」浮层展示。
+    保留 text() 原文是为了既有搜索索引、文案检查和读屏描述不受影响。
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full_text = str(text or "")
+        self.setObjectName("settingHint")
+        self.setWordWrap(False)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self._line_height = max(self.fontMetrics().lineSpacing() + 2, 16)
+        self.setFixedHeight(self._line_height)
+        self._refresh_elision()
+
+    def text(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt API
+        self._full_text = str(text or "")
+        self._refresh_elision()
+
+    def _refresh_elision(self) -> None:
+        width = max(0, self.width() - 2)
+        shown = ""
+        if width > 0 and self._full_text:
+            shown = self.fontMetrics().elidedText(
+                self._full_text, Qt.TextElideMode.ElideRight, width
+            )
+        if super().text() != shown:
+            super().setText(shown)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        return QSize(0, self._line_height)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        return QSize(0, self._line_height)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._refresh_elision()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._line_height = max(self.fontMetrics().lineSpacing() + 2, 16)
+            if (self.minimumHeight() != self._line_height
+                    or self.maximumHeight() != self._line_height):
+                self.setFixedHeight(self._line_height)
+            self._refresh_elision()
+
+
+class SaveExitButton(QPushButton):
+    """侧栏主按钮：实心强调色 + 未保存白点指示。"""
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(text, parent)
+        self._dirty = False
+        self.dirty_dot = QLabel(self)
+        self.dirty_dot.setObjectName("saveDirtyDot")
+        self.dirty_dot.setFixedSize(8, 8)
+        self.dirty_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.dirty_dot.hide()
+
+    def set_dirty(self, dirty: bool) -> None:
+        dirty = bool(dirty)
+        self._dirty = dirty
+        if self.property("unsavedChanges") != dirty:
+            self.setProperty("unsavedChanges", dirty)
+            style = self.style()
+            if style is not None:
+                style.unpolish(self)
+                style.polish(self)
+            self.update()
+        self.dirty_dot.setVisible(dirty)
+        self._position_dirty_dot()
+
+    def _position_dirty_dot(self) -> None:
+        x = max(0, self.width() - 12 - self.dirty_dot.width())
+        y = max(0, (self.height() - self.dirty_dot.height()) // 2)
+        self.dirty_dot.move(x, y)
+        self.dirty_dot.raise_()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._position_dirty_dot()
+
+
 class SettingRow(QFrame):
     """A label and hint on the left, with one control aligned to the right."""
 
-    def __init__(self, key: str, title: str, hint: str, control: QWidget, parent=None, *, stacked: bool = False):
+    def __init__(self, key: str, title: str, hint: str, control: QWidget, parent=None, *,
+                 stacked: bool = False, form: bool = False):
         super().__init__(parent)
         self.setObjectName(f"settingRow_{key}")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setProperty("stackedControl", stacked)
+        self.setProperty("formStyle", bool(form))
+        self._form = bool(form)
         label = QLabel(title, self)
         label.setObjectName("settingLabel")
         # 标题给满标题行宽度（用 stretch，见下），常规宽度单行显示；真的换行时
         # _update_title_row_height 同步把标题行加高，绝不裁切（实机截图回归）。
         label.setWordWrap(True)
         label.setToolTip(title)
-        hint_label = QLabel(hint, self)
-        hint_label.setObjectName("settingHint")
-        hint_label.setWordWrap(True)
+        hint_label = ElidedHintLabel(hint, self)
+        # 行内说明默认收起：每行只保留标题 + 控件，完整说明收进标题行的「?」浮层。
+        hint_label.hide()
         label.setBuddy(control)
         if not control.accessibleName():
             control.setAccessibleName(title)
@@ -1036,9 +1174,22 @@ class SettingRow(QFrame):
         # 「已修改」标记 + 单项「改回默认」入口（设置页第三刀）。默认态两者都收起，行的
         # 呈现与改动前逐位一致；样式全部复用既有令牌（标记走 settingHint 的小字、按钮走
         # 通用 QPushButton），不新增 QSS 面。谁点亮由对话框判定，本类只负责呈现。
-        self.modified_mark = QLabel("· 已修改", self)
-        self.modified_mark.setObjectName("settingHint")
+        self.modified_mark = QLabel("", self)
+        self.modified_mark.setObjectName("settingModifiedDot")
+        self.modified_mark.setFixedSize(6, 6)
+        self.modified_mark.setAccessibleName("已修改")
         self.modified_mark.hide()
+        # 长说明的完整原文收进标题行「?」浮层（设计稿：每行只留一行提示）。
+        self.help_button = QPushButton("?", self)
+        self.help_button.setObjectName("settingHelpButton")
+        self.help_button.setFixedSize(18, 18)
+        self.help_button.setAutoDefault(False)
+        self.help_button.setDefault(False)
+        self.help_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.help_button.setToolTip("查看完整说明")
+        self.help_button.setAccessibleName(f"查看「{title}」的完整说明")
+        self.help_button.clicked.connect(self._toggle_hint_popover)
+        self._hint_popover = None
         # 作用域标注（「影响所有桌宠」这类）：从灰说明的末尾拆出来，**挂在标签这一行的右边**。
         # 它与说明那句是两回事——说明讲"这一项做什么"，标注讲"改了谁受影响"，粘在一句话的
         # 末尾读起来像说明的一部分（见 ``set_scope_note``）。为什么在同一行而不是独占一行：
@@ -1071,14 +1222,13 @@ class SettingRow(QFrame):
         # 标题 + 作用域标注 + 修改标记/重置按钮全部放在固定高度的标题行里：
         # 修改选项时标记出现/消失不会改变行高（实机反馈：UI 随文字伸缩膨胀）。
         self.default_reset_button.setFixedHeight(20)
-        reset_policy = QSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        reset_policy.setRetainSizeWhenHidden(True)
-        self.default_reset_button.setSizePolicy(reset_policy)
-        self.modified_mark.setFixedHeight(20)
+        # 不保留隐藏占位：控件列定宽 220 后副本列变窄，「改回默认」默认态还占 50px
+        # 会把「允许桌宠跨屏（影响所有桌宠）」这类标题挤成两行；显隐只在改过的行出现。
+        self.default_reset_button.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         mark_policy = QSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         mark_policy.setRetainSizeWhenHidden(True)
         self.modified_mark.setSizePolicy(mark_policy)
-        self.modified_mark.setWordWrap(False)
         self._title_row = QWidget(self)
         title_line = QHBoxLayout(self._title_row)
         title_line.setContentsMargins(0, 0, 0, 0)
@@ -1089,14 +1239,46 @@ class SettingRow(QFrame):
         title_line.addWidget(label, 1)
         title_line.addWidget(self.scope_separator)
         title_line.addWidget(self.scope_note)
+        title_line.addWidget(self.help_button)
         title_line.addWidget(self.modified_mark)
         title_line.addWidget(self.default_reset_button)
         self._title_row.setFixedHeight(24)
+        self._title_row.installEventFilter(self)
+        self._title_measured_width = -1
         self._title_label_stretch = label
         self._control_slot = None
         self._control_slot_layout = None
         self._copy_layout = None
-        if stacked:
+        if self._form:
+            # 向导式表单行：左侧固定标签列（标题 + ? + 修改标记），右侧控件伸展占满剩余宽度。
+            row = QHBoxLayout(self)
+            row.setContentsMargins(16, 8, 16, 8)
+            row.setSpacing(12)
+            label_column = QWidget(self)
+            label_column.setFixedWidth(FORM_LABEL_COLUMN_WIDTH)
+            label_layout = QVBoxLayout(label_column)
+            label_layout.setContentsMargins(0, 0, 0, 0)
+            label_layout.setSpacing(0)
+            label_layout.addStretch(1)
+            self._title_row.setFixedWidth(FORM_LABEL_COLUMN_WIDTH)
+            label_layout.addWidget(self._title_row)
+            label_layout.addStretch(1)
+            row.addWidget(label_column, 0)
+            self._responsive_layout = None
+            self._control_slot = None
+            self._control_slot_layout = None
+            self._copy_layout = None
+            self._form_label_column = label_column
+            self._form_control_host = QWidget(self)
+            self._form_control_host.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            host_layout = QHBoxLayout(self._form_control_host)
+            host_layout.setContentsMargins(0, 0, 0, 0)
+            host_layout.setSpacing(0)
+            host_layout.addWidget(control, 1)
+            row.addWidget(self._form_control_host, 1)
+            self.setProperty("responsiveStacked", False)
+        elif stacked:
             row = QVBoxLayout(self)
             row.setContentsMargins(16, 10, 16, 10)
             row.setSpacing(0)
@@ -1129,7 +1311,7 @@ class SettingRow(QFrame):
             self._control_slot_layout.setContentsMargins(0, 0, 0, 0)
             self._control_slot_layout.setSpacing(0)
             self._control_slot_layout.addWidget(
-                control, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+                control, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
             self._control_slot_layout.addStretch(1)
             row.addWidget(self._control_slot, 0)
             self._responsive_layout = row
@@ -1137,14 +1319,54 @@ class SettingRow(QFrame):
         self.label = label
         self.hint_label = hint_label
         self.control = control
-        if not stacked:
+        if not stacked and not self._form:
             control.installEventFilter(self)
         self._default_text: str | None = None
-        if hint:
-            # 说明文字自动适配换行高度（至少 1 行），窗口变窄/字体变大时不裁切。
-            lock_label_height(hint_label, lines=1)
+        self._refresh_hint_help()
         self._update_title_row_height()
         self._sync_control_slot()
+
+    def _refresh_hint_help(self) -> None:
+        """有说明就显示「?」入口（行内说明已收起），并同步已打开浮层的文本。"""
+        text = self.hint_label.text()
+        self.help_button.setVisible(bool(text.strip()))
+        popover = getattr(self, "_hint_popover", None)
+        if popover is not None:
+            try:
+                if shiboken6.isValid(popover):
+                    popover.label.setText(text)
+            except Exception:  # noqa: BLE001
+                self._hint_popover = None
+
+    def _toggle_hint_popover(self) -> None:
+        popover = getattr(self, "_hint_popover", None)
+        try:
+            if popover is not None and shiboken6.isValid(popover) and popover.isVisible():
+                popover.hide()
+                return
+        except Exception:  # noqa: BLE001
+            popover = None
+        text = self.hint_label.text()
+        if popover is None or not shiboken6.isValid(popover):
+            popover = HintPopover(text, self)
+            self._hint_popover = popover
+        else:
+            popover.label.setText(text)
+            popover.adjustSize()
+        anchor = self.help_button.mapToGlobal(
+            QPoint(0, self.help_button.height() + 4))
+        x, y = anchor.x(), anchor.y()
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            x = max(available.left() + 8,
+                    min(x, available.right() - popover.width() - 8))
+            if y + popover.height() > available.bottom() - 8:
+                y = max(available.top() + 8,
+                        self.help_button.mapToGlobal(QPoint(0, 0)).y()
+                        - popover.height() - 4)
+        popover.move(x, y)
+        popover.show()
 
     def set_scope_note(self, note: str) -> None:
         """给本行挂上/摘掉作用域标注（「（影响所有桌宠）」这类）。
@@ -1176,6 +1398,7 @@ class SettingRow(QFrame):
         self.scope_note.setText(note)
         self.scope_note.setVisible(bool(note))
         self.scope_separator.setVisible(bool(note))
+        self._refresh_hint_help()
         self._update_title_row_height()
         control = self.control
         if control is None:
@@ -1231,12 +1454,12 @@ class SettingRow(QFrame):
             return
         width = row.width()
         if width <= 0:
-            width = max(0, self.width() - 32)
+            width = FORM_LABEL_COLUMN_WIDTH if self._form else max(0, self.width() - 32)
         if width <= 0:
             return
         accessories = 0
         count = 0
-        for widget in (self.scope_separator, self.scope_note,
+        for widget in (self.scope_separator, self.scope_note, self.help_button,
                        self.modified_mark, self.default_reset_button):
             # 隐藏但保留占位（RetainSizeWhenHidden）的附件仍会压缩标题可用宽度；
             # 只按 isVisible() 判断会低估标题换行高度，导致第二行被下方说明压住。
@@ -1267,13 +1490,22 @@ class SettingRow(QFrame):
             pass
         self._sync_control_slot()
 
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        # 宽度交给 resizeEvent 的响应式堆叠判定：固定控件列 + 长标题不应把整页顶宽
+        # （否则窄窗下滚动内容会横向溢出，右边被 ScrollBarAlwaysOff 切掉）。
+        base = super().minimumSizeHint()
+        return QSize(0, base.height())
+
     def _control_width(self) -> int:
         control = self.control
+        if self._form:
+            return max(0, int(control.sizeHint().width()))
         width = max(control.minimumWidth(), control.sizeHint().width())
         preferred_inline_width = getattr(control, "preferred_inline_width", None)
         if callable(preferred_inline_width):
             width = max(width, preferred_inline_width())
-        return max(0, int(width))
+        # 表单控件列定宽（设计稿）：窄控件也占满固定列，列内左对齐，跨行对齐。
+        return max(FORM_CONTROL_COLUMN_WIDTH, max(0, int(width)))
 
     def _control_height(self) -> int:
         control = self.control
@@ -1311,6 +1543,11 @@ class SettingRow(QFrame):
             layout.setContentsMargins(0, top, 0, 0)
 
     def eventFilter(self, obj, event):  # noqa: N802 - Qt API
+        if event.type() == QEvent.Type.Resize and obj is getattr(self, "_title_row", None):
+            width = obj.width()
+            if width > 0 and width != getattr(self, "_title_measured_width", -1):
+                self._title_measured_width = width
+                self._update_title_row_height()
         if (
             getattr(self, "_control_slot", None) is not None
             and obj is getattr(self, "control", None)
@@ -1878,7 +2115,24 @@ class _SettingsPageShell(QWidget):
                 # 自己的 resizeEvent 里算会量到一个未布局的视口（实测页头塌成 34px）。
                 # 盯视口的 Resize：那一刻量到的就是内容当前能用的宽。
                 self._scroll.viewport().installEventFilter(self)
+                self._scroll.verticalScrollBar().valueChanged.connect(
+                    self._sync_scrolled_state)
         self._sync_heading_width()
+        self._sync_scrolled_state()
+
+    def _sync_scrolled_state(self) -> None:
+        """滚动后给吸顶页头挂 scrolled 属性（QSS 画底边分隔线）。"""
+        if self.heading_host is None or self._scroll is None:
+            return
+        scrolled = self._scroll.verticalScrollBar().value() > 0
+        if bool(self.heading_host.property("scrolled")) == scrolled:
+            return
+        self.heading_host.setProperty("scrolled", scrolled)
+        style = self.heading_host.style()
+        if style is not None:
+            style.unpolish(self.heading_host)
+            style.polish(self.heading_host)
+        self.heading_host.update()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt API
         if (event.type() == QEvent.Type.Resize and self._scroll is not None
@@ -1964,14 +2218,15 @@ SAVE_EXIT_TOOLTIP = (
 
 
 def settings_save_exit_button(pane, on_click) -> QPushButton:
-    """侧栏底部的「保存并退出」：软盘图标 + 保存时机说明 + 非默认钮。
+    """侧栏底部的「保存并退出」：唯一主按钮（实心强调色 + 未保存白点）。
 
     外观（图标名字、tooltip、焦点旗标）与接线集中在这里，对话框只留一行——设置窗的行数
     预算按文件约定校准（见 ``tests/test_architecture.py``），控件 chrome 归本模块。
     回车不触发本钮：它是命令而非「默认动作」，误触等于提前落盘并关窗。
     """
-    button = QPushButton("保存并退出", pane)
+    button = SaveExitButton("保存并退出", pane)
     button.setObjectName("saveAndExit")
+    button.setProperty("settingsIconOnAccent", True)
     button.setIcon(vector_widget_icon(button, "save", 16))
     button.setToolTip(SAVE_EXIT_TOOLTIP)
     button.setAutoDefault(False)

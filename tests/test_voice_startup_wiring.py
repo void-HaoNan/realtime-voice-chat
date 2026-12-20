@@ -110,7 +110,7 @@ def test_seen_flag_all_ok_still_shows_startup_progress_bubble(tmp_path, monkeypa
     _voice_startup_env(monkeypatch)
     monkeypatch.setattr(
         tts_secrets, "get",
-        lambda ref: "key" if ref in ("voice_chat/llm_key", "voice_chat/doubao_key") else "",
+        lambda ref: "key" if ref in ("provider/openai-main", "voice_chat/doubao_key") else "",
     )
     cfg.set("voice_chat_enabled", True)
     cfg.set("voice_chat_startup_dialog_seen", True)

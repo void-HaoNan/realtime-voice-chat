@@ -501,8 +501,7 @@ def test_pet_tree_has_zero_dead_facade_imports():
     )
 
 
-# 旧版右键菜单退役层（2026-10-08 全量退役，见
-# docs/PR-REPORT-LEGACY-MENU-RETIREMENT-2026-10-08.md）。
+# 旧版右键菜单退役层（2026-10-08 全量退役）。
 # 守卫分三层，同多进程层先例：
 #   ① 退役文件必须**不存在**（删除刀不许被静默回退）；
 #   ② 整个 pet/ 树不得再 import 退役模块；

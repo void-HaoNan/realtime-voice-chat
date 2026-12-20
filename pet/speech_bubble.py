@@ -26,8 +26,8 @@ from math import ceil, floor
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer,
-    Signal,
+    QEasingCurve, QParallelAnimationGroup, QPoint, QPointF, QPropertyAnimation, QRect,
+    QRectF, QSize, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import (
     QColor, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen,
@@ -79,6 +79,7 @@ from .speech_bubble_text import (
     scale_bubble_font_px,
     truncate_bubble_text,
 )
+from .ui_tokens import animations_enabled
 
 __all__ = [
     "BUBBLE_BODY_FONT_PX",
@@ -94,6 +95,10 @@ __all__ = [
     "SELF_TALK_IMAGE_BOX_W",
     "SELF_TALK_IMAGE_SUFFIXES",
     "BUBBLE_STYLE_PRESETS",
+    "BUBBLE_ENTER_MS",
+    "BUBBLE_EXIT_MS",
+    "BubbleThinkingDots",
+    "bubble_surface_ring",
     "breath_bubble_size_for_anchor",
     "breath_bubble_size_for_scale",
     "bubble_column_for_text",
@@ -102,6 +107,7 @@ __all__ = [
     "bubble_rect_for_anchor",
     "bubble_wrap_width",
     "clamp_bubble_text_scale",
+    "classify_bubble_button",
     "elide_bubble_text",
     "list_self_talk_images",
     "normalize_bubble_text",
@@ -152,6 +158,11 @@ BREATH_SUBTITLE_SIDE_CLEARANCE = 1
 # 呼吸泡画布宽度上限（参考画布 240 宽下的逻辑像素）：文字/配图内容按缩放系数
 # 换算，超长内容不允许把水泡顶成整屏。
 BREATH_CANVAS_MAX_W = 320
+
+#: 气泡进出场动效（设计稿：进场淡入 + 上浮 8px，180ms；退场淡出）。
+BUBBLE_ENTER_MS = 180
+BUBBLE_EXIT_MS = 180
+BUBBLE_ENTER_RISE_PX = 8
 
 
 def breath_main_bubble_path(canvas: QSize) -> QPainterPath:
@@ -299,6 +310,7 @@ BUBBLE_STYLE_PRESETS = {
         "label": "深色玻璃 · 右上方", "placement": "top_right",
         "background": "#292d36", "border": "#4d5360", "foreground": "#f7f8fb",
         "radius": 18, "shadow": "#111318",
+        "outer_ring_rgba": (255, 255, 255, 77),
     },
     "soft_blue_top": {
         "label": "柔蓝对话 · 正上方", "placement": "top",
@@ -311,6 +323,100 @@ BUBBLE_STYLE_PRESETS = {
         "radius": 0, "shadow": "#0e5968", "shape": "breath_bubble",
     },
 }
+
+
+def bubble_surface_ring(preset: dict) -> QColor | None:
+    """玻璃样式的浅色外描边颜色；其余样式返回 None。"""
+    rgba = (preset or {}).get("outer_ring_rgba")
+    if not rgba:
+        return None
+    try:
+        r, g, b, a = (int(v) for v in rgba)
+    except (TypeError, ValueError):
+        return None
+    return QColor(r, g, b, a)
+
+
+_DANGER_BUTTON_WORDS = (
+    "拒绝", "不同意", "不允许", "取消", "删除", "放弃", "停止", "关闭", "不要", "不用", "不了",
+)
+_PRIMARY_BUTTON_WORDS = (
+    "同意", "确认", "确定", "批准", "允许", "继续", "好的", "好", "执行", "打开", "重试",
+    "发送", "保存", "开始", "立即", "是",
+)
+_BUTTON_KINDS = ("primary", "secondary", "danger")
+
+
+def classify_bubble_button(label, index: int = 0, explicit=None) -> str:
+    """交互按钮分层：主操作实心 / 次操作描边 / 拒绝危险色。"""
+    kind = str(explicit or "").strip().lower()
+    if kind in _BUTTON_KINDS:
+        return kind
+    text = str(label or "").strip()
+    if text in ("否", "不要", "不用", "不了") or any(word in text for word in _DANGER_BUTTON_WORDS):
+        return "danger"
+    if any(word in text for word in _PRIMARY_BUTTON_WORDS):
+        return "primary"
+    return "secondary"
+
+
+class BubbleThinkingDots(QWidget):
+    """思考态三点动画：柔色三点依次点亮；减少动态效果时保持静态。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("pet-speech-thinking")
+        self.dot_count = 3
+        self._phase = 0
+        self._color = "#24466f"
+        self.setFixedSize(72, 24)
+        self._timer = QTimer(self)
+        self._timer.setInterval(180)
+        self._timer.timeout.connect(self._advance)
+
+    @property
+    def phase(self) -> int:
+        return self._phase
+
+    def set_color(self, color: str) -> None:
+        self._color = str(color or "#24466f")
+        self.update()
+
+    def start(self) -> None:
+        self._phase = 0
+        if animations_enabled():
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self._phase = 0
+        self.update()
+
+    def _advance(self) -> None:
+        self._phase = (self._phase + 1) % max(1, self.dot_count)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        base = QColor(self._color)
+        radius = 3.5
+        gap = 10.0
+        total = radius * 2 * self.dot_count + gap * (self.dot_count - 1)
+        x0 = (self.width() - total) / 2.0 + radius
+        cy = self.height() / 2.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        for i in range(self.dot_count):
+            color = QColor(base)
+            color.setAlphaF(0.95 if i == self._phase else 0.30)
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(x0 + i * (radius * 2 + gap), cy), radius, radius)
+        painter.end()
 
 
 class PetSpeechBubble(QFrame):
@@ -351,6 +457,9 @@ class PetSpeechBubble(QFrame):
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(13, 10, 13, 17)
         self._layout.addWidget(self.label)
+        self._thinking_widget = BubbleThinkingDots(self)
+        self._thinking_widget.hide()
+        self._layout.addWidget(self._thinking_widget, 0, Qt.AlignmentFlag.AlignCenter)
         self._subtitle_label = QLabel(self)
         self._subtitle_label.setObjectName("pet-speech-subtitle")
         # The subtitle is user/LLM supplied (for example the watchdog's
@@ -402,6 +511,8 @@ class PetSpeechBubble(QFrame):
         self._label_opacity: QGraphicsOpacityEffect | None = None
         # 位置滑动动画（懒创建）：气泡每次改位置都滑过去而非瞬移。
         self._pos_anim: QPropertyAnimation | None = None
+        self._enter_anim: QParallelAnimationGroup | None = None
+        self._exit_anim: QPropertyAnimation | None = None
         self._style_id = ""
         self._preset = BUBBLE_STYLE_PRESETS["classic_top"]
         self._anchor_rect = QRect()
@@ -463,7 +574,7 @@ class PetSpeechBubble(QFrame):
         self.set_style(style_id)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
-        self._hide_timer.timeout.connect(self.hide)
+        self._hide_timer.timeout.connect(self._on_hide_timeout)
         self._hide_total_ms = 0
         self._hide_started_at = 0.0
         self._image_pixmap_cache: dict = {}
@@ -530,6 +641,7 @@ class PetSpeechBubble(QFrame):
             f"color: {self._preset['foreground']}; "
             f"font-size: {scale_bubble_font_px(BUBBLE_SUBTITLE_FONT_PX, self._text_scale)}px; }}"
         )
+        self._thinking_widget.set_color(self._preset["foreground"])
         self._surface_geometry_key = None
         self._breath_geometry_key = None
         self._placed_follow_key = None
@@ -564,6 +676,83 @@ class PetSpeechBubble(QFrame):
             floor = min(floor, int(column))
         self._subtitle_label.setMaximumWidth(max(int(label_width), floor))
 
+    def _breath_size_for_single_line(self, bubble_size: QSize, content_scale: float) -> QSize:
+        """短句单行收敛：在画布上限内加宽水泡，避免短句被拆成两行。"""
+        if self._content_kind != "text" or self._subtitle_shown():
+            return bubble_size
+        text = normalize_bubble_text(self._raw_text, keep_breaks=self._multi_line)
+        if not text or "\n" in text:
+            return bubble_size
+        self.label.ensurePolished()
+        metrics = QFontMetrics(self.label.font())
+        text_width = metrics.horizontalAdvance(text)
+        slack = max(2, int(round(BUBBLE_TEXT_SLACK * self._text_scale)))
+        needed = int(ceil((text_width + slack) * 3 / 2.0))
+        cap = int(round(BREATH_CANVAS_MAX_W * content_scale))
+        if needed <= bubble_size.width() or needed > cap:
+            return bubble_size
+        return QSize(needed, int(needed * 195 / 240 + 0.5))
+
+    def _apply_button_row_width(self, width: int) -> None:
+        width = max(1, int(width))
+        self._button_row.setMaximumWidth(width)
+        for btn in self._interactive_buttons:
+            self._fit_button_to_width(btn, min(220, width))
+        for index in range(self._button_layout.count()):
+            widget = self._button_layout.itemAt(index).widget()
+            if widget is not None and widget.objectName() in (
+                "pet-speech-branch-header", "pet-speech-branch-hint"
+            ):
+                widget.setFixedWidth(min(220, width))
+
+    def _breath_layout_interactive(self, bubble_size: QSize, content_scale: float) -> tuple[QSize, int, int]:
+        """吐气水泡交互态：文本与按钮都约束在有机轮廓安全区内，按钮放不下自动换行。"""
+        size = QSize(bubble_size)
+        cap = int(round(BREATH_CANVAS_MAX_W * content_scale))
+        self.label.ensurePolished()
+        metrics = QFontMetrics(self.label.font())
+        max_lines = bubble_max_lines(self._raw_text, keep_breaks=self._multi_line)
+        text_slack = max(1, int(round(BUBBLE_TEXT_SLACK * self._text_scale)))
+        spacing = max(0, int(self._layout.spacing()))
+        label_width = 96
+        label_height = BREATH_LABEL_MIN_H
+        button_h = 0
+        for _ in range(5):
+            self._layout.setContentsMargins(*self._breath_text_margins(size))
+            margins = self._layout.contentsMargins()
+            label_width = max(92, size.width() - margins.left() - margins.right())
+            inner = size.height() - margins.top() - margins.bottom()
+            self._apply_button_row_width(label_width)
+            button_h = int(self._button_layout.heightForWidth(label_width))
+            wrap = bubble_wrap_width(label_width, text_slack)
+            wrapped = elide_bubble_text(
+                metrics, self._raw_text, wrap, max_lines, keep_breaks=self._multi_line
+            )
+            lines = wrapped.split("\n") if wrapped else [""]
+            label_height = max(20, len(lines) * metrics.lineSpacing() + 2)
+            reserve = self._breath_subtitle_reserve(label_width, size) if self._subtitle_shown() else 0
+            needed = label_height + spacing + button_h + reserve
+            if needed <= inner:
+                break
+            if size.width() >= cap:
+                height = int(ceil(needed + margins.top() + margins.bottom()))
+                if height > size.height():
+                    size = QSize(size.width(), height)
+                break
+            needed_height = needed + margins.top() + margins.bottom()
+            width = max(size.width() + 1, min(cap, int(ceil(needed_height * 240 / 195))))
+            if width == size.width():
+                break
+            size = QSize(width, int(width * 195 / 240 + 0.5))
+        self._layout.setContentsMargins(*self._breath_text_margins(size))
+        margins = self._layout.contentsMargins()
+        label_width = max(92, size.width() - margins.left() - margins.right())
+        self._apply_button_row_width(label_width)
+        button_h = max(1, int(self._button_layout.heightForWidth(label_width)))
+        self._button_row.setFixedHeight(button_h)
+        self._breath_scale = size.width() / 240.0
+        return size, label_width, label_height
+
     def _configure_breath_content(
         self,
         anchor_rect: QRect,
@@ -583,7 +772,31 @@ class PetSpeechBubble(QFrame):
                 int(base_size.width() * content_scale),
                 int(base_size.height() * content_scale),
             )
+        self.label.ensurePolished()
         bubble_size = self._breath_size_for_content(base_size)
+        if self._content_kind == "text" and not self._multi_line:
+            bubble_size = self._breath_size_for_single_line(bubble_size, content_scale)
+        if self._interactive_active and self._content_kind == "text":
+            bubble_size, label_width, label_height = self._breath_layout_interactive(
+                bubble_size, content_scale
+            )
+            self._breath_scale = bubble_size.width() / 240.0
+            self._sync_subtitle_max_width(label_width)
+            self._subtitle_label.setContentsMargins(0, 0, 0, 0)
+            self.label.setFixedSize(label_width, label_height)
+            self.setFixedSize(bubble_size)
+            self.label.show()
+            self.label.setPixmap(QPixmap())
+            self.label.ensurePolished()
+            self.label.setText(elide_bubble_text(
+                QFontMetrics(self.label.font()),
+                self._raw_text,
+                label_width,
+                bubble_max_lines(self._raw_text, keep_breaks=self._multi_line),
+                keep_breaks=self._multi_line,
+            ))
+            self._page_indicator.hide()
+            return
         bubble_size, label_height = self._breath_size_for_subtitle(bubble_size)
         self._breath_scale = bubble_size.width() / 240.0
         if self._content_kind == "image":
@@ -599,23 +812,17 @@ class PetSpeechBubble(QFrame):
         label_width = max(
             92, bubble_size.width() - margins.left() - margins.right()
         )
-        if label_height is None:      # 无副标题/配图：旧口径（正文盒吃满内高）
+        if label_height is None:
             label_height = self._breath_label_height(
                 bubble_size.height() - margins.top() - margins.bottom(),
                 label_width, bubble_size,
             )
         self._sync_subtitle_max_width(label_width)
-        # 有机轮廓在底部两角向内收，左对齐的副标题最后一行会贴到轮廓外沿
-        # （issue #216 的「跨到气泡轮廓外」——文字落在透明区，深色桌面上直接
-        # 看不见）。副标题文字列按轮廓弦收进，正文盒不动（正文居中，天然避让
-        # 两角）。
         left_inset, right_inset = self._breath_subtitle_side_insets(bubble_size)
         self._subtitle_label.setContentsMargins(left_inset, 0, right_inset, 0)
         self.label.setFixedSize(label_width, label_height)
         self.setFixedSize(bubble_size)
         if self._content_kind == "image" and not self._source_pixmap.isNull():
-            # Paint the image on the parent below water/outline/highlights.
-            # QLabel children paint afterwards and used to cover those details.
             self.label.setText("")
             self.label.setPixmap(QPixmap())
             self.label.hide()
@@ -934,6 +1141,9 @@ class PetSpeechBubble(QFrame):
         # show_text 覆盖这里，视觉上文字还在，但按钮已被 teardown。
         if self._interactive_active and not interactive:
             return
+        was_visible = self.isVisible()
+        self._stop_transition_anims()
+        self._stop_thinking()
         self._content_kind = "text"
         self._raw_text = text
         # 带 subtitle 的气泡是"标题 + 内容"结构，正文里可能自带换行，
@@ -1001,9 +1211,16 @@ class PetSpeechBubble(QFrame):
         duration_ms = self._layout_text_content(anchor_rect, sticky=sticky, duration_ms=duration_ms)
         self.adjustSize()
         self._place(anchor_rect, animate=not streaming)
+        final_pos = QPoint(self.pos())
+        animate_in = (not was_visible) and (not streaming) and animations_enabled()
+        if animate_in:
+            self.setWindowOpacity(0.0)
+            self.move(final_pos + QPoint(0, BUBBLE_ENTER_RISE_PX))
         self.show()
         if not _MAC:
             self.raise_()
+        if animate_in:
+            self._start_enter_animation(final_pos)
         if sticky or interactive:
             # 审批等需主动关闭的气泡：不启动自动隐藏，由上层 dismiss() 收尾
             self._hide_timer.stop()
@@ -1026,7 +1243,7 @@ class PetSpeechBubble(QFrame):
         # 本次实际使用的文本列宽（呼吸泡为 None：内宽由画布推出），
         # 供副标题宽度上限取「不与正文列宽打架」的口径。
         column: int | None = None
-        if self._preset.get("shape") == "breath_bubble" and not interactive:
+        if self._preset.get("shape") == "breath_bubble":
             self._configure_breath_content(anchor_rect, pet_scale)
             self._page_indicator.hide()
         else:
@@ -1108,6 +1325,8 @@ class PetSpeechBubble(QFrame):
                 self.label.setFixedSize(
                     bubble_label_size(metrics, pages, column, text_slack)
                 )
+        if interactive:
+            self._apply_button_row_width(self.label.width())
         # 副标题宽度上限对齐刚定下的气泡内宽（issue #216）：不这样做时 Qt 的
         # 定高口径（未夹取的宽）与布局/绘制口径（按上限夹取）会分叉，副标题多出
         # 一行、末行被自己的 label 裁掉。呼吸泡路径已在 _configure_breath_content
@@ -1115,14 +1334,48 @@ class PetSpeechBubble(QFrame):
         self._sync_subtitle_max_width(self.label.width(), column)
         return duration_ms
 
-    def _setup_buttons(self, buttons: list[tuple[str, object]]) -> None:
+    def _button_style_sheet(self, kind: str) -> str:
+        fg = QColor(self._preset["foreground"])
+        r, g, b = fg.red(), fg.green(), fg.blue()
+        if kind == "primary":
+            base = "background:#0a84ff; border:1px solid #0a84ff; color:#ffffff;"
+            hover = "background:#0070e0; border-color:#0070e0;"
+            pressed = "background:#0563c1;"
+        elif kind == "danger":
+            base = "background:transparent; border:1px solid #d64545; color:#d64545;"
+            hover = "background:#fdecec;"
+            pressed = "background:#f9d7d7;"
+        else:
+            base = (
+                f"background:transparent; border:1px solid rgba({r},{g},{b},0.45);"
+                f" color:{self._preset['foreground']};"
+            )
+            hover = "background:rgba(10,132,255,0.14); border-color:#0a84ff; color:#0a84ff;"
+            pressed = "background:rgba(10,132,255,0.24);"
+        return (
+            "QPushButton { " + base + " border-radius:14px; padding:0 12px;"
+            " font-size:11px; font-weight:500; }"
+            "QPushButton:hover { " + hover + " }"
+            "QPushButton:pressed { " + pressed + " }"
+            "QPushButton:disabled { color:rgba(" + str(r) + "," + str(g) + "," + str(b) + ",0.4);"
+            " border-color:rgba(" + str(r) + "," + str(g) + "," + str(b) + ",0.2); }"
+        )
+
+    def _fit_button_to_width(self, btn: QPushButton, max_width: int) -> None:
+        full = str(btn.property("fullText") or btn.text() or "")
+        cap = max(44, int(max_width))
+        btn.setMaximumWidth(cap)
+        btn.ensurePolished()
+        metrics = QFontMetrics(btn.font())
+        btn.setText(metrics.elidedText(full, Qt.TextElideMode.ElideRight, max(16, cap - 26)))
+        btn.setToolTip(full)
+
+    def _setup_buttons(self, buttons: list[tuple]) -> None:
         """清空旧按钮并按元素重建按钮行（仅交互气泡用）。
 
-        元素除普通 ``(label, callback)`` 按钮外，还支持两类结构化行：
-        - ``("__header__", text)``：分支标题行（独占一行、加粗）——多分支问题
-          弹窗按分支分组展示的标题。
-        - ``("__hint__", text)``：灰色提示行（独占一行）——例如自由文本问题
-          「请到 DSH 界面输入文本回答」。
+        普通按钮为 (label, callback)，可选第三项 kind（primary / secondary /
+        danger）显式指定层级；未给时按标签语义推断。结构化行仍支持
+        ("__header__", text) 与 ("__hint__", text)。
         """
         while self._button_layout.count():
             item = self._button_layout.takeAt(0)
@@ -1130,16 +1383,23 @@ class PetSpeechBubble(QFrame):
             if w is not None:
                 w.deleteLater()
         self._interactive_buttons = []
-        for label, callback in buttons:
+        self._button_row.setMinimumHeight(0)
+        self._button_row.setMaximumHeight(16777215)
+        self._button_row.setMaximumWidth(16777215)
+        for index, item_data in enumerate(buttons):
+            label = item_data[0]
+            callback = item_data[1] if len(item_data) > 1 else None
+            explicit = item_data[2] if len(item_data) > 2 else None
             if label == SECTION_HEADER_LABEL:
                 header = QLabel(str(callback), self._button_row)
                 header.setObjectName("pet-speech-branch-header")
                 header.setWordWrap(True)
                 header.setFixedWidth(220)
                 header.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                color = self._preset["foreground"]
                 header.setStyleSheet(
                     "QLabel { background: transparent; border: none;"
-                    " font-weight:600; font-size:11px; color:#2b3a4a;"
+                    f" font-weight:600; font-size:11px; color:{color};"
                     " padding:2px 0 0 0; }"
                 )
                 self._button_layout.addWidget(header)
@@ -1150,37 +1410,26 @@ class PetSpeechBubble(QFrame):
                 hint.setWordWrap(True)
                 hint.setFixedWidth(220)
                 hint.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                fg = QColor(self._preset["foreground"])
                 hint.setStyleSheet(
                     "QLabel { background: transparent; border: none;"
-                    " font-size:10px; color:#7a8a9a; padding:1px 0 0 0; }"
+                    f" font-size:10px; color:rgba({fg.red()},{fg.green()},{fg.blue()},0.7);"
+                    " padding:1px 0 0 0; }"
                 )
                 self._button_layout.addWidget(hint)
                 continue
             button_text = str(label)
+            kind = classify_bubble_button(button_text, index, explicit)
             btn = QPushButton(button_text, self._button_row)
             btn.setObjectName("pet-speech-button")
+            btn.setProperty("buttonKind", kind)
+            btn.setProperty("fullText", button_text)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            # 选择/审批选项来自 Agent，单个选项可能远长于气泡的文本列。
-            # QPushButton 不会像 QLabel 一样自动换行，若直接使用 sizeHint，
-            # FlowLayout 会把整颗气泡撑宽，最终文字仍可能绘制到气泡外。
-            # 限制按钮宽度并在按钮内做省略，完整选项保留在 tooltip 中。
-            button_width = 220
-            btn.setMaximumWidth(button_width)
-            metrics = QFontMetrics(btn.font())
-            available_width = button_width - 24 - 2
-            btn.setText(metrics.elidedText(
-                button_text, Qt.TextElideMode.ElideRight, available_width
-            ))
-            btn.setToolTip(button_text)
+            btn.setMinimumHeight(28)
+            btn.setMaximumHeight(28)
             btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            btn.setStyleSheet(
-                "QPushButton {"
-                " background:#ffffff; border:1px solid #c9d4e0; border-radius:11px;"
-                " padding:4px 12px; font-size:11px; color:#2b3a4a;"
-                "}"
-                "QPushButton:hover { background:#eef6ff; border-color:#8ab8e8; }"
-                "QPushButton:pressed { background:#dcebfa; }"
-            )
+            btn.setStyleSheet(self._button_style_sheet(kind))
+            self._fit_button_to_width(btn, 220)
             btn.clicked.connect(lambda _checked=False, cb=callback: self._on_interactive_click(cb))
             self._interactive_buttons.append(btn)
             self._button_layout.addWidget(btn)
@@ -1231,6 +1480,9 @@ class PetSpeechBubble(QFrame):
             if w is not None:
                 w.deleteLater()
         self._interactive_buttons = []
+        self._button_row.setMinimumHeight(0)
+        self._button_row.setMaximumHeight(16777215)
+        self._button_row.setMaximumWidth(16777215)
         self._button_row.hide()
 
     def dismiss(self) -> None:
@@ -1241,11 +1493,154 @@ class PetSpeechBubble(QFrame):
         self._page_timer.stop()
         self._reset_paging()
         self._teardown_interactive()
+        self._stop_thinking()
+        self._stop_transition_anims()
         self.hide()
+
+    def _stop_thinking(self) -> None:
+        self._thinking_widget.stop()
+        self._thinking_widget.hide()
+
+    def _stop_transition_anims(self, *, reset_opacity: bool = True) -> None:
+        for attr in ("_enter_anim", "_exit_anim"):
+            anim = getattr(self, attr, None)
+            if anim is not None:
+                try:
+                    anim.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                setattr(self, attr, None)
+        if reset_opacity:
+            try:
+                self.setWindowOpacity(1.0)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _start_enter_animation(self, target: QPoint) -> None:
+        try:
+            group = QParallelAnimationGroup(self)
+            pos_anim = QPropertyAnimation(self, b"pos", group)
+            pos_anim.setDuration(int(BUBBLE_ENTER_MS))
+            pos_anim.setStartValue(self.pos())
+            pos_anim.setEndValue(QPoint(target))
+            pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            fade = QPropertyAnimation(self, b"windowOpacity", group)
+            fade.setDuration(int(BUBBLE_ENTER_MS))
+            fade.setStartValue(0.0)
+            fade.setEndValue(1.0)
+            group.addAnimation(pos_anim)
+            group.addAnimation(fade)
+
+            def _done() -> None:
+                if self._enter_anim is group:
+                    self._enter_anim = None
+                try:
+                    self.setWindowOpacity(1.0)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            group.finished.connect(_done)
+            self._enter_anim = group
+            group.start()
+        except Exception:  # noqa: BLE001
+            self._enter_anim = None
+            try:
+                self.setWindowOpacity(1.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self.move(QPoint(target))
+
+    def _on_hide_timeout(self) -> None:
+        if animations_enabled() and self.isVisible():
+            self._fade_out_and_hide()
+        else:
+            self.hide()
+
+    def _fade_out_and_hide(self) -> None:
+        if not self.isVisible():
+            self.hide()
+            return
+        try:
+            anim = QPropertyAnimation(self, b"windowOpacity", self)
+            anim.setDuration(int(BUBBLE_EXIT_MS))
+            anim.setStartValue(float(self.windowOpacity()))
+            anim.setEndValue(0.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+            def _done() -> None:
+                if self._exit_anim is anim:
+                    self._exit_anim = None
+                try:
+                    self.setWindowOpacity(1.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                self.hide()
+
+            anim.finished.connect(_done)
+            self._exit_anim = anim
+            anim.start()
+        except Exception:  # noqa: BLE001
+            self._exit_anim = None
+            self._stop_transition_anims()
+            self.hide()
+
+    def show_thinking(self, anchor_rect: QRect, duration_ms: int = 0, *,
+                      pet_scale: float | None = None, sticky: bool = True) -> None:
+        """显示思考态气泡：柔色三点动画，sticky 默认常驻，由上层 dismiss 收尾。"""
+        was_visible = self.isVisible()
+        self._stop_transition_anims()
+        self._teardown_interactive()
+        self._reset_paging()
+        self._content_kind = "thinking"
+        self._raw_text = ""
+        self._pet_scale = pet_scale
+        self._source_pixmap = QPixmap()
+        self._subtitle_label.setText("")
+        self._subtitle_label.hide()
+        self.label.setText("")
+        self.label.hide()
+        self._page_indicator.hide()
+        self._thinking_widget.set_color(self._preset["foreground"])
+        self._thinking_widget.show()
+        self._thinking_widget.start()
+        if self._preset.get("shape") == "breath_bubble":
+            base = (
+                breath_bubble_size_for_scale(pet_scale)
+                if pet_scale is not None
+                else breath_bubble_size_for_anchor(anchor_rect)
+            )
+            self._layout.setContentsMargins(*self._breath_text_margins(base))
+            self._layout.setAlignment(self._thinking_widget, Qt.AlignmentFlag.AlignCenter)
+            self.setFixedSize(base)
+        else:
+            self._layout.setContentsMargins(13, 10, 13, 17)
+            self._layout.setAlignment(self._thinking_widget, Qt.AlignmentFlag.AlignCenter)
+            self.adjustSize()
+        self._place(anchor_rect, animate=False)
+        final_pos = QPoint(self.pos())
+        animate_in = (not was_visible) and animations_enabled()
+        if animate_in:
+            self.setWindowOpacity(0.0)
+            self.move(final_pos + QPoint(0, BUBBLE_ENTER_RISE_PX))
+        self.show()
+        if not _MAC:
+            self.raise_()
+        if animate_in:
+            self._start_enter_animation(final_pos)
+        if sticky or int(duration_ms or 0) <= 0:
+            self._hide_timer.stop()
+            self._hide_total_ms = 0
+            self._hide_started_at = 0.0
+        else:
+            self._hide_total_ms = max(500, int(duration_ms))
+            self._hide_started_at = time.monotonic()
+            self._hide_timer.start(self._hide_total_ms)
 
     def hideEvent(self, event) -> None:  # noqa: N802 (Qt 命名)
         """气泡被隐藏（超时 / dismiss / 父窗口隐藏）时通知上层。"""
         super().hideEvent(event)
+        self._stop_thinking()
+        self._stop_transition_anims()
         if self._suppress_hide_event:
             return
         self._stop_page_fade()
@@ -1337,6 +1732,9 @@ class PetSpeechBubble(QFrame):
     ) -> bool:
         if self._interactive_active:
             return False
+        was_visible = self.isVisible()
+        self._stop_transition_anims()
+        self._stop_thinking()
         # pixmap 直供（调用方已解码/预热）：跳过同步磁盘读+解码——GUI 线程
         # 上的 QPixmap(str(path)) 是大图 100ms+ 级慢帧源（py-spy 实测）。
         if pixmap is None:
@@ -1355,9 +1753,16 @@ class PetSpeechBubble(QFrame):
         self._layout_image_content(anchor_rect)
         self.adjustSize()
         self._place(anchor_rect)
+        final_pos = QPoint(self.pos())
+        animate_in = (not was_visible) and animations_enabled()
+        if animate_in:
+            self.setWindowOpacity(0.0)
+            self.move(final_pos + QPoint(0, BUBBLE_ENTER_RISE_PX))
         self.show()
         if not _MAC:
             self.raise_()
+        if animate_in:
+            self._start_enter_animation(final_pos)
         self._hide_total_ms = max(500, int(duration_ms))
         self._hide_started_at = time.monotonic()
         self._hide_timer.start(self._hide_total_ms)
@@ -1791,6 +2196,11 @@ class PetSpeechBubble(QFrame):
             self._paint_breath_bubble(painter, background, border)
             return
         self._paint_soft_shadow(painter, self._surface_path)
+        ring = bubble_surface_ring(self._preset)
+        if ring is not None:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(ring, 2.0))
+            painter.drawPath(self._surface_path)
         painter.setBrush(background)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPath(self._surface_path)

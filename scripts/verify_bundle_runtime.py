@@ -75,10 +75,9 @@ BUNDLED_APP_MODULES = (
     "pet.settings_environment",
     "pet.settings_draft",
     "pet.settings_memory_domain",
-    "realtime_voice_chat.service_pack_manifest",
-    "realtime_voice_chat.service_pack",
-    "pet.service_pack_host",
-    "pet.service_pack_ui",
+    "pet.voice_component_ui",
+    "pet.voice_component_consent",
+    "pet.provider_templates",
     "pet.memory.service",
     "pet.memory.store",
     "pet.memory.migrate",
@@ -154,8 +153,7 @@ REQUIRED_BUNDLE_DOCS = (
     "THIRD_PARTY_BUNDLE.md",
 )
 
-#: 随包数据清单：服务包索引 + 桥接插件（零依赖红线）。
-PACKS_INDEX_RELATIVE = ("packs", "index.json")
+#: 随包数据清单：桥接插件（零依赖红线）。
 BRIDGE_MANIFEST_RELATIVE = ("integrations", "dsh-pet-bridge", "package.json")
 ASSET_GATE_EXIT_CODE = MODEL_GATE_EXIT_CODE
 
@@ -417,10 +415,9 @@ def forbidden_ml_on_disk(app_dir: Path) -> list[str]:
 
 
 def _verify_manifest_assets(app_root: Path) -> tuple[dict, list[str]]:
-    """校验随包合规文件、服务包索引与桥接插件清单。"""
+    """校验随包合规文件与桥接插件清单。"""
     summary: dict = {
         "docs": [],
-        "packs": {},
         "bridge": {},
         "problems": [],
     }
@@ -436,29 +433,6 @@ def _verify_manifest_assets(app_root: Path) -> tuple[dict, list[str]]:
         if not entry["exists"] or (entry["size"] or 0) <= 0:
             problems.append(f"缺少随包合规文件：{name}（{path}）")
         summary["docs"].append(entry)
-
-    packs_path = find_bundle_payload(app_root, Path(*PACKS_INDEX_RELATIVE))
-    packs_entry: dict = {
-        "path": str(packs_path),
-        "exists": packs_path.is_file(),
-        "packs": None,
-        "problems": [],
-    }
-    if not packs_entry["exists"]:
-        packs_entry["problems"].append(f"缺少服务包索引：{packs_path}")
-    else:
-        try:
-            raw = json.loads(packs_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or not isinstance(raw.get("packs"), list):
-                packs_entry["problems"].append("packs/index.json 格式非法（缺少 packs 列表）")
-            else:
-                packs_entry["packs"] = len(raw["packs"])
-        except Exception as exc:  # noqa: BLE001 - 清单损坏必须判失败
-            packs_entry["problems"].append(
-                f"packs/index.json 无法解析：{type(exc).__name__}: {exc}"
-            )
-    summary["packs"] = packs_entry
-    problems.extend(packs_entry["problems"])
 
     bridge_path = find_bundle_payload(app_root, Path(*BRIDGE_MANIFEST_RELATIVE))
     bridge_entry: dict = {
@@ -497,7 +471,7 @@ def verify_bundle_assets(
     *,
     min_model_bytes: int = MEMORY_MODEL_MIN_BYTES,
 ) -> tuple[int, dict]:
-    """统一门禁：记忆模型资源 + 合规文件 + 服务包索引 + 桥接插件清单。
+    """统一门禁：记忆模型资源 + 合规文件 + 桥接插件清单。
 
     返回 ``(0, summary)`` 或 ``(6, summary)``；模型资源先校验，失败时
     ``summary["error"]`` 为 ``memory-model-resources-invalid``，其余资源失败为
@@ -513,7 +487,6 @@ def verify_bundle_assets(
         "model_dir": str(model_dir),
         "memory_model": model_summary,
         "docs": assets_summary["docs"],
-        "packs": assets_summary["packs"],
         "bridge": assets_summary["bridge"],
         "problems": list(model_summary.get("problems") or []) + problems,
     }

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """豆包（火山引擎语音合成 2.0）provider —— SSE 单向流式 + 本地变调。
 
-接口（2026-10-13 实测打通，见 docs/PR-REPORT 与记忆）：
+接口：
 ```
 POST https://openspeech.bytedance.com/api/v3/tts/unidirectional/sse
 X-Api-Key:         <「API Key 管理」页的 API Key，存钥匙串>

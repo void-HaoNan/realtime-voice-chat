@@ -205,7 +205,7 @@ def test_reset_rebuilds_credential_only_entry_for_custom_providers(tmp_path: Pat
     reloaded = Config(base=tmp_path / "appdata")  # 加载路径按默认模板补齐骨架
     relay = reloaded.data["chat"]["providers"]["relay"]
     assert relay["base_url"] == "https://api.deepseek.com"
-    assert relay["model"] == "deepseek-v4-flash"
+    assert relay["model"] == "deepseek-flash"
     assert relay["api_key_ref"] == "provider/relay", "凭据引用必须留下（钥匙串里的 key 靠它取回）"
     # 重置后活跃 provider 仍是默认那一个：被保留的凭据容器不会被自动选中。
     assert reloaded.data["chat"]["active_provider"] == "openai-main"
@@ -526,12 +526,17 @@ def test_reset_button_is_reachable_and_unclipped_at_minimum_window_size(qapp, tm
         dialog.show()
         qapp.processEvents()
 
+        more = dialog.more_btn
+        assert more.isVisible(), "侧栏底部的「更多」入口必须在最小尺寸下可达"
+        assert more.width() >= more.sizeHint().width(), "按钮被压到文案裁切"
+        assert more.focusPolicy() != Qt.FocusPolicy.NoFocus, "键盘（Tab）必须够得着"
+        texts = [action.text() for action in dialog.more_menu.actions()]
+        assert texts == [settings_reset_defaults.RESET_SLOT_BUTTON_TEXT,
+                         settings_reset_defaults.RESET_GLOBAL_BUTTON_TEXT]
         button = dialog.reset_defaults_btn
-        assert button.isVisible(), "侧栏底部的重置入口必须在最小尺寸下可达"
+        assert not button.isVisible(), "重置动作已收进「更多」菜单，不再占侧栏"
         assert button.text() == settings_reset_defaults.RESET_SLOT_BUTTON_TEXT
-        assert button.width() >= button.sizeHint().width(), "按钮被压到文案裁切"
         assert button.toolTip(), "破坏性操作必须有不裁切的说明（tooltip）"
-        assert button.focusPolicy() != Qt.FocusPolicy.NoFocus, "键盘（Tab）必须够得着"
     finally:
         dialog.hide()
         dialog.deleteLater()

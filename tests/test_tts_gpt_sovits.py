@@ -88,6 +88,16 @@ def test_fields_use_shared_voice_chat_keys():
     ) == "zh"
 
 
+def test_language_options_are_chinese_english_japanese_only():
+    spec = next(s for s in gpt_sovits.PROVIDER.fields if s.name == "language")
+    assert [code for code, _ in spec.options] == ["zh", "en", "ja"]
+    assert gpt_sovits.PROVIDER.plan(
+        {"ref_audio": "C:/ref.wav", "language": "ja"}
+    )["text_lang"] == "ja"
+    assert gpt_sovits.PROVIDER.clean(spec, "yue") == "zh"
+    assert gpt_sovits.PROVIDER.clean(spec, "ko") == "zh"
+
+
 def test_synth_posts_expected_payload_and_writes_wav(tmp_path, monkeypatch):
     seen: list[dict] = []
 

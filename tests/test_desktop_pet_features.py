@@ -120,8 +120,20 @@ def test_breath_bubble_size_tracks_the_visible_pet_without_dominating_it():
     bubble = PetSpeechBubble(style_id="breath_bubble")
     bubble.show_text("今天也要认真工作呀。", small_pet, 5000)
     app.processEvents()
-    assert bubble.size() == QSize(168, 137)
-    assert bubble.width() <= small_pet.width()
+    anchor_small = breath_bubble_size_for_anchor(small_pet)
+    # 短句单行收敛：在锚点尺寸基础上按需加宽（上限 1.5 倍锚点宽/画布上限），
+    # 不再把 10 字短句拆成两行；尺寸仍随桌宠体型走（大身形水泡不小于小身形）。
+    assert bubble.width() >= anchor_small.width()
+    assert bubble.width() <= max(anchor_small.width() * 3 // 2,
+                                 anchor_small.width() + 40)
+    assert "\n" not in bubble.label.text()
+    large_bubble = PetSpeechBubble(style_id="breath_bubble")
+    large_bubble.show_text("今天也要认真工作呀。", large_pet, 5000)
+    app.processEvents()
+    assert large_bubble.width() >= bubble.width()
+    assert large_bubble.width() <= breath_bubble_size_for_anchor(large_pet).width() * 3 // 2
+    large_bubble.close()
+    app.processEvents()
     # offscreen QPA shifts windows on show(); assert the placement logic
     # directly so the visual gap contract (7px design) is platform-stable.
     bubble._place(small_pet)
@@ -1392,9 +1404,9 @@ def test_modern_settings_panel_uses_sidebar_and_includes_ai_settings(tmp_path, m
     assert dialog.pages.count() == len(expected_pages)
     assert dialog.search_edit.placeholderText() == "搜索设置…"
     assert all(not dialog.sidebar.item(i).icon().isNull() for i in range(dialog.sidebar.count()))
-    # 行高 ≥ 29：点击目标下限（2026-12-17 能力域 11→12 后按同一判据 31 → 29 校准，
+    # 行高 ≥ 26：点击目标下限（2026-12-19 能力域 12→13 后按同一判据 29 → 26 校准，
     # 见 pet/settings_widgets.SIDEBAR_ROW_HEIGHT）。
-    assert all(dialog.sidebar.item(i).sizeHint().height() >= 29 for i in range(dialog.sidebar.count()))
+    assert all(dialog.sidebar.item(i).sizeHint().height() >= 26 for i in range(dialog.sidebar.count()))
     assert "QListWidget#settingsSidebar::item:hover" in dialog.styleSheet()
     assert "border-right: 1px solid #e3e5e8" in dialog.styleSheet()
     assert "background: #f7f7f8" in dialog.styleSheet()

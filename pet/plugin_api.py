@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """插件契约（公开核心侧，纯 stdlib、零 Qt）：manifest / 协议 / 上下文 / 许可。
 
-设计见 docs/OPTIMIZATION-PLAN-2026-12-19.md §3.3 与 docs/ONEDIR_PACKAGING.md §3.4。
 本模块只定义**契约与纯逻辑**，不扫描目录、不 import 插件代码、不碰 Qt：
 
 - :class:`PluginManifest` / :func:`parse_manifest`：manifest 解析与字段校验；

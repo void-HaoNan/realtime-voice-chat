@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """sleep-time 记忆整理调度（纯标准库，零 Qt；可注入 clock / 定时器事件）。
 
-职责（docs/OPTIMIZATION-PLAN-2026-12-19.md §3.2）：
+职责：
 - 空闲 10 分钟或每日单飞触发一次 ``MemoryService.consolidate``；
 - 应用启动 / 空闲由宿主 QTimer 事件驱动，每日最多一次（状态落盘，跨重启也生效）；
 - 尊重 ``chat_memory_enabled`` / ``chat_memory_auto_extract``，任一关闭不触发；

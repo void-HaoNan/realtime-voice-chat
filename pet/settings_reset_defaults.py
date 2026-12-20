@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtWidgets import QMessageBox, QPushButton
+from PySide6.QtWidgets import QMenu, QMessageBox, QPushButton
 
 from . import autostart as autostart_mod
 from .context_menus.icons import vector_widget_icon
@@ -52,6 +52,7 @@ from .context_menus.icons import vector_widget_icon
 __all__ = [
     "RESET_SCOPE_GLOBAL",
     "RESET_SCOPE_SLOT",
+    "create_more_menu",
     "create_reset_button",
     "on_reset_clicked",
     "build_reset_confirm_box",
@@ -201,6 +202,78 @@ def create_reset_button(host, layout) -> QPushButton:
             lambda: on_reset_clicked(host, scope=RESET_SCOPE_GLOBAL))
         host.reset_global_defaults_btn = glob
         layout.addWidget(glob)
+    return button
+
+
+def _hidden_reset_button(host, parent, text, object_name, tooltip, scope=None) -> QPushButton:
+    """保留既有重置按钮对象（文案/tooltip/objectName 兼容 + 直接 click 路径）。"""
+    button = QPushButton(text, parent)
+    button.setObjectName(object_name)
+    button.setIcon(vector_widget_icon(button, "retry", 16))
+    button.setToolTip(tooltip)
+    button.setAutoDefault(False)
+    button.setDefault(False)
+    if scope is None:
+        button.clicked.connect(lambda: on_reset_clicked(host))
+    else:
+        button.clicked.connect(lambda: on_reset_clicked(host, scope=scope))
+    button.hide()
+    return button
+
+
+def create_more_menu(host, layout) -> QPushButton:
+    """侧栏底部「更多 ⋯」菜单承载重置动作（设计稿：重置收进「⋯」菜单）。
+
+    可见入口只有「更多」按钮 + QMenu；两个既有重置 QPushButton 仍创建并挂在宿主的
+    reset_defaults_btn / reset_global_defaults_btn 属性上（隐藏、不占布局），
+    文案 / tooltip / objectName / 直接 click 路径与旧接口保持兼容。
+    """
+    parent = layout.parentWidget() if layout is not None else host
+    if parent is None:
+        parent = host
+    slot_page = reset_scope_is_slot(host)
+    entries: list[tuple[str, str | None]] = []
+    if slot_page:
+        host.reset_defaults_btn = _hidden_reset_button(
+            host, parent, RESET_SLOT_BUTTON_TEXT, "resetDefaults",
+            RESET_SLOT_TOOLTIP,
+        )
+        host.reset_global_defaults_btn = _hidden_reset_button(
+            host, parent, RESET_GLOBAL_BUTTON_TEXT, "resetGlobalDefaults",
+            RESET_TOOLTIP, scope=RESET_SCOPE_GLOBAL,
+        )
+        entries = [
+            (RESET_SLOT_BUTTON_TEXT, None),
+            (RESET_GLOBAL_BUTTON_TEXT, RESET_SCOPE_GLOBAL),
+        ]
+    else:
+        host.reset_defaults_btn = _hidden_reset_button(
+            host, parent, RESET_BUTTON_TEXT, "resetDefaults", RESET_TOOLTIP,
+        )
+        entries = [(RESET_BUTTON_TEXT, None)]
+    button = QPushButton("更多", parent)
+    button.setObjectName("settingsMoreButton")
+    button.setIcon(vector_widget_icon(button, "more", 16))
+    button.setToolTip("更多设置操作")
+    button.setAutoDefault(False)
+    button.setDefault(False)
+    menu = QMenu(button)
+    menu.setObjectName("settingsMoreMenu")
+    for text, scope in entries:
+        action = menu.addAction(vector_widget_icon(menu, "retry", 16), text)
+        action.setObjectName("resetGlobalAction" if scope == RESET_SCOPE_GLOBAL
+                              else "resetDefaultsAction")
+        if scope is None:
+            action.triggered.connect(
+                lambda _checked=False: on_reset_clicked(host))
+        else:
+            action.triggered.connect(
+                lambda _checked=False, s=scope: on_reset_clicked(host, scope=s))
+    button.setMenu(menu)
+    host.more_btn = button
+    host.more_menu = menu
+    if layout is not None:
+        layout.addWidget(button)
     return button
 
 

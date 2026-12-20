@@ -24,7 +24,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLay
 from realtime_voice_chat.hwprobe import probe_gpu, recommend_local
 
 from .asr_status_banner import LocalAsrStatusBanner
-from .service_pack_ui import PackStatusSummary
+from .voice_component_ui import VoiceComponentSummary
 from .settings_voice_chat_domain import ServiceStatusBanner
 from .settings_widgets import lock_label_height
 
@@ -55,7 +55,7 @@ def format_gpu_cache(config) -> str:
     name = str(_config_get(config, GPU_KEY_NAME, "") or "").strip()
     vram_mb = _config_int(config, GPU_KEY_VRAM, -1)
     if vram_mb < 0 and not name:
-        return "显卡：尚未检测（首次启用语音对话后会自动探测，也可点「重新检测」）"
+        return "显卡：尚未检测（启用语音对话后自动探测，或点「重新检测」）"
     if not name:
         return "显卡：未检测到可用显卡（本地语音合成建议使用云端）"
     vram_text = f"，显存 {vram_mb} MB" if vram_mb > 0 else ""
@@ -152,7 +152,7 @@ class EnvironmentCheckPanel(QFrame):
 
         self.asr_banner = LocalAsrStatusBanner(config, parent=self)
         self.tts_banner = ServiceStatusBanner(config, parent=self)
-        self.packs_summary = PackStatusSummary(config, parent=self)
+        self.components_summary = VoiceComponentSummary(config, parent=self)
 
         self.recheck_button = QPushButton("重新检测", self)
         self.recheck_button.setObjectName("environmentRecheck")
@@ -167,7 +167,7 @@ class EnvironmentCheckPanel(QFrame):
         layout.addWidget(self.gpu_label)
         layout.addWidget(self.asr_banner)
         layout.addWidget(self.tts_banner)
-        layout.addWidget(self.packs_summary)
+        layout.addWidget(self.components_summary)
         layout.addWidget(self.disk_label)
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
@@ -187,7 +187,7 @@ class EnvironmentCheckPanel(QFrame):
         self.gpu_label.setText(gpu_text)
         self.gpu_label.setToolTip(gpu_text)
         try:
-            self.packs_summary.refresh()
+            self.components_summary.refresh()
         except Exception:  # noqa: BLE001 - 汇总失败不拖垮体检面板
             pass
         text, config_dir = format_disk_free(getattr(self.config, "dir", ""))

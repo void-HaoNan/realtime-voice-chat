@@ -11,7 +11,7 @@
 检查项按清单逐条输出：
 
 - 可执行入口与产物总大小（默认上限 350 MiB）；
-- 必需文件（记忆语义模型、本地 OCR 模型与配置、服务包索引、桥接插件清单、
+- 必需文件（记忆语义模型、本地 OCR 模型与配置、桥接插件清单、
   应用图标、合规文档）；
 - 禁用文件/模块（核心包不得携带 torch / transformers / faster_whisper /
   ctranslate2 / qwen_asr 等语音 ML；桥接插件不得带 node_modules）；
@@ -57,7 +57,6 @@ REQUIRED_RAPIDOCR_FILES = (
 REQUIRED_OCR_CONFIG_FILES = ("config.yaml", "default_models.yaml")
 REQUIRED_PAYLOAD_FILES = (
     "assets/icon.ico",
-    "packs/index.json",
     "integrations/dsh-pet-bridge/package.json",
 )
 REQUIRED_DEPENDENCIES = tuple(runtime_gate.MINIMUM_MODULES)
@@ -232,22 +231,6 @@ def _audit_manifest_assets(checks, root: Path, *, environment: bool):
     for relative in REQUIRED_PAYLOAD_FILES:
         path = (root / relative) if environment else _payload_path(root, relative)
         _file_check(checks, f"required.{relative}", "required", path)
-
-    packs_path = (root / "packs" / "index.json") if environment else _payload_path(
-        root, "packs/index.json"
-    )
-    if packs_path.is_file():
-        try:
-            raw = json.loads(packs_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or not isinstance(raw.get("packs"), list):
-                _check(checks, "packs.schema", "required", packs_path, "fail",
-                       "packs/index.json 缺少 packs 列表")
-            else:
-                _check(checks, "packs.schema", "required", packs_path, "pass",
-                       f"schema={raw.get('schema')}，{len(raw['packs'])} 个服务包")
-        except Exception as exc:  # noqa: BLE001 - 清单损坏必须判失败
-            _check(checks, "packs.schema", "required", packs_path, "fail",
-                   f"packs/index.json 无法解析：{type(exc).__name__}: {exc}")
 
     bridge_path = (root / "integrations" / "dsh-pet-bridge" / "package.json") if environment else _payload_path(
         root, "integrations/dsh-pet-bridge/package.json"

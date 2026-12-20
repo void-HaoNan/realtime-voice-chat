@@ -143,7 +143,9 @@ def test_qwen_language_name_mapping():
     assert qwen_mod.qwen_language_name("zh") == "Chinese"
     assert qwen_mod.qwen_language_name("zh-CN") == "Chinese"
     assert qwen_mod.qwen_language_name("en") == "English"
+    assert qwen_mod.qwen_language_name("ja") == "Japanese"
     assert qwen_mod.qwen_language_name("Japanese") == "Japanese"
+    assert qwen_mod.qwen_language_name("fr") == "fr"  # 未收录值原样透传，不再做产品别名
     assert qwen_mod.qwen_language_name("") is None
     assert qwen_mod.qwen_language_name("auto") is None
 

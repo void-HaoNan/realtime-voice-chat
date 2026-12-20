@@ -386,10 +386,9 @@ if (-not $SkipBuild) {
         --hidden-import pet.settings_environment `
         --hidden-import pet.settings_draft `
         --hidden-import pet.settings_memory_domain `
-        --hidden-import realtime_voice_chat.service_pack_manifest `
-        --hidden-import realtime_voice_chat.service_pack `
-        --hidden-import pet.service_pack_host `
-        --hidden-import pet.service_pack_ui `
+        --hidden-import pet.voice_component_ui `
+        --hidden-import pet.voice_component_consent `
+        --hidden-import pet.provider_templates `
         --hidden-import pet.memory.service `
         --hidden-import pet.memory.store `
         --hidden-import pet.memory.migrate `
@@ -409,7 +408,6 @@ if (-not $SkipBuild) {
         --add-data $datas `
         --add-data "assets\big_blue_fat_fish;assets\big_blue_fat_fish" `
         --add-data "pet\persona_presets;pet\persona_presets" `
-        --add-data "packs;packs" `
         --add-data "pet\menu_templates;pet\menu_templates" `
         @chatData `
         --add-data "assets\sounds;assets\sounds" `

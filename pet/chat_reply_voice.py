@@ -1,6 +1,6 @@
 """助手回复朗读：把 AI 回复按句滴灌进进程内唯一的音频通道。
 
-设计（与 ``docs/PR-REPORT-CHAT-REPLY-VOICE-2026-10-20.md`` 同源）：
+设计：
 
 * **一个订阅点**：接 ``ChatService.register_global_finished``（快速对话 / 灵动岛对话 /
   完整聊天窗三个入口都经过它），不在三个 UI 里各埋一份——三个入口各埋一份的写法，

@@ -1,4 +1,4 @@
-# 语音 ML 运行时（不随核心桌宠安装包分发；开发/本地语音服务包构建用）。
+# 语音 ML 运行时（不随核心桌宠安装包分发；开发/本地语音引擎调试用）。
 # 生产用户由首次向导「一键下载安装本地语音组件」从外部源下载；
 # 核心 onedir 构建脚本显式排除 faster_whisper / ctranslate2 / torch /
 # transformers / qwen_asr，verify_bundle_runtime.py / audit_dist.py 门禁禁止这些

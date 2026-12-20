@@ -480,9 +480,6 @@ def _make_bundle(tmp_path: Path, *, forbidden: bool = False,
 
     (internal / "assets").mkdir()
     (internal / "assets" / "icon.ico").write_bytes(b"ico")
-    (internal / "packs").mkdir()
-    (internal / "packs" / "index.json").write_text(
-        json.dumps({"schema": 1, "packs": []}), encoding="utf-8")
     bridge = internal / "integrations" / "dsh-pet-bridge"
     bridge.mkdir(parents=True)
     (bridge / "package.json").write_text(
@@ -687,7 +684,6 @@ def test_build_scripts_keep_model_and_plugin_data_items(script):
     for source, target in (
         ("resources/memory_models", "resources/memory_models"),
         ("resources/rapidocr_models", "resources/rapidocr_models"),
-        ("packs", "packs"),
         ("integrations", "integrations"),
         ("LICENSE", "."),
         ("THIRD_PARTY_NOTICES.md", "."),

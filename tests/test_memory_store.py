@@ -106,8 +106,10 @@ def test_memory_db_path_naming(tmp_path):
 
 
 def test_crud_round_trip_and_hits(tmp_path):
-    store = MemoryStore(tmp_path / "memory.db", clock=_clock())
+    clock = _clock()
+    store = MemoryStore(tmp_path / "memory.db", clock=clock)
     try:
+        stamp = clock()
         entry = Entry(
             character_id="char-1",
             layer="user",
@@ -115,6 +117,8 @@ def test_crud_round_trip_and_hits(tmp_path):
             source_type="manual",
             trust="user",
             keywords=["不吃辣"],
+            created_at=stamp,
+            updated_at=stamp,
         )
         saved = store.add_entry(entry, actor="tester")
         assert saved.id == entry.id

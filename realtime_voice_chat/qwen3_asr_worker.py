@@ -31,6 +31,7 @@ from .asr_worker import (
     create_server,
     decode_audio,
 )
+from .language_options import QWEN3_ASR_LANGUAGE_NAMES
 
 __all__ = [
     "DEFAULT_HOST",
@@ -71,24 +72,14 @@ def _torch_compile_enabled() -> bool:
     raw = os.environ.get(TORCH_COMPILE_ENV, "").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
-#: ISO 代码 → Qwen3-ASR 接受的规范语言名（全名）。未知值原样传递（用户可填全名）。
+#: ISO 代码 / 全名（小写）→ Qwen3-ASR 接受的规范语言名（全名）。未知值原样传递（用户可填全名）。
 _LANGUAGE_ALIASES = {
-    "zh": "Chinese",
+    **{code: name for code, name in QWEN3_ASR_LANGUAGE_NAMES.items()},
+    **{name.lower(): name for name in QWEN3_ASR_LANGUAGE_NAMES.values()},
     "zh-cn": "Chinese",
     "zh-tw": "Chinese",
     "cmn": "Chinese",
-    "chinese": "Chinese",
-    "yue": "Cantonese",
-    "cantonese": "Cantonese",
-    "en": "English",
-    "en-us": "English",
-    "en-gb": "English",
-    "english": "English",
-    "ja": "Japanese",
     "jp": "Japanese",
-    "japanese": "Japanese",
-    "ko": "Korean",
-    "korean": "Korean",
 }
 
 

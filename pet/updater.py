@@ -869,229 +869,6 @@ def maybe_auto_update(
         }
 
 
-# ====================================================================== 服务包更新通道
-
-SERVICE_PACK_CHANNEL = 'service_pack'
-
-
-def _default_pack_health_check(manifest) -> Callable[[Path], None]:
-    """服务包安装后的默认健康检查：目录/入口/内嵌清单版本。"""
-    def _check(final_dir: Path) -> None:
-        root = Path(final_dir)
-        if not root.is_dir():
-            raise RuntimeError('服务包安装目录不存在')
-        entry = str(getattr(manifest, 'install_entry', '') or '')
-        if entry:
-            target = root / entry.replace('/', os.sep)
-            if not target.is_file():
-                raise RuntimeError(f'缺少入口文件 {entry}')
-        manifest_file = root / 'manifest.json'
-        if manifest_file.is_file():
-            try:
-                data = json.loads(manifest_file.read_text(encoding='utf-8'))
-            except (OSError, ValueError) as exc:
-                raise RuntimeError(f'服务包清单无法读取：{exc}') from exc
-            embedded = str(data.get('version') or '')
-            if embedded and embedded != str(getattr(manifest, 'version', '') or ''):
-                raise RuntimeError(
-                    f'服务包版本不一致（{embedded} ≠ {getattr(manifest, "version", "")}）')
-        try:
-            has_files = any(root.iterdir())
-        except OSError:
-            has_files = False
-        if not has_files:
-            raise RuntimeError('服务包安装目录为空')
-    return _check
-
-
-def service_pack_updates(
-    *,
-    config=None,
-    index_path=None,
-    manager=None,
-    packs_dir=None,
-    core_version: str | None = None,
-    gpu: dict | None = None,
-    disk_free_mb: int | None = None,
-) -> dict:
-    """读取 ``packs/index.json`` 独立版本并检查已安装服务包更新状态（永不抛）。"""
-    try:
-        from . import service_pack_host as host
-        from realtime_voice_chat.service_pack import ServicePackManager
-        from realtime_voice_chat.service_pack_manifest import archive_available
-
-        manifests = host.load_index(index_path)
-        if not manifests:
-            resolved_index = Path(index_path) if index_path is not None else host.default_index_path()
-            exists = False
-            try:
-                exists = resolved_index.is_file()
-            except OSError:
-                exists = False
-            message = ('服务包索引为空或格式无效，无法检查服务包更新' if exists
-                       else '未找到服务包索引，无法检查服务包更新')
-            return {
-                'channel': SERVICE_PACK_CHANNEL,
-                'state': 'not_configured' if not exists else 'error',
-                'update_available': False,
-                'latest_version': '',
-                'message': message,
-                'items': [],
-            }
-        if manager is None:
-            kwargs: dict = {
-                'core_version': str(core_version or host.core_version() or APP_VERSION),
-            }
-            if disk_free_mb is not None:
-                kwargs['disk_probe'] = lambda: int(disk_free_mb) * 1024 * 1024
-            if packs_dir is not None:
-                manager = ServicePackManager(packs_dir, **kwargs)
-            else:
-                manager = host.make_manager(config, index_path=index_path, **kwargs)
-        items: list[dict] = []
-        for manifest in manifests:
-            if str(manifest.channel or STABLE_CHANNEL).strip().lower() != STABLE_CHANNEL:
-                continue
-            status = manager.status(manifest.id, manifest=manifest)
-            installed_version = str(status.get('installed_version') or status.get('version') or '')
-            installed = bool(status.get('installed'))
-            try:
-                issues = manager.precheck(manifest, gpu=gpu)
-            except Exception as exc:  # noqa: BLE001 - 预检异常转可读问题
-                issues = [{'code': 'precheck', 'message': str(exc)}]
-            published = bool(archive_available(manifest))
-            update_available = False
-            can_update = False
-            if not installed:
-                state = 'not_installed'
-                message = f"未安装服务包「{manifest.title}」"
-            elif status.get('state') == 'error':
-                state = 'error'
-                message = f"服务包「{manifest.title}」状态异常：{status.get('reason') or '未知错误'}"
-            elif installed_version and is_newer(manifest.version, installed_version):
-                update_available = True
-                if issues:
-                    state = 'incompatible'
-                    message = (
-                        f"服务包「{manifest.title}」有新版本 v{manifest.version}，"
-                        f"但本机不满足要求：{'；'.join(str(i.get('message') or '') for i in issues)}")
-                elif not published:
-                    state = 'unavailable'
-                    message = (f"服务包「{manifest.title}」发现新版本 v{manifest.version}，"
-                               "但安装包尚未发布")
-                else:
-                    state = 'update_available'
-                    can_update = True
-                    message = (f"发现服务包「{manifest.title}」新版本 v{manifest.version}"
-                               f"（当前 v{installed_version}）")
-            else:
-                state = 'up_to_date'
-                message = (f"服务包「{manifest.title}」已是最新版本 "
-                           f"v{installed_version or manifest.version}")
-            items.append({
-                'pack_id': manifest.id,
-                'title': manifest.title,
-                'state': state,
-                'installed': installed,
-                'current_version': installed_version,
-                'latest_version': manifest.version,
-                'update_available': update_available,
-                'can_update': can_update,
-                'published': published,
-                'issues': list(issues),
-                'message': message,
-            })
-        available = [item for item in items if item['state'] == 'update_available']
-        errors = [item for item in items if item['state'] == 'error']
-        incompatible = [item for item in items if item['state'] == 'incompatible']
-        if available:
-            overall = 'update_available'
-            message = '；'.join(item['message'] for item in available)
-        elif incompatible:
-            overall = 'incompatible'
-            message = '；'.join(item['message'] for item in incompatible)
-        elif errors:
-            overall = 'error'
-            message = '；'.join(item['message'] for item in errors)
-        elif items and all(item['state'] == 'not_installed' for item in items):
-            overall = 'up_to_date'
-            message = '未安装服务包，无需更新'
-        else:
-            overall = 'up_to_date'
-            message = '服务包均为最新版本'
-        latest_versions = [item['latest_version'] for item in available]
-        return {
-            'channel': SERVICE_PACK_CHANNEL,
-            'state': overall,
-            'update_available': bool(available),
-            'latest_version': ', '.join(latest_versions),
-            'message': message,
-            'items': items,
-        }
-    except Exception as exc:  # noqa: BLE001 - 状态查询永不抛
-        return {
-            'channel': SERVICE_PACK_CHANNEL,
-            'state': 'error',
-            'update_available': False,
-            'latest_version': '',
-            'message': f'服务包更新检查失败：{type(exc).__name__}: {exc}',
-            'error': f'{type(exc).__name__}: {exc}',
-            'items': [],
-        }
-
-
-def update_service_pack(
-    pack_id: str,
-    *,
-    config=None,
-    index_path=None,
-    manager=None,
-    packs_dir=None,
-    consent: bool = False,
-    stop_service: Callable[[], None] | None = None,
-    health_check: Callable[[Path], None] | None = None,
-    progress: Callable[[dict], None] | None = None,
-    cancel=None,
-    gpu: dict | None = None,
-    core_version: str | None = None,
-) -> dict:
-    """更新服务包：停自有服务 → staging → 原子换目录 → 健康检查 → 失败恢复 .backup。"""
-    from . import service_pack_host as host
-    from realtime_voice_chat.service_pack import ServicePackManager
-    from realtime_voice_chat.service_pack_manifest import archive_available
-
-    manifests = host.load_index(index_path)
-    manifest = next((item for item in manifests if item.id == str(pack_id or '').strip()), None)
-    if manifest is None:
-        raise UpdateChannelError('not_found', f'服务包索引里没有 {pack_id}')
-    if str(manifest.channel or STABLE_CHANNEL).strip().lower() != STABLE_CHANNEL:
-        raise UpdateChannelError('channel', '仅支持 stable 频道的服务包')
-    if not archive_available(manifest):
-        raise UpdateChannelError(
-            'not_published',
-            f"「{manifest.title}」的安装包尚未发布，暂时无法一键更新")
-    if not consent:
-        raise UpdateChannelError('consent_required', '更新服务包前需要确认许可协议与占用空间')
-    if manager is None:
-        kwargs: dict = {
-            'core_version': str(core_version or host.core_version() or APP_VERSION),
-        }
-        if packs_dir is not None:
-            manager = ServicePackManager(packs_dir, **kwargs)
-        else:
-            manager = host.make_manager(config, index_path=index_path, **kwargs)
-    check = health_check if callable(health_check) else _default_pack_health_check(manifest)
-    return manager.install_pack(
-        manifest,
-        consent=True,
-        progress=progress,
-        cancel=cancel,
-        gpu=gpu,
-        stop_service=stop_service,
-        health_check=check,
-    )
-
-
 # ====================================================================== 插件更新通道（公开核心不 import 私有包）
 
 PLUGIN_CHANNEL = 'plugin'
@@ -2032,13 +1809,12 @@ def plugin_updates(
     }
 
 
-# ====================================================================== 三通道统一状态与缓存/退避
+# ====================================================================== 通道统一状态与缓存/退避
 
 APP_CHANNEL = 'app'
-CHANNELS = (APP_CHANNEL, SERVICE_PACK_CHANNEL, PLUGIN_CHANNEL)
+CHANNELS = (APP_CHANNEL, PLUGIN_CHANNEL)
 CHANNEL_LABELS = {
     APP_CHANNEL: '应用更新',
-    SERVICE_PACK_CHANNEL: '服务包更新',
     PLUGIN_CHANNEL: '插件更新',
 }
 STATE_LABELS = {
@@ -2139,15 +1915,13 @@ def format_channel_statuses(statuses) -> str:
 
 
 class UpdateManager:
-    """统一查询应用/服务包/插件三通道；每通道独立缓存与失败退避，互不覆盖。"""
+    """统一查询应用/插件两通道；每通道独立缓存与失败退避，互不覆盖。"""
 
     def __init__(
         self,
         *,
         config=None,
         cache_dir=None,
-        packs_index=None,
-        packs_manager=None,
         plugins_dir=None,
         plugins_root=None,
         plugin_index=None,
@@ -2170,8 +1944,6 @@ class UpdateManager:
         self.channel = STABLE_CHANNEL
         self.cache_dir = Path(cache_dir) if cache_dir else update_cache_dir(
             getattr(config, 'dir', None) if config is not None and not isinstance(config, dict) else None)
-        self.packs_index = packs_index
-        self.packs_manager = packs_manager
         self.plugins_dir = plugins_dir if plugins_dir is not None else plugins_root
         self.plugin_index = plugin_index
         self.include_chat = bool(include_chat)
@@ -2271,8 +2043,7 @@ class UpdateManager:
 
     def _normalize_channel(self, channel: str) -> str:
         text = str(channel or '').strip().lower()
-        aliases = {'app_update': APP_CHANNEL, 'packs': SERVICE_PACK_CHANNEL,
-                   'service_packs': SERVICE_PACK_CHANNEL, 'plugins': PLUGIN_CHANNEL}
+        aliases = {'app_update': APP_CHANNEL, 'plugins': PLUGIN_CHANNEL}
         text = aliases.get(text, text)
         if text not in CHANNELS:
             raise ValueError(f'未知更新通道：{channel!r}')
@@ -2289,8 +2060,6 @@ class UpdateManager:
         try:
             if channel == APP_CHANNEL:
                 status = self._check_app()
-            elif channel == SERVICE_PACK_CHANNEL:
-                status = self._check_service_pack(**kwargs)
             else:
                 status = self._check_plugin(**kwargs)
             if not isinstance(status, UpdateChannelStatus):
@@ -2316,7 +2085,7 @@ class UpdateManager:
         for channel in CHANNELS:
             try:
                 result[channel] = self.check(channel, force=force)
-            except Exception as exc:  # noqa: BLE001 - 三通道彼此隔离
+            except Exception as exc:  # noqa: BLE001 - 两通道彼此隔离
                 result[channel] = UpdateChannelStatus(
                     channel=channel,
                     state='error',
@@ -2390,28 +2159,6 @@ class UpdateManager:
             },
         )
 
-    def _check_service_pack(self, **kwargs) -> UpdateChannelStatus:
-        summary = service_pack_updates(
-            config=self.config,
-            index_path=self.packs_index,
-            core_version=self.core_version,
-            gpu=kwargs.get('gpu'),
-            disk_free_mb=kwargs.get('disk_free_mb'),
-            manager=kwargs.get('manager', self.packs_manager),
-            packs_dir=kwargs.get('packs_dir'),
-        )
-        state = str(summary.get('state') or 'up_to_date')
-        return UpdateChannelStatus(
-            channel=SERVICE_PACK_CHANNEL,
-            state=state,
-            message=str(summary.get('message') or ''),
-            latest_version=str(summary.get('latest_version') or ''),
-            error=str(summary.get('error') or '') if state == 'error' else '',
-            update_available=bool(summary.get('update_available')),
-            can_update=bool(summary.get('update_available')),
-            details={'items': list(summary.get('items') or [])},
-        )
-
     def _check_plugin(self, **kwargs) -> UpdateChannelStatus:
         summary = plugin_updates(
             config=self.config,
@@ -2461,16 +2208,6 @@ class UpdateManager:
             'state': state,
             'message': f'已准备更新到 v{tag}',
         }
-
-    def update_service_pack(self, pack_id: str, **kwargs) -> dict:
-        kwargs.setdefault('config', self.config)
-        kwargs.setdefault('index_path', self.packs_index)
-        kwargs.setdefault('core_version', self.core_version)
-        if self.packs_manager is not None:
-            kwargs.setdefault('manager', self.packs_manager)
-        result = update_service_pack(pack_id, **kwargs)
-        self.invalidate(SERVICE_PACK_CHANNEL)
-        return result
 
     def update_plugin(self, package_path, **kwargs) -> dict:
         kwargs.setdefault('config', self.config)

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """语音组件的外部一键下载/安装（核心安装包不内置语音模型与 GPT-SoVITS）。
 
-设计对齐 ``D:\\AI-video`` 的向导组件下载模式，但保持纯 stdlib、无 Qt：
+保持纯 stdlib、无 Qt：
 - 组件：``asr-whisper``（模型）、``asr-qwen3``（模型）、``tts-gpt-sovits``（外部整合包）；
 - 模型优先走国内 ``https://hf-mirror.com``，可用 ``HF_ENDPOINT`` 覆盖，失败回退 huggingface；
 - 下载写 ``.part`` 支持 Range 续传、校验声明大小、原子改名；
@@ -82,7 +82,7 @@ class ComponentArchive:
 
 @dataclass(frozen=True)
 class VoiceComponent:
-    """与向导既有 pack 字段兼容的外部组件描述。"""
+    """向导用语音组件描述。"""
 
     id: str
     kind: str  # asr / tts
@@ -143,6 +143,33 @@ def _qwen3_model_dir(config) -> Path:
 def _gpt_sovits_dir(config) -> Path:
     return config_root(config) / "packs" / "tts-gpt-sovits"
 
+#: 界面用短标题（与完整 title 分开：标题含体积说明，状态卡/汇总只要名字）。
+COMPONENT_SHORT_TITLES = {
+    "asr-whisper": "faster-whisper 本地识别",
+    "asr-qwen3": "Qwen3 本地识别",
+    "tts-gpt-sovits": "GPT-SoVITS 本地合成",
+}
+
+
+def component_short_title(component_id: str) -> str:
+    cid = str(component_id or "").strip()
+    return COMPONENT_SHORT_TITLES.get(cid, cid or "本地语音组件")
+
+
+def component_install_dir(component: VoiceComponent, config) -> Path:
+    """组件的落盘目录：Qwen3 / whisper 在 models/，GPT-SoVITS 在 packs/ 下。"""
+    cid = str(getattr(component, "id", "") or "")
+    if cid == "asr-qwen3":
+        return _qwen3_model_dir(config)
+    if cid == "tts-gpt-sovits":
+        return _gpt_sovits_dir(config)
+    return _whisper_model_dir(config)
+
+
+def disk_free_mb(config) -> int | None:
+    """数据目录所在磁盘的可用空间（MB）；读不到返回 None。"""
+    return _disk_free_mb(config)
+
 
 def qwen_runtime_available() -> bool:
     return all(
@@ -184,6 +211,18 @@ def configured_tts_service_dir(config) -> str:
     except Exception:  # noqa: BLE001
         raw = ""
     if raw and _sovits_dir_ready(raw):
+        return raw
+    managed = _gpt_sovits_dir(config)
+    return str(managed) if _sovits_dir_ready(managed) else ""
+
+
+def resolve_tts_service_dir(config) -> str:
+    """本地 TTS 服务目录：用户手填优先（原样返回）；留空时回退已装好的 GPT-SoVITS 目录。"""
+    try:
+        raw = str(config.get("voice_chat_tts_service_dir", "") or "").strip()
+    except Exception:  # noqa: BLE001
+        raw = ""
+    if raw:
         return raw
     managed = _gpt_sovits_dir(config)
     return str(managed) if _sovits_dir_ready(managed) else ""
@@ -309,7 +348,7 @@ def _plan_tier(config, gpu=None) -> tuple[str, str, dict | None]:
 
 def voice_plan(config, *, local: bool = False, gpu: dict | None = None,
                disk_free_mb: int | None = None) -> dict:
-    """向导用语音组件计划（字段与 service_pack_host 推荐计划兼容）。"""
+    """向导用语音组件计划。"""
     tier, fallback_reason, info = _plan_tier(config, gpu)
     qwen_ok = qwen_runtime_available()
     if tier == gpu_gate.TIER_LOCAL_BOTH:
@@ -356,7 +395,8 @@ def voice_plan(config, *, local: bool = False, gpu: dict | None = None,
         summary = ("推荐本地语音（识别 " + ("Qwen3-ASR" if asr_backend == "qwen3" else "faster-whisper")
                    + " + GPT-SoVITS 合成），在向导里一键从外部源下载安装；也可跳过后在设置中安装。")
     elif mode == "local_asr_cloud_tts":
-        summary = ("显存余量不足 6GB，推荐本地语音识别 + 豆包云合成；"
+        summary = (f"显存余量不足 {gpu_gate.LOCAL_BOTH_FREE_MB // 1024}GB，"
+                   "推荐本地语音识别 + 豆包云合成；"
                    "需要另外填写豆包语音 Key。")
     elif mode == "local_whisper_cloud":
         summary = ("本地模式使用 faster-whisper 识别 + 豆包云合成（仍需填写豆包语音 Key）；"
@@ -628,7 +668,7 @@ def install_component(component: VoiceComponent, config, *, progress=None, cance
 
 
 class VoiceComponentJob:
-    """后台语音组件安装作业（事件格式与 PackInstallJob 一致）。"""
+    """后台语音组件安装作业（进度/完成/失败事件经队列回传）。"""
 
     def __init__(self, component: VoiceComponent, config, *, consent: bool = True):
         self.component = component

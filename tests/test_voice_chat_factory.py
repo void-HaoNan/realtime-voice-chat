@@ -22,10 +22,28 @@ class StubConfig:
     def get(self, key, default=None):
         return self.data.get(key, default)
 
+    def chat_settings(self):
+        from types import SimpleNamespace
+
+        from pet.chat.models import ProviderConfig
+
+        chat = self.data.get("chat") if isinstance(self.data, dict) else None
+        prompt = str((chat or {}).get("default_system_prompt") or "") if isinstance(chat, dict) else ""
+        return SimpleNamespace(
+            active_config=ProviderConfig(
+                "openai-main", name="DeepSeek", base_url="https://api.deepseek.com",
+                chat_path="/v1/chat/completions", model="deepseek-flash",
+                api_key_ref="provider/openai-main", api_key="",
+                timeout=60.0, temperature=0.7, max_tokens=512,
+            ),
+            default_system_prompt=prompt,
+        )
+
+
 
 @pytest.fixture
 def keys(monkeypatch):
-    store = {"voice_chat/doubao_key": "asr-key", "voice_chat/llm_key": "llm-key"}
+    store = {"voice_chat/doubao_key": "asr-key", "provider/openai-main": "llm-key"}
     monkeypatch.setattr(factory.tts_secrets, "get", lambda ref: store.get(ref))
     return store
 
@@ -47,6 +65,25 @@ def fake_player(monkeypatch):
     monkeypatch.setattr(factory, "StreamPlayer", P)
     return P
 
+
+
+def test_resolve_tts_language_by_backend():
+    class Stub:
+        def __init__(self, lang):
+            self.lang = lang
+
+        def get(self, key, default=None):
+            return self.lang if key == "voice_chat_tts_language" else default
+
+    assert factory.resolve_tts_language(
+        Stub("zh-cn-x-beijing"), "doubao_cloud") == "zh"
+    assert factory.resolve_tts_language(
+        Stub("zh-CN-x-beijing"), "gpt_sovits") == "zh"
+    assert factory.resolve_tts_language(Stub("yue"), "gpt_sovits") == "zh"
+    assert factory.resolve_tts_language(Stub("ja"), "gpt_sovits") == "ja"
+    assert factory.resolve_tts_language(Stub("ja"), "doubao_cloud") == "ja"
+    assert factory.resolve_tts_language(Stub("ko"), "doubao_cloud") == "zh"
+    assert factory.resolve_tts_language(Stub(""), "doubao_cloud") == "zh"
 
 def test_missing_asr_key_raises(qapp, monkeypatch, fake_player):
     monkeypatch.setattr(factory.tts_secrets, "get", lambda ref: None)
@@ -100,7 +137,7 @@ def test_llm_uses_active_chat_provider_key(qapp, monkeypatch, fake_player):
     assert cfg.verify_ssl is False
 
 
-def test_llm_falls_back_to_legacy_key_with_deepseek_defaults(qapp, keys, fake_player):
+def test_llm_uses_active_chat_provider_defaults(qapp, keys, fake_player):
     svc = factory.build_voice_chat_service(StubConfig())
     cfg = svc._config
     assert cfg.api_key == "llm-key"
@@ -112,7 +149,7 @@ def test_llm_falls_back_to_legacy_key_with_deepseek_defaults(qapp, keys, fake_pl
 def test_local_asr_build_without_doubao_key(qapp, monkeypatch, fake_player):
     monkeypatch.setattr(
         factory.tts_secrets, "get",
-        lambda ref: "llm-key" if ref == "voice_chat/llm_key" else None)
+        lambda ref: "llm-key" if ref == "provider/openai-main" else None)
     cfg = StubConfig({
         "voice_chat_asr_backend": "whisper",
         "voice_chat_asr_url": "http://127.0.0.1:9001",
@@ -131,7 +168,7 @@ def test_local_asr_with_cloud_tts_still_requires_doubao_key(
         qapp, monkeypatch, fake_player):
     monkeypatch.setattr(
         factory.tts_secrets, "get",
-        lambda ref: "llm-key" if ref == "voice_chat/llm_key" else None)
+        lambda ref: "llm-key" if ref == "provider/openai-main" else None)
     cfg = StubConfig({"voice_chat_asr_backend": "qwen3"})
     with pytest.raises(factory.VoiceChatUnavailable, match="豆包云密钥"):
         factory.build_voice_chat_service(cfg)

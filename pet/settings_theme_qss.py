@@ -19,9 +19,20 @@ QLabel#updateCurrentVersion, QLabel#updateNotesTitle { color: #f0f0f5; font-weig
 QLabel#updateStatus, QLabel#updateIntro, QLabel#updateNotes { color: #a8a8b0; }
 QStackedWidget { background: #202024; }
 QLineEdit#settingsSearch { background: #2e2e35; color: #e4e4e9; }
-QPushButton#saveAndExit { color: #e4e4e9; }
-QPushButton#saveAndExit:hover { background: #33333c; }
-QPushButton#saveAndExit[unsavedChanges="true"] { border: 1px solid #e0a020; border-radius: 8px; }
+QPushButton#saveAndExit { color: #ffffff; }
+QPushButton#saveAndExit:hover { background: #1a8cff; }
+QPushButton#saveAndExit:pressed { background: #0f74e0; }
+QPushButton#settingsMoreButton { color: #b8b8c0; }
+QPushButton#settingsMoreButton::menu-indicator { image: none; width: 0px; }
+QPushButton#settingsMoreButton:hover { background: #2e2e36; color: #f0f0f5; }
+QPushButton#settingHelpButton { border-color: #4a4a54; color: #9a9aa3; }
+QPushButton#settingHelpButton:hover,
+QPushButton#settingHelpButton[popoverOpen="true"] { border-color: #0a84ff; color: #0a84ff; }
+QFrame#hintPopover { background: #2a2a30; border: 1px solid #45454f; border-radius: 8px; }
+QLabel#hintPopoverText { color: #c8c8d0; font-size: 12px; font-weight: 400; }
+QLabel#settingModifiedDot { background: #0a84ff; border-radius: 3px; }
+QLabel#saveDirtyDot { background: #ffffff; border-radius: 4px; }
+QWidget#pageHeader[scrolled="true"] { border-bottom: 1px solid #3a3a42; padding-bottom: 6px; }
 QListWidget#settingsSidebar::item { color: #b8b8c0; }
 QListWidget#settingsSidebar::item:hover { background: #2e2e36; color: #f0f0f5; }
 /* 选中指示：3px 强调色左条（蓝色保留给选中，见视觉规范；色值由
@@ -96,6 +107,19 @@ QLabel#imagePreviewEmpty { color: #9999a2; }
 QPushButton#imagePreviewClose { background: transparent; border: none; font-size: 20px; }
 QPushButton#imagePreviewClose:hover { background: #393940; }
 QLabel#settingLabel:disabled, QLabel#settingHint:disabled { color: #66666e; }
+QLabel#aiTestResult { background: #323338; color: #a9a9b2; border-radius: 8px; padding: 5px 10px; font-size: 12px; }
+QLabel#aiTestResult[tone="ok"] { background: #17331f; color: #4cc36a; }
+QLabel#aiTestResult[tone="err"] { background: #3d1d1d; color: #ff6b6b; }
+QPushButton#aiKeyVisibility { padding: 0; background: transparent; border: 1px solid #4a4a54; border-radius: 8px; }
+QPushButton#aiKeyVisibility:hover { background: #3a3a42; }
+QPushButton#aiKeyVisibility:checked { border-color: #0a84ff; }
+QFrame#voiceComponentStatus { background: #2a2b30; border: 1px solid #3a3b42; border-radius: 10px; }
+QLabel#voiceComponentTitle { color: #e0e0e6; font-weight: 600; }
+QLabel#voiceComponentState { padding: 1px 8px; border-radius: 9px; font-size: 11px; font-weight: 600; background: #33343a; color: #a9a9b2; }
+QLabel#voiceComponentState[state="ok"] { background: #17331f; color: #4cc36a; }
+QLabel#voiceComponentState[state="missing"] { background: #3a2c12; color: #e0a030; }
+QLabel#voiceComponentState[state="busy"] { background: #17324d; color: #409cff; }
+QLabel#voiceComponentDetail { color: #9a9aa3; font-size: 12px; }
 SettingRow[searchMatch="true"], AuthorRow[searchMatch="true"] { background: #2c3a4e; }
 SettingRow[needsAttention="true"] { border: 1px solid #f0a020; border-radius: 8px; }
 QListWidget#quickLaunchList { background: #26262c; border: 1px solid #3c3c44; }
@@ -221,16 +245,52 @@ QLineEdit#settingsSearch:focus {
     padding: 0 7px;
 }
 QPushButton#saveAndExit {
-    min-height: 28px;
-    padding: 2px 8px;
-    text-align: left;
-    background: transparent;
-    border: none;
+    min-height: 34px;
+    padding: 2px 12px;
+    text-align: center;
+    background: #0a84ff;
+    border: 1px solid transparent;
     border-radius: 8px;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#saveAndExit:hover { background: #0077ed; }
+QPushButton#saveAndExit:pressed { background: #0068d6; }
+QPushButton#saveAndExit:focus { border: 2px solid #9cc9ff; padding: 1px 11px; }
+QPushButton#saveAndExit:disabled { background: #9cc9ff; color: #ffffff; }
+QPushButton#settingsMoreButton {
+    min-height: 30px;
+    padding: 2px 10px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: #4e4e4e;
     font-weight: 500;
 }
-QPushButton#saveAndExit:hover { background: #e9eaec; }
-QPushButton#saveAndExit[unsavedChanges="true"] { border: 1px solid #e0a020; border-radius: 8px; }
+QPushButton#settingsMoreButton:hover { background: #eceef1; color: #202020; }
+QPushButton#settingsMoreButton::menu-indicator { image: none; width: 0px; }
+QPushButton#settingsMoreButton:focus { border: 2px solid #0a84ff; padding: 1px 9px; }
+QPushButton#settingHelpButton {
+    min-width: 18px;
+    max-width: 18px;
+    min-height: 18px;
+    max-height: 18px;
+    padding: 0;
+    background: transparent;
+    border: 1px solid #c9ccd1;
+    border-radius: 9px;
+    color: #777b80;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#settingHelpButton:hover,
+QPushButton#settingHelpButton[popoverOpen="true"] { border-color: #0a84ff; color: #0a84ff; }
+QPushButton#settingHelpButton:focus { border: 2px solid #0a84ff; }
+QFrame#hintPopover { background: #ffffff; border: 1px solid #d7d9dd; border-radius: 8px; }
+QLabel#hintPopoverText { color: #4e5257; font-size: 12px; font-weight: 400; }
+QLabel#settingModifiedDot { background: #0a84ff; border-radius: 3px; }
+QLabel#saveDirtyDot { background: #ffffff; border-radius: 4px; }
+QWidget#pageHeader[scrolled="true"] { border-bottom: 1px solid #e2e4e8; padding-bottom: 6px; }
 QLabel#searchStatus {
     padding: 0 5px;
     color: #777b80;
@@ -342,6 +402,19 @@ QLabel#settingHint {
     color: #777777;
 }
 QLabel#settingLabel:disabled, QLabel#settingHint:disabled { color: #a6a8ac; }
+QLabel#aiTestResult { background: #f2f3f5; color: #6e6e76; border-radius: 8px; padding: 5px 10px; font-size: 12px; }
+QLabel#aiTestResult[tone="ok"] { background: #e7f6ea; color: #2f9e44; }
+QLabel#aiTestResult[tone="err"] { background: #fdecec; color: #d64545; }
+QPushButton#aiKeyVisibility { padding: 0; background: transparent; border: 1px solid #d0d0d0; border-radius: 8px; }
+QPushButton#aiKeyVisibility:hover { background: #f0f0f0; }
+QPushButton#aiKeyVisibility:checked { border-color: #0a84ff; }
+QFrame#voiceComponentStatus { background: #f7f8fa; border: 1px solid #e6e7ea; border-radius: 10px; }
+QLabel#voiceComponentTitle { color: #252525; font-weight: 600; }
+QLabel#voiceComponentState { padding: 1px 8px; border-radius: 9px; font-size: 11px; font-weight: 600; background: #f0f1f3; color: #6e6e76; }
+QLabel#voiceComponentState[state="ok"] { background: #e7f6ea; color: #2f9e44; }
+QLabel#voiceComponentState[state="missing"] { background: #fff4e0; color: #c77700; }
+QLabel#voiceComponentState[state="busy"] { background: #e8f2ff; color: #0a84ff; }
+QLabel#voiceComponentDetail { color: #6e6e76; font-size: 12px; }
 SettingRow[searchMatch="true"], AuthorRow[searchMatch="true"] {
     background: #eaf3ff;
     border-radius: 8px;

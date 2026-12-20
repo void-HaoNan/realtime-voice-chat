@@ -551,3 +551,121 @@ def test_bare_shell_close_and_later_tolerate_missing_state():
     shell = _bare_shell(FakeConfig({}))
     shell._voice_fallback_later()
     shell._close_voice_fallback_dialog()
+
+
+def test_gate_candidate_uses_per_backend_block_reason():
+    cfg = _cloud_config(voice_chat_tts_backend="gpt_sovits")
+    decision = evaluate_gpu_gate(
+        {"gpu_name": "NVIDIA GeForce RTX 5060 Laptop GPU", "vram_mb": 8151,
+         "free_mb": 4 * 1024},
+        asr_backend="doubao_cloud", tts_backend="gpt_sovits",
+        explicit_asr=True, explicit_tts=True)
+    prompt = vf.collect_local_fallback_candidates(cfg, gate_decision=decision)
+    assert prompt is not None and prompt.kinds == ("tts",)
+    assert "空闲显存不足 5GB" in prompt.user_message
+    assert "TTS 回退豆包云" not in prompt.user_message
+    assert "已保留你显式选择" not in prompt.user_message
+
+
+def test_app_prestart_gate_probes_running_local_services(monkeypatch):
+    from pet import voice_factory
+
+    def fake_gate(config, **kwargs):
+        return SimpleNamespace(
+            can_run_local_asr=False,
+            can_run_local_tts=False,
+            kept_explicit_asr=True,
+            kept_explicit_tts=True,
+            fallback_reason="free_vram_low",
+            user_message="旧文案",
+            warnings=("已保留你显式选择的本地 ASR（qwen3）",
+                      "已保留你显式选择的本地 TTS（gpt_sovits）"),
+            asr_block_reason="NVIDIA 空闲显存不足 3GB（实测空闲 2000 MiB）",
+            tts_block_reason="NVIDIA 空闲显存不足 5GB（实测空闲 2000 MiB）",
+        )
+
+    monkeypatch.setattr(voice_factory, "configured_gpu_gate", fake_gate)
+    alive = {"8002": False, "9880": True}
+    probed = []
+
+    def fake_alive(url, **kwargs):
+        probed.append(url)
+        return any(key in url and value for key, value in alive.items())
+
+    monkeypatch.setattr(voice_factory, "local_endpoint_alive", fake_alive)
+    cfg = FakeConfig({
+        "voice_chat_asr_backend": "qwen3",
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_asr_url": "http://127.0.0.1:8002",
+        "voice_chat_tts_url": "http://127.0.0.1:9880",
+        "voice_chat_hw_vram_mb": 8192,
+    })
+    shell = _bare_shell(cfg)
+    prompt = shell._collect_voice_fallback_prompt(
+        error_text="", include_gate=True, include_status=False)
+    assert probed == ["http://127.0.0.1:8002", "http://127.0.0.1:9880"]
+    assert prompt is not None and prompt.kinds == ("asr",)
+    assert "本地语音合成不可用" not in prompt.user_message
+    assert "本地语音识别不可用" in prompt.user_message
+
+    alive["8002"] = True
+    assert shell._collect_voice_fallback_prompt(
+        error_text="", include_gate=True, include_status=False) is None
+
+
+def test_app_prestart_gate_skips_endpoint_probe_when_capable(monkeypatch):
+    from pet import voice_factory
+
+    def fake_gate(config, **kwargs):
+        return SimpleNamespace(
+            can_run_local_asr=True,
+            can_run_local_tts=True,
+            kept_explicit_asr=True,
+            kept_explicit_tts=True,
+            fallback_reason="",
+            user_message="",
+            warnings=(),
+            asr_block_reason="",
+            tts_block_reason="",
+        )
+
+    monkeypatch.setattr(voice_factory, "configured_gpu_gate", fake_gate)
+    probed = []
+    monkeypatch.setattr(
+        voice_factory, "local_endpoint_alive",
+        lambda url, **kwargs: probed.append(url) or True)
+    cfg = FakeConfig({
+        "voice_chat_asr_backend": "qwen3",
+        "voice_chat_tts_backend": "gpt_sovits",
+        "voice_chat_hw_vram_mb": 8192,
+    })
+    shell = _bare_shell(cfg)
+    assert shell._collect_voice_fallback_prompt(
+        error_text="", include_gate=True, include_status=False) is None
+    assert probed == []
+
+
+def test_local_endpoint_alive_only_probes_loopback(monkeypatch):
+    import socket
+
+    from pet import voice_factory
+
+    assert voice_factory.local_endpoint_alive("") is False
+    assert voice_factory.local_endpoint_alive("http://192.0.2.1:9880") is False
+    assert voice_factory.local_endpoint_alive("not a url") is False
+    calls = []
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_create(addr, timeout=None):
+        calls.append((addr, timeout))
+        return _Conn()
+
+    monkeypatch.setattr(socket, "create_connection", fake_create)
+    assert voice_factory.local_endpoint_alive("http://127.0.0.1:9880", timeout=0.1) is True
+    assert calls == [(("127.0.0.1", 9880), 0.1)]

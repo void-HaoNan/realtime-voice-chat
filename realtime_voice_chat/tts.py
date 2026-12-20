@@ -21,6 +21,8 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 
+from .language_options import canonical_tts_language
+
 
 class TtsUnavailable(RuntimeError):
     """TTS 不可用（服务离线/未授权/合成失败），消息附原因。"""
@@ -223,7 +225,8 @@ class DoubaoCloudTts:
         body = {
             "text": text,
             "model_id": "doubao-seed-tts-3.0",
-            "language_code": plan.get("language_code", self._language),
+            "language_code": canonical_tts_language(
+                plan.get("language_code", self._language)),
             "output_format": {"format": "pcm", "sample_rate": rate},
             "voice_settings": {"speed": plan.get("speed", self._speed),
                                "fidelity_boost": True},
