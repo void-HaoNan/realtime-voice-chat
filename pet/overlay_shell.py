@@ -328,8 +328,8 @@ class _LinkAnimChain:
 #   一次只有一个合成窗，这些键物理上无法 per-pet（审计 C4），继续按主配置
 #   **全局**生效。
 #
-# 键集本体在 ``overlay_spawn_state.PER_SLOT_SETTING_KEYS``（零 Qt 轻模块，取舍与
-# 全量注释见该处）：独立设置进程也要按同一份键集分流，而它禁止导入本模块。
+# 键集本体在 ``pet_profiles.PER_SLOT_SETTING_KEYS``（经 ``overlay_spawn_state`` 转出，
+# 零 Qt 轻模块，取舍与全量注释见该处）：独立设置进程也要按同一份键集分流。
 PER_SLOT_SETTING_KEYS = overlay_spawn_state.PER_SLOT_SETTING_KEYS
 
 

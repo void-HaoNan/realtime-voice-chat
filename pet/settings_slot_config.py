@@ -23,7 +23,7 @@
 全局身份恒显式传空字符串，不受DSH_PET_INSTANCE或--slot选择影响。
 父进程拓扑只描述捕获运行形态，不决定设置所有权。
 
-``PER_SLOT_SETTING_KEYS`` 的单一来源在 ``overlay_spawn_state``（零 Qt 轻模块）：
+``PER_SLOT_SETTING_KEYS`` 的单一来源在 ``pet_profiles``（经 ``overlay_spawn_state`` 转出）（零 Qt 轻模块）：
 独立设置进程禁止导入 ``overlay_shell``（会连带素材库/ffmpeg/托盘），而壳侧只有
 取源这一处读点，故键集本体放两侧都能 import 的轻模块。
 
@@ -106,7 +106,7 @@ SLOT_ROUTED_KEYS = pet_profiles.PER_PET_KEYS
 
 #: slot 文件的**本地**键：只有落种/身份逻辑读它，运行期一个都不看。
 #: 写进主配置会凭空多出第三个真值，故与 per-slot 键同走 slot 文件。
-SLOT_LOCAL_KEYS = frozenset({"user_customized"})
+SLOT_LOCAL_KEYS = pet_profiles.SLOT_LOCAL_KEYS
 
 #: 保存失败的**类别**：界面按它挑文案与出口。``pet_profiles`` 的 ``status`` 原文只进
 #: 日志与正文诊断，**不**当界面分支判据——"stale-generation" 这种词给用户看等于没说话，

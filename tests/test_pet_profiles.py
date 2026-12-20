@@ -880,6 +880,15 @@ def test_per_pet_key_set_matches_existing_slot_routing():
     assert pp.PER_PET_KEYS == pp.PER_PET_PREFERENCE_KEYS | set(pp.POSITION_KEYS)
 
 
+def test_per_slot_and_slot_local_key_sets_have_single_sources():
+    """每宠取源键集与 slot 本地键集各自单一来源（不再有两份字面量）。"""
+    from pet import overlay_spawn_state as ovs, pet_profiles as pp, settings_slot_config as ssc
+
+    assert ovs.PER_SLOT_SETTING_KEYS is pp.PER_SLOT_SETTING_KEYS
+    assert pp.PER_SLOT_SETTING_KEYS == pp.PER_PET_SETTING_KEYS - {"collision_enabled"}
+    assert ssc.SLOT_LOCAL_KEYS is pp.SLOT_LOCAL_KEYS
+
+
 def test_deferred_per_pet_keys_are_recorded_not_silently_decided():
     """规范 §五 的"物理/碰撞"里，碰撞参数今天仍是**全局**键（唯一读点在主配置）。
 

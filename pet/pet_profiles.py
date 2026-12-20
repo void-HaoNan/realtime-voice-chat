@@ -124,6 +124,7 @@ __all__ = [
     "PER_PET_KEYS",
     "PER_PET_PREFERENCE_KEYS",
     "PER_PET_SETTING_KEYS",
+    "PER_SLOT_SETTING_KEYS",
     "POSITION_KEYS",
     "PROFILE_FILE_VERSION",
     "PROFILE_MIGRATION_BACKUP_SUFFIX",
@@ -194,8 +195,7 @@ CORRUPT_BACKUP_MARKER = ".corrupt-"
 _SLOT_PROFILE_RE = re.compile(r"^config-slot-(\d+)\.json$")
 
 # ------------------------------------------------------------------ 每宠键集
-#: 每宠设置键 = 旧 per-slot 取源集（``overlay_spawn_state.PER_SLOT_SETTING_KEYS``
-#: 的**临时副本**，见模块 docstring「每宠键集的临时双份」）**加上**
+#: 每宠设置键 = per-slot 取源集由本模块定义（见下方 ``PER_SLOT_SETTING_KEYS``）**加上**
 #: ``collision_enabled``——它的逐宠读点不在 ``_SpriteConfig.get`` 的第一分支，而在
 #: ``overlay_shell._sprite_collision_enabled`` → ``read_slot_collision_enabled``
 #: （读这只宠的 slot 文件、缺文件继承主配置）。与
@@ -218,6 +218,12 @@ PER_PET_SETTING_KEYS = frozenset({
     # 角色（per-pet 素材库）
     "character",
 }) | {"collision_enabled"}
+
+#: per-slot 取源集（运行期逐宠取源的那一份）= 每宠设置键去掉 ``collision_enabled``
+#: ——它的逐宠读点在 ``overlay_shell._sprite_collision_enabled`` 的专属分支里，不在
+#: ``_SpriteConfig.get`` 的第一分支。**本模块是唯一来源**：``overlay_spawn_state`` 与
+#: ``overlay_shell`` 只做转出。
+PER_SLOT_SETTING_KEYS = PER_PET_SETTING_KEYS - {"collision_enabled"}
 
 #: slot 档案的本地键：只有落种/身份逻辑读它，运行期一个都不看（同 ``SLOT_LOCAL_KEYS``）。
 SLOT_LOCAL_KEYS = frozenset({"user_customized"})

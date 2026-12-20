@@ -8,7 +8,7 @@ from .config import normalize_pet_profile_snapshot
 ACTIVE_PETS_FILENAME = profiles.ACTIVE_SET_FILENAME
 ACTIVE_PETS_VERSION = profiles.ACTIVE_SET_VERSION
 MAX_SCAN_SLOTS = profiles.SLOT_MAX
-PER_SLOT_SETTING_KEYS = profiles.PER_PET_SETTING_KEYS - {'collision_enabled'}
+PER_SLOT_SETTING_KEYS = profiles.PER_SLOT_SETTING_KEYS
 SpawnStateError = profiles.CapacityFullError
 
 
