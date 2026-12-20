@@ -982,9 +982,9 @@ class Config:
             "lock_position": False,  # 锁定位置：桌宠不可拖动（点击仍有效）
             "shift_drag": False,  # 按住 SHIFT+左键才能拖动
             "pet_opacity": 100,  # 桌宠窗口不透明度 10-100
-            # 主音量（进程级全局键）：0=静音、100=满音量。落到 winmm **设备级**
-            # 音量（waveOutSetVolume），点击/碰撞音与语音对话流共用同一台默认设备，
-            # 所以两处下发同一个数；各通道自己的音量键照旧独立生效。
+            # 主音量（进程级全局键）：0=静音、100=满音量。落到**播放级 PCM 缩放**
+            # （StreamPlayer.write 按系数缩放；点击/碰撞音在播放原语入口相乘），
+            # 不碰系统音量；报时/朗读通道仍走自己的 voice_chime_volume，主音量不覆盖它。
             "pet_volume": 100,
             "context_menu_layout": None,
             "context_menu_appearance": dict(DEFAULT_CONTEXT_MENU_APPEARANCE),
@@ -2012,10 +2012,9 @@ class Config:
         self.data["agent_cost_enabled"] = _bool_or_default(self.data.get("agent_cost_enabled"), False)
         prewarm = str(self.data.get("media_prewarm", "balanced") or "balanced").strip().lower()
         self.data["media_prewarm"] = prewarm if prewarm in {"full", "balanced", "minimal"} else "balanced"
-        # 批10-A3：默认 32→8（预测式预热使能）；32 是批9 引入仅一天的旧默认，
-        # 视为遗留值一并迁移（想调大可设 16/64 等非 32 值，32 本身被保留为迁移哨兵）。
-        _ffb = _float_or_default(self.data.get("first_frame_cache_max_mb"), 8, 4, 64)
-        self.data["first_frame_cache_max_mb"] = 8 if int(_ffb) == 32 else int(_ffb)
+        # 首帧缓存预算：默认 8MB，只夹到 [4, 64]；32 是曾经的旧默认，现按普通取值保留。
+        self.data["first_frame_cache_max_mb"] = int(_float_or_default(
+            self.data.get("first_frame_cache_max_mb"), 8, 4, 64))
         # 批10-A1 预测式预热提前量：夹到 [200, 600] 毫秒（默认 350）。
         self.data["predict_prewarm_lead_ms"] = int(_float_or_default(self.data.get("predict_prewarm_lead_ms"), 350, 200, 600))
         # 批5.3 共享解码链开关：同规防字符串布尔误开（默认开）。
@@ -2231,6 +2230,7 @@ class Config:
             "agent_cost_enabled",
             "mem_skip_foreground",
             "mem_min_size_mb",
+            "settings_process_isolation",
             "character_profiles",
             "chat_always_on_top",
             "weather_enabled",

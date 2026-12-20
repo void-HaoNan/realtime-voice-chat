@@ -613,7 +613,8 @@ def build_voice_chat_service(config, *, log=print, memory_service=None,
     if mic_device < 0:
         mic_device = None
     output_device = _device_setting(config, "voice_chat_output_device")
-    # 主音量（pet_volume，0–100）：播放器一 open 就按设备级音量下发（见 player.set_volume）。
+    # 主音量（pet_volume，0–100）：下发给播放器的 PCM 缩放系数（见 player.set_volume），
+    # 不改系统音量，也不覆盖报时通道。
     # 播放器替身可能没有这个缝（测试桩/实验性播放器）：跳过而不是把构建打崩。
     try:
         player = StreamPlayer(device_id=output_device)

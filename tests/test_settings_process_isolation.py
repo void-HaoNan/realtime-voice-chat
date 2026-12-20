@@ -711,6 +711,15 @@ def test_settings_process_isolation_default_true_and_normalized(tmp_path):
     assert Config(base=tmp_path).get("settings_process_isolation") is False
 
 
+def test_settings_process_isolation_set_normalizes_string_bool(tmp_path):
+    """set() 也要归一：设置页写回不得把字符串 'false' 当真值。"""
+    cfg = Config(base=tmp_path)
+    cfg.set("settings_process_isolation", "false")
+    assert cfg.get("settings_process_isolation") is False
+    cfg.set("settings_process_isolation", "true")
+    assert cfg.get("settings_process_isolation") is True
+
+
 def test_settings_process_isolation_survives_reload(tmp_path):
     """reload 白名单必须认这个键（否则外部写盘会被内存旧值盖回去）。"""
     config = Config(base=tmp_path)

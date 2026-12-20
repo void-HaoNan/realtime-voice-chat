@@ -195,9 +195,8 @@ def test_config_first_frame_budget_normalized(tmp_path):
     assert cfg.get("first_frame_cache_max_mb") == 8  # 非法值回默认
 
 
-def test_config_first_frame_budget_legacy_32_migrates_to_8(tmp_path):
-    """批10-A3：批9 引入仅一天的旧默认 32 视为遗留值，加载时迁移到 8；
-    其它显式值（如 16/64）不被动。"""
+def test_config_first_frame_budget_keeps_32(tmp_path):
+    """32 是合法取值：只夹到 [4, 64]，不再被当成遗留值强制改成 8。"""
     import json
 
     from pet.config import Config
@@ -209,9 +208,9 @@ def test_config_first_frame_budget_legacy_32_migrates_to_8(tmp_path):
     data["first_frame_cache_max_mb"] = 32
     path.write_text(json.dumps(data), encoding="utf-8")
     cfg2 = Config(tmp_path)
-    assert cfg2.get("first_frame_cache_max_mb") == 8, "旧默认 32 应迁移到 8"
+    assert cfg2.get("first_frame_cache_max_mb") == 32, "32 必须被保留"
 
     data["first_frame_cache_max_mb"] = 16
     path.write_text(json.dumps(data), encoding="utf-8")
     cfg3 = Config(tmp_path)
-    assert cfg3.get("first_frame_cache_max_mb") == 16, "显式非 32 值不得被迁移"
+    assert cfg3.get("first_frame_cache_max_mb") == 16, "其它显式值照旧"

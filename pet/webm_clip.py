@@ -495,7 +495,7 @@ def _unregister_orphan(clip: "WebMClip") -> None:
 # 解码（走既有 120ms 有界等待/逃生口路径），热门（待机/点击/最近播放）
 # 常驻。锁序：clip._first_frame_lock → 注册表锁（单向）；逐出在注册表锁外
 # 逐个取 victim 自己的锁，杜绝跨对象持锁嵌套（对照 P2-10 教训）。
-_FIRST_FRAME_BUDGET_BYTES = 32 * 1024 * 1024  # 模块兜底 32MB；应用层以 first_frame_cache_max_mb（默认 8MB，批10-A3）覆盖，32 亦为迁移哨兵值
+_FIRST_FRAME_BUDGET_BYTES = 32 * 1024 * 1024  # 模块兜底 32MB；应用层以 first_frame_cache_max_mb（默认 8MB）覆盖
 # 运行期可调的预算值（set_first_frame_budget 写入）；常量保留为默认值。
 _first_frame_budget_bytes = _FIRST_FRAME_BUDGET_BYTES
 _first_frame_reg_lock = threading.Lock()

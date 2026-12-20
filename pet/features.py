@@ -189,8 +189,9 @@ FEATURES: dict[str, FeatureSpec] = {
     # 节日 festival —— ENTRY-INVENTORY §节日
     #   菜单：registry.py:383-388（festival_now / festival_toggle，默认布局 visible:false）
     #   配置：config.py:1292-1308（13 键，全全局键）
-    #   ⚠️ festival_reminder_animation 与 festival_birthday 是既有「死开关」
-    #   （清单附录 1：除设置页与默认值外零读点）——仍如实登记，停用时要连行一起藏。
+    #   ⚠️ festival_reminder_animation 与 festival_birthday 曾是「死开关」，现在有读点：
+    #   festival/service.py 的 _normalize 读取它们（动画开关与生日）；仍如实登记，
+    #   停用时要连行一起藏。
     "festival": FeatureSpec(
         id="festival",
         name="节日提醒",
