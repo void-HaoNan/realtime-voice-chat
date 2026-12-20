@@ -873,8 +873,6 @@ def maybe_auto_update(
 
 PLUGIN_CHANNEL = 'plugin'
 PLUGIN_API_VERSION = 1
-PLUGIN_ID_LIVE = 'dsh-pet-live'
-PLUGIN_FEATURE_IDS = {PLUGIN_ID_LIVE: 'live_danmaku'}
 PLUGINS_DIR_ENV = 'DSH_PET_PLUGINS_DIR'
 PLUGIN_INDEX_ENV = 'DSH_PET_PLUGIN_INDEX'
 PLUGIN_UPDATE_INDEX_CONFIG_KEY = 'plugin_update_index_url'
@@ -1150,91 +1148,42 @@ def parse_plugin_manifest(
 
 
 def resolve_plugins_root(config=None, *, plugins_dir=None) -> Path:
-    """插件根目录：显式参数 > DSH_PET_PLUGINS_DIR > 配置目录/plugins > 默认数据目录。"""
+    """插件根目录：显式参数 > DSH_PET_PLUGINS_DIR > 宿主默认目录（单一来源）。
+
+    ``config`` 只为兼容既有调用方保留，不再参与路径决定。
+    """
     if plugins_dir:
         return Path(plugins_dir)
     env = str(os.environ.get(PLUGINS_DIR_ENV) or '').strip()
     if env:
         return Path(env)
-    base = getattr(config, 'dir', None) if config is not None and not isinstance(config, dict) else None
-    if base:
-        return Path(base) / 'plugins'
-    if sys.platform == 'win32':
-        root = Path(os.environ.get('APPDATA') or Path.home())
-    elif sys.platform == 'darwin':
-        root = Path.home() / 'Library' / 'Application Support'
-    else:
-        root = Path.home() / '.config'
-    return root / 'dsh-pet-standalone' / 'plugins'
-
-
-def _plugin_state_enabled(plugin_id: str, root: Path) -> bool:
-    """兼容插件宿主可能写入的本地启用标记（只读文件，不 import 插件）。"""
-    candidates = [
-        root / plugin_id / 'state.json',
-        root / plugin_id / 'enabled.json',
-        root / 'enabled.json',
-    ]
-    for path in candidates:
-        try:
-            if not path.is_file():
-                continue
-            data = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            continue
-        if path.name == 'state.json' and isinstance(data, dict):
-            if isinstance(data.get('enabled'), bool) and data['enabled']:
-                return True
-            if str(data.get('status') or '').strip().lower() == 'enabled':
-                return True
-        elif path.name == 'enabled.json' and path.parent == root / plugin_id:
-            if data is True:
-                return True
-            if isinstance(data, dict) and data.get('enabled') is True:
-                return True
-        elif path.name == 'enabled.json':
-            if isinstance(data, list) and plugin_id in data:
-                return True
-            if isinstance(data, dict) and data.get(plugin_id) is True:
-                return True
-    try:
-        if (root / plugin_id / 'enabled').is_file():
-            return True
-    except OSError:
-        pass
-    return False
+    from .plugin_host import default_plugins_dir
+    return default_plugins_dir()
 
 
 def plugin_enabled(
     plugin_id: str,
     *,
     config=None,
-    plugins_root=None,
+    state_path=None,
     enabled_ids=None,
 ) -> bool:
-    """插件是否已启用（默认关）：功能激活集合 / 显式集合 / 插件本地状态。"""
+    """插件是否已启用（默认关）：只读宿主状态文件 ``plugins.json``。
+
+    ``enabled_ids`` 是显式覆盖（调用方已解析好启用集时用）；否则读
+    ``plugin_host.default_state_path(config.dir)``（显式 ``state_path`` 优先）。
+    """
+    from . import plugin_host
+
     plugin_id = str(plugin_id or '').strip()
     if not plugin_id:
         return False
-    feature_id = PLUGIN_FEATURE_IDS.get(plugin_id, plugin_id)
     if enabled_ids is not None:
-        return plugin_id in set(enabled_ids) or feature_id in set(enabled_ids)
-    activation = _config_get(config, 'feature_activation')
-    if isinstance(activation, dict) and isinstance(activation.get('enabled'), list):
-        enabled_list = [str(item) for item in activation['enabled']]
-        if plugin_id in enabled_list or feature_id in enabled_list:
-            return True
-    plugins_cfg = _config_get(config, 'plugins')
-    if isinstance(plugins_cfg, dict):
-        entry = plugins_cfg.get(plugin_id)
-        if entry is True or (isinstance(entry, dict) and entry.get('enabled') is True):
-            return True
-    for key in (f'plugin_{plugin_id}_enabled', f'plugins_{plugin_id}_enabled'):
-        raw = _config_get(config, key, None)
-        if raw is True or str(raw or '').strip().lower() in ('1', 'true', 'yes', 'on'):
-            return True
-    root = resolve_plugins_root(config, plugins_dir=plugins_root)
-    return _plugin_state_enabled(plugin_id, Path(root))
+        return plugin_id in set(enabled_ids)
+    if state_path is None:
+        base = getattr(config, 'dir', None) if config is not None and not isinstance(config, dict) else None
+        state_path = plugin_host.default_state_path(base)
+    return plugin_host.state_enabled(plugin_host.read_plugin_state(state_path), plugin_id)
 
 
 plugins_root = resolve_plugins_root
@@ -1703,6 +1652,7 @@ def install_plugin_package(
     plugins_dir=None,
     plugins_root=None,
     config=None,
+    state_path=None,
     core_version: str = APP_VERSION,
     public_key: str | None = None,
     require_signature: bool = False,
@@ -1768,7 +1718,7 @@ def install_plugin_package(
         installed_version = ''
     else:
         if require_enabled and not plugin_enabled(
-                plugin_id, config=config, plugins_root=root, enabled_ids=enabled_ids):
+                plugin_id, config=config, state_path=state_path, enabled_ids=enabled_ids):
             raise UpdateChannelError('plugin_disabled', f"插件「{manifest['name']}」未启用，跳过更新")
         installed_version = str(existing.get('version') or '')
         if not force and not is_newer(new_version, installed_version):
@@ -1894,6 +1844,7 @@ def install_plugin_package(
 def plugin_updates(
     *,
     config=None,
+    state_path=None,
     plugins_dir=None,
     plugins_root=None,
     index_path=None,
@@ -1949,7 +1900,7 @@ def plugin_updates(
     for item in installed:
         plugin_id = item['id']
         enabled = plugin_enabled(
-            plugin_id, config=config, plugins_root=root, enabled_ids=enabled_ids)
+            plugin_id, config=config, state_path=state_path, enabled_ids=enabled_ids)
         base = {
             'plugin_id': plugin_id,
             'installed_version': item.get('version', ''),
@@ -2118,6 +2069,7 @@ class UpdateManager:
         plugins_dir=None,
         plugins_root=None,
         plugin_index=None,
+        state_path=None,
         include_chat: bool = True,
         channel: str = STABLE_CHANNEL,
         success_ttl: float = 6 * 3600.0,
@@ -2141,6 +2093,7 @@ class UpdateManager:
             getattr(config, 'dir', None) if config is not None and not isinstance(config, dict) else None)
         self.plugins_dir = plugins_dir if plugins_dir is not None else plugins_root
         self.plugin_index = plugin_index
+        self.plugin_state_path = state_path
         self.include_chat = bool(include_chat)
         self.success_ttl = max(0.0, float(success_ttl))
         self.error_backoff_base = max(0.0, float(error_backoff_base))
@@ -2360,6 +2313,7 @@ class UpdateManager:
         summary = plugin_updates(
             config=self.config,
             plugins_dir=self.plugins_dir,
+            state_path=self.plugin_state_path,
             index_path=self.plugin_index,
             core_version=self.core_version,
             public_key=self.public_key,
@@ -2410,6 +2364,7 @@ class UpdateManager:
     def update_plugin(self, package_path, **kwargs) -> dict:
         kwargs.setdefault('config', self.config)
         kwargs.setdefault('plugins_dir', self.plugins_dir)
+        kwargs.setdefault('state_path', self.plugin_state_path)
         kwargs.setdefault('core_version', self.core_version)
         kwargs.setdefault('public_key', self.public_key)
         kwargs.setdefault('require_signature', self.require_plugin_signature)

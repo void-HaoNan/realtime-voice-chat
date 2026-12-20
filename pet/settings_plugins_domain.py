@@ -406,11 +406,8 @@ def build_domain(dialog, config, *, plugin_host=None, standalone: bool = False,
         from .plugin_host import PluginHost, default_plugins_dir, default_state_path
 
         config_dir = getattr(config, "dir", None) if config is not None else None
-        if standalone or not config_dir:
-            plugins_dir = default_plugins_dir()
-        else:
-            plugins_dir = config_dir / "plugins"
-        state_path = (config_dir / "plugins.json") if config_dir else default_state_path()
+        plugins_dir = default_plugins_dir()
+        state_path = default_state_path(config_dir)
         host = PluginHost(
             plugins_dir=plugins_dir,
             state_path=state_path,

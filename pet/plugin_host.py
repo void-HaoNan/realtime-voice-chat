@@ -74,6 +74,8 @@ __all__ = [
     "compute_plugin_sha256",
     "default_plugins_dir",
     "default_state_path",
+    "read_plugin_state",
+    "state_enabled",
     "verify_ed25519",
     "verify_plugin_integrity",
 ]
@@ -108,8 +110,53 @@ def default_plugins_dir() -> Path:
     return _default_local_appdata() / PLUGINS_APP_DIR / "plugins"
 
 
-def default_state_path() -> Path:
+def default_state_path(config_dir=None) -> Path:
+    """插件状态文件：给了配置目录就放配置目录，否则走 LOCALAPPDATA 默认位置。"""
+    if config_dir is not None:
+        return Path(config_dir) / "plugins.json"
     return _default_local_appdata() / PLUGINS_APP_DIR / "plugins.json"
+
+
+def _normalize_state_entry(raw) -> dict:
+    """状态条目的唯一归一实现（PluginRegistry._normalize_entry 与 read_plugin_state 共用）。"""
+    if not isinstance(raw, dict):
+        raw = {}
+    features = raw.get("enabled_features")
+    if isinstance(features, (list, tuple)):
+        clean_features = sorted({str(item).strip() for item in features
+                                 if isinstance(item, str) and str(item).strip()})
+    else:
+        clean_features = []
+    config = raw.get("config")
+    if not isinstance(config, dict):
+        config = {}
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "enabled_features": clean_features,
+        "config": dict(config),
+    }
+
+
+def read_plugin_state(path) -> dict:
+    """读插件状态文件并归一（与 PluginRegistry._load_state 同一口径；读不到按空状态）。"""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        data = {}
+    if not isinstance(data, dict) or not isinstance(data.get("plugins"), dict):
+        data = {"plugins": {}}
+    entries: dict[str, dict] = {}
+    for pid, raw in data.get("plugins", {}).items():
+        if not isinstance(pid, str) or not pid.strip():
+            continue
+        entries[pid] = _normalize_state_entry(raw)
+    return {"schema": STATE_SCHEMA_VERSION, "plugins": entries}
+
+
+def state_enabled(state: dict, plugin_id: str) -> bool:
+    """状态里该插件是否启用（缺条目按未启用）。"""
+    entry = (state or {}).get("plugins", {}).get(str(plugin_id or "").strip())
+    return bool(isinstance(entry, dict) and entry.get("enabled"))
 
 
 def _atomic_write_json(path: Path, payload) -> None:
@@ -469,36 +516,11 @@ class PluginRegistry:
 
     # ------------------------------------------------------------ 状态文件
     def _load_state(self) -> dict:
-        try:
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        if not isinstance(data, dict) or not isinstance(data.get("plugins"), dict):
-            data = {"plugins": {}}
-        entries: dict[str, dict] = {}
-        for pid, raw in data.get("plugins", {}).items():
-            if not isinstance(pid, str) or not pid.strip():
-                continue
-            entries[pid] = self._normalize_entry(raw)
-        return {"schema": STATE_SCHEMA_VERSION, "plugins": entries}
+        return read_plugin_state(self.state_path)
 
     @staticmethod
     def _normalize_entry(raw) -> dict:
-        if not isinstance(raw, dict):
-            raw = {}
-        features = raw.get("enabled_features")
-        if isinstance(features, (list, tuple)):
-            clean_features = sorted({str(item).strip() for item in features if isinstance(item, str) and str(item).strip()})
-        else:
-            clean_features = []
-        config = raw.get("config")
-        if not isinstance(config, dict):
-            config = {}
-        return {
-            "enabled": bool(raw.get("enabled", False)),
-            "enabled_features": clean_features,
-            "config": dict(config),
-        }
+        return _normalize_state_entry(raw)
 
     def _state_entry(self, plugin_id: str) -> dict:
         entry = self._state["plugins"].get(plugin_id)

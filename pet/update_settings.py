@@ -81,6 +81,7 @@ def build_update_manager(
     cache_dir=None,
     plugins_dir=None,
     plugin_index=None,
+    state_path=None,
     include_chat: bool = True,
     **kwargs,
 ) -> updater.UpdateManager:
@@ -97,6 +98,7 @@ def build_update_manager(
         cache_dir=cache_dir,
         plugins_dir=plugins_dir,
         plugin_index=plugin_index,
+        state_path=state_path,
         include_chat=include_chat,
         channel=STABLE_CHANNEL,
         **kwargs,
@@ -175,7 +177,16 @@ def load_channel_statuses(
     include_chat: bool = True,
     **manager_kwargs,
 ) -> dict:
-    """查询更新通道状态（应用/插件），返回 ``{channel: UpdateChannelStatus}``。"""
+    """查询更新通道状态（应用/插件），返回 ``{channel: UpdateChannelStatus}``。
+
+    不传目录时与宿主同源：插件目录走 ``plugin_host.default_plugins_dir()``，
+    状态文件走 ``plugin_host.default_state_path(config.dir)``。
+    """
+    from .plugin_host import default_plugins_dir, default_state_path
+
+    manager_kwargs.setdefault("plugins_dir", str(default_plugins_dir()))
+    base = getattr(config, "dir", None) if config is not None else None
+    manager_kwargs.setdefault("state_path", str(default_state_path(base)))
     manager = build_update_manager(config, include_chat=include_chat, **manager_kwargs)
     return manager.check_all(force=force)
 
@@ -537,13 +548,15 @@ class UpdatePage(QWidget):
     def update_manager(self) -> updater.UpdateManager:
         if self._injected_manager is not None:
             return self._injected_manager
+        from .plugin_host import default_plugins_dir, default_state_path
+
         kwargs = {}
-        plugins_dir = getattr(self.plugin_host, "plugins_dir", None) if self.plugin_host is not None else None
-        if plugins_dir:
-            kwargs["plugins_dir"] = plugins_dir
-        else:
-            from .plugin_host import default_plugins_dir
-            kwargs["plugins_dir"] = str(default_plugins_dir())
+        host = self.plugin_host
+        base = getattr(self.config, "dir", None)
+        plugins_dir = getattr(host, "plugins_dir", None) if host is not None else None
+        state_path = getattr(host, "state_path", None) if host is not None else None
+        kwargs["plugins_dir"] = str(plugins_dir or default_plugins_dir())
+        kwargs["state_path"] = str(state_path or default_state_path(base))
         if self._app_fetcher is not None:
             kwargs["app_fetcher"] = self._app_fetcher
         return build_update_manager(self.config, include_chat=self.include_chat, **kwargs)

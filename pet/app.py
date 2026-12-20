@@ -2097,7 +2097,7 @@ class AppShell:
 
             config = getattr(self, "config", None)
             config_dir = getattr(config, "dir", None) if config is not None else None
-            state_path = (Path(config_dir) / "plugins.json") if config_dir else default_state_path()
+            state_path = default_state_path(config_dir)
             provider = self._plugin_legacy_config
             kwargs = dict(
                 plugins_dir=default_plugins_dir(),

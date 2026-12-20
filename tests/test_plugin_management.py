@@ -328,11 +328,15 @@ def test_remote_index_relative_package_and_update_manager(tmp_path):
                      encoding="utf-8")
     config = Config(tmp_path / "cfg")
     config.set("plugin_update_index_url", str(index))
-    config.set("feature_activation", {"version": 1, "enabled": ["live_danmaku"]})
     config.save()
+    state_path = config.dir / "plugins.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(
+        {"schema": 1, "plugins": {"dsh-pet-live": {"enabled": True}}}), encoding="utf-8")
 
     summary = updater.plugin_updates(
-        config=config, plugins_dir=root, public_key=TEST_PUBLIC, require_signature=True)
+        config=config, plugins_dir=root, public_key=TEST_PUBLIC, require_signature=True,
+        state_path=state_path)
     assert summary["state"] == "update_available"
     item = summary["items"][0]
     assert item["package_url"] == str(candidate_zip.resolve())
@@ -342,7 +346,7 @@ def test_remote_index_relative_package_and_update_manager(tmp_path):
     manager = updater.UpdateManager(
         config=config, cache_dir=tmp_path / "cache", plugins_dir=root,
         public_key=TEST_PUBLIC, require_plugin_signature=True,
-        clock=lambda: 1000.0)
+        clock=lambda: 1000.0, state_path=state_path)
     result = manager.update_plugin_from_item(item)
     assert result["ok"] is True and result["status"] == "updated"
     assert result["version"] == "2.0.0"
@@ -610,12 +614,14 @@ def test_update_manager_uses_plugin_fetcher(tmp_path):
         calls.append(url)
         return {"plugins": [candidate]}
 
+    state_path = tmp_path / "plugins.json"
+    state_path.write_text(json.dumps(
+        {"schema": 1, "plugins": {"dsh-pet-live": {"enabled": True}}}), encoding="utf-8")
     manager = updater.UpdateManager(
-        config={"plugin_update_index_url": "https://example.invalid/plugin-index.json",
-                "feature_activation": {"version": 1, "enabled": ["live_danmaku"]}},
+        config={"plugin_update_index_url": "https://example.invalid/plugin-index.json"},
         cache_dir=tmp_path / "cache", plugins_dir=root,
         public_key=TEST_PUBLIC, require_plugin_signature=True,
-        plugin_fetcher=fetcher, clock=lambda: 1000.0)
+        plugin_fetcher=fetcher, clock=lambda: 1000.0, state_path=state_path)
     status = manager.check("plugin", force=True)
     assert status.state == "update_available"
     assert status.details["items"][0]["package_url"] == candidate["package"]["url"]

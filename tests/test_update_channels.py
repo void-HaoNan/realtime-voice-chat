@@ -343,6 +343,34 @@ def _ed_sign(seed_hex: str, message: bytes) -> tuple[str, str]:
     return public.hex(), (r_bytes + s.to_bytes(32, "little")).hex()
 
 
+def test_plugin_enabled_reads_host_state_only(tmp_path):
+    """启用判定只读宿主状态文件：feature_activation / plugins / plugin_<id>_enabled 一律不算。"""
+    state_path = tmp_path / "plugins.json"
+    config = {
+        "feature_activation": {"version": 1, "enabled": ["live_danmaku"]},
+        "plugins": {"dsh-pet-live": {"enabled": True}},
+        "plugin_dsh-pet-live_enabled": True,
+    }
+    assert updater.plugin_enabled("dsh-pet-live", config=config, state_path=state_path) is False
+
+    state_path.write_text(json.dumps(
+        {"schema": 1, "plugins": {"dsh-pet-live": {"enabled": True}}}), encoding="utf-8")
+    assert updater.plugin_enabled("dsh-pet-live", config=config, state_path=state_path) is True
+    assert updater.plugin_enabled("dsh-pet-live", state_path=tmp_path / "missing.json") is False
+    assert updater.plugin_enabled("dsh-pet-live", enabled_ids={"dsh-pet-live"}) is True
+
+
+def test_resolve_plugins_root_falls_back_to_host_default(tmp_path, monkeypatch):
+    """无参解析必须等于宿主默认目录（不再回落 config.dir/plugins）。"""
+    from pet import plugin_host
+
+    monkeypatch.delenv("DSH_PET_PLUGINS_DIR", raising=False)
+    assert updater.resolve_plugins_root() == plugin_host.default_plugins_dir()
+    monkeypatch.setenv("DSH_PET_PLUGINS_DIR", str(tmp_path / "env-plugins"))
+    assert updater.resolve_plugins_root() == tmp_path / "env-plugins"
+    assert updater.resolve_plugins_root(plugins_dir=tmp_path / "explicit") == tmp_path / "explicit"
+
+
 def test_plugin_update_requires_enabled_and_installed_and_keeps_previous(tmp_path):
     root = tmp_path / "plugins"
     _write_plugin(root, _plugin_doc("1.0.0"))
@@ -350,17 +378,19 @@ def test_plugin_update_requires_enabled_and_installed_and_keeps_previous(tmp_pat
     index = tmp_path / "plugin-index.json"
     index.write_text(json.dumps({"plugins": [_plugin_doc("2.0.0")]}, ensure_ascii=False),
                      encoding="utf-8")
-    enabled_config = {"feature_activation": {"version": 1, "enabled": ["live_danmaku"]}}
+    state_path = tmp_path / "plugins.json"
+    state_path.write_text(json.dumps(
+        {"schema": 1, "plugins": {"dsh-pet-live": {"enabled": True}}}), encoding="utf-8")
 
     summary = updater.plugin_updates(
-        config=enabled_config, plugins_dir=root, index_path=index)
+        state_path=state_path, plugins_dir=root, index_path=index)
     assert summary["state"] == "update_available"
     assert "发现插件" in summary["message"]
     assert "2.0.0" in summary["message"]
     assert summary["items"][0]["enabled"] is True
 
     result = updater.install_plugin_package(
-        candidate_dir, plugins_dir=root, config=enabled_config)
+        candidate_dir, plugins_dir=root, state_path=state_path)
     assert result["ok"] is True and result["status"] == "updated"
     assert result["version"] == "2.0.0"
     assert result["previous_version"] == "1.0.0"
@@ -369,20 +399,20 @@ def test_plugin_update_requires_enabled_and_installed_and_keeps_previous(tmp_pat
     assert (root / "dsh-pet-live" / "1.0.0" / "manifest.json").is_file()
 
     again = updater.install_plugin_package(
-        candidate_dir, plugins_dir=root, config=enabled_config)
+        candidate_dir, plugins_dir=root, state_path=state_path)
     assert again["status"] == "up_to_date"
     assert "已是最新版本" in again["message"]
 
     # 未启用：检查显示 disabled，更新被拒绝且不写目录
-    disabled_config = {}
+    disabled_state = tmp_path / "plugins-disabled.json"
     summary = updater.plugin_updates(
-        config=disabled_config, plugins_dir=root, index_path=index)
+        state_path=disabled_state, plugins_dir=root, index_path=index)
     assert summary["state"] == "disabled"
     assert "未启用" in summary["message"]
     with pytest.raises(updater.UpdateChannelError) as excinfo:
         updater.install_plugin_package(
             _write_plugin_package(tmp_path / "pkg-v3", _plugin_doc("3.0.0")),
-            plugins_dir=root, config=disabled_config)
+            plugins_dir=root, state_path=disabled_state)
     assert excinfo.value.code == "plugin_disabled"
     assert not (root / "dsh-pet-live" / "4.0.0").exists()
 
@@ -390,7 +420,7 @@ def test_plugin_update_requires_enabled_and_installed_and_keeps_previous(tmp_pat
     empty_root = tmp_path / "empty-plugins"
     with pytest.raises(updater.UpdateChannelError) as excinfo:
         updater.install_plugin_package(
-            candidate_dir, plugins_dir=empty_root, config=enabled_config)
+            candidate_dir, plugins_dir=empty_root, state_path=state_path)
     assert excinfo.value.code == "not_installed"
     assert not (empty_root / "dsh-pet-live").exists()
 
@@ -436,7 +466,9 @@ def test_plugin_manifest_validates_license_core_api_and_signature():
 def test_plugin_zip_package_update_and_zip_slip_rejected(tmp_path):
     root = tmp_path / "plugins"
     _write_plugin(root, _plugin_doc("1.0.0"))
-    config = {"feature_activation": {"version": 1, "enabled": ["live_danmaku"]}}
+    state_path = tmp_path / "plugins.json"
+    state_path.write_text(json.dumps(
+        {"schema": 1, "plugins": {"dsh-pet-live": {"enabled": True}}}), encoding="utf-8")
     doc = _plugin_doc("2.0.0")
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -444,7 +476,7 @@ def test_plugin_zip_package_update_and_zip_slip_rejected(tmp_path):
         zf.writestr("plugin.py", b"# plugin\n")
     package = tmp_path / "dsh-pet-live-2.0.0.zip"
     package.write_bytes(buffer.getvalue())
-    result = updater.install_plugin_package(package, plugins_dir=root, config=config)
+    result = updater.install_plugin_package(package, plugins_dir=root, state_path=state_path)
     assert result["status"] == "updated"
     assert (root / "dsh-pet-live" / "2.0.0" / "plugin.py").is_file()
 
@@ -459,7 +491,7 @@ def test_plugin_zip_package_update_and_zip_slip_rejected(tmp_path):
     wrapped_path = tmp_path / "dsh-pet-live-2.1.0.zip"
     wrapped_path.write_bytes(wrapped.getvalue())
     wrapped_result = updater.install_plugin_package(
-        wrapped_path, plugins_dir=root, config=config)
+        wrapped_path, plugins_dir=root, state_path=state_path)
     assert wrapped_result["status"] == "updated"
     assert (root / "dsh-pet-live" / "2.1.0" / "plugin.py").is_file()
 
@@ -470,7 +502,7 @@ def test_plugin_zip_package_update_and_zip_slip_rejected(tmp_path):
     evil_path = tmp_path / "evil.zip"
     evil_path.write_bytes(evil.getvalue())
     with pytest.raises(updater.UpdateChannelError) as excinfo:
-        updater.install_plugin_package(evil_path, plugins_dir=root, config=config)
+        updater.install_plugin_package(evil_path, plugins_dir=root, state_path=state_path)
     assert excinfo.value.code == "invalid_package"
     assert not (tmp_path / "evil.txt").exists()
     assert not (root / "dsh-pet-live" / "4.0.0").exists()
@@ -577,12 +609,15 @@ def test_update_manager_reports_update_available_and_readable_text(tmp_path):
     _write_plugin(plugin_root, _plugin_doc("1.0.0"))
     index = tmp_path / "plugin-index.json"
     index.write_text(json.dumps({"plugins": [_plugin_doc("2.0.0")]}), encoding="utf-8")
-    config = {"feature_activation": {"version": 1, "enabled": ["live_danmaku"]}}
+    state_path = tmp_path / "plugins.json"
+    state_path.write_text(json.dumps(
+        {"schema": 1, "plugins": {"dsh-pet-live": {"enabled": True}}}), encoding="utf-8")
     plugin_manager = updater.UpdateManager(
-        config=config,
+        config={},
         cache_dir=tmp_path / "cache2",
         plugins_dir=plugin_root,
         plugin_index=index,
+        state_path=state_path,
     )
     plugin_status = plugin_manager.check("plugin", force=True)
     assert plugin_status.state == "update_available"
