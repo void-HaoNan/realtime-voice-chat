@@ -686,7 +686,11 @@ class TurnProposal:
 
 @dataclass(frozen=True)
 class SettingsDomain:
-    """插件注册到设置页的侧栏域。"""
+    """插件注册到设置页的设置域。
+
+    声明式回调（推荐）：宿主在「插件」页的插件卡片内统一渲染设置；
+    ``build_page`` 仅作自定义页面兜底（``field_groups`` 可调用时优先走声明式）。
+    """
 
     id: str
     title: str
@@ -696,6 +700,10 @@ class SettingsDomain:
     apply: Callable | None = None
     keywords: tuple[str, ...] = ()
     plugin_id: str = ""
+    field_groups: Callable | None = None
+    values: Callable | None = None
+    run_action: Callable | None = None
+    action_status: Callable | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.keywords, tuple):
@@ -1358,6 +1366,10 @@ class PluginContext:
                 keywords = tuple(keywords)
             except TypeError:
                 keywords = ()
+        field_groups = getattr(domain, "field_groups", None)
+        values = getattr(domain, "values", None)
+        run_action = getattr(domain, "run_action", None)
+        action_status = getattr(domain, "action_status", None)
         return SettingsDomain(
             id=domain_id.strip(),
             title=title,
@@ -1366,6 +1378,10 @@ class PluginContext:
             build_page=build_page if callable(build_page) else None,
             apply=apply if callable(apply) else None,
             keywords=tuple(str(item) for item in keywords),
+            field_groups=field_groups if callable(field_groups) else None,
+            values=values if callable(values) else None,
+            run_action=run_action if callable(run_action) else None,
+            action_status=action_status if callable(action_status) else None,
         )
 
     def register_feature(self, feature, name: str | None = None, **fields) -> bool:

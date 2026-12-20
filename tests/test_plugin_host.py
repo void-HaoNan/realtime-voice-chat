@@ -1552,3 +1552,59 @@ def test_legacy_config_adapter_supports_mapping_callable_and_missing():
     empty = api.PluginLegacyConfig(None)
     assert empty.get("voice_chat_danmaku_enabled", False) is False
     assert empty.snapshot() == {}
+
+
+def test_settings_domain_declarative_fields_roundtrip_and_coerce():
+    from pet.plugin_api import PluginContext, SettingsDomain
+
+    groups = lambda: ({"id": "g", "title": "组",
+                        "fields": ({"key": "flag", "type": "bool"},)},)
+    values = lambda: {"flag": True}
+
+    def run_action(key, *, parent=None):
+        return {"ok": True, "message": f"{key}:{parent}"}
+
+    def action_status():
+        return {"login": "未登录"}
+
+    class DuckDomain:
+        id = "live_duck"
+        title = "直播鸭子"
+        order = 7
+        feature_id = "live_danmaku"
+        keywords = ("弹幕",)
+        field_groups = staticmethod(groups)
+        apply = staticmethod(lambda cfg: dict(cfg or {}))
+        build_page = None
+
+    # 类体内同名赋值会遮蔽外层函数，故类创建后再挂载这三个回调
+    DuckDomain.values = staticmethod(values)
+    DuckDomain.run_action = staticmethod(run_action)
+    DuckDomain.action_status = staticmethod(action_status)
+
+    coerced = PluginContext._coerce_settings_domain(DuckDomain())
+    assert isinstance(coerced, SettingsDomain)
+    assert coerced.field_groups() == groups()
+    assert coerced.values() == {"flag": True}
+    assert coerced.run_action("login", parent="w") == {"ok": True, "message": "login:w"}
+    assert coerced.action_status() == {"login": "未登录"}
+    assert coerced.build_page is None
+    replaced = coerced.with_plugin("dsh-pet-live")
+    assert replaced.plugin_id == "dsh-pet-live"
+    assert replaced.field_groups is coerced.field_groups
+
+    bad = DuckDomain()
+    bad.field_groups = "not-callable"
+    bad.values = 3
+    bad.run_action = None
+    bad.action_status = []
+    coerced_bad = PluginContext._coerce_settings_domain(bad)
+    assert coerced_bad.field_groups is None
+    assert coerced_bad.values is None
+    assert coerced_bad.run_action is None
+    assert coerced_bad.action_status is None
+
+    mapping = SettingsDomain(id="m", title="映射", field_groups=groups, values=values,
+                             run_action=run_action, action_status=action_status)
+    assert callable(mapping.field_groups)
+    assert mapping.action_status() == {"login": "未登录"}
