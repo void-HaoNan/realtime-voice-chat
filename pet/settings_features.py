@@ -18,8 +18,6 @@
 """
 from __future__ import annotations
 
-import logging
-
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
@@ -28,8 +26,6 @@ from .feature_activation import apply_enabled, pending_enabled
 from .features import (CATEGORY_ORDER, FEATURES, all_features,
                        resolve_dependencies)
 from .settings_widgets import SettingsSection, ToggleSwitch
-
-log = logging.getLogger(__name__)
 
 #: 「推荐套件」：一键勾上的模块（纯 UI 捷径，改的就是 pending 集）。
 RECOMMENDED_SUITE: tuple[str, ...] = (

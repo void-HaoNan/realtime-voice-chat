@@ -94,7 +94,7 @@ __all__ = [
 #: 这次保存必须失败"的确定结论，不能跟"还没查"混成一个值。
 _UNPINNED = object()
 
-#: 该写进 slot 文件的键 = per-slot 取源集（``overlay_spawn_state`` 的单一来源）
+#: 该写进 slot 文件的键 = per-slot 取源集（``pet_profiles.PER_SLOT_SETTING_KEYS``，经 ``overlay_spawn_state`` 转出）
 #: **加上** ``collision_enabled``。
 #:
 #: 为什么多这一键：它的逐宠读点不在 ``_SpriteConfig.get`` 的第一条分支，而在紧随

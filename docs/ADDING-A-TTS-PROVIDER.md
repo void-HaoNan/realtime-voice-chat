@@ -80,7 +80,7 @@ from . import gpt_sovits, doubao, mytts  # noqa: F401 —— import 即注册
 `tts.providers()` 自动收编。每个**非密钥**字段的 `key` 必须同时登记在：
 
 - `Config._initial_data()` 的默认值 dict；
-- `Config.reload()` 的白名单元组；
+- `Config.reload()` 的白名单；
 - 需要归一的键再进 `Config.set()` 的归一键集；
 - 所属功能模块在 `pet/features.py` 的 `config_keys`。
 

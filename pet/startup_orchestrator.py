@@ -288,7 +288,7 @@ class StartupOrchestrator:
             log.exception("停止进度轮询定时器失败")
 
     def _apply_visibility_hint(self):
-        """首启但全部待定（如本地服务启动中）时先发一次当前进度，让弹窗有内容。"""
+        """全部待定（如本地服务启动中）时先发一次当前进度，让弹窗有内容。"""
         for step in self.steps:
             if step["state"] == "pending" and step["id"] not in self._last_notified:
                 self._emit(step)
