@@ -72,7 +72,7 @@ class DoubaoTtsProvider(TtsProvider):
     unavailable_message = MISSING_MESSAGE
     fields = (
         TtsField(
-            "api_key", "voice_chime_doubao_api_key", "API Key",
+            "api_key", "voice_chat_doubao_key", "API Key",
             "在「模型与 API → 语音合成」配置",
             kind="secret", default="", secret_ref=SECRET_REF,
         ),

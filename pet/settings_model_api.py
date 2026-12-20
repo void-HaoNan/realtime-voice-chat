@@ -65,7 +65,7 @@ TTS_PRIMARY_ROW_KEYS = (
     "voice_chat_tts_backend",
     "voice_chat_tts_language",
     "voice_chat_tts_voice",
-    "voice_chat_doubao_api_key",
+    "voice_chat_doubao_key",
     "voice_chat_tts_ref_audio",
     "voice_chat_tts_ref_text",
     "voice_chat_tts_model_gpt",

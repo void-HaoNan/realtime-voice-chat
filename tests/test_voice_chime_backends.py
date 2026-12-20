@@ -288,11 +288,12 @@ def test_active_providers_satisfy_the_contract():
         assert provider.fields, f"{provider.id}: 至少要声明一个可配置字段"
         for spec in provider.fields:
             assert spec.kind in tts.FIELD_KINDS, f"{provider.id}.{spec.name}: 未知控件类型"
+            if spec.kind == "secret":
+                assert spec.secret_ref, f"{provider.id}.{spec.name}: 密钥字段必须给 secret_ref"
+                continue  # 密钥字段的 key 不进 config.json（真值在钥匙串）
             assert spec.key.startswith(("voice_chime_", "voice_chat_tts_")), (
                 f"{provider.id}.{spec.name}: 字段键必须是登记过的顶层配置键"
             )
-            if spec.kind == "secret":
-                assert spec.secret_ref, f"{provider.id}.{spec.name}: 密钥字段必须给 secret_ref"
         values = provider.values({})
         plan = provider.plan(values)
         assert plan.get("provider") == provider.id, f"{provider.id}: plan 必须标注 provider"
@@ -318,3 +319,10 @@ def test_doubao_provider_has_no_retired_chime_fields():
     plan = doubao.plan(doubao.values({}))
     assert plan["pitch"] == 15
     assert plan["speaker"] == "zh_female_peiqi_uranus_bigtts"
+
+
+def test_doubao_secret_field_key_matches_the_settings_row_key():
+    """provider 密钥字段的 key 与设置行键同名（voice_chat_doubao_key）。"""
+    specs = tts.secret_fields(tts.get("doubao"))
+    assert [spec.key for spec in specs] == ["voice_chat_doubao_key"]
+    assert [spec.secret_ref for spec in specs] == ["voice_chat/doubao_key"]

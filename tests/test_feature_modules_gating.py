@@ -1905,7 +1905,7 @@ def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypa
         # 模型/服务行不在行为域，全部落在「模型与 API」域
         for key in ("voice_chat_asr_backend", "voice_chat_asr_service_dir",
                     "voice_chat_tts_backend", "voice_chat_tts_url",
-                    "voice_chat_doubao_api_key", "voice_chat_hw_recommend"):
+                    "voice_chat_doubao_key", "voice_chat_hw_recommend"):
             row = dlg.findChild(SettingRow, f"settingRow_{key}")
             assert row is not None, key
             assert model_page.isAncestorOf(row), key

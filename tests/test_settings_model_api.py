@@ -108,7 +108,7 @@ def test_model_api_domain_sits_after_ai_and_contains_six_sections(tmp_path, monk
                     "voice_chat_tts_ref_audio", "voice_chat_tts_ref_text",
                     "voice_chat_tts_language", "voice_chat_tts_model_gpt",
                     "voice_chat_tts_model_sovits", "voice_chat_hw_recommend",
-                    "voice_chat_doubao_api_key"):
+                    "voice_chat_doubao_key"):
             assert tts.isAncestorOf(_row(dialog, key)), key
         from pet.settings_voice_chat_domain import ServiceStatusBanner
         from pet.voice_component_ui import VoiceComponentStatus
@@ -147,7 +147,7 @@ def test_voice_chat_domain_only_holds_behavior_rows(tmp_path, monkeypatch):
             assert voice_domain.isAncestorOf(row), key
         for key in ("voice_chat_asr_backend", "voice_chat_asr_service_dir",
                     "voice_chat_tts_backend", "voice_chat_tts_url",
-                    "voice_chat_doubao_api_key", "voice_chat_hw_recommend"):
+                    "voice_chat_doubao_key", "voice_chat_hw_recommend"):
             row = _row(dialog, key)
             assert model_domain.isAncestorOf(row), key
             assert not voice_domain.isAncestorOf(row), key

@@ -478,7 +478,7 @@ class VoiceChatSettingsPage(QWidget):
             self._row(HW_RECOMMEND_ROW_KEY, "显卡探测",
                       "自动探测显卡；选本地合成需填好参考音频。",
                       hw_box, stacked=True),
-            self._row("voice_chat_doubao_api_key", "豆包 API Key",
+            self._row("voice_chat_doubao_key", "豆包 API Key",
                       SECRET_HINT, secret_box),
         ):
             self._mount(row, model)
@@ -638,7 +638,7 @@ class VoiceChatSettingsPage(QWidget):
             self.tts_language_select, "voice_chat_tts_language",
             tts_language_options(tts_backend), tts_language_hint(tts_backend))
         self._set_row_visible(
-            "voice_chat_doubao_api_key", cloud_tts or asr_backend == "doubao_cloud")
+            "voice_chat_doubao_key", cloud_tts or asr_backend == "doubao_cloud")
         self.tts_backend_changed.emit(tts_backend)
         if asr_backend != self._last_asr_backend:
             self._last_asr_backend = asr_backend
@@ -677,7 +677,7 @@ class VoiceChatSettingsPage(QWidget):
             row.setVisible(visible)
 
     def _refresh_secret_state(self) -> None:
-        row = self.rows.get("voice_chat_doubao_api_key")
+        row = self.rows.get("voice_chat_doubao_key")
         if row is not None:
             # 说明文字保持固定，密钥状态放进固定宽度的独立标签，避免行高随文字变化。
             row.hint_label.setText(SECRET_HINT)

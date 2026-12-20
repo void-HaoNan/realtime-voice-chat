@@ -188,7 +188,7 @@ def test_secret_state_lives_in_fixed_label_not_row_hint(monkeypatch):
 
     page = settings_page.VoiceChatSettingsPage(_Cfg())
     try:
-        row = page.rows["voice_chat_doubao_api_key"]
+        row = page.rows["voice_chat_doubao_key"]
         hint_before = row.hint_label.text()
         assert page.secret_state_label.minimumWidth() == page.secret_state_label.maximumWidth()
         # 初始与清除后：row hint 固定不变，状态只写进独立固定宽度标签

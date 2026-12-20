@@ -77,7 +77,7 @@ def test_local_backend_shows_all_gpt_sovits_rows_and_hides_cloud_only():
         for key in local_rows:
             assert not page.rows[key].isHidden(), f"{key} 在 GPT-SoVITS 下必须可见"
         assert page.rows["voice_chat_tts_voice"].isHidden()
-        assert page.rows["voice_chat_doubao_api_key"].isHidden()
+        assert page.rows["voice_chat_doubao_key"].isHidden()
 
         page.tts_backend_select.setCurrentData("doubao_cloud")
         page.asr_backend_select.setCurrentData("doubao_cloud")
@@ -87,7 +87,7 @@ def test_local_backend_shows_all_gpt_sovits_rows_and_hides_cloud_only():
                 continue
             assert page.rows[key].isHidden(), f"{key} 在云端合成下应收起"
         assert not page.rows["voice_chat_tts_voice"].isHidden()
-        assert not page.rows["voice_chat_doubao_api_key"].isHidden()
+        assert not page.rows["voice_chat_doubao_key"].isHidden()
     finally:
         page.close()
 

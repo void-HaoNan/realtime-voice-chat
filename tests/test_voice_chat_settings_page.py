@@ -99,6 +99,13 @@ def test_page_constructs_from_empty_config(make_page):
     assert cfg.writes == [], "构造期不写配置"
 
 
+def test_doubao_key_row_uses_the_short_row_key(make_page):
+    """行键与钥匙串条目同名：voice_chat_doubao_key（旧的 ..._api_key 已退役）。"""
+    page, _ = make_page()
+    assert "voice_chat_doubao_key" in page.rows
+    assert "voice_chat_doubao_api_key" not in page.rows
+
+
 def test_bad_config_values_fall_back_without_raising(make_page):
     page, _ = make_page(
         {
@@ -276,7 +283,7 @@ def test_secret_is_written_to_keychain_not_config(make_page, monkeypatch):
     assert saved == {settings_page.DOUBAO_KEY_REF: "sk-plain-text"}
     assert settings_page.DOUBAO_KEY_REF not in cfg.data
     assert "sk-plain-text" not in str(cfg.data)
-    assert "voice_chat_doubao_api_key" not in cfg.data
+    assert "voice_chat_doubao_key" not in cfg.data
     assert page.secret_edit.text() == "", "保存后输入框清空"
 
 
@@ -304,7 +311,7 @@ def test_secret_row_reports_saved_state(make_page, monkeypatch):
 
     assert page.secret_edit.text() == "", "已保存的密钥不回显"
     assert "已保存" in page.secret_state_label.text()
-    assert "已保存" not in page.rows["voice_chat_doubao_api_key"].hint_label.text()
+    assert "已保存" not in page.rows["voice_chat_doubao_key"].hint_label.text()
 
 
 def test_secret_clear_button_clears_keychain(make_page, monkeypatch):
@@ -318,7 +325,7 @@ def test_secret_clear_button_clears_keychain(make_page, monkeypatch):
 
     assert cleared == [settings_page.DOUBAO_KEY_REF]
     assert "未设置" in page.secret_state_label.text()
-    assert "未设置" not in page.rows["voice_chat_doubao_api_key"].hint_label.text()
+    assert "未设置" not in page.rows["voice_chat_doubao_key"].hint_label.text()
 
 
 # ---------------------------------------------------------------- 设备
@@ -415,7 +422,7 @@ def test_behavior_widgets_excludes_model_rows_and_old_section_headers(make_page)
     for key in (
         "voice_chat_asr_backend", "voice_chat_asr_url", "voice_chat_asr_service_dir",
         "voice_chat_tts_backend", "voice_chat_tts_url", "voice_chat_tts_service_dir",
-        "voice_chat_tts_model_gpt", "voice_chat_doubao_api_key",
+        "voice_chat_tts_model_gpt", "voice_chat_doubao_key",
         "voice_chat_hw_recommend",
     ):
         assert id(page.rows[key]) not in behavior_ids, key
@@ -445,25 +452,25 @@ def test_asr_local_service_rows_follow_backend(make_page):
         "voice_chat_asr_autostart", "voice_chat_asr_model_dir", "voice_chat_asr_device",
     ):
         assert page.rows[key].isVisible(), key
-    assert not page.rows["voice_chat_doubao_api_key"].isVisible()
+    assert not page.rows["voice_chat_doubao_key"].isVisible()
     page.asr_backend_select.setCurrentData("doubao_cloud")
     QApplication.processEvents()
     assert not page.rows["voice_chat_asr_service_dir"].isVisible()
-    assert page.rows["voice_chat_doubao_api_key"].isVisible()
+    assert page.rows["voice_chat_doubao_key"].isVisible()
 
 
 def test_secret_row_only_when_a_cloud_backend_is_selected(make_page):
     page, _ = make_page()
-    assert page.rows["voice_chat_doubao_api_key"].isVisible()
+    assert page.rows["voice_chat_doubao_key"].isVisible()
 
     page.asr_backend_select.setCurrentData("whisper")
     page.tts_backend_select.setCurrentData("gpt_sovits")
     QApplication.processEvents()
-    assert not page.rows["voice_chat_doubao_api_key"].isVisible(), "全本地时不需要云密钥"
+    assert not page.rows["voice_chat_doubao_key"].isVisible(), "全本地时不需要云密钥"
 
     page.asr_backend_select.setCurrentData("doubao_cloud")
     QApplication.processEvents()
-    assert page.rows["voice_chat_doubao_api_key"].isVisible()
+    assert page.rows["voice_chat_doubao_key"].isVisible()
 
 
 def test_persona_row_removed_from_voice_chat_page(make_page):

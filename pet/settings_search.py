@@ -68,7 +68,7 @@ ROW_ALIASES: dict[str, tuple[str, ...]] = {
     # 语音对话的云密钥行 label 按全页口径写「豆包 API Key」（2026-12-17）：
     # 「密钥」裸词的首条命中必须仍是 AI 域 api_key（首命中守卫钉死），
     # 所以口语「豆包密钥」单独指过去——别名⊂查询，裸「密钥」不会带上它。
-    "豆包密钥": ("voice_chat_doubao_api_key",),
+    "豆包密钥": ("voice_chat_doubao_key",),
     # 2026-12-19：记忆迁出成独立侧栏域（Q6 A）。「记忆」关键词本身已命中多行文案，
     # 这里补「长期记忆 / memory」这类用户口语，指向记忆总开关与管理入口。
     "长期记忆": ("chat_memory_enabled", "chat_memory_manage"),
@@ -98,7 +98,7 @@ ROW_ALIASES: dict[str, tuple[str, ...]] = {
     "qwen3": ("voice_chat_asr_backend",),
     "whisper": ("voice_chat_asr_backend",),
     "gpt-sovits": ("voice_chat_tts_backend",),
-    "豆包": ("voice_chat_doubao_api_key", "voice_chat_asr_backend", "voice_chat_tts_backend"),
+    "豆包": ("voice_chat_doubao_key", "voice_chat_asr_backend", "voice_chat_tts_backend"),
     # 2026-10-08 行标题重写（14 行）后，老用户记忆里的旧说法在新文案里已经一个字都
     # 不剩，关键词命中覆盖不到——逐条补回来，免得改完标题老用户搜不着。
     # 「dry-run 验证模式」→「试运行（只记日志、不花钱）」
