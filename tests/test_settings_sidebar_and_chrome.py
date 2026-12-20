@@ -490,82 +490,147 @@ def test_new_top_level_domain_must_own_at_least_two_setting_groups(tmp_path, mon
         dialog.close()
 
 
-# ------------------------------------------------------------------ 5. 插件侧栏域
+# ------------------------------------------------------------------ 5. 插件设置（卡片内，不再新增侧栏域）
 class _FakePluginHost:
-    def __init__(self, domains=None):
+    def __init__(self, plugin=None, domains=None):
+        self.plugins = [plugin] if plugin else []
         self.domains = list(domains or [])
+        self.plugins_dir = ""
+        self.state_path = ""
 
     def settings_domains(self):
         return list(self.domains)
 
+    def status(self):
+        return {"plugins": [dict(p) for p in self.plugins]}
 
-def _fake_plugin_domain(**overrides):
-    from pet.plugin_api import SettingsDomain
+    def discover(self):
+        return self.status()["plugins"]
 
-    payload = {
-        "id": "live",
-        "title": "直播",
-        "order": 50,
-        "feature_id": "live_danmaku",
-        "build_page": lambda _dialog: QLabel("插件直播设置页"),
-        "plugin_id": "dsh-pet-live",
+
+class _SchemaDomain:
+    id = "live"
+    title = "直播"
+    order = 50
+    feature_id = "live_danmaku"
+    plugin_id = "dsh-pet-live"
+    keywords = ("直播",)
+
+    def __init__(self):
+        self.data = {"room": "100", "enabled": True}
+        self.applied = []
+
+    def field_groups(self):
+        return [{"id": "g", "title": "基本", "fields": (
+            {"key": "enabled", "label": "启用直播弹幕", "type": "bool"},
+            {"key": "room", "label": "直播间号", "type": "text"},
+        )}]
+
+    def values(self):
+        return dict(self.data)
+
+    def apply(self, values):
+        self.applied.append(dict(values))
+        self.data.update(values)
+        return dict(self.data)
+
+
+def _fake_plugin_status(enabled=True):
+    return {
+        "id": "dsh-pet-live",
+        "name": "直播插件",
+        "version": "1.0.0",
+        "enabled": bool(enabled),
+        "state": "running" if enabled else "disabled",
+        "features": [{
+            "id": "live_danmaku", "name": "直播弹幕",
+            "desc": "直播弹幕功能", "enabled": True,
+        }],
+        "license": {"name": "测试许可", "trial_days": 7},
+        "diagnostics": [],
     }
-    payload.update(overrides)
-    return SettingsDomain(**payload)
 
 
 def _labels(dialog):
     return [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())]
 
 
-def test_plugin_settings_domains_append_and_hide_without_touching_standard_domains(
-        tmp_path, monkeypatch):
+def test_plugin_settings_render_in_plugin_card_not_sidebar(tmp_path, monkeypatch):
+    from pet import settings_draft
+
+    app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
     baseline = settings_mod.ModernSettingsDialog(Config(tmp_path / "base"), include_ai=False)
     expected = _labels(baseline)
     baseline.close()
 
-    host = _FakePluginHost([_fake_plugin_domain()])
+    domain = _SchemaDomain()
+    host = _FakePluginHost(_fake_plugin_status(), [domain])
     dialog = settings_mod.ModernSettingsDialog(
         Config(tmp_path / "with-plugin"), include_ai=False, plugin_host=host)
+    dialog.show()
+    app.processEvents()
     try:
-        labels = _labels(dialog)
-        assert labels == expected + ["直播"]
-        assert dialog.pages.count() == len(expected) + 1
-        assert dialog.select_page("直播") is True
-        page = dialog.pages.currentWidget()
-        assert page.findChild(QLabel, None) is not None
-        assert any(label.text() == "插件直播设置页" for label in page.findChildren(QLabel))
-        assert dialog.update_page.plugin_host is host
-
-        # 停用/卸载后刷新：插件域消失，标准域顺序不变
-        host.domains = []
-        dialog.refresh_plugin_domains()
+        # isVisible() 要求「插件」页是当前侧栏页；否则卡片内控件被 QStackedWidget 隐藏。
+        assert dialog.select_page("插件") is True
+        app.processEvents()
         assert _labels(dialog) == expected
-        assert dialog.pages.count() == len(expected)
-        assert dialog.pages.currentIndex() == dialog.sidebar.currentRow()
+        assert "直播" not in _labels(dialog)
+        page = dialog._plugins_page
+        card_info = page.plugin_cards["dsh-pet-live"]
+        card = card_info["card"]
+        row = card.findChild(
+            settings_mod.SettingRow, "settingRow_plugin/dsh-pet-live/0/room")
+        assert row is not None
+        assert card.findChild(
+            settings_mod.SettingRow,
+            "settingRow_plugin/dsh-pet-live/0/enabled") is not None
+        assert card_info["settings_body"].isVisible() is False
+
+        card_info["settings_toggle"].setChecked(True)
+        app.processEvents()
+        assert card_info["settings_body"].isVisible() is True
+        row.control.setText("200")
+        row.control.editingFinished.emit()
+        app.processEvents()
+        assert domain.applied == [{"room": "200"}]
+        assert settings_draft.has_unsaved_changes(dialog) is False
+
+        card_info["settings_toggle"].setChecked(False)
+        app.processEvents()
+        assert card_info["settings_body"].isVisible() is False
+        dialog.search_edit.setText("直播间号")
+        app.processEvents()
+        assert card_info["settings_body"].isVisible() is True
+        assert "直播间号" in dialog.search_status.text()
+        dialog.search_edit.setText("")
     finally:
         dialog.close()
+        app.processEvents()
+    assert dialog.plugin_host is None
 
 
-def test_plugin_settings_domain_close_cleans_pages_and_placeholder_on_build_error(
-        tmp_path, monkeypatch):
+def test_plugin_card_rebuild_refreshes_search_rows(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
-
-    def boom(_dialog):
-        raise RuntimeError("builder boom")
-
-    host = _FakePluginHost([
-        _fake_plugin_domain(id="broken", title="故障插件域", build_page=boom),
-    ])
+    domain = _SchemaDomain()
+    host = _FakePluginHost(_fake_plugin_status(), [domain])
     dialog = settings_mod.ModernSettingsDialog(
         Config(tmp_path), include_ai=False, plugin_host=host)
     try:
-        assert "故障插件域" in _labels(dialog)
-        assert dialog._plugin_domain_pages, "插件域页应被登记以便清理"
-        assert dialog.select_page("故障插件域") is True
+        dialog.search_edit.setText("直播间号")
+        app.processEvents()
+        assert any(
+            row.objectName() == "settingRow_plugin/dsh-pet-live/0/room"
+            for row in dialog._search_rows)
+        host.domains = []
+        dialog._plugins_page.refresh()
+        app.processEvents()
+        # 插件功能开关行仍随插件存在；被移除的是该插件域内的设置行。
+        assert not any(
+            row.objectName().startswith("settingRow_plugin/dsh-pet-live/0/")
+            for row in dialog._search_rows)
+        assert "未找到匹配的设置" in dialog.search_status.text()
     finally:
         dialog.close()
-    assert dialog._plugin_domain_pages == []
-    assert "故障插件域" not in _labels(dialog)
-    assert dialog.plugin_host is None
+        app.processEvents()

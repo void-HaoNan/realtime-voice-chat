@@ -291,7 +291,6 @@ class ModernSettingsDialog(QDialog):
                  chat_build_capable: bool | None = None, plugin_host=None):
         super().__init__(parent)
         self.plugin_host = plugin_host
-        self._plugin_domain_pages: list[QWidget] = []
         # slot 设置页（含 #271 起的主宠页 = slot0 页）：非 per-slot 键直读**主**配置
         #（而不是 slot 文件里的无效快照），保存时按同一分流写回。
         # 见 pet/settings_slot_config.py 的模块 docstring。
@@ -1658,98 +1657,26 @@ class ModernSettingsDialog(QDialog):
         self.sidebar.addItem(settings_sidebar_item(self, label, icon_name))
         self.pages.addWidget(page)
 
-    def _plugin_domains(self) -> list[tuple[object, str]]:
-        host = getattr(self, "plugin_host", None)
-        getter = getattr(host, "settings_domains", None)
-        if not callable(getter):
-            return []
-        try:
-            domains = list(getter() or [])
-        except Exception:  # noqa: BLE001 - 插件域读取失败不拖垮设置窗
-            logging.exception("读取插件设置域失败")
-            return []
-        result: list[tuple[object, str]] = []
-        for domain in domains:
-            title = str(getattr(domain, "title", "") or getattr(domain, "id", "") or "").strip()
-            if title:
-                result.append((domain, title))
-        return result
+    def _collect_search_rows(self) -> list[SettingRow]:
+        """收集仍挂载在各域页上的搜索候选行（设置行 + 更新页作者行）。"""
+        from .settings_about import AuthorRow
 
-    def _build_plugin_domain_page(self, domain, title: str) -> QWidget:
-        builder = getattr(domain, "build_page", None)
-        content = None
-        if callable(builder):
-            try:
-                content = builder(self)
-            except TypeError:
-                try:
-                    content = builder()
-                except Exception:  # noqa: BLE001 - 插件页面构建失败给兜底页
-                    logging.exception("构建插件设置页失败：%s", title)
-                    content = None
-            except Exception:  # noqa: BLE001
-                logging.exception("构建插件设置页失败：%s", title)
-                content = None
-        if not isinstance(content, QWidget):
-            content = QWidget(self)
-            layout = QVBoxLayout(content)
-            layout.setContentsMargins(0, 0, 0, 0)
-            placeholder = QLabel(title, content)
-            placeholder.setWordWrap(True)
-            layout.addWidget(placeholder)
-            layout.addStretch(1)
-        return self._page_shell(title, content)
+        live_pages = [self.pages.widget(i) for i in range(self.pages.count())]
+        return [
+            row for row in self.findChildren(SettingRow) + self.findChildren(AuthorRow)
+            if any(page is not None and page.isAncestorOf(row) for page in live_pages)
+        ]
 
-    def _clear_plugin_domains(self) -> None:
-        pages = list(getattr(self, "_plugin_domain_pages", ()) or ())
-        if not pages:
-            self._plugin_domain_pages = []
-            return
-        self.sidebar.blockSignals(True)
-        try:
-            for page in pages:
-                index = self.pages.indexOf(page)
-                if index >= 0:
-                    self.pages.removeWidget(page)
-                    item = self.sidebar.takeItem(index)
-                    if item is not None:
-                        item = None
-                try:
-                    page.deleteLater()
-                except RuntimeError:
-                    pass
-            self._plugin_domain_pages = []
-            if self.sidebar.count() > 0:
-                row = min(max(0, self.sidebar.currentRow()), self.sidebar.count() - 1)
-                self.sidebar.setCurrentRow(row)
-                self.pages.setCurrentIndex(row)
-        finally:
-            self.sidebar.blockSignals(False)
-
-    def _sync_plugin_domains(self) -> None:
-        domains = self._plugin_domains()
-        if not domains and not getattr(self, "_plugin_domain_pages", None):
-            return
-        current = self.sidebar.currentItem()
-        current_label = current.text() if current is not None else ""
-        self._clear_plugin_domains()
-        for domain, title in domains:
-            try:
-                page = self._build_plugin_domain_page(domain, title)
-            except Exception:  # noqa: BLE001 - 单个插件域失败不影响其它域
-                logging.exception("装配插件设置域失败：%s", title)
-                continue
-            self._add_page(title, "template", page)
-            self._plugin_domain_pages.append(page)
-        if self.sidebar.count() > 0:
-            if not current_label or not self.select_page(current_label):
-                row = min(max(0, self.sidebar.currentRow()), self.sidebar.count() - 1)
-                self.sidebar.setCurrentRow(row)
-                self.pages.setCurrentIndex(row)
-
-    def refresh_plugin_domains(self) -> None:
-        """按当前 PluginHost 状态重新装配插件侧栏域（停用/卸载后隐藏）。"""
-        self._sync_plugin_domains()
+    def _on_plugins_changed(self) -> None:
+        """插件卡片重建后（刷新/安装/启停/动作/更新）：重收搜索索引并刷新搜索。"""
+        self._search_rows = self._collect_search_rows()
+        self._search_matches = []
+        self._search_index = -1
+        query = self.search_edit.text().strip()
+        if query:
+            self._search_settings(self.search_edit.text())
+        else:
+            self.search_status.hide()
 
     def _rebuild_domain_navigation(self) -> None:
         """Move existing rows into stable capability domains without cloning state."""
@@ -2074,7 +2001,7 @@ class ModernSettingsDialog(QDialog):
 
         self._plugins_page = settings_plugins_domain.build_domain(
             self, self.config, plugin_host=self.plugin_host,
-            standalone=self.standalone, on_changed=self.refresh_plugin_domains)
+            standalone=self.standalone, on_changed=self._on_plugins_changed)
 
         # Preserve any newly added row until it receives an explicit domain decision.
         leftovers = [row for row in all_rows if row not in claimed and (self.ai_page is None or not self.ai_page.isAncestorOf(row))]
@@ -2106,21 +2033,13 @@ class ModernSettingsDialog(QDialog):
             if content is None:
                 continue
             self._add_page(label, icon, self._page_shell(label, content))
-        self._sync_plugin_domains()
         for page in old_pages.values():
             page.deleteLater()
         # 搜索索引随重建刷新：初装时收集的行可能已随旧页销毁（外部改配置触发
         # 刷新后，旧索引里的死行会让搜索/清匹配直接 RuntimeError——astra P1-1）；
         # 只收仍挂在某个域页上的行（未激活模块未挂载的行不入索引）。
-        from .settings_about import AuthorRow
-
         live_pages = [self.pages.widget(i) for i in range(self.pages.count())]
-        plugin_pages = set(self._plugin_domain_pages)
-        search_pages = [page for page in live_pages if page not in plugin_pages]
-        self._search_rows = [
-            row for row in self.findChildren(SettingRow) + self.findChildren(AuthorRow)
-            if any(page.isAncestorOf(row) for page in search_pages)
-        ]
+        self._search_rows = self._collect_search_rows()
         # 未挂载的散落控件全部隐藏：模块停用时没进任何域页布局的控件会以
         # (0,0) 浮窗形式出现在对话框左上角（用户实测「左上角莫名 Agent 按钮」
         # 与若干悬浮开关）。只动对话框的直接子控件；侧栏容器与页面堆栈是对话框
@@ -2584,7 +2503,6 @@ class ModernSettingsDialog(QDialog):
         if not self._save_before_close():
             event.ignore()
             return
-        self._clear_plugin_domains()
         if self._plugins_page is not None:
             self._plugins_page.shutdown()
         self.plugin_host = None
