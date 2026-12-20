@@ -136,6 +136,22 @@ def test_normalize_field_groups_skips_invalid_and_dedupes():
     assert normalize_field_groups(42) == []
 
 
+def test_normalize_field_groups_dedupes_keys_across_groups():
+    groups = normalize_field_groups((
+        {"id": "first", "title": "第一组", "fields": (
+            {"key": "room", "label": "直播间号", "type": "text"},
+        )},
+        {"id": "second", "title": "第二组", "fields": (
+            {"key": "room", "label": "重复直播间号", "type": "text"},
+            {"key": "delay", "label": "延迟", "type": "int"},
+        )},
+    ))
+    assert [g["id"] for g in groups] == ["first", "second"]
+    assert [f["key"] for f in groups[0]["fields"]] == ["room"]
+    assert [f["key"] for f in groups[1]["fields"]] == ["delay"]
+    assert groups[0]["fields"][0]["label"] == "直播间号"
+
+
 def test_card_renders_declarative_fields_and_overview():
     app = _qapp()
     domain = _FakeDomain()

@@ -171,6 +171,7 @@ def normalize_field_groups(raw_groups: Any) -> list[dict[str, Any]]:
         groups = list(raw_groups)
     except TypeError:
         return result
+    seen: set[str] = set()
     for raw_group in groups:
         if not isinstance(raw_group, Mapping):
             continue
@@ -180,7 +181,6 @@ def normalize_field_groups(raw_groups: Any) -> list[dict[str, Any]]:
         except TypeError:
             raw_fields = []
         fields: list[dict[str, Any]] = []
-        seen: set[str] = set()
         for raw_field in raw_fields:
             field = _normalize_field(raw_field)
             if field is None:
