@@ -316,30 +316,21 @@ def _write_plugin_package(directory: Path, doc: dict) -> Path:
 
 
 def _ed_sign(seed_hex: str, message: bytes) -> tuple[str, str]:
-    """测试用 Ed25519 签名（RFC 8032 口径，复用被测模块的群运算）。"""
+    """测试用 Ed25519 签名（RFC 8032 口径，复用宿主的群运算）。"""
+    from pet import plugin_host as host
+
     seed = bytes.fromhex(seed_hex)
     digest = hashlib.sha512(seed).digest()
     scalar = int.from_bytes(digest[:32], "little")
     scalar &= (1 << 254) - 8
     scalar |= 1 << 254
     prefix = digest[32:]
-    p = updater._ED_P
-
-    def encode(point):
-        x, y, z, _t = point
-        zi = pow(z, p - 2, p)
-        ax = x * zi % p
-        ay = y * zi % p
-        raw = bytearray(ay.to_bytes(32, "little"))
-        raw[31] |= (ax & 1) << 7
-        return bytes(raw)
-
-    public = encode(updater._ed_point_mul(updater._ED_B, scalar))
-    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % updater._ED_L
-    r_bytes = encode(updater._ed_point_mul(updater._ED_B, r))
+    public = host._ed_encode_point(host._ed_mul(host._ED_BASE, scalar))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % host._ED_L
+    r_bytes = host._ed_encode_point(host._ed_mul(host._ED_BASE, r))
     k = int.from_bytes(
-        hashlib.sha512(r_bytes + public + message).digest(), "little") % updater._ED_L
-    s = (r + k * scalar) % updater._ED_L
+        hashlib.sha512(r_bytes + public + message).digest(), "little") % host._ED_L
+    s = (r + k * scalar) % host._ED_L
     return public.hex(), (r_bytes + s.to_bytes(32, "little")).hex()
 
 
@@ -431,7 +422,7 @@ def test_plugin_manifest_validates_license_core_api_and_signature():
     assert parsed["license"]["trial_days"] == 7
     assert parsed["signature_verified"] is False
 
-    bad_license = _plugin_doc(license={"name": "", "type": ""})
+    bad_license = _plugin_doc(license={"name": "x", "type": "y", "trial_days": -1})
     with pytest.raises(updater.PluginManifestError, match="license"):
         updater.parse_plugin_manifest(bad_license)
     bad_core = _plugin_doc(core_requires=">=9.0.0")
@@ -461,6 +452,37 @@ def test_plugin_manifest_validates_license_core_api_and_signature():
         b"",
         "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
     ) is True
+
+
+def test_updater_manifest_validation_matches_the_host():
+    """结构与字段校验同源：宿主 parse_manifest 拒绝的文档，更新通道必须同样拒绝。"""
+    from pet import plugin_api
+
+    for doc in (_plugin_doc(version="1.0"), _plugin_doc(kind="bogus"),
+                _plugin_doc(license={"name": "x", "type": "y", "trial_days": -1}),
+                _plugin_doc(integrity={"sha256": "zz"})):
+        with pytest.raises(plugin_api.PluginManifestError):
+            plugin_api.parse_manifest(doc)
+        with pytest.raises(updater.PluginManifestError):
+            updater.parse_plugin_manifest(doc)
+
+
+def test_updater_manifest_error_is_the_plugin_api_error():
+    from pet import plugin_api
+
+    assert updater.PluginManifestError is plugin_api.PluginManifestError
+
+
+def test_updater_signature_verification_delegates_to_the_host(monkeypatch):
+    """验签单一来源：updater 必须调用 plugin_host.verify_ed25519。"""
+    from pet import plugin_host
+
+    calls = []
+    monkeypatch.setattr(
+        plugin_host, "verify_ed25519",
+        lambda key, message, signature: calls.append((key, message, signature)) or True)
+    assert updater.verify_ed25519_signature("00" * 32, b"msg", "11" * 64) is True
+    assert calls == [("00" * 32, b"msg", "11" * 64)]
 
 
 def test_plugin_zip_package_update_and_zip_slip_rejected(tmp_path):

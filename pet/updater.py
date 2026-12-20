@@ -877,121 +877,17 @@ PLUGINS_DIR_ENV = 'DSH_PET_PLUGINS_DIR'
 PLUGIN_INDEX_ENV = 'DSH_PET_PLUGIN_INDEX'
 PLUGIN_UPDATE_INDEX_CONFIG_KEY = 'plugin_update_index_url'
 PLUGIN_PUBLIC_KEY_ENV = 'DSH_PET_PLUGIN_PUBLIC_KEY'
-_PLUGIN_ID_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
-_PLUGIN_VERSION_RE = re.compile(r'^\d+(?:\.\d+){0,2}$')
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 _MAX_PLUGIN_ARCHIVE_BYTES = 512 * 1024 * 1024
 
-
-class PluginManifestError(ValueError):
-    """插件清单无效/不兼容（消息可直接展示给用户）。"""
-
-
-# ---------------------------------------------------------------------- Ed25519 验签（纯 stdlib）
-
-_ED_P = 2 ** 255 - 19
-_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
-_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
-_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
-
-
-def _ed_recover_x(y: int, sign: int):
-    if y >= _ED_P:
-        return None
-    x2 = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
-    if x2 == 0:
-        return None if sign else 0
-    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
-    if (x * x - x2) % _ED_P != 0:
-        x = (x * _ED_I) % _ED_P
-    if (x * x - x2) % _ED_P != 0:
-        return None
-    if (x & 1) != sign:
-        x = _ED_P - x
-    return x
-
-
-def _ed_point_add(p, q):
-    x1, y1, z1, t1 = p
-    x2, y2, z2, t2 = q
-    a = ((y1 - x1) * (y2 - x2)) % _ED_P
-    b = ((y1 + x1) * (y2 + x2)) % _ED_P
-    c = (2 * _ED_D * t1 * t2) % _ED_P
-    d = (2 * z1 * z2) % _ED_P
-    e = (b - a) % _ED_P
-    f = (d - c) % _ED_P
-    g = (d + c) % _ED_P
-    h = (b + a) % _ED_P
-    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
-
-
-def _ed_point_double(p):
-    return _ed_point_add(p, p)
-
-
-def _ed_point_mul(p, scalar: int):
-    result = (0, 1, 1, 0)
-    addend = p
-    while scalar > 0:
-        if scalar & 1:
-            result = _ed_point_add(result, addend)
-        addend = _ed_point_double(addend)
-        scalar >>= 1
-    return result
-
-
-_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
-_ED_BX = _ed_recover_x(_ED_BY, 0)
-_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
-
-
-def _ed_decode_point(data: bytes):
-    if len(data) != 32:
-        return None
-    value = int.from_bytes(data, 'little')
-    sign = (value >> 255) & 1
-    y = value & ((1 << 255) - 1)
-    x = _ed_recover_x(y, sign)
-    if x is None:
-        return None
-    return (x, y, 1, (x * y) % _ED_P)
-
-
-def _ed_point_equal(p, q) -> bool:
-    return ((p[0] * q[2] - q[0] * p[2]) % _ED_P == 0
-            and (p[1] * q[2] - q[1] * p[2]) % _ED_P == 0)
-
-
-def _ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
-    if len(public_key) != 32 or len(signature) != 64:
-        return False
-    public_point = _ed_decode_point(public_key)
-    r_bytes = signature[:32]
-    r_point = _ed_decode_point(r_bytes)
-    if public_point is None or r_point is None:
-        return False
-    s = int.from_bytes(signature[32:], 'little')
-    if s >= _ED_L:
-        return False
-    h = int.from_bytes(hashlib.sha512(r_bytes + public_key + message).digest(), 'little') % _ED_L
-    lhs = _ed_point_mul(_ED_B, s)
-    rhs = _ed_point_add(r_point, _ed_point_mul(public_point, h))
-    return _ed_point_equal(lhs, rhs)
+from .plugin_api import PluginManifestError  # noqa: F401 —— 更新通道与宿主共用同一异常类
 
 
 def verify_ed25519_signature(public_key: str | bytes, message: bytes, signature: str | bytes) -> bool:
-    """校验 Ed25519 签名；公钥/签名接受 32/64 字节 hex 或 base64。"""
-    if isinstance(public_key, bytes):
-        key_bytes = public_key
-    else:
-        key_bytes = _decode_key_material(public_key, 32)
-    if isinstance(signature, bytes):
-        sig_bytes = signature
-    else:
-        sig_bytes = _decode_key_material(signature, 64)
-    if key_bytes is None or sig_bytes is None:
-        return False
-    return _ed25519_verify(key_bytes, bytes(message or b''), sig_bytes)
+    """校验 Ed25519 签名；实现委托 ``pet/plugin_host.verify_ed25519``（单一来源）。"""
+    from .plugin_host import verify_ed25519
+
+    return bool(verify_ed25519(public_key, bytes(message or b''), signature))
 
 
 def _decode_key_material(value, expected_len: int) -> bytes | None:
@@ -1018,50 +914,6 @@ def plugin_manifest_signing_bytes(doc: dict) -> bytes:
     return manifest_signing_bytes(doc)
 
 
-def check_core_requires(core_requires, core_version: str = APP_VERSION) -> tuple[bool, str]:
-    """校验 ``core_requires``（如 ``>=0.1.0,<1.0.0``）与当前主程序版本兼容。"""
-    text = str(core_requires or '').strip()
-    if not text or text == '*':
-        return True, ''
-    current = version_parts(core_version)
-
-    def _padded(parts: list[int], width: int) -> list[int]:
-        return parts + [0] * max(0, width - len(parts))
-
-    for part in [piece.strip() for piece in text.split(',') if piece.strip()]:
-        match = re.match(r'^(>=|<=|==|=|>|<)\s*v?(\d+(?:\.\d+){0,2})$', part)
-        if not match:
-            return False, f'core_requires 格式无效：{part!r}'
-        op, ver = match.group(1), match.group(2)
-        target = version_parts(ver)
-        width = max(len(current), len(target))
-        left, right = _padded(current, width), _padded(target, width)
-        ok = {
-            '>=': left >= right,
-            '<=': left <= right,
-            '>': left > right,
-            '<': left < right,
-            '==': left == right,
-            '=': left == right,
-        }[op]
-        if not ok:
-            return False, f'需要主程序版本 {text}，当前为 v{core_version}'
-    return True, ''
-
-
-def _plugin_api_compatible(api_version) -> bool:
-    if isinstance(api_version, bool):
-        return False
-    try:
-        if isinstance(api_version, str):
-            major = int(api_version.strip().lstrip('vV').split('.')[0])
-        else:
-            major = int(api_version)
-    except (TypeError, ValueError):
-        return False
-    return major == PLUGIN_API_VERSION
-
-
 def parse_plugin_manifest(
     doc: dict,
     *,
@@ -1069,50 +921,28 @@ def parse_plugin_manifest(
     public_key: str | None = None,
     require_signature: bool = False,
 ) -> dict:
-    """校验插件 manifest：license / API 版本 / core 兼容 / 签名格式与可选验签。
+    """校验插件 manifest（薄封装）。
 
+    结构 / 字段 / 许可 / 完整性走 ``plugin_api.parse_manifest``，主程序与 API 兼容性走
+    ``check_compatibility``，验签走 ``plugin_host.verify_ed25519``——三处各只有一个实现。
     公开核心只校验元数据与签名，不校验商业授权/激活状态，也不 import 插件代码。
     """
-    if not isinstance(doc, dict):
-        raise PluginManifestError('插件清单必须是 JSON 对象')
-    plugin_id = str(doc.get('id') or '').strip()
-    if not plugin_id or not _PLUGIN_ID_RE.match(plugin_id):
-        raise PluginManifestError(f'插件 id 无效：{plugin_id!r}')
-    version = str(doc.get('version') or '').strip().lstrip('vV')
-    if not _PLUGIN_VERSION_RE.match(version):
-        raise PluginManifestError(f'插件版本号格式无效：{doc.get("version")!r}')
-    api_version = doc.get('api_version')
-    if not _plugin_api_compatible(api_version):
-        raise PluginManifestError(
-            f'插件 API 版本不兼容（需要 {PLUGIN_API_VERSION}，插件声明 {api_version!r}）')
-    core_requires = str(doc.get('core_requires') or '').strip()
-    if not core_requires:
-        raise PluginManifestError('插件清单缺少 core_requires')
-    compatible, reason = check_core_requires(core_requires, core_version)
-    if not compatible:
-        raise PluginManifestError(f'插件与当前主程序版本不兼容：{reason}')
-    schema_version = doc.get('schema_version')
-    if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version < 1:
-        raise PluginManifestError(f'插件 schema_version 无效：{schema_version!r}')
-    license_doc = doc.get('license')
-    if not isinstance(license_doc, dict):
-        raise PluginManifestError('插件清单缺少 license 信息')
-    if not str(license_doc.get('name') or license_doc.get('type') or '').strip():
-        raise PluginManifestError('插件 license 缺少 name/type')
-    if 'trial_days' in license_doc:
-        trial_days = license_doc.get('trial_days')
-        if isinstance(trial_days, bool) or not isinstance(trial_days, int) or trial_days < 0:
-            raise PluginManifestError(f'插件 license.trial_days 无效：{trial_days!r}')
-    integrity = doc.get('integrity')
-    if integrity is not None and not isinstance(integrity, dict):
-        raise PluginManifestError('插件 integrity 必须是对象')
-    integrity = dict(integrity or {})
-    sha256 = str(integrity.get('sha256') or '').strip().lower()
-    if sha256 and not _SHA256_RE.match(sha256):
-        raise PluginManifestError('插件 integrity.sha256 必须是 64 位十六进制摘要')
-    algorithm = str(integrity.get('algorithm') or 'ed25519').strip().lower() or 'ed25519'
-    if algorithm != 'ed25519':
-        raise PluginManifestError(f'不支持的插件签名算法：{algorithm}')
+    from . import plugin_api
+    from .plugin_host import verify_ed25519
+    from .plugin_license import license_to_dict
+
+    try:
+        manifest = plugin_api.parse_manifest(doc)
+    except plugin_api.PluginManifestError as exc:
+        raise PluginManifestError(str(exc)) from exc
+    compat = manifest.check_compatibility(core_version)
+    if not compat:
+        raise PluginManifestError("插件与当前主程序不兼容：" + "；".join(compat.reasons))
+
+    raw_integrity = doc.get('integrity') if isinstance(doc, dict) else None
+    integrity = dict(raw_integrity) if isinstance(raw_integrity, dict) else {}
+    if str(integrity.get('sha256') or '').strip():
+        integrity['sha256'] = str(integrity['sha256']).strip().lower()
     signature = str(integrity.get('signature') or '').strip()
     signature_verified = False
     if signature:
@@ -1122,7 +952,7 @@ def parse_plugin_manifest(
         key_text = public_key if public_key is not None else os.environ.get(PLUGIN_PUBLIC_KEY_ENV, '')
         key_text = str(key_text or '').strip()
         if key_text:
-            if not verify_ed25519_signature(key_text, plugin_manifest_signing_bytes(doc), sig_bytes):
+            if not verify_ed25519(key_text, plugin_manifest_signing_bytes(doc), sig_bytes):
                 raise PluginManifestError('插件签名校验失败')
             signature_verified = True
         elif require_signature:
@@ -1130,22 +960,21 @@ def parse_plugin_manifest(
     elif require_signature:
         raise PluginManifestError('插件清单缺少 integrity.signature 签名')
     return {
-        'id': plugin_id,
-        'name': str(doc.get('name') or plugin_id),
-        'version': version,
-        'api_version': api_version,
-        'core_requires': core_requires,
-        'schema_version': schema_version,
-        'license': dict(license_doc),
+        'id': manifest.id,
+        'name': manifest.name,
+        'version': manifest.version,
+        'api_version': manifest.api_version,
+        'core_requires': manifest.core_requires,
+        'schema_version': manifest.schema_version,
+        'license': license_to_dict(manifest.license) or {},
         'integrity': integrity,
-        'kind': str(doc.get('kind') or '').strip(),
-        'entrypoint': str(doc.get('entrypoint') or '').strip(),
+        'kind': manifest.kind,
+        'entrypoint': manifest.entrypoint,
         'feature_id': str(doc.get('feature_id') or '').strip(),
-        'capabilities': list(doc.get('capabilities') or []) if isinstance(doc.get('capabilities'), list) else [],
+        'capabilities': list(manifest.capabilities),
         'signature_verified': signature_verified,
         'raw': copy.deepcopy(doc),
     }
-
 
 def resolve_plugins_root(config=None, *, plugins_dir=None) -> Path:
     """插件根目录：显式参数 > DSH_PET_PLUGINS_DIR > 宿主默认目录（单一来源）。
