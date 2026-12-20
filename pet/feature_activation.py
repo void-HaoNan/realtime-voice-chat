@@ -9,7 +9,9 @@
    「不出现、不启动、不写回」验收后于 2026-10-21 生效）。
 2. **本次运行快照**：主进程在创建任何可选服务之前 ``decide_and_freeze`` 一次，
    之后 ``is_active`` 只读快照——功能页写盘（下次启动生效）绝不影响本次运行。
-3. **写下次启动值**：``write_enabled`` 给功能管理页用，校验后整值提交。
+3. **写下次启动值**：唯一写链 ``apply_enabled``（版本检查、去重、payload 合并只此
+   一份）；``write_enabled`` 是向导/整值提交薄封装，功能管理页走
+   ``preserve_unknown=True``。
 
 快照未冻结时（测试、工具脚本、独立设置进程）``is_active`` 一律 True——
 门控是调用点可选接入的，旧行为默认不变。
@@ -175,27 +177,47 @@ def pending_enabled(config) -> list[str]:
     return list(MIGRATION_BASELINE)
 
 
-def write_enabled(config, enabled: list[str]) -> bool:
-    """功能页保存入口：校验后整值提交「下次启动」启用集；返回是否落盘成功。
+def apply_enabled(config, enabled: list[str], *, preserve_unknown: bool, save: bool) -> bool:
+    """功能门控「下次启动」启用集的唯一写链。
 
-    未知/非法 ID 直接拒绝（调用方是 UI，给的是清单内的 id）；合法空列表允许。
-    只写盘，不动本次运行快照——重启才生效。
+    - ``preserve_unknown=False``：``enabled`` 里有未知 ID 直接拒绝（向导/整值提交口径）；
+      ``preserve_unknown=True``：盘上已判定的未知 ID 原样保留在末尾（功能页口径）。
+    - ``save=True``：写完立即落盘；``save=False``：只写内存草稿，由对话框统一保存链落盘。
+    - 盘上版本不认识时一律拒绝覆盖（保留原数据）。
+
+    返回是否写入成功（``save=True`` 时即落盘结果）。
     """
-    unknown = [fid for fid in enabled if fid not in FEATURES]
-    if unknown:
-        log.warning("功能模块激活：拒绝写入未知模块 ID: %s", unknown)
-        return False
     raw = config.data.get("feature_activation")
     if isinstance(raw, dict) and raw.get("version") != CURRENT_VERSION:
         log.warning("功能模块激活：配置版本 %r 不受支持，保留原数据不覆盖",
                     raw.get("version"))
         return False
-    deduped = list(dict.fromkeys(enabled))
+    if not preserve_unknown:
+        unknown = [fid for fid in enabled if fid not in FEATURES]
+        if unknown:
+            log.warning("功能模块激活：拒绝写入未知模块 ID: %s", unknown)
+            return False
+        merged = list(enabled)
+    else:
+        kept: list[str] = []
+        if isinstance(raw, dict) and isinstance(raw.get("enabled"), list):
+            try:
+                _known, kept = normalize_enabled(raw["enabled"])
+            except ValueError:
+                # 元素级损坏：用户的明确选择覆盖损坏值（与旧功能页口径一致）
+                log.info("功能模块激活：启用列表元素损坏，按功能页的明确选择重写")
+                kept = []
+        merged = [*enabled, *kept]
     payload = dict(raw) if isinstance(raw, dict) else {}
     payload["version"] = CURRENT_VERSION
-    payload["enabled"] = deduped
+    payload["enabled"] = list(dict.fromkeys(merged))
     config.set("feature_activation", payload)
-    return bool(config.save())
+    return bool(config.save()) if save else True
+
+
+def write_enabled(config, enabled: list[str]) -> bool:
+    """向导/整值提交入口：拒绝未知 ID、写完立即落盘（委托唯一写链）。"""
+    return apply_enabled(config, enabled, preserve_unknown=False, save=True)
 
 
 def reset_snapshot_for_tests() -> None:

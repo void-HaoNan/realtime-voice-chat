@@ -24,9 +24,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
-from .feature_activation import CURRENT_VERSION, pending_enabled
+from .feature_activation import apply_enabled, pending_enabled
 from .features import (CATEGORY_ORDER, FEATURES, all_features,
-                       normalize_enabled, resolve_dependencies)
+                       resolve_dependencies)
 from .settings_widgets import SettingsSection, ToggleSwitch
 
 log = logging.getLogger(__name__)
@@ -255,33 +255,14 @@ class FeaturesPage(QWidget):
     def write_to_config(self, config) -> None:
         """把 pending 集写进 ``config``（**不自己 save**，复用对话框的统一保存链）。
 
-        有改动才 ``config.set``（未改动不碰——避免无谓写盘触发主进程 watcher）。
-        盘上已判定的未知模块 ID（降级/再升级场景）原样保留在启用集末尾
-        （SPEC §4「未知 ID 不执行但保留」）；形状损坏的值在用户**未改动**时一字不动，
-        用户改了就按用户的明确选择整值提交。
+        有改动才写（未改动不碰——避免无谓写盘触发主进程 watcher）；盘上已判定的未知
+        模块 ID 原样保留在启用集末尾（SPEC §4「未知 ID 不执行但保留」）；形状损坏的值
+        在用户**未改动**时一字不动，用户改了就按用户的明确选择整值提交。
+        写链唯一来源是 ``feature_activation.apply_enabled``。
         """
         if set(self._pending) == set(pending_enabled(config)):
             return
-        raw = config.data.get("feature_activation")
-        if isinstance(raw, dict) and raw.get("version") != CURRENT_VERSION:
-            log.warning("功能模块激活：配置版本 %r 不受当前版本 %r 支持，保留原数据不写入",
-                        raw.get("version"), CURRENT_VERSION)
-            return
-        unknown: list[str] = []
-        if isinstance(raw, dict) and isinstance(raw.get("enabled"), list):
-            try:
-                _known, unknown = normalize_enabled(raw["enabled"])
-            except ValueError:
-                # 元素级损坏：用户的明确选择覆盖损坏值（等价于 write_enabled 的口径）
-                log.info("功能模块激活：启用列表元素损坏，按功能页的明确选择重写")
-                unknown = []
-        enabled = list(dict.fromkeys([*self._pending, *unknown]))
-        payload = {"version": CURRENT_VERSION, "enabled": enabled}
-        if isinstance(raw, dict) and raw.get("version") == CURRENT_VERSION:
-            for key, value in raw.items():
-                if key not in ("version", "enabled"):
-                    payload[key] = value
-        config.set("feature_activation", payload)
+        apply_enabled(config, self._pending, preserve_unknown=True, save=False)
 
 
 def build_content(dialog) -> QWidget:

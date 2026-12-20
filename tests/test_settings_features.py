@@ -323,3 +323,19 @@ def test_batch_buttons_sync_voice_chat_domain_toggle(tmp_path, monkeypatch):
     finally:
         dlg.close()
         app.processEvents()
+
+
+def test_features_page_delegates_to_apply_enabled(dialog, monkeypatch):
+    """功能页写回走唯一写链：preserve_unknown=True、save=False。"""
+    from pet import settings_features as sf
+
+    calls = []
+    monkeypatch.setattr(
+        sf, "apply_enabled",
+        lambda config, enabled, *, preserve_unknown, save: calls.append(
+            (list(enabled), preserve_unknown, save)) or True)
+    page = _page(dialog)
+    page._cards["weather"].toggle.setChecked(False)
+    page.write_to_config(dialog.config)
+    assert calls, "功能页必须委托 apply_enabled"
+    assert calls[0][1] is True and calls[0][2] is False

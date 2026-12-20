@@ -266,3 +266,24 @@ def test_is_active_caches_dependency_resolution_and_invalidates(monkeypatch):
     fa.freeze_snapshot_for_tests(["weather"])
     assert fa.is_active("file_interpret") is False
     assert len(calls) == 2, "换快照后必须重新解依赖"
+
+
+def test_apply_enabled_is_the_single_write_chain(tmp_path):
+    """唯一写链：两种语义（拒绝未知 ID + 落盘 / 保留未知 ID + 只写内存）都在。"""
+    cfg = _config(tmp_path)
+    assert fa.apply_enabled(cfg, ["todo", "weather", "todo"],
+                            preserve_unknown=False, save=True) is True
+    assert _disk_payload(cfg) == {"version": 1, "enabled": ["todo", "weather"]}
+
+    cfg2 = _config(tmp_path / "two")
+    assert fa.apply_enabled(cfg2, ["not-a-feature"],
+                            preserve_unknown=False, save=False) is False
+    assert cfg2.data.get("feature_activation") in (None, {})
+
+    cfg3 = _config(tmp_path / "three")
+    cfg3.set("feature_activation",
+             {"version": 1, "enabled": ["weather", "future_x"], "extra": 7})
+    assert fa.apply_enabled(cfg3, ["todo"], preserve_unknown=True, save=False) is True
+    assert cfg3.data["feature_activation"] == {
+        "version": 1, "enabled": ["todo", "future_x"], "extra": 7}
+    assert not cfg3.path.is_file(), "save=False 不得落盘"
