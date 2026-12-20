@@ -77,11 +77,10 @@ class _FakeToast:
 
 
 # ---------------------------------------------------------------- 编排器展示门
-def test_orchestrator_evaluates_before_should_show_for_seen_flag(tmp_path, monkeypatch):
+def test_orchestrator_evaluates_before_should_show(tmp_path, monkeypatch):
     shell, cfg = _bare_shell(tmp_path, monkeypatch)
     _voice_startup_env(monkeypatch)
     cfg.set("voice_chat_enabled", True)
-    cfg.set("voice_chat_startup_dialog_seen", True)
     cfg.set("voice_chat_tts_backend", "doubao_cloud")
     shell._voice_chat_failure_text = "语音对话启动失败：缺少 LLM 密钥"
     notified = []
@@ -99,13 +98,13 @@ def test_orchestrator_evaluates_before_should_show_for_seen_flag(tmp_path, monke
     assert steps["voice"]["state"] == "fail"
     assert steps["keys"]["state"] == "fail"
     assert orch.should_show() is True
-    assert notified, "已见标记后缺项仍应发出可见提示"
+    assert notified, "缺项仍应发出可见提示"
     assert any(state == "fail" for _label, state, _detail in notified)
     assert dismissed == []
 
 
-def test_seen_flag_all_ok_still_shows_startup_progress_bubble(tmp_path, monkeypatch):
-    """每次启动都展示「哪些服务正在启动」进度；只看过首启不再导致完全静默。"""
+def test_all_ok_still_shows_startup_progress_bubble(tmp_path, monkeypatch):
+    """每次启动都展示「哪些服务正在启动」进度，全部就绪后自动收起。"""
     shell, cfg = _bare_shell(tmp_path, monkeypatch)
     _voice_startup_env(monkeypatch)
     monkeypatch.setattr(
@@ -113,7 +112,6 @@ def test_seen_flag_all_ok_still_shows_startup_progress_bubble(tmp_path, monkeypa
         lambda ref: "key" if ref in ("provider/openai-main", "voice_chat/doubao_key") else "",
     )
     cfg.set("voice_chat_enabled", True)
-    cfg.set("voice_chat_startup_dialog_seen", True)
     cfg.set("voice_chat_tts_backend", "doubao_cloud")
     shell.voice_chat_service = _VoiceOk()
     notified = []
@@ -124,19 +122,18 @@ def test_seen_flag_all_ok_still_shows_startup_progress_bubble(tmp_path, monkeypa
 
     shell._start_voice_startup_orchestrator()
 
-    assert notified, "已见标记后仍应发出启动进度，列出正在检查/启动的服务"
+    assert notified, "应发出启动进度，列出正在检查/启动的服务"
     labels = {args[0] for args in notified if args}
     assert "语音合成服务" in labels and "语音识别服务" in labels
     assert dismissed == [1], "全部就绪后应结束气泡"
-    assert cfg.get("voice_chat_startup_dialog_seen") is True
+    assert "voice_chat_startup_dialog_seen" not in cfg.data, "退役键不得再被写回内存"
     assert shell._startup_orchestrator is None
 
 
-def test_voice_disabled_startup_orchestrator_keeps_seen_flag_unset(tmp_path, monkeypatch):
+def test_voice_disabled_startup_orchestrator_stays_quiet(tmp_path, monkeypatch):
     shell, cfg = _bare_shell(tmp_path, monkeypatch)
     _voice_startup_env(monkeypatch)
     cfg.set("voice_chat_enabled", False)
-    cfg.set("voice_chat_startup_dialog_seen", False)
     notified = []
     shell._startup_notify = lambda *args: notified.append(args)
     shell._startup_dismiss = lambda: None
@@ -145,7 +142,6 @@ def test_voice_disabled_startup_orchestrator_keeps_seen_flag_unset(tmp_path, mon
     shell._start_voice_startup_orchestrator()
 
     assert notified == []
-    assert cfg.get("voice_chat_startup_dialog_seen") is False
     assert shell._startup_orchestrator is None
 
 

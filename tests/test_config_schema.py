@@ -193,7 +193,6 @@ RELOAD_WHITELIST_SNAPSHOT = frozenset(
         "voice_chat_endpoint_short_ms",
         "voice_chat_endpoint_long_ms",
         "voice_chat_endpoint_rms",
-        "voice_chat_startup_dialog_seen",
         "voice_chime_custom_quotes_en",
         "voice_chime_custom_quotes_zh",
         "voice_chime_custom_times",
@@ -365,7 +364,6 @@ VOICE_CHAT_KEYS = frozenset({
     "voice_chat_endpoint_long_ms",
     "voice_chat_endpoint_rms",
     "hotkey_voice_chat",
-    "voice_chat_startup_dialog_seen",
 })
 
 
@@ -408,8 +406,6 @@ def test_voice_chat_keys_default_to_inert_values(tmp_path):
     assert cfg.data["voice_chat_endpoint_rms"] == 300
     # 空串 = 未绑定（不注册任何系统级热键）
     assert cfg.data["hotkey_voice_chat"] == ""
-    # 启动进度弹窗首启标记默认未见
-    assert cfg.data["voice_chat_startup_dialog_seen"] is False
 
 
 def test_dirty_voice_chat_keys_are_normalized(tmp_path):
@@ -434,7 +430,6 @@ def test_dirty_voice_chat_keys_are_normalized(tmp_path):
         "voice_chat_endpoint_short_ms": "abc",
         "voice_chat_endpoint_long_ms": -5,
         "voice_chat_endpoint_rms": float("inf"),
-        "voice_chat_startup_dialog_seen": "false",
         "hotkey_voice_chat": "p",
     })
     cfg = Config(base=tmp_path)
@@ -461,8 +456,6 @@ def test_dirty_voice_chat_keys_are_normalized(tmp_path):
     assert cfg.data["voice_chat_endpoint_short_ms"] == 160
     assert cfg.data["voice_chat_endpoint_long_ms"] == 0
     assert cfg.data["voice_chat_endpoint_rms"] == 32768
-    # 字符串布尔按字面语义归一（'false' 不得被 bool() 误开）
-    assert cfg.data["voice_chat_startup_dialog_seen"] is False
     assert cfg.data["hotkey_voice_chat"] == "", "无修饰键不得注册成全局热键"
 
 
@@ -543,8 +536,6 @@ def test_set_normalizes_voice_chat_keys(tmp_path):
     assert cfg.data["voice_chat_tts_autostart"] is False
     cfg.set("voice_chat_tts_service_dir", 42)
     assert cfg.data["voice_chat_tts_service_dir"] == ""
-    cfg.set("voice_chat_startup_dialog_seen", "yes")
-    assert cfg.data["voice_chat_startup_dialog_seen"] is True
     cfg.set("voice_chat_local_retry_asr", "whisper")
     assert cfg.data["voice_chat_local_retry_asr"] == "whisper"
     cfg.set("voice_chat_local_retry_asr", "bogus")
@@ -576,7 +567,6 @@ def test_voice_chat_keys_survive_save_and_reload(tmp_path):
     cfg.set("voice_chat_tts_model_gpt", r"D:\models\gpt.ckpt")
     cfg.set("voice_chat_output_device", 2)
     cfg.set("hotkey_voice_chat", "Ctrl+Alt+V")
-    cfg.set("voice_chat_startup_dialog_seen", True)
     assert cfg.save() is True
 
     loaded = Config(base=tmp_path)
@@ -584,7 +574,6 @@ def test_voice_chat_keys_survive_save_and_reload(tmp_path):
     assert loaded.data["voice_chat_tts_backend"] == "gpt_sovits"
     assert loaded.data["voice_chat_tts_model_gpt"] == r"D:\models\gpt.ckpt"
     assert loaded.data["voice_chat_output_device"] == 2
-    assert loaded.data["voice_chat_startup_dialog_seen"] is True
     assert loaded.data["hotkey_voice_chat"] == "Ctrl+Alt+V"
 
 
@@ -603,6 +592,19 @@ def test_legacy_live_plugin_keys_are_tolerated_and_ignored(tmp_path):
         cfg.set(key, "ignored")
     assert cfg.data["voice_chat_enabled"] is False
 
+
+def test_retired_startup_seen_key_is_tolerated_and_ignored(tmp_path):
+    """退役键：不在默认值/白名单/门控登记；旧 config.json 残留读取期忽略且不崩。"""
+    from pet.features import FEATURES
+
+    key = "voice_chat_startup_dialog_seen"
+    assert key not in Config._initial_data()
+    assert key not in _actual_reload_whitelist()
+    assert key not in FEATURES["voice_chat"].config_keys
+
+    _write_config(tmp_path, {"version": 4, key: True})
+    cfg = Config(base=tmp_path)
+    assert key not in cfg.data
 
 def test_voice_chat_tts_service_keys_survive_save_and_reload(tmp_path):
     """本地 TTS 服务两键落盘→重读：路径不被白名单丢掉、不被归一化改写。"""

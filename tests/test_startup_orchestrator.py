@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """启动服务编排器 + 右下角持久进度通知。
 
-覆盖：固定步骤表、逐项状态机、全就绪自动 dismiss 且写首启标记、
+覆盖：固定步骤表、逐项状态机、全就绪自动 dismiss 且不写任何配置键、
 fail/warn 保留汇总并给「去设置」出路、轮询与超时、缺密钥/缺服务提示、
 DesktopNotification 持久模式与进度行。
 """
@@ -29,7 +29,6 @@ class FakeConfig:
             "voice_chat_hw_gpu_name": "NVIDIA GeForce RTX 4070",
             "voice_chat_hw_vram_mb": 12288,
             "voice_chat_hw_local_recommended": False,
-            "voice_chat_startup_dialog_seen": False,
         }
         base.update(data or {})
         self.data = base
@@ -194,10 +193,10 @@ def poll_until(orch, predicate, timeout=2.0):
 
 
 # ---------------------------------------------------------------- 全 ok 路径
-def test_all_ok_dismisses_marks_seen_and_emits_progress(voice_active, hw_ready):
+def test_all_ok_dismisses_and_emits_progress(voice_active, hw_ready):
     cfg = FakeConfig()
     orch, events = make_orch(cfg)
-    assert orch.should_show() is True  # 首启
+    assert orch.should_show() is True  # 启动中展示
 
     result = orch.start()
 
@@ -209,8 +208,6 @@ def test_all_ok_dismisses_marks_seen_and_emits_progress(voice_active, hw_ready):
     assert steps["tts"]["state"] == "ok"
     assert steps["gpu"]["state"] == "ok"
     assert events["dismissed"] == 1
-    assert cfg.get("voice_chat_startup_dialog_seen") is True
-    assert cfg.saves >= 1
     assert orch.should_show() is False
     # 每一步都发过进度（label, state, detail）
     notified_labels = {label for label, _state, _detail in events["notify"]}
@@ -219,9 +216,9 @@ def test_all_ok_dismisses_marks_seen_and_emits_progress(voice_active, hw_ready):
     assert orch._scheduler.starts == []
 
 
-def test_seen_flag_still_shows_startup_progress_bubble(voice_active, hw_ready):
+def test_startup_progress_bubble_shows_on_every_launch(voice_active, hw_ready):
     """每次启动都要展示启动进度气泡（列清正在启动的服务），全部就绪后收起。"""
-    cfg = FakeConfig({"voice_chat_startup_dialog_seen": True})
+    cfg = FakeConfig()
     orch, events = make_orch(cfg)
     assert orch.should_show() is True
     orch.start()
@@ -258,7 +255,6 @@ def test_local_tts_pending_then_ready_dismisses(voice_active, hw_ready):
     steps = step_map(orch)
     assert steps["tts"]["state"] == "ok"
     assert events["dismissed"] == 1
-    assert cfg.get("voice_chat_startup_dialog_seen") is True
     assert scheduler.stops >= 1
     # 终态缓存：完成后不再反复调用 status()
     calls = tts.calls
@@ -282,7 +278,6 @@ def test_local_tts_failure_keeps_dialog_with_settings_action(voice_active, hw_re
     assert events["dismissed"] == 0
     assert orch.should_show() is True
     assert orch.needs_attention() is True
-    assert cfg.get("voice_chat_startup_dialog_seen") is False
 
     orch.on_click()
     assert events["settings"] == 1
@@ -353,7 +348,6 @@ def test_poll_timeout_finalizes_pending_as_failure(voice_active, hw_ready):
     assert events["dismissed"] == 0
     assert orch.needs_attention() is True
     assert scheduler.stops >= 1
-    assert cfg.get("voice_chat_startup_dialog_seen") is False
 
 
 # ---------------------------------------------------------------- 本地 ASR 步骤
@@ -552,7 +546,6 @@ def test_voice_disabled_skips_all_and_dismisses(voice_active, hw_ready):
     assert orch.all_skipped() is True
     assert orch._succeeded is False
     assert orch.should_show() is False
-    assert cfg.get("voice_chat_startup_dialog_seen") is False
     assert cfg.sets == []
     assert events["notify"] == []
 
@@ -568,21 +561,18 @@ def test_feature_inactive_skips_all(monkeypatch, hw_ready):
     assert events["dismissed"] == 1
     assert orch.all_skipped() is True
     assert orch.should_show() is False
-    assert cfg.get("voice_chat_startup_dialog_seen") is False
     assert events["notify"] == []
 
 
-# ---------------------------------------------------------------- 失败/已见但仍失败
-def test_seen_flag_still_surfaces_failure(voice_active, hw_ready):
-    cfg = FakeConfig({"voice_chat_startup_dialog_seen": True})
+# ---------------------------------------------------------------- 失败仍要提示
+def test_failure_still_surfaces_without_any_seen_flag(voice_active, hw_ready):
+    cfg = FakeConfig()
     orch, events = make_orch(cfg, secrets=FakeSecrets({}))
     assert orch.should_show() is True
     orch.start()
     assert orch.needs_attention() is True
     assert orch.should_show() is True
     assert events["dismissed"] == 0
-    # 失败不覆盖已见标记（仍为 True）
-    assert cfg.get("voice_chat_startup_dialog_seen") is True
 
 
 def test_notify_exception_does_not_break_orchestrator(voice_active, hw_ready):
@@ -595,7 +585,6 @@ def test_notify_exception_does_not_break_orchestrator(voice_active, hw_ready):
     orch, events = make_orch(cfg, notify=boom)
     orch.start()
     assert events["dismissed"] == 1
-    assert cfg.get("voice_chat_startup_dialog_seen") is True
 
 
 # ---------------------------------------------------------------- 真实 voice_service 状态
@@ -658,12 +647,22 @@ def test_voice_service_status_exception_fails(voice_active, hw_ready):
 
 
 # ---------------------------------------------------------------- 配置键 / 准入登记
-def test_startup_seen_key_in_feature_spec():
+def test_orchestrator_never_writes_config_or_saves(voice_active, hw_ready):
+    """退役后：全部就绪也不再写任何配置键、不再为标记落盘。"""
+    cfg = FakeConfig()
+    orch, events = make_orch(cfg)
+    orch.start()
+
+    assert cfg.sets == []
+    assert cfg.saves == 0
+    assert events["dismissed"] == 1
+    assert orch._succeeded is True
+
+
+def test_startup_seen_key_is_not_registered_in_feature_spec():
     from pet.features import FEATURES
 
-    keys = FEATURES["voice_chat"].config_keys
-    assert "voice_chat_startup_dialog_seen" in keys
-
+    assert "voice_chat_startup_dialog_seen" not in FEATURES["voice_chat"].config_keys
 
 # ---------------------------------------------------------------- 启动气泡清单
 def test_format_progress_lines_lists_active_services_and_skips_disabled():

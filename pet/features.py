@@ -315,7 +315,6 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chat_endpoint_rms",
             "voice_chat_memory_enabled",
             "hotkey_voice_chat",
-            "voice_chat_startup_dialog_seen",
         ),
         needs_network=True,  # 云 ASR/TTS + chat provider 都是网络请求
         needs_paid=True,  # 主路径要自备豆包云/模型服务凭据（本地后端可绕开）

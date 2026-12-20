@@ -1133,9 +1133,6 @@ class Config:
             "voice_chat_endpoint_short_ms": 160,
             "voice_chat_endpoint_long_ms": 450,
             "voice_chat_endpoint_rms": 300,
-            # 启动进度气泡首启标记（兼容保留）：启动进度气泡现每次启动都展示，
-            # 全部就绪后自动收起；失败/警告保持显示。此键仍按原语义记录首启成功。
-            "voice_chat_startup_dialog_seen": False,
             "voice_chat_memory_enabled": True,  # 语音对话记忆开关（默认开；受 chat_memory_enabled 总开关约束，只记录说出口的用户文本）
             # 节日提醒（农历/24 节气/西方节日；命中当日用气泡告知并附氛围匹配文案）。
             # 总开关默认关闭：属"主动打扰"型功能，升级后不应突然冒出来，由用户显式开启。
@@ -1480,7 +1477,6 @@ class Config:
             "voice_chat_endpoint_short_ms",
             "voice_chat_endpoint_long_ms",
             "voice_chat_endpoint_rms",
-            "voice_chat_startup_dialog_seen",
             "festival_reminder_enabled",
             "festival_reminder_cn",
             "festival_reminder_solar_terms",
@@ -1982,9 +1978,6 @@ class Config:
         self.data["voice_chat_endpoint_rms"] = int(_float_or_default(
             self.data.get("voice_chat_endpoint_rms"), 300.0, 0.0,
             VOICE_CHAT_ENDPOINT_MAX_RMS))
-        # 启动进度弹窗首启标记（默认未见）：布尔走标准闸，防手改字符串布尔误开/误关。
-        self.data["voice_chat_startup_dialog_seen"] = _bool_or_default(
-            self.data.get("voice_chat_startup_dialog_seen"), False)
         # 免打扰（issue #208）：默认时长归一到一个合法档位（手改成 7 分钟不该让
         # 菜单里一个勾选项都对不上）；布尔键同族同规，防手改字符串布尔误开。
         self.data["quiet_minutes_default"] = normalize_quiet_minutes(
@@ -2224,7 +2217,6 @@ class Config:
             "voice_chat_endpoint_long_ms",
             "voice_chat_endpoint_rms",
             "hotkey_voice_chat",
-            "voice_chat_startup_dialog_seen",
             "proactive_screen",
             "hotkey_open_chat",
             "hotkey_look_screen",

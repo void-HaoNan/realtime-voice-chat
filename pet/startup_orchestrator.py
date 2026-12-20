@@ -12,16 +12,16 @@
 不重复打 status。
 
 收尾：
-- 全部终态且无 fail/warn → 写 config ``voice_chat_startup_dialog_seen=True`` 并调用
-  ``dismiss``（宿主关闭右下角弹窗，弹窗自动消失）；
-- 语音模块未激活/语音对话未开启导致全 skip → 不写首启标记、不视为成功，仍调用
-  ``dismiss`` 让宿主清理（宿主据此不展示「全部就绪」）；
-- 有 fail/warn → 不 dismiss、不置首启标记；每步 ``action="settings"``，宿主把
-  ``on_click`` / ``open_settings`` 挂到通知点击上（复用 system_notify on_click），
-  文案统一带「缺少 X：去设置安装/配置」。
+- 全部终态且无 fail/warn → 调用 dismiss（宿主关闭右下角弹窗，弹窗自动消失）；
+  不写任何配置键；
+- 语音模块未激活/语音对话未开启导致全 skip → 不视为成功，仍调用 dismiss
+  让宿主清理（宿主据此不展示「全部就绪」）；
+- 有 fail/warn → 不 dismiss；每步 action="settings"，宿主把 on_click /
+  open_settings 挂到通知点击上（复用 system_notify on_click），文案统一带
+  「缺少 X：去设置安装/配置」。
 
-仅首启：``should_show()`` 在未见标记时为 True；已见标记后仅在有 fail/warn 时重新
-给出可见提示（全 ok 不再弹）；语音模块未激活/未开启时始终不展示。
+展示口径：should_show() 在语音模块激活且语音对话开启时恒为 True——启动进度气泡
+每次启动都展示、全部就绪后收起；语音模块未激活/未开启时始终不展示。
 """
 from __future__ import annotations
 
@@ -373,26 +373,12 @@ class StartupOrchestrator:
             self._succeeded = False
             return
         if self.all_skipped():
-            # 语音未启用/模块未激活：不算成功、不写首启标记，仅收掉宿主弹窗。
+            # 语音未启用/模块未激活：不算成功，仅收掉宿主弹窗。
             self._succeeded = False
             self._dismiss_toast()
             return
         self._succeeded = True
-        self._mark_seen()
         self._dismiss_toast()
-
-    def _mark_seen(self):
-        try:
-            if bool(self.config.get("voice_chat_startup_dialog_seen", False)):
-                return
-            setter = getattr(self.config, "set", None)
-            if callable(setter):
-                setter("voice_chat_startup_dialog_seen", True)
-            saver = getattr(self.config, "save", None)
-            if callable(saver):
-                saver()
-        except Exception:
-            log.exception("写入启动弹窗首启标记失败")
 
     def _dismiss_toast(self):
         if self._dismissed:
