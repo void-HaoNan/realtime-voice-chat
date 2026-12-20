@@ -24,6 +24,7 @@ from .plugin_card import (
     format_plugin_license,
     format_plugin_state,
 )
+from .plugin_update_panel import PluginUpdatePanel
 from .settings_widgets import SettingRow, SettingsSection
 
 log = logging.getLogger(__name__)
@@ -49,7 +50,8 @@ class PluginsDomain(QWidget):
     """「插件」域页：管理已安装插件、卡片内插件设置与远程更新源。"""
 
     def __init__(self, dialog, config, plugin_host, *, standalone: bool = False,
-                 on_changed=None, owned_host=None):
+                 on_changed=None, owned_host=None, update_manager=None,
+                 plugin_fetcher=None):
         super().__init__(dialog)
         self.setObjectName("settingsDomainPlugins")
         self.dialog = dialog
@@ -61,6 +63,8 @@ class PluginsDomain(QWidget):
         self.plugin_cards: dict[str, dict] = {}
         self._expanded: set[str] = set()
         self._action_messages: dict[str, str] = {}
+        self._update_manager_injected = update_manager
+        self._plugin_fetcher = plugin_fetcher
         self._build_ui()
         self._rebuild_cards()
 
@@ -122,8 +126,13 @@ class PluginsDomain(QWidget):
         self.signature_row = SettingRow(
             "plugin_signature_policy", "插件签名校验", _SIGNATURE_HINT,
             self.signature_label, self)
+        self.update_panel = PluginUpdatePanel(
+            self.config, plugin_host=self.plugin_host,
+            manager=self._update_manager_injected, fetcher=self._plugin_fetcher,
+            parent=self)
+        self.update_panel.plugins_changed.connect(self.refresh)
         self.update_section = SettingsSection(
-            "更新与签名", [self.index_row, self.signature_row], self)
+            "更新与签名", [self.update_panel, self.index_row, self.signature_row], self)
         layout.addWidget(self.update_section)
         layout.addStretch(1)
 
@@ -379,7 +388,7 @@ class PluginsDomain(QWidget):
 
 
 def build_domain(dialog, config, *, plugin_host=None, standalone: bool = False,
-                 on_changed=None) -> PluginsDomain:
+                 on_changed=None, update_manager=None, plugin_fetcher=None) -> PluginsDomain:
     host = plugin_host
     owned = None
     if host is None:
@@ -402,4 +411,5 @@ def build_domain(dialog, config, *, plugin_host=None, standalone: bool = False,
         owned = host
     return PluginsDomain(
         dialog, config, host, standalone=standalone,
-        on_changed=on_changed, owned_host=owned)
+        on_changed=on_changed, owned_host=owned,
+        update_manager=update_manager, plugin_fetcher=plugin_fetcher)

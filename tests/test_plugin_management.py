@@ -454,9 +454,9 @@ def test_build_update_manager_enforces_plugin_signature_by_default(tmp_path):
     assert manager.public_key == plugin_api.PLUGIN_TRUSTED_PUBLIC_KEY
 
 
-def test_update_page_uses_remote_item_package_url(tmp_path):
+def test_plugins_domain_update_panel_uses_remote_item_package_url(tmp_path):
     app = _qapp()
-    from pet import update_settings
+    from pet import settings_plugins_domain as page_mod
 
     calls = []
 
@@ -464,7 +464,7 @@ def test_update_page_uses_remote_item_package_url(tmp_path):
         def cached_status(self, channel):
             return None
 
-        def check_all(self, force=False):
+        def check(self, channel, *, force=False):
             return {}
 
         def update_plugin_from_item(self, item):
@@ -472,10 +472,17 @@ def test_update_page_uses_remote_item_package_url(tmp_path):
             return {"ok": True, "status": "updated", "version": "2.0.0",
                     "message": "插件「直播插件」已更新到 v2.0.0"}
 
-    statuses = {
-        "app": updater.UpdateChannelStatus(channel="app", state="up_to_date",
-                                           message="已是最新版本"),
-        "plugin": updater.UpdateChannelStatus(
+    config = Config(tmp_path / "cfg")
+    host = PluginHost(
+        plugins_dir=tmp_path / "plugins", state_path=config.dir / "plugins.json",
+        data_dir=config.dir / "plugin-data", core_version="0.1.0",
+        public_key=TEST_PUBLIC)
+    page = page_mod.PluginsDomain(
+        None, config, host, update_manager=_FakeManager())
+    finished = []
+    page.update_panel.action_finished.connect(finished.append)
+    try:
+        status = updater.UpdateChannelStatus(
             channel="plugin", state="update_available", message="发现插件新版本",
             update_available=True, can_update=True,
             details={"items": [{
@@ -485,22 +492,18 @@ def test_update_page_uses_remote_item_package_url(tmp_path):
                 "package_url": "https://example.invalid/dsh-pet-live-2.0.0.zip",
                 "package_sha256": "00" * 32,
             }]},
-        ),
-    }
-    page = update_settings.UpdatePage(
-        Config(tmp_path / "cfg"), include_chat=False, manager=_FakeManager())
-    finished = []
-    page.channel_action_finished.connect(finished.append)
-    try:
-        page._on_channels_finished(statuses)
-        assert page.choose_and_update_plugin() is True
+        )
+        page.update_panel._apply_status(status)
+        assert page.update_panel.choose_and_update_plugin() is True
         deadline = time.monotonic() + 3.0
         while not finished and time.monotonic() < deadline:
             app.processEvents()
         assert calls and calls[0]["package_url"].endswith("dsh-pet-live-2.0.0.zip")
-        assert "已更新到 v2.0.0" in page.channels_action_label.text()
+        assert "已更新到 v2.0.0" in page.update_panel.action_label.text()
     finally:
-        page.close()
+        page.shutdown()
+        page.deleteLater()
+        app.processEvents()
 
 
 def test_plugins_domain_standalone_enable_persists_without_starting(tmp_path, monkeypatch):

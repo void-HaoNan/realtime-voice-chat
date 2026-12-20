@@ -12,7 +12,6 @@ from PySide6.QtCore import QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -251,7 +250,6 @@ class UpdatePage(QWidget):
     download_finished = Signal(object)
     download_progress = Signal(int, int)
     channels_finished = Signal(object)
-    channel_action_finished = Signal(object)
     channel_progress = Signal(object)
 
     def __init__(self, config, *, include_chat: bool = True, parent=None,
@@ -266,15 +264,12 @@ class UpdatePage(QWidget):
         self._busy = False
         self._pending_version = ""
         self._channels_busy = False
-        self._channel_action_busy = False
         self._channel_statuses: dict = {}
-        self._plugin_package_path = ""
         self._build_ui()
         self.check_finished.connect(self._on_check_finished)
         self.download_finished.connect(self._on_download_finished)
         self.download_progress.connect(self._on_download_progress)
         self.channels_finished.connect(self._on_channels_finished)
-        self.channel_action_finished.connect(self._on_channel_action_finished)
         self.channel_progress.connect(self._on_channel_progress)
         self._load_cached_channels()
 
@@ -339,32 +334,26 @@ class UpdatePage(QWidget):
         channels_layout = QVBoxLayout(channels_card)
         channels_layout.setContentsMargins(16, 14, 16, 14)
         channels_layout.setSpacing(6)
-        channels_title = QLabel("更新通道状态（应用 / 插件）", channels_card)
+        channels_title = QLabel("更新通道状态（应用）", channels_card)
         channels_title.setObjectName("updateChannelsTitle")
         channels_layout.addWidget(channels_title)
         self.channel_labels: dict[str, QLabel] = {}
-        for channel in updater.CHANNELS:
-            row = QLabel(format_channel_status_row(channel, None), channels_card)
-            row.setObjectName(f"updateChannelRow_{channel}")
-            row.setWordWrap(True)
-            row.setTextInteractionFlags(
-                row.textInteractionFlags()
-                | Qt.TextInteractionFlag.TextSelectableByMouse
-                | Qt.TextInteractionFlag.TextSelectableByKeyboard
-            )
-            self.channel_labels[channel] = row
-            channels_layout.addWidget(row)
+        app_row = QLabel(format_channel_status_row("app", None), channels_card)
+        app_row.setObjectName("updateChannelRow_app")
+        app_row.setWordWrap(True)
+        app_row.setTextInteractionFlags(
+            app_row.textInteractionFlags()
+            | Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.channel_labels["app"] = app_row
+        channels_layout.addWidget(app_row)
         channel_actions = QHBoxLayout()
         channel_actions.setSpacing(8)
-        self.check_all_button = QPushButton("检查全部通道", channels_card)
-        self.check_all_button.setObjectName("checkAllChannelsButton")
-        self.check_all_button.clicked.connect(self.check_all_channels)
-        self.update_plugin_button = QPushButton("更新插件", channels_card)
-        self.update_plugin_button.setObjectName("updatePluginButton")
-        self.update_plugin_button.setEnabled(False)
-        self.update_plugin_button.clicked.connect(self.choose_and_update_plugin)
-        channel_actions.addWidget(self.check_all_button)
-        channel_actions.addWidget(self.update_plugin_button)
+        self.check_app_channel_button = QPushButton("检查应用更新", channels_card)
+        self.check_app_channel_button.setObjectName("checkAppChannelButton")
+        self.check_app_channel_button.clicked.connect(self.check_app_channel)
+        channel_actions.addWidget(self.check_app_channel_button)
         channel_actions.addStretch(1)
         channels_layout.addLayout(channel_actions)
         self.channels_progress = QProgressBar(channels_card)
@@ -570,21 +559,17 @@ class UpdatePage(QWidget):
         cached_fn = getattr(manager, "cached_status", None)
         if not callable(cached_fn):
             return
-        statuses = {}
-        for channel in updater.CHANNELS:
-            try:
-                status = cached_fn(channel)
-            except Exception:  # noqa: BLE001 - 单通道缓存损坏忽略
-                continue
-            if status is not None:
-                statuses[channel] = status
-        if statuses:
-            self._apply_channel_statuses(statuses)
+        try:
+            status = cached_fn("app")
+        except Exception:  # noqa: BLE001 - 单通道缓存损坏忽略
+            status = None
+        if status is not None:
+            self._apply_channel_statuses({"app": status})
 
     def _apply_channel_statuses(self, statuses) -> None:
         if not isinstance(statuses, dict):
             return
-        for channel in updater.CHANNELS:
+        for channel in ("app",):
             if channel not in statuses:
                 continue
             status = statuses[channel]
@@ -607,37 +592,8 @@ class UpdatePage(QWidget):
                 return None
         return status
 
-    def _plugin_update_ready_items(self, status=None) -> list[dict]:
-        status = self._normalize_status(
-            "plugin", status if status is not None else self._channel_statuses.get("plugin"))
-        if status is None:
-            return []
-        details = getattr(status, "details", None)
-        items = details.get("items") if isinstance(details, dict) else None
-        ready: list[dict] = []
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            if item.get("state") != "update_available":
-                continue
-            if item.get("enabled") is not True:
-                continue
-            if item.get("installed") is False:
-                continue
-            ready.append(item)
-        if items:
-            return ready
-        if (getattr(status, "state", "") == "update_available"
-                and getattr(status, "update_available", False)
-                and getattr(status, "can_update", True)):
-            return [{}]
-        return []
-
     def _update_channel_buttons(self) -> None:
-        busy = self._channels_busy or self._channel_action_busy
-        self.check_all_button.setEnabled(not busy)
-        self.update_plugin_button.setEnabled(
-            not busy and bool(self._plugin_update_ready_items()))
+        self.check_app_channel_button.setEnabled(not self._channels_busy)
 
     def _set_channels_busy(self, busy: bool, text: str = "") -> None:
         self._channels_busy = bool(busy)
@@ -652,23 +608,10 @@ class UpdatePage(QWidget):
             self.channels_progress.setValue(0)
         self._update_channel_buttons()
 
-    def _set_channel_action_busy(self, busy: bool, text: str = "") -> None:
-        self._channel_action_busy = bool(busy)
-        if text:
-            self.channels_action_label.setText(text)
-        if busy:
-            self.channels_progress.setRange(0, 0)
-            self.channels_progress.show()
-        else:
-            self.channels_progress.hide()
-            self.channels_progress.setRange(0, 100)
-            self.channels_progress.setValue(0)
-        self._update_channel_buttons()
-
-    def check_all_channels(self) -> None:
-        if self._channels_busy or self._channel_action_busy:
+    def check_app_channel(self) -> None:
+        if self._channels_busy:
             return
-        self._set_channels_busy(True, "正在检查全部通道…")
+        self._set_channels_busy(True, "正在检查应用更新…")
         try:
             manager = self.update_manager()
         except Exception as exc:  # noqa: BLE001
@@ -677,13 +620,13 @@ class UpdatePage(QWidget):
 
         def worker() -> None:
             try:
-                result = manager.check_all(force=True)
+                result = manager.check("app", force=True)
             except Exception as exc:  # noqa: BLE001
-                logging.exception("设置页检查全部更新通道失败")
+                logging.exception("设置页检查应用更新通道失败")
                 result = exc
             _safe_emit(self, "channels_finished", result)
 
-        threading.Thread(target=worker, daemon=True, name="pet-settings-update-channels").start()
+        threading.Thread(target=worker, daemon=True, name="pet-settings-update-app-channel").start()
 
     def _on_channels_finished(self, result) -> None:
         self._channels_busy = False
@@ -692,121 +635,17 @@ class UpdatePage(QWidget):
         self.channels_progress.setValue(0)
         if isinstance(result, Exception) or result is None:
             reason = str(result) if result else "未知错误"
-            self.channels_action_label.setText(f"检查全部通道失败：{reason}")
+            self.channels_action_label.setText(f"检查应用更新失败：{reason}")
             self._update_channel_buttons()
             return
-        self._apply_channel_statuses(result)
-        self.channels_action_label.setText("已检查全部通道。")
+        status = self._normalize_status("app", result)
+        if status is None:
+            self.channels_action_label.setText("检查应用更新失败：返回了无法识别的状态")
+            self._update_channel_buttons()
+            return
+        self._apply_channel_statuses({"app": status})
+        self.channels_action_label.setText("已检查应用更新。")
         self._update_channel_buttons()
-
-    @staticmethod
-    def _call_with_optional_progress(fn, *args, progress=None, **kwargs):
-        if progress is None:
-            return fn(*args, **kwargs)
-        try:
-            import inspect
-
-            params = inspect.signature(fn).parameters
-            accepts = "progress" in params or any(
-                item.kind == inspect.Parameter.VAR_KEYWORD for item in params.values())
-        except (TypeError, ValueError):
-            accepts = False
-        if accepts:
-            kwargs["progress"] = progress
-        return fn(*args, **kwargs)
-
-    def choose_and_update_plugin(self) -> bool:
-        if self._channels_busy or self._channel_action_busy:
-            return False
-        ready = self._plugin_update_ready_items()
-        if not ready:
-            self.channels_action_label.setText("没有可更新的插件（仅已安装并启用的插件支持更新）。")
-            return False
-        remote_item = next(
-            (item for item in ready if str(item.get("package_url") or "").strip()),
-            None,
-        )
-        if remote_item is not None:
-            return self.update_plugin_from_item(remote_item)
-        package_path = ""
-        for item in ready:
-            for key in ("package_path", "archive_path", "path", "file"):
-                candidate = str(item.get(key) or "").strip()
-                if candidate:
-                    package_path = candidate
-                    break
-            if package_path:
-                break
-        if not package_path:
-            package_path = str(self._plugin_package_path or "").strip()
-        if not package_path:
-            selected, _filter = QFileDialog.getOpenFileName(
-                self, "选择插件更新包", "", "插件包 (*.zip);;所有文件 (*)")
-            package_path = str(selected or "").strip()
-        if not package_path:
-            self.channels_action_label.setText("已取消选择插件更新包。")
-            return False
-        return self.update_plugin_package(package_path)
-
-    def update_plugin_from_item(self, item: dict) -> bool:
-        if self._channels_busy or self._channel_action_busy:
-            return False
-        if not isinstance(item, dict) or not str(item.get("package_url") or "").strip():
-            self.channels_action_label.setText("插件索引没有提供更新包下载地址。")
-            return False
-        self._set_channel_action_busy(True, "正在下载并更新插件…")
-        try:
-            manager = self.update_manager()
-        except Exception as exc:  # noqa: BLE001
-            self._on_channel_action_finished(exc)
-            return False
-
-        def worker() -> None:
-            try:
-                updater_fn = getattr(manager, "update_plugin_from_item", None)
-                if not callable(updater_fn):
-                    raise RuntimeError("当前更新管理器不支持远程插件更新")
-                result = updater_fn(item)
-                if isinstance(result, dict):
-                    outcome = {"channel": "plugin", "results": [result], "ok": True}
-                else:
-                    outcome = {"channel": "plugin", "results": [{"message": str(result or "")}], "ok": True}
-            except Exception as exc:  # noqa: BLE001
-                logging.exception("设置页远程更新插件失败")
-                outcome = exc
-            _safe_emit(self, "channel_action_finished", outcome)
-
-        threading.Thread(target=worker, daemon=True, name="pet-settings-update-plugin").start()
-        return True
-
-    def update_plugin_package(self, package_path: str) -> bool:
-        if self._channels_busy or self._channel_action_busy:
-            return False
-        path = str(package_path or "").strip()
-        if not path:
-            self.channels_action_label.setText("未选择插件更新包。")
-            return False
-        self._set_channel_action_busy(True, "正在更新插件…")
-        try:
-            manager = self.update_manager()
-        except Exception as exc:  # noqa: BLE001
-            self._on_channel_action_finished(exc)
-            return False
-
-        def worker() -> None:
-            try:
-                result = manager.update_plugin(path)
-                if isinstance(result, dict):
-                    outcome = {"channel": "plugin", "results": [result], "ok": True}
-                else:
-                    outcome = {"channel": "plugin", "results": [{"message": str(result or "")}], "ok": True}
-            except Exception as exc:  # noqa: BLE001
-                logging.exception("设置页更新插件失败")
-                outcome = exc
-            _safe_emit(self, "channel_action_finished", outcome)
-
-        threading.Thread(target=worker, daemon=True, name="pet-settings-update-plugin").start()
-        return True
 
     def _on_channel_progress(self, payload) -> None:
         progress = None
@@ -825,56 +664,6 @@ class UpdatePage(QWidget):
             self.channels_progress.setRange(0, 100)
             self.channels_progress.setValue(max(0, min(100, int(round(value)))))
             self.channels_progress.show()
-
-    def _on_channel_action_finished(self, result) -> None:
-        self._channel_action_busy = False
-        self.channels_progress.hide()
-        self.channels_progress.setRange(0, 100)
-        self.channels_progress.setValue(0)
-        if isinstance(result, Exception) or result is None:
-            reason = str(result) if result else "未知错误"
-            self.channels_action_label.setText(f"更新失败：{reason}")
-            self._update_channel_buttons()
-            return
-        channel = ""
-        results = []
-        if isinstance(result, dict):
-            channel = str(result.get("channel") or "")
-            raw_results = result.get("results")
-            results = list(raw_results) if isinstance(raw_results, list) else [result]
-        elif isinstance(result, list):
-            results = list(result)
-        messages = []
-        failed = False
-        for item in results:
-            if isinstance(item, dict):
-                if (item.get("ok") is False or item.get("status") == "error"
-                        or item.get("state") == "error"):
-                    failed = True
-                message = str(item.get("message") or "").strip()
-                if message:
-                    messages.append(message)
-            elif item is not None:
-                messages.append(str(item))
-        summary = "；".join(messages) or "更新完成。"
-        self.channels_action_label.setText(summary)
-        if channel == "plugin" and not failed:
-            host = getattr(self, "plugin_host", None)
-            reload_fn = getattr(host, "reload", None)
-            if callable(reload_fn):
-                try:
-                    reload_fn()
-                except Exception:  # noqa: BLE001 - 插件重载失败不影响更新结果展示
-                    logging.exception("插件更新后重载失败")
-        if channel:
-            status = updater.UpdateChannelStatus(
-                channel=channel,
-                state="error" if failed else "up_to_date",
-                message=summary,
-                error=summary if failed else "",
-            )
-            self._apply_channel_statuses({channel: status})
-        self._update_channel_buttons()
 
     def open_download_page(self) -> None:
         url = str((self.release or {}).get("html_url") or updater.REPO_URL)
