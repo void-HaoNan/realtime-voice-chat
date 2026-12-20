@@ -892,3 +892,67 @@ def test_clear_spawned_pets_chain_consumed_by_overlay_shell(tmp_path, monkeypatc
         dialog.deleteLater()
         shell._teardown_settings_command_watch()
         shell._delete_runtime_marker()
+
+
+# ------------------------------------------------- 8. 插件设置路由到进程内
+
+def test_open_modern_settings_stays_inprocess_when_plugin_enabled(tmp_path, monkeypatch):
+    import pet.modern_settings_dialog as settings_mod
+
+    _qapp()
+
+    class _Host:
+        def status(self):
+            return {"plugins": [{"id": "dsh-pet-live", "enabled": True}]}
+
+        def settings_domains(self):
+            return []
+
+    owner = PetInstance.__new__(PetInstance)
+    owner.config = Config(base=tmp_path)
+    owner.shell = AppShell.__new__(AppShell)
+    owner.shell.enable_chat = True
+    owner.shell.plugin_host = _Host()
+    launched = []
+    owner.shell.open_settings_process = lambda instance: launched.append(1) or True
+    owner.win = mock.Mock()
+    owner.modern_settings_dialog = None
+    owner.chat_settings_dialog = None
+    created = []
+    monkeypatch.setattr(settings_mod, "ModernSettingsDialog",
+                        lambda *a, **k: created.append((a, k)) or mock.Mock())
+    owner._present_dialog = lambda dialog, before_present=None: None
+    owner.open_modern_settings()
+    assert launched == []
+    assert created, "已启用插件必须走进程内设置页"
+    assert created[0][1].get("plugin_host") is owner.shell.plugin_host
+
+
+def test_open_modern_settings_launches_process_when_plugins_disabled(tmp_path, monkeypatch):
+    import pet.modern_settings_dialog as settings_mod
+
+    _qapp()
+
+    class _Host:
+        def status(self):
+            return {"plugins": [{"id": "dsh-pet-live", "enabled": False}]}
+
+        def settings_domains(self):
+            return []
+
+    owner = PetInstance.__new__(PetInstance)
+    owner.config = Config(base=tmp_path)
+    owner.shell = AppShell.__new__(AppShell)
+    owner.shell.enable_chat = True
+    owner.shell.plugin_host = _Host()
+    launched = []
+    owner.shell.open_settings_process = lambda instance: launched.append(1) or True
+    owner.win = mock.Mock()
+    owner.modern_settings_dialog = None
+    owner.chat_settings_dialog = None
+    created = []
+    monkeypatch.setattr(settings_mod, "ModernSettingsDialog",
+                        lambda *a, **k: created.append((a, k)) or mock.Mock())
+    owner.open_modern_settings()
+    assert launched == [1]
+    assert created == []

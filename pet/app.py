@@ -969,11 +969,22 @@ class PetInstance:
                 logging.debug("设置页切换失败：%s", candidate, exc_info=True)
         return False
 
-    def _plugin_settings_domains_available(self) -> bool:
-        """已启用插件注册了设置域时走进程内设置页（带 PluginHost，避免重复起插件）。"""
+    def _plugin_settings_need_inprocess(self) -> bool:
+        """有已启用插件（或运行中插件设置域）时走进程内设置页，带真实 PluginHost。"""
         shell = getattr(self, "shell", None)
         host = getattr(shell, "plugin_host", None) if shell is not None else None
-        domains = getattr(host, "settings_domains", None) if host is not None else None
+        if host is None:
+            return False
+        status_fn = getattr(host, "status", None)
+        if callable(status_fn):
+            try:
+                plugins = (status_fn() or {}).get("plugins") or []
+                if any(isinstance(item, dict) and item.get("enabled") is True
+                       for item in plugins):
+                    return True
+            except Exception:
+                logging.exception("查询插件状态失败")
+        domains = getattr(host, "settings_domains", None)
         if not callable(domains):
             return False
         try:
@@ -985,9 +996,8 @@ class PetInstance:
     def open_modern_settings(self, initial_page: str | None = None) -> None:
         # 默认路径：设置页拉到独立进程（关窗即进程退出，OS 回收首开留下的
         # 字体/样式/模块高水位）。只有开关关闭、startDetached 失败或已启用插件
-        # 注册了设置域（需带 PluginHost 进程内渲染，避免独立进程重复启动插件源）时
-        # 才回退下面的进程内路径——功能绝不丢。
-        if (not self._plugin_settings_domains_available()
+        # 需要真实 PluginHost 渲染插件卡片设置时，才回退下面的进程内路径。
+        if (not self._plugin_settings_need_inprocess()
                 and self._try_open_settings_process(initial_page)):
             return
         from .modern_settings_dialog import ModernSettingsDialog
