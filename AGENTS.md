@@ -84,6 +84,13 @@ classDiagram
   Plugin keyring access is namespaced: a plugin may only read/write `plugin/<id>/…`;
   manifest `legacy_keyring_refs` are read/clear-only; anything else is denied with a
   `keyring_denied` diagnostic.
+  Plugin settings are declared on `SettingsDomain` via declarative callbacks
+  (`field_groups` / `values` / `run_action` / `action_status`; writes go through
+  `apply` with partial key maps) and rendered by the host inside each plugin's
+  card on the 「插件」 settings page (`pet/plugin_card.py`); `build_page` is a
+  custom-page fallback only and plugin settings never get a sidebar domain.
+  The 「更新」 page only manages app updates; plugin update state/actions live in
+  `pet/plugin_update_panel.py` inside the plugin page's 「更新与签名」 section.
 - `python -m pet` enters through `pet/__main__.py`; `PetApp` owns application services,
   `PetWindow` owns legacy interactive pet behavior, `MovieLibrary` owns animation media.
   Keep Qt objects on their owning thread and communicate across threads with queued signals.
