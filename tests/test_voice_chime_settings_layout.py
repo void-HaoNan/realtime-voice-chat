@@ -139,7 +139,7 @@ def test_default_backend_is_doubao_shared_with_voice_chat(tmp_path):
     from pet.config import Config
 
     assert DEFAULT_BACKEND == "doubao"
-    assert default_chime_config()["voice_chime_tts_backend"] == "doubao"
+    assert "voice_chime_tts_backend" not in default_chime_config()
     cfg = Config(base=tmp_path)
     assert cfg.data["voice_chat_tts_backend"] in ("doubao_cloud", "gpt_sovits")
     assert tts.get("doubao").is_fallback is True

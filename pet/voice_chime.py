@@ -97,7 +97,7 @@ _HOUR_CN = (
 def default_chime_config() -> dict:
     """语音报时配置默认值（config.py 顶层平铺键的镜像）。
 
-    合成后端那几项由 provider 自己声明（``pet/tts`` 的 ``fields``），这里遍历生成——
+    各 provider 的非密钥字段由 provider 自己声明（``pet/tts`` 的 ``fields``），这里遍历生成——
     接入新 TTS 不需要改本函数，也不会漏登记。
     """
     config = {
@@ -109,7 +109,6 @@ def default_chime_config() -> dict:
         "voice_chime_show_quote": DEFAULT_SHOW_QUOTE,
         "voice_chime_custom_quotes_zh": "",  # 自定义中文台词/歌词（一行一条，留空用内置库）
         "voice_chime_custom_quotes_en": "",  # 自定义英文台词/歌词（一行一条，留空用内置库）
-        "voice_chime_tts_backend": DEFAULT_BACKEND,  # 主后端（注册表里的 provider id）
         "voice_chime_tts_fallback": DEFAULT_TTS_FALLBACK,  # 主后端失败自动回退后备后端
     }
     for provider in _active_providers():
@@ -243,24 +242,14 @@ def clean_volume(value) -> int:
 
 
 def _resolve_backend(config) -> str:
-    """合成后端跟随语音对话共享配置 ``voice_chat_tts_backend``。
+    """合成后端只认语音对话共享配置 voice_chat_tts_backend。
 
-    共享键存在时只认它（gpt_sovits → 本地；其余 → 豆包云）；共享键缺失时才回看
-    历史 ``voice_chime_tts_backend``（旧值 edge/mimo/sapi 不在注册表里，一律迁移到豆包）。
-    第三方注册 provider（非内置后端 id）仍允许通过旧键显式指定，供扩展与既有测试使用。
+    gpt_sovits → 本地；其余取值（含缺失、空串与已退役的旧值）一律回落豆包云。
+    旧报时后端键 voice_chime_tts_backend 已退役：不再读取，第三方 provider 也不能
+    再经配置选中（注册表当前只有豆包与 GPT-SoVITS）。
     """
-    legacy = str(config.get("voice_chime_tts_backend", "") or "").strip().lower()
-    shared = config.get("voice_chat_tts_backend", None)
-    shared_text = str(shared or "").strip().lower()
-    if (
-        legacy in tts.provider_ids()
-        and legacy not in {"doubao", "doubao_cloud", "gpt_sovits"}
-        and shared_text in ("", "doubao_cloud")
-    ):
-        return legacy
-    if shared is not None and str(shared).strip():
-        return BACKEND_GPT_SOVITS if shared_text == "gpt_sovits" else BACKEND_DOUBAO
-    return BACKEND_GPT_SOVITS if legacy == "gpt_sovits" else BACKEND_DOUBAO
+    shared = str(config.get("voice_chat_tts_backend", "") or "").strip().lower()
+    return BACKEND_GPT_SOVITS if shared == BACKEND_GPT_SOVITS else BACKEND_DOUBAO
 
 
 def normalize_chime_config(config) -> dict:

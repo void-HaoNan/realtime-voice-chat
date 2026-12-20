@@ -1074,12 +1074,10 @@ class Config:
             "chat_memory_extract_interval": 5,  # 提炼频率：每 N 轮回复提炼一次（1=每轮；共创者定稿 5）
             "memory_semantic_enabled": True,  # 记忆语义召回开关（默认开；语义模型缺失/失败自动退化关键词匹配）
             "chat_memory_external_write": True,  # 外部内容写入记忆开关（默认开；外部内容只作不可信外部资料）
-            # 合成后端：doubao（豆包云 2.0，默认）/ gpt_sovits（本地 GPT-SoVITS）；
-            # 主后端失败时按 voice_chime_tts_fallback 自动回退另一个。
-            # 旧配置里的 edge / mimo / sapi 后端取值自动迁移到 doubao；旧版遗留的
-            # 平铺键已退役，读取旧 config.json 时未知键直接忽略。只改仓库默认值，
-            # 不动任何人本机 config.json 里的显式取值。
-            "voice_chime_tts_backend": "doubao",  # doubao / gpt_sovits（旧 edge/mimo/sapi 自动迁移到 doubao）
+            # 合成后端跟随语音对话共享键 voice_chat_tts_backend（见 pet/voice_chime.py
+            # 的 _resolve_backend）；主后端失败时按 voice_chime_tts_fallback 自动回退
+            # 另一个。旧报时后端键 voice_chime_tts_backend 已退役：读取旧 config.json
+            # 时未知键直接忽略。只改仓库默认值，不动任何人本机 config.json 里的显式取值。
             "voice_chime_tts_fallback": True,  # 主后端失败自动回退另一个新后端
             "voice_chime_doubao_speaker": "zh_female_peiqi_uranus_bigtts",  # 豆包 2.0 音色
             "voice_chime_doubao_pitch": 15,  # 豆包本地变调百分比（0–30）
@@ -1441,7 +1439,6 @@ class Config:
             "voice_chime_show_quote",
             "voice_chime_custom_quotes_zh",
             "voice_chime_custom_quotes_en",
-            "voice_chime_tts_backend",
             "voice_chime_tts_fallback",
             "voice_chime_doubao_speaker",
             "voice_chime_doubao_pitch",

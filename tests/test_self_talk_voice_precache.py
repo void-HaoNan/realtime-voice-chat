@@ -100,14 +100,21 @@ class _FakeProvider(tts.TtsProvider):
 
 
 @pytest.fixture
-def fake_tts():
-    """按需注册假后端；用例结束一律注销，避免污染注册表。"""
+def fake_tts(monkeypatch):
+    """按需注册假后端；用例结束一律注销，避免污染注册表。
+
+    报时后端只认共享键 voice_chat_tts_backend，而 Config.set 会把它归一到内置
+    两个后端；测试替身因此直接钉住纯逻辑层的 _resolve_backend。
+    """
+    from pet import voice_chime as vc
+
     created: list[_FakeProvider] = []
 
     def make(**kwargs) -> _FakeProvider:
         provider = _FakeProvider(**kwargs)
         tts.register(provider)
         created.append(provider)
+        monkeypatch.setattr(vc, "_resolve_backend", lambda config: provider.id)
         return provider
 
     try:
@@ -127,7 +134,6 @@ def _cfg(tmp_path, *, backend: str = "", **extra) -> Config:
     # 用例单独守。
     cfg.set("self_talk_voice_precache_enabled", True)
     if backend:
-        cfg.set("voice_chime_tts_backend", backend)
         cfg.set("voice_chime_tts_fallback", False)
     for key, value in extra.items():
         cfg.set(key, value)

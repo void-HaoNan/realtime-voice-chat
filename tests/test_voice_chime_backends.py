@@ -42,7 +42,7 @@ def test_registry_only_exposes_new_backends():
     assert tts.get("doubao") is not None
     assert tts.get("gpt_sovits") is not None
     assert DEFAULT_BACKEND == BACKEND_DOUBAO
-    assert default_chime_config()["voice_chime_tts_backend"] == BACKEND_DOUBAO
+    assert "voice_chime_tts_backend" not in default_chime_config()
 
 
 def test_clean_backend_migrates_legacy_values():

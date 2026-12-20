@@ -224,8 +224,8 @@ FEATURES: dict[str, FeatureSpec] = {
     # ============================================================ 第二批：声音
     # 语音 voice —— ENTRY-INVENTORY §语音报时 + §点击朗读 + §TTS 注册表
     #   菜单：registry.py:377-382（voice_chime_now / voice_chime_toggle）
-    #   配置：config.py 的 12 个 voice_chime_*（报时行为 + 后端选择/豆包参数）
-    #         + config.py 的点击朗读四键
+    #   配置：config.py 的 voice_chime_* 行为键与回退开关（合成后端跟随共享键
+    #         voice_chat_tts_backend）+ config.py 的点击朗读四键
     #   点击朗读的「使能半边」click_show_self_talk 本体属互动域的核心行为，
     #   朗读部分归本模块（SPEC §5.2 点名的那类拆行）；预缓存名单第二来源是
     #   character_profiles.<角色>.click_talk_bindings（每宠嵌套，不登记为配置键）。
@@ -248,7 +248,6 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chime_show_quote",
             "voice_chime_custom_quotes_zh",
             "voice_chime_custom_quotes_en",
-            "voice_chime_tts_backend",
             "voice_chime_tts_fallback",
             "voice_chime_doubao_speaker",
             "voice_chime_doubao_pitch",

@@ -202,7 +202,6 @@ RELOAD_WHITELIST_SNAPSHOT = frozenset(
         "voice_chime_schedule",
         "voice_chime_show_bubble",
         "voice_chime_show_quote",
-        "voice_chime_tts_backend",
         "voice_chime_tts_fallback",
         "festival_birthday",
         "festival_custom_quotes_cn",

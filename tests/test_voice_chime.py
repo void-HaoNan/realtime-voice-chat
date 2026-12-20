@@ -56,7 +56,6 @@ def test_default_chime_config_has_all_flat_keys():
         "voice_chime_show_quote",
         "voice_chime_custom_quotes_zh",
         "voice_chime_custom_quotes_en",
-        "voice_chime_tts_backend",
         "voice_chime_tts_fallback",
         "voice_chime_doubao_pitch",
         "voice_chime_doubao_speaker",
@@ -67,7 +66,6 @@ def test_default_chime_config_has_all_flat_keys():
     }
     assert cfg["voice_chime_schedule"] in SCHEDULE_KEYS
     assert cfg["voice_chime_enabled"] is False  # 默认关闭：主动打扰型功能，用户显式开启
-    assert cfg["voice_chime_tts_backend"] == DEFAULT_BACKEND == "doubao"
     assert cfg["voice_chime_volume"] == DEFAULT_VOLUME
     assert cfg["voice_chime_show_bubble"] is DEFAULT_SHOW_BUBBLE
     assert cfg["voice_chime_show_quote"] is DEFAULT_SHOW_QUOTE
@@ -866,30 +864,27 @@ def test_pick_quote_language_follows_active_backend_voice():
     assert pick_quote(now, gpt_ja) in ENGLISH_QUOTES
 
 
-def test_normalize_follows_shared_voice_chat_tts_backend():
-    """报时合成后端跟随共享 voice_chat_tts_backend；旧 voice_chime_tts_backend 仅作迁移。"""
+def test_backend_follows_shared_key_and_ignores_retired_key():
+    """报时后端只认共享 voice_chat_tts_backend；退役的 voice_chime_tts_backend 一律被忽略。"""
     from pet.voice_chime import clean_backend
 
-    shared_gpt = normalize_chime_config({
+    assert normalize_chime_config({
         "voice_chat_tts_backend": "gpt_sovits",
         "voice_chime_tts_backend": "edge",
-    })
-    assert shared_gpt["backend"] == "gpt_sovits", "共享键优先，旧键被忽略"
+    })["backend"] == "gpt_sovits"
 
-    shared_cloud = normalize_chime_config({
+    assert normalize_chime_config({
         "voice_chat_tts_backend": "doubao_cloud",
         "voice_chime_tts_backend": "gpt_sovits",
-    })
-    assert shared_cloud["backend"] == "doubao"
+    })["backend"] == "doubao"
 
-    for legacy in ("edge", "mimo", "sapi", "bogus", ""):
+    for legacy in ("edge", "mimo", "sapi", "bogus", "", "gpt_sovits", "doubao"):
         assert normalize_chime_config({"voice_chime_tts_backend": legacy})["backend"] == "doubao"
-        assert clean_backend(legacy) == "doubao"
+    assert normalize_chime_config({})["backend"] == "doubao"
 
-    assert normalize_chime_config({"voice_chime_tts_backend": "gpt_sovits"})["backend"] == "gpt_sovits"
-    assert normalize_chime_config({"voice_chime_tts_backend": "doubao"})["backend"] == "doubao"
     assert clean_backend("doubao_cloud") == "doubao"
     assert clean_backend("GPT_SOVITS") == "gpt_sovits"
+    assert clean_backend("edge") == "doubao"
 
 
 def test_normalize_maps_shared_doubao_voice_and_gpt_sovits_fields():

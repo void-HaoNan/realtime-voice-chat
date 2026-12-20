@@ -265,14 +265,13 @@ def test_apply_config_tolerates_invalid_persisted_values(tmp_path, monkeypatch):
     cfg.set("voice_chime_volume", "abc")
     cfg.set("voice_chime_schedule", 3)
     cfg.set("voice_chime_custom_times", None)
-    cfg.set("voice_chime_tts_backend", "edge")
 
     service.apply_config()  # 不得抛异常
 
     assert service._cfg["volume"] == DEFAULT_VOLUME
     assert service._cfg["schedule"] == "hourly"
     assert service._cfg["custom_times"] == frozenset()
-    assert service._cfg["backend"] == "doubao", "旧后端取值迁移到豆包"
+    assert service._cfg["backend"] == "doubao", "共享键默认豆包云"
 
 
 
@@ -2266,7 +2265,6 @@ def test_divination_speak_uses_the_user_backend_on_a_lazily_created_channel(tmp_
     cfg.set("click_show_self_talk", False)
     cfg.set("divination_enabled", True)
     cfg.set("divination_speak", True)
-    cfg.set("voice_chime_tts_backend", "doubao")
     cfg.set("voice_chime_tts_fallback", False)
     cfg.set("voice_chime_volume", 0)
     # 每个后端都自报"可用"：合成链路由配置决定，用例不去猜本机装没装/有没有 Key
