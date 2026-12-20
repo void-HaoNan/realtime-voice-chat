@@ -24,6 +24,7 @@ EXPECTED_BUNDLED = {
     "pet.settings_environment",
     "pet.settings_draft",
     "pet.settings_memory_domain",
+    "pet.settings_plugins_domain",
     "pet.voice_component_ui",
     "pet.voice_component_consent",
     "pet.provider_templates",

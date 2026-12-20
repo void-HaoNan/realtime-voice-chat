@@ -315,6 +315,7 @@ class ModernSettingsDialog(QDialog):
         # 「功能」页（settings_features，staged 语义）：_rebuild_domain_navigation 里构造，
         # _write_config 末尾统一 save 前委托它写 feature_activation。
         self._features_page = None
+        self._plugins_page = None
         self.setProperty("modernStyle", True)
         self.setProperty("menuStyle", "modern")
         self.setWindowTitle("桌宠设置")
@@ -2065,6 +2066,11 @@ class ModernSettingsDialog(QDialog):
         self._features_page = settings_features.build_content(self)
         # 「语音对话」域的重启开关与功能页卡片是同一个开关：接上同一份 pending 集。
         self.voice_chat_domain.bind_features_page(self._features_page)
+        from . import settings_plugins_domain
+
+        self._plugins_page = settings_plugins_domain.build_domain(
+            self, self.config, plugin_host=self.plugin_host,
+            standalone=self.standalone, on_changed=self.refresh_plugin_domains)
 
         # Preserve any newly added row until it receives an explicit domain decision.
         leftovers = [row for row in all_rows if row not in claimed and (self.ai_page is None or not self.ai_page.isAncestorOf(row))]
@@ -2088,6 +2094,7 @@ class ModernSettingsDialog(QDialog):
             "语音": voice,
             "语音对话": self.voice_chat_domain,
             "文件识别": file_interpret,
+            "插件": self._plugins_page,
             "更新": self.update_page,
         }
         for label, icon in SETTINGS_DOMAIN_NAV:
@@ -2514,6 +2521,8 @@ class ModernSettingsDialog(QDialog):
         # 不同才 set（未改动不碰，避免无谓写盘触发主进程 watcher）；不自己 save。
         if self._features_page is not None:
             self._features_page.write_to_config(self.config)
+        if self._plugins_page is not None:
+            self._plugins_page.write_to_config(self.config)
         ok = self.config.save()
         if not ok:
             self._write_failure = settings_close_flow.failure_of(self)
@@ -2569,6 +2578,8 @@ class ModernSettingsDialog(QDialog):
             event.ignore()
             return
         self._clear_plugin_domains()
+        if self._plugins_page is not None:
+            self._plugins_page.shutdown()
         self.plugin_host = None
         update_page = getattr(self, "update_page", None)
         if update_page is not None:

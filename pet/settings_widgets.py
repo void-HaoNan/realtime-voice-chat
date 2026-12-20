@@ -96,6 +96,7 @@ SETTINGS_DOMAIN_NAV = (
     # 图标库里还没有专门的麦克风画法。
     ("语音对话", "chat"),
     ("文件识别", "file"),
+    ("插件", "template"),
     ("更新", "update"),
 )
 

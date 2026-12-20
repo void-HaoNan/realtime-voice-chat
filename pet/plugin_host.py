@@ -55,6 +55,7 @@ from .plugin_api import (
     check_compatibility,
     current_core_version,
     license_to_dict,
+    manifest_signing_bytes,
     parse_manifest,
     split_entrypoint,
 )
@@ -188,7 +189,8 @@ def verify_plugin_integrity(
         return True, "", None
     if not signature:
         return False, "插件缺少 Ed25519 签名（已配置可信公钥）", False
-    ok = verify_ed25519(public_key, expected.encode("ascii"), signature)
+    payload = manifest_signing_bytes(manifest.raw_doc or manifest.to_dict())
+    ok = verify_ed25519(public_key, payload, signature)
     if not ok:
         return False, "插件 Ed25519 签名校验失败", False
     return True, "", True
@@ -646,6 +648,18 @@ class PluginRegistry:
             rec.error = f"插件 manifest.version 与版本目录名不一致：{manifest.version!r} != {version_dir.name!r}"
             return rec
         rec.manifest = manifest
+        for feature_doc in manifest.features:
+            fid = str(feature_doc.get("id") or "").strip()
+            if not fid:
+                continue
+            rec.features[fid] = PluginFeature(
+                id=fid,
+                name=str(feature_doc.get("name") or fid),
+                desc=str(feature_doc.get("desc") or ""),
+                requires=tuple(feature_doc.get("requires") or ()),
+                default_enabled=bool(feature_doc.get("default_enabled", False)),
+                plugin_id=plugin_id,
+            )
 
         entry_path, entry_error = self._resolve_entrypoint(version_dir, manifest)
         if entry_path is None:
@@ -851,6 +865,15 @@ class PluginRegistry:
         self.start_all()
         return self.status()["plugins"]
 
+    def reload(self) -> list[dict]:
+        """从磁盘重读插件状态并重启已启用插件（外部改动 plugins.json 后同步）。"""
+        self.stop_all()
+        with self._lock:
+            self._state = self._load_state()
+            self._discovered = False
+            self._records = {}
+        return self.load_plugins()
+
     def start_plugin(self, plugin_id: str) -> bool:
         with self._lock:
             rec = self._records.get(plugin_id)
@@ -934,6 +957,19 @@ class PluginRegistry:
             rec.state = "running"
             rec.last_started_at = time.time()
             return True
+
+    def restart_plugin(self, plugin_id: str) -> bool:
+        """重启已启用插件；功能开关变化后重新注册 source / policy / settings domain。"""
+        with self._lock:
+            rec = self._records.get(plugin_id)
+            if rec is None or not rec.enabled:
+                return False
+        self.stop_plugin(plugin_id)
+        with self._lock:
+            rec = self._records.get(plugin_id)
+            if rec is None or not rec.enabled:
+                return False
+        return self.start_plugin(plugin_id)
 
     def stop_plugin(self, plugin_id: str) -> bool:
         with self._lock:
@@ -1491,6 +1527,20 @@ class PluginRegistry:
         with self._lock:
             rec = self._records.get(plugin_id)
             return self._status_dict(rec) if rec is not None else None
+
+    def plugin_runtime_status(self, plugin_id: str) -> dict | None:
+        """读取运行中插件可选的 status() 详情（异常隔离，不持锁调用插件）。"""
+        with self._lock:
+            rec = self._records.get(plugin_id)
+            plugin = rec.runtime.plugin if rec is not None else None
+        fn = getattr(plugin, "status", None)
+        if not callable(fn):
+            return None
+        try:
+            data = fn()
+        except Exception:  # noqa: BLE001 - 插件状态查询异常不影响宿主
+            return None
+        return copy.deepcopy(data) if isinstance(data, dict) else None
 
     # ------------------------------------------------------------ 许可/试用
     def license_info(self, plugin_id: str) -> LicenseInfo | None:

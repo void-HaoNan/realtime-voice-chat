@@ -88,6 +88,10 @@ def build_update_manager(
     if cache_dir is None:
         base = getattr(config, "dir", None) if config is not None else None
         cache_dir = updater.update_cache_dir(base)
+    from .plugin_api import PLUGIN_TRUSTED_PUBLIC_KEY
+
+    kwargs.setdefault("public_key", PLUGIN_TRUSTED_PUBLIC_KEY)
+    kwargs.setdefault("require_plugin_signature", True)
     return updater.UpdateManager(
         config=config,
         cache_dir=cache_dir,
@@ -537,6 +541,9 @@ class UpdatePage(QWidget):
         plugins_dir = getattr(self.plugin_host, "plugins_dir", None) if self.plugin_host is not None else None
         if plugins_dir:
             kwargs["plugins_dir"] = plugins_dir
+        else:
+            from .plugin_host import default_plugins_dir
+            kwargs["plugins_dir"] = str(default_plugins_dir())
         if self._app_fetcher is not None:
             kwargs["app_fetcher"] = self._app_fetcher
         return build_update_manager(self.config, include_chat=self.include_chat, **kwargs)
@@ -702,6 +709,12 @@ class UpdatePage(QWidget):
         if not ready:
             self.channels_action_label.setText("没有可更新的插件（仅已安装并启用的插件支持更新）。")
             return False
+        remote_item = next(
+            (item for item in ready if str(item.get("package_url") or "").strip()),
+            None,
+        )
+        if remote_item is not None:
+            return self.update_plugin_from_item(remote_item)
         package_path = ""
         for item in ready:
             for key in ("package_path", "archive_path", "path", "file"):
@@ -721,6 +734,37 @@ class UpdatePage(QWidget):
             self.channels_action_label.setText("已取消选择插件更新包。")
             return False
         return self.update_plugin_package(package_path)
+
+    def update_plugin_from_item(self, item: dict) -> bool:
+        if self._channels_busy or self._channel_action_busy:
+            return False
+        if not isinstance(item, dict) or not str(item.get("package_url") or "").strip():
+            self.channels_action_label.setText("插件索引没有提供更新包下载地址。")
+            return False
+        self._set_channel_action_busy(True, "正在下载并更新插件…")
+        try:
+            manager = self.update_manager()
+        except Exception as exc:  # noqa: BLE001
+            self._on_channel_action_finished(exc)
+            return False
+
+        def worker() -> None:
+            try:
+                updater_fn = getattr(manager, "update_plugin_from_item", None)
+                if not callable(updater_fn):
+                    raise RuntimeError("当前更新管理器不支持远程插件更新")
+                result = updater_fn(item)
+                if isinstance(result, dict):
+                    outcome = {"channel": "plugin", "results": [result], "ok": True}
+                else:
+                    outcome = {"channel": "plugin", "results": [{"message": str(result or "")}], "ok": True}
+            except Exception as exc:  # noqa: BLE001
+                logging.exception("设置页远程更新插件失败")
+                outcome = exc
+            _safe_emit(self, "channel_action_finished", outcome)
+
+        threading.Thread(target=worker, daemon=True, name="pet-settings-update-plugin").start()
+        return True
 
     def update_plugin_package(self, package_path: str) -> bool:
         if self._channels_busy or self._channel_action_busy:
@@ -801,6 +845,14 @@ class UpdatePage(QWidget):
                 messages.append(str(item))
         summary = "；".join(messages) or "更新完成。"
         self.channels_action_label.setText(summary)
+        if channel == "plugin" and not failed:
+            host = getattr(self, "plugin_host", None)
+            reload_fn = getattr(host, "reload", None)
+            if callable(reload_fn):
+                try:
+                    reload_fn()
+                except Exception:  # noqa: BLE001 - 插件重载失败不影响更新结果展示
+                    logging.exception("插件更新后重载失败")
         if channel:
             status = updater.UpdateChannelStatus(
                 channel=channel,

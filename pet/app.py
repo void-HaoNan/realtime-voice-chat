@@ -2092,6 +2092,7 @@ class AppShell:
         try:
             from . import __version__ as core_version
             from . import tts_secrets
+            from .plugin_api import PLUGIN_TRUSTED_PUBLIC_KEY
             from .plugin_host import PluginHost, default_plugins_dir, default_state_path
 
             config = getattr(self, "config", None)
@@ -2102,6 +2103,7 @@ class AppShell:
                 plugins_dir=default_plugins_dir(),
                 state_path=state_path,
                 core_version=str(core_version),
+                public_key=PLUGIN_TRUSTED_PUBLIC_KEY,
                 keyring_backend=tts_secrets,
                 on_proposal=self._on_plugin_proposal,
                 on_event=self._on_plugin_event,
@@ -2114,6 +2116,7 @@ class AppShell:
             except Exception:
                 pass
             self.plugin_host = host
+            self._plugin_state_signature = self._plugin_state_file_signature()
             return host
         except Exception:
             logging.exception("创建插件宿主失败")
@@ -2140,6 +2143,31 @@ class AppShell:
             logging.info("插件事件源状态（%s）：%s %s", plugin_id, state, detail or "")
         except Exception:
             pass
+
+    def _plugin_state_file_signature(self):
+        config = getattr(self, "config", None)
+        config_dir = getattr(config, "dir", None) if config is not None else None
+        if not config_dir:
+            return None
+        try:
+            stat = (Path(config_dir) / "plugins.json").stat()
+            return (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return None
+
+    def reload_plugins(self) -> list:
+        """重新读取插件目录/状态并重启已启用插件（外部设置进程改动后同步）。"""
+        host = getattr(self, "plugin_host", None)
+        if host is None:
+            return []
+        try:
+            reload_fn = getattr(host, "reload", None)
+            result = reload_fn() if callable(reload_fn) else host.load_plugins()
+            self._plugin_state_signature = self._plugin_state_file_signature()
+            return list(result or [])
+        except Exception:
+            logging.exception("重新加载插件失败")
+            return []
 
     def _start_plugins(self) -> list:
         host = self.ensure_plugin_host()
@@ -4109,7 +4137,10 @@ class AppShell:
 
     def _mark_settings_child(self, active: bool) -> None:
         """记录独立设置进程存活态，并同步各窗气泡抑制与存活轮询。"""
+        was_active = bool(getattr(self, "_settings_child_active", False))
         self._settings_child_active = bool(active)
+        if active and not was_active:
+            self._settings_plugin_state_before = self._plugin_state_file_signature()
         timer = getattr(self, "_settings_watch_timer", None)
         if timer is not None:
             if active:
@@ -4128,6 +4159,10 @@ class AppShell:
                 update()
             except Exception:
                 logging.exception("同步设置期气泡抑制状态失败")
+        if not active and was_active:
+            current = self._plugin_state_file_signature()
+            if current != getattr(self, "_settings_plugin_state_before", current):
+                self.reload_plugins()
 
     def _poll_settings_process(self) -> None:
         """设置进程存活轮询：崩溃/漏事件时兜底解除气泡抑制；顺带消费指令。"""

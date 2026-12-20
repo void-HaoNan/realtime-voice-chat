@@ -1068,6 +1068,7 @@ class Config:
             "chat_reply_voice_enabled": False,  # 助手回复朗读（默认关：主动打扰型；复用报时服务的音频通道）
             "update_auto_update": False,  # 应用自动更新开关（默认关闭；开启后仅空闲且无服务运行时执行）
             "update_channel": "stable",  # 更新频道（仅 stable）
+            "plugin_update_index_url": "",  # 插件远程更新索引（https 地址或本地 JSON 路径；空 = 未配置）
             "chat_memory_enabled": True,  # 对话全局记忆注入总开关（档 A 手动钉；关 = system 不附「关于用户的记忆」段）
             "chat_memory_auto_extract": True,  # 档 B：回复后静默自动提炼记忆（默认开：被动形成；关 = 只手动钉）
             "chat_memory_extract_interval": 5,  # 提炼频率：每 N 轮回复提炼一次（1=每轮；共创者定稿 5）
@@ -1434,6 +1435,7 @@ class Config:
             "chat_memory_external_write",
             "update_auto_update",
             "update_channel",
+            "plugin_update_index_url",
             "voice_chat_memory_enabled",
             "voice_chime_schedule",
             "voice_chime_custom_times",
@@ -1845,6 +1847,8 @@ class Config:
         self.data["self_talk_voice_precache_enabled"] = _bool_or_default(self.data.get("self_talk_voice_precache_enabled"), False)
         self.data["cursor_hidden_passthrough"] = _bool_or_default(self.data.get("cursor_hidden_passthrough"), True)
         self.data["update_channel"] = "stable" if str(self.data.get("update_channel") or "").strip().lower() == "stable" else "stable"
+        raw_plugin_index = self.data.get("plugin_update_index_url")
+        self.data["plugin_update_index_url"] = str(raw_plugin_index if isinstance(raw_plugin_index, str) else "").strip()[:500]
         self.data["allow_cross_screen"] = _bool_or_default(self.data.get("allow_cross_screen"), False)
         self.data["spawn_inherit_size"] = _bool_or_default(self.data.get("spawn_inherit_size"), True)
         self.data["spawn_scale"] = _float_or_default(self.data.get("spawn_scale"), catalog.DEFAULT_SCALE, 0.1, 4.0)
@@ -2193,6 +2197,7 @@ class Config:
             "voice_chat_memory_enabled",
             "update_auto_update",
             "update_channel",
+            "plugin_update_index_url",
             "pet_volume",
             # 实时语音对话：布尔/枚举/数值/设备/热键需要归一化（freetext
             # 的 URL/路径/参考文本没有可归一的东西，不进这个触发集合——例外是

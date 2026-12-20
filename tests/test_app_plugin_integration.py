@@ -19,6 +19,12 @@ from pet.plugin_api import TurnProposal  # noqa: E402
 from pet.plugin_host import compute_plugin_sha256  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _allow_unsigned_fake_plugins(monkeypatch):
+    from pet import plugin_api
+    monkeypatch.setattr(plugin_api, "PLUGIN_TRUSTED_PUBLIC_KEY", None)
+
+
 def _qapp():
     from PySide6.QtWidgets import QApplication
 

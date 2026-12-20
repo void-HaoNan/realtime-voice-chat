@@ -22,6 +22,8 @@
 """
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import re
 import threading
@@ -55,6 +57,7 @@ __all__ = [
     "InteractionPolicy",
     "PLUGIN_API_VERSION",
     "PLUGIN_FEATURE_LIVE_DANMAKU",
+    "PLUGIN_TRUSTED_PUBLIC_KEY",
     "PLUGIN_KINDS",
     "Plugin",
     "PluginConfigNamespace",
@@ -75,6 +78,7 @@ __all__ = [
     "compare_versions",
     "current_core_version",
     "normalize_version",
+    "manifest_signing_bytes",
     "parse_manifest",
     "parse_requires",
     "split_entrypoint",
@@ -103,6 +107,9 @@ PLUGIN_KINDS = ("in_process", "worker")
 #: 直播/弹幕功能默认关闭：不在功能激活迁移基线里，必须用户手动启用。
 PLUGIN_FEATURE_LIVE_DANMAKU = "live_danmaku"
 DEFAULT_OFF_FEATURES: frozenset[str] = frozenset({PLUGIN_FEATURE_LIVE_DANMAKU})
+
+#: 官方插件发布签名公钥（Ed25519，32 字节十六进制）。发布包强制验签。
+PLUGIN_TRUSTED_PUBLIC_KEY: str = "88edaf661e8a365d6eb1fef238886ddb9f5153882c2e79ad58d85b4f443d1d22"
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _MANIFEST_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -251,6 +258,20 @@ CAPABILITIES = Capability
 
 
 # ---------------------------------------------------------------- Manifest
+def manifest_signing_bytes(doc) -> bytes:
+    """待签名内容：去掉 integrity.signature 后的规范化 JSON（UTF-8）。"""
+    payload = copy.deepcopy(doc) if isinstance(doc, dict) else {}
+    integrity = payload.get("integrity")
+    if isinstance(integrity, dict):
+        integrity.pop("signature", None)
+        integrity.pop("signed", None)
+        if not integrity:
+            payload.pop("integrity", None)
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
 @dataclass(frozen=True)
 class IntegrityInfo:
     """插件包完整性信息：SHA-256 摘要 + 可选 Ed25519 签名。"""
@@ -388,6 +409,8 @@ class PluginManifest:
     integrity: IntegrityInfo = field(default_factory=IntegrityInfo)
     license: LicenseInfo = field(default_factory=LicenseInfo)
     description: str = ""
+    features: tuple[dict, ...] = ()
+    raw_doc: dict = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_dict(cls, doc) -> "PluginManifest":
@@ -407,6 +430,7 @@ class PluginManifest:
             "integrity": self.integrity.to_dict(),
             "license": license_to_dict(self.license),
             "description": self.description,
+            "features": [dict(item) for item in self.features],
         }
 
     def check_compatibility(
@@ -416,6 +440,39 @@ class PluginManifest:
         host_api_version: int = PLUGIN_API_VERSION,
     ) -> "CompatibilityResult":
         return check_compatibility(self, core_version, host_api_version=host_api_version)
+
+
+def _parse_features(value) -> tuple[dict, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise PluginManifestError("manifest 的 features 必须是数组")
+    result: list[dict] = []
+    for item in value:
+        if isinstance(item, str):
+            item = {"id": item}
+        if not isinstance(item, dict):
+            raise PluginManifestError("manifest.features 条目必须是对象")
+        fid = str(item.get("id") or "").strip()
+        if not fid or not _ID_RE.match(fid):
+            raise PluginManifestError(f"manifest.features 的 id 无效：{item.get('id')!r}")
+        name = str(item.get("name") or fid).strip() or fid
+        desc = str(item.get("desc") or "").strip()
+        raw_requires = item.get("requires") or ()
+        if not isinstance(raw_requires, (list, tuple)):
+            raise PluginManifestError(f"manifest.features.{fid}.requires 必须是数组")
+        requires = tuple(str(part).strip() for part in raw_requires if str(part).strip())
+        default_raw = item.get("default_enabled")
+        if default_raw is not None and not isinstance(default_raw, bool):
+            raise PluginManifestError(f"manifest.features.{fid}.default_enabled 必须是布尔值")
+        result.append({
+            "id": fid,
+            "name": name,
+            "desc": desc,
+            "requires": requires,
+            "default_enabled": bool(default_raw) if default_raw is not None else False,
+        })
+    return tuple(result)
 
 
 def parse_manifest(doc) -> PluginManifest:
@@ -452,6 +509,7 @@ def parse_manifest(doc) -> PluginManifest:
     except LicenseError as exc:
         raise PluginManifestError(str(exc)) from exc
     description = str(doc.get("description") or "").strip()
+    features = _parse_features(doc.get("features"))
     return PluginManifest(
         id=plugin_id,
         name=name,
@@ -465,6 +523,8 @@ def parse_manifest(doc) -> PluginManifest:
         integrity=integrity,
         license=license_info,
         description=description,
+        features=features,
+        raw_doc=copy.deepcopy(doc),
     )
 
 

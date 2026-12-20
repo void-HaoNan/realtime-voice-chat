@@ -15,7 +15,7 @@
 
 三端脚本的 `--hidden-import` 与 `scripts/verify_bundle_runtime.py::BUNDLED_APP_MODULES` 必须逐项一致（`tests/test_new_modules_packaging.py` 守卫）。当前清单：
 
-`realtime_voice_chat.gpu_gate`、`realtime_voice_chat.asr_filter`、`pet.onboarding_wizard`、`pet.voice_components`、`pet.voice_fallback`、`pet.voice_fallback_dialog`、`pet.settings_environment`、`pet.settings_draft`、`pet.settings_memory_domain`、`pet.voice_component_ui`、`pet.voice_component_consent`、`pet.provider_templates`、`pet.memory.service`、`pet.memory.store`、`pet.memory.migrate`、`pet.memory.policy`、`pet.memory.retrieval`、`pet.memory.embedding`、`pet.memory.extract`、`pet.memory.consolidate`、`pet.memory.scheduler`、`pet.memory.sinks`、`pet.memory.voice_adapter`。
+`realtime_voice_chat.gpu_gate`、`realtime_voice_chat.asr_filter`、`pet.onboarding_wizard`、`pet.voice_components`、`pet.voice_fallback`、`pet.voice_fallback_dialog`、`pet.settings_environment`、`pet.settings_draft`、`pet.settings_memory_domain`、`pet.settings_plugins_domain`、`pet.voice_component_ui`、`pet.voice_component_consent`、`pet.provider_templates`、`pet.memory.service`、`pet.memory.store`、`pet.memory.migrate`、`pet.memory.policy`、`pet.memory.retrieval`、`pet.memory.embedding`、`pet.memory.extract`、`pet.memory.consolidate`、`pet.memory.scheduler`、`pet.memory.sinks`、`pet.memory.voice_adapter`。
 
 仅 chat 变体要求（`CHAT_APP_MODULES`）：`pet.chat.ai_context`、`pet.chat.http_pool`。Windows 专属兜底：`win32ctypes.pywin32.win32cred`（keyring 后端依赖）。新增懒加载模块必须同步三端脚本与门禁清单。
 
@@ -24,6 +24,7 @@
 - `--add-data` 固定项：`assets/icon.ico`、`assets/sounds`、`assets/chat`、`assets/big_blue_fat_fish`、`pet/menu_templates`、`pet/persona_presets`、`integrations`、`resources/memory_models`（bge-small-zh int8 ONNX + tokenizer，SHA256/大小门禁）、`resources/rapidocr_models` 与 rapidocr 配置、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`TRADEMARK.md`、`THIRD_PARTY_BUNDLE.md`。
 - 产物门禁 `verify_bundle_runtime.py` 必须通过：核心运行时模块存在（缺项退出码 4）、合规文件非空、memory 模型资源通过（退出码 6）、禁止 ML 模块/目录进入冻结产物（`faster_whisper` / `ctranslate2` / `torch` / `transformers` / `qwen_asr` 等，退出码 7）、桥接插件 `integrations/dsh-pet-bridge/package.json` 零运行时依赖。
 - 三条构建脚本都校验 LICENSE / THIRD_PARTY_NOTICES.md 随包；新增第三方依赖须同步 `THIRD_PARTY_NOTICES.md` 与 `THIRD_PARTY_BUNDLE.md`（`tests/test_packaging_keyring_notices.py`、`tests/test_verify_rapidocr_models.py` 守卫）。
+- 运行期窗口图标清单（`pet/application_icon.py::APPLICATION_ICON_RELATIVE_PATH`）通过 `--add-data` 把 `assets/icon.ico` 打进三端产物，窗口/设置窗标题栏图标由 `load_application_icon()` 读取；三端脚本接线与安装器图标由 `tests/test_application_icon.py` 守卫。
 
 ### 1.3 Windows 安装器
 
@@ -43,7 +44,9 @@
 `pet/updater.py::UpdateManager` 管理两条通道，各自缓存与失败退避在 `update_channels.json`：
 
 - `app`（应用更新）：稳定版频道；启动时每次运行检查一次；自动更新默认关闭（仅空闲且语音服务未运行时执行）；安装包保留上一版用于失败恢复。
-- `plugin`（插件更新）：仅已安装且启用的插件；支持可选 Ed25519 签名校验；公开核心不 import 私有插件包，插件安装到插件目录并由 `PluginHost` 加载。
+- `plugin`（插件更新）：仅已安装且启用的插件；支持远程索引（设置「插件 → 更新与签名」的 `plugin_update_index_url`，https 地址或本地索引文件路径）与索引条目里的 `package {url, sha256, size}` 下载信息；安装/更新强制 Ed25519 签名与插件目录 SHA-256 完整性校验；公开核心不 import 私有插件包，插件安装到插件目录并由 `PluginHost` 加载。
+- 插件安装与管理：设置「插件」域提供「安装插件包…」「从文件夹安装…」、启用/停用、显式功能开关（如 `live_danmaku` 默认关闭）、运行状态/诊断/许可信息；`PluginHost` 通过 manifest 的 `features` 预声明在启动前就能展示功能目录。首次安装使用 `updater.install_plugin_package(..., allow_new=True, require_signature=True)`，旧版本目录保留用于回滚。
+- 插件签名口径：签名内容为去掉 `integrity.signature` 与 `integrity.signed` 后的 manifest 规范化 JSON（`sort_keys=True`、紧凑分隔、UTF-8）；`integrity.sha256` 覆盖插件目录内除根 `manifest.json` 外的文件内容；`integrity.algorithm` 固定为 `ed25519`；索引条目的 `package` 字段不参与 manifest 签名验证。官方公钥内置为 `pet.plugin_api.PLUGIN_TRUSTED_PUBLIC_KEY`。
 
 本地语音组件由 `voice_components` 下载/安装，不参与更新通道。
 
@@ -58,4 +61,5 @@
 - 产物缺模块（退出码 4）：检查三端 `--hidden-import` 与 `BUNDLED_APP_MODULES` 是否同步，及当前变体是否包含 `pet.chat`。
 - 合规/资源失败（退出码 6）：检查合规文件是否非空、`resources/memory_models` 是否完整、`integrations/dsh-pet-bridge/package.json` 是否零依赖。
 - ML 模块混入（退出码 7）：检查是否误装 `requirements-voice-packs.txt` 到构建环境，或添加了多余 `--collect-all`。
+- 插件显示无效/签名失败：确认 `manifest.integrity.algorithm` 为 `ed25519`、包含 `signature`、发布包由匹配私钥签名且目录文件未被改动；索引条目需提供 `package.sha256` 与可下载的 zip 包。
 - 语音组件显示未安装：确认 `component_ready()` 的路径（whisper/Qwen3 模型文件、Qwen3 运行时 torch/transformers/qwen_asr、GPT-SoVITS 目录含 `api_v2.py` 与 `runtime/python(.exe)`）。

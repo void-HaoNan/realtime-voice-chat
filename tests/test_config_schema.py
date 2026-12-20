@@ -55,6 +55,7 @@ RELOAD_WHITELIST_SNAPSHOT = frozenset(
         "voice_chat_memory_enabled",
         "update_auto_update",
         "update_channel",
+        "plugin_update_index_url",
         "chat_reply_voice_enabled",
         "chat_ui_style",
         "click_show_self_talk",

@@ -877,6 +877,7 @@ PLUGIN_ID_LIVE = 'dsh-pet-live'
 PLUGIN_FEATURE_IDS = {PLUGIN_ID_LIVE: 'live_danmaku'}
 PLUGINS_DIR_ENV = 'DSH_PET_PLUGINS_DIR'
 PLUGIN_INDEX_ENV = 'DSH_PET_PLUGIN_INDEX'
+PLUGIN_UPDATE_INDEX_CONFIG_KEY = 'plugin_update_index_url'
 PLUGIN_PUBLIC_KEY_ENV = 'DSH_PET_PLUGIN_PUBLIC_KEY'
 _PLUGIN_ID_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 _PLUGIN_VERSION_RE = re.compile(r'^\d+(?:\.\d+){0,2}$')
@@ -1014,14 +1015,9 @@ def _decode_key_material(value, expected_len: int) -> bytes | None:
 
 
 def plugin_manifest_signing_bytes(doc: dict) -> bytes:
-    """待签名内容：去掉 ``integrity.signature`` 后的规范化 JSON（UTF-8）。"""
-    payload = copy.deepcopy(doc) if isinstance(doc, dict) else {}
-    integrity = payload.get('integrity')
-    if isinstance(integrity, dict):
-        integrity.pop('signature', None)
-        if not integrity:
-            payload.pop('integrity', None)
-    return json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    """待签名内容：去掉 integrity.signature 后的规范化 JSON（UTF-8），与插件宿主同一口径。"""
+    from .plugin_api import manifest_signing_bytes
+    return manifest_signing_bytes(doc)
 
 
 def check_core_requires(core_requires, core_version: str = APP_VERSION) -> tuple[bool, str]:
@@ -1341,9 +1337,11 @@ def installed_plugin(
     return None
 
 
-def load_plugin_index(index_path: str | os.PathLike) -> list[dict]:
-    path = Path(index_path)
-    data = json.loads(path.read_text(encoding='utf-8'))
+def _parse_plugin_index_payload(data) -> list[dict]:
+    if isinstance(data, (bytes, bytearray)):
+        data = json.loads(bytes(data).decode('utf-8'))
+    elif isinstance(data, str):
+        data = json.loads(data)
     if isinstance(data, dict):
         items = data.get('plugins')
     else:
@@ -1351,6 +1349,59 @@ def load_plugin_index(index_path: str | os.PathLike) -> list[dict]:
     if not isinstance(items, list):
         raise ValueError('插件索引缺少 plugins 列表')
     return [item for item in items if isinstance(item, dict)]
+
+
+def load_plugin_index(index_path: str | os.PathLike, *, fetcher=None) -> list[dict]:
+    """读取插件索引：本地文件路径或 https URL（fetcher 可注入测试）。"""
+    if fetcher is not None:
+        return _parse_plugin_index_payload(fetcher(index_path))
+    if isinstance(index_path, (dict, list)):
+        return _parse_plugin_index_payload(index_path)
+    text = str(index_path or '').strip()
+    if not text:
+        return []
+    if text.lower().startswith(('http://', 'https://')):
+        if not text.lower().startswith('https://'):
+            raise ValueError('插件更新索引必须使用 https 地址')
+        from . import http_util
+        req = urllib.request.Request(
+            text, headers={'Accept': 'application/json', 'User-Agent': _USER_AGENT})
+        try:
+            with http_util.urlopen(req, timeout=15.0) as resp:
+                final = str(getattr(resp, 'geturl', lambda: text)() or text)
+                if not final.lower().startswith('https://'):
+                    raise ValueError('插件更新索引重定向必须保持 https')
+                raw = resp.read(_MAX_MANIFEST_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f'HTTP {exc.code}') from exc
+        if len(raw) > _MAX_MANIFEST_BYTES:
+            raise ValueError('插件更新索引过大')
+        return _parse_plugin_index_payload(raw)
+    path = Path(text)
+    data = json.loads(path.read_text(encoding='utf-8'))
+    return _parse_plugin_index_payload(data)
+
+
+def _resolve_plugin_package_url(base_source, url: str) -> str:
+    raw = str(url or '').strip()
+    if not raw:
+        return ''
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() in ('http', 'https'):
+        return raw
+    base = str(base_source or '').strip()
+    if base.lower().startswith(('http://', 'https://')):
+        return urllib.parse.urljoin(base, raw)
+    if base:
+        try:
+            base_path = Path(base)
+            if not base_path.is_absolute():
+                base_path = base_path.resolve()
+            candidate = Path(raw) if Path(raw).is_absolute() else (base_path.parent / raw)
+            return str(candidate.resolve())
+        except OSError:
+            return raw
+    return raw
 
 
 def inspect_plugin_package(package_path: str | os.PathLike) -> dict:
@@ -1493,6 +1544,9 @@ def evaluate_plugin_update(
         'update_available': False,
         'can_update': False,
         'manifest': None,
+        'package_url': '',
+        'package_sha256': '',
+        'package_size': 0,
     }
     if not installed.get('valid'):
         return {
@@ -1506,9 +1560,13 @@ def evaluate_plugin_update(
             'state': 'up_to_date',
             'message': f"插件「{plugin_id}」已安装 v{installed_version}（未配置插件更新源）",
         }
+    index_only = {'package', 'download_url', 'package_url', 'package_sha256', 'package_size'}
+    manifest_doc = {
+        key: value for key, value in candidate_doc.items() if key not in index_only
+    }
     try:
         manifest = parse_plugin_manifest(
-            candidate_doc,
+            manifest_doc,
             core_version=core_version,
             public_key=public_key,
             require_signature=require_signature,
@@ -1522,9 +1580,29 @@ def evaluate_plugin_update(
             'message': f"插件「{plugin_id}」新版本校验失败：{exc}",
         }
     latest_version = str(manifest['version'])
+    pkg = candidate_doc.get('package') if isinstance(candidate_doc.get('package'), dict) else {}
+    package_url = str(pkg.get('url') or candidate_doc.get('download_url') or candidate_doc.get('package_url') or '').strip()
+    package_sha = str(pkg.get('sha256') or candidate_doc.get('package_sha256') or '').strip().lower()
+    if package_sha and not _SHA256_RE.match(package_sha):
+        return {
+            **base,
+            'state': 'error',
+            'latest_version': latest_version,
+            'message': f"插件「{manifest['name']}」更新包 SHA256 格式无效",
+        }
+    try:
+        package_size = int(pkg.get('size') or candidate_doc.get('package_size') or 0)
+    except (TypeError, ValueError):
+        package_size = 0
+    package_fields = {
+        'package_url': package_url,
+        'package_sha256': package_sha,
+        'package_size': max(0, package_size),
+    }
     if is_newer(latest_version, installed_version):
         return {
             **base,
+            **package_fields,
             'state': 'update_available',
             'latest_version': latest_version,
             'update_available': True,
@@ -1535,11 +1613,88 @@ def evaluate_plugin_update(
         }
     return {
         **base,
+        **package_fields,
         'state': 'up_to_date',
         'latest_version': latest_version,
         'manifest': manifest,
         'message': f"插件「{manifest['name']}」已是最新版本 v{installed_version}",
     }
+
+
+def download_plugin_update(
+    url: str,
+    target_dir: str | os.PathLike,
+    *,
+    expected_sha256: str = '',
+    timeout: float = 30.0,
+) -> Path:
+    """下载插件更新包并校验包 SHA256；仅允许 https URL 或本地文件路径。"""
+    raw = str(url or '').strip()
+    if not raw:
+        raise UpdateChannelError('missing_url', '插件更新包缺少下载地址')
+    checked = str(expected_sha256 or '').strip().lower()
+    if checked and not _SHA256_RE.match(checked):
+        raise UpdateChannelError('checksum', '插件包 SHA256 格式无效')
+    parsed = urllib.parse.urlparse(raw)
+    target_root = Path(target_dir)
+    try:
+        target_root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise UpdateChannelError('cache_error', f'无法创建插件缓存目录：{exc}') from exc
+    name = _safe_filename(Path(urllib.parse.unquote(parsed.path)).name or 'plugin-update.zip')
+    if not name:
+        name = 'plugin-update.zip'
+    target = target_root / name
+    part = target.with_name(target.name + '.part')
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with open(part, 'wb') as out:
+            if parsed.scheme.lower() in ('http', 'https'):
+                if parsed.scheme.lower() != 'https':
+                    raise UpdateChannelError('invalid_url', '插件更新包必须使用 https 地址')
+                from . import http_util
+                req = urllib.request.Request(raw, headers={'User-Agent': _USER_AGENT})
+                with http_util.urlopen(req, timeout=timeout) as resp:
+                    final = str(getattr(resp, 'geturl', lambda: raw)() or raw)
+                    if not final.lower().startswith('https://'):
+                        raise UpdateChannelError('invalid_url', '插件更新包重定向必须保持 https')
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > _MAX_PLUGIN_ARCHIVE_BYTES:
+                            raise UpdateChannelError('too_large', '插件更新包过大')
+                        digest.update(chunk)
+                        out.write(chunk)
+            elif parsed.scheme.lower() in ('', 'file') or Path(raw).is_file():
+                source = Path(urllib.parse.unquote(parsed.path)) if parsed.scheme.lower() == 'file' else Path(raw)
+                if not source.is_file():
+                    raise UpdateChannelError('missing', f'找不到插件更新包：{source}')
+                if source.stat().st_size > _MAX_PLUGIN_ARCHIVE_BYTES:
+                    raise UpdateChannelError('too_large', '插件更新包过大')
+                with open(source, 'rb') as handle:
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        digest.update(chunk)
+                        out.write(chunk)
+            else:
+                raise UpdateChannelError('invalid_url', '插件更新包地址必须是 https URL 或本地文件')
+        if checked and digest.hexdigest().lower() != checked:
+            raise UpdateChannelError('checksum', '插件包 SHA256 校验失败')
+        os.replace(part, target)
+        return target
+    except Exception:
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def install_plugin_package(
@@ -1555,11 +1710,13 @@ def install_plugin_package(
     signature: str | None = None,
     expected_sha256: str | None = None,
     force: bool = False,
+    allow_new: bool = False,
+    require_enabled: bool = True,
 ) -> dict:
     """更新已安装且已启用的插件到 ``plugins/<id>/<version>/``。
 
-    - 只更新已安装/已启用的插件（未安装或未启用直接拒绝，不改动任何目录）；
-    - 校验 manifest 的 license / API 版本 / core 兼容 / 签名；
+    - 默认只更新已安装/已启用的插件；allow_new 允许首次安装，require_enabled=False 允许更新停用插件；
+    - 校验 manifest 的 license / API 版本 / core 兼容 / 签名与目录完整性；
     - 仅使用 stdlib 解压/换目录，保留旧版本目录，绝不 import 插件代码。
     """
     if plugins_dir is None and plugins_root is not None:
@@ -1604,24 +1761,28 @@ def install_plugin_package(
         public_key=public_key,
         require_signature=require_signature,
     )
-    if existing is None:
-        raise UpdateChannelError('not_installed', f"插件「{manifest['name']}」尚未安装，仅支持更新已安装插件")
-    if not plugin_enabled(plugin_id, config=config, plugins_root=root, enabled_ids=enabled_ids):
-        raise UpdateChannelError('plugin_disabled', f"插件「{manifest['name']}」未启用，跳过更新")
-    installed_version = str(existing.get('version') or '')
     new_version = str(manifest['version'])
-    if not force and not is_newer(new_version, installed_version):
-        return {
-            'ok': True,
-            'status': 'up_to_date',
-            'plugin_id': plugin_id,
-            'version': installed_version,
-            'latest_version': new_version,
-            'previous_version': installed_version,
-            'dir': str(existing.get('dir') or ''),
-            'message': f"插件「{manifest['name']}」已是最新版本 v{installed_version}",
-            'manifest': manifest,
-        }
+    if existing is None:
+        if not allow_new:
+            raise UpdateChannelError('not_installed', f"插件「{manifest['name']}」尚未安装，仅支持更新已安装插件")
+        installed_version = ''
+    else:
+        if require_enabled and not plugin_enabled(
+                plugin_id, config=config, plugins_root=root, enabled_ids=enabled_ids):
+            raise UpdateChannelError('plugin_disabled', f"插件「{manifest['name']}」未启用，跳过更新")
+        installed_version = str(existing.get('version') or '')
+        if not force and not is_newer(new_version, installed_version):
+            return {
+                'ok': True,
+                'status': 'up_to_date',
+                'plugin_id': plugin_id,
+                'version': installed_version,
+                'latest_version': new_version,
+                'previous_version': installed_version,
+                'dir': str(existing.get('dir') or ''),
+                'message': f"插件「{manifest['name']}」已是最新版本 v{installed_version}",
+                'manifest': manifest,
+            }
     target_parent = root / plugin_id
     target = target_parent / new_version
     staging_root = root / '.staging'
@@ -1647,6 +1808,18 @@ def install_plugin_package(
                 'invalid_package',
                 f"插件包内清单与声明不一致（{staged_manifest['id']}@{staged_manifest['version']} "
                 f"≠ {plugin_id}@{new_version}）")
+        expected_dir_sha = str((staged_manifest.get('integrity') or {}).get('sha256') or '').strip().lower()
+        if require_signature and not expected_dir_sha:
+            raise UpdateChannelError('invalid_manifest', '插件清单缺少 integrity.sha256')
+        if expected_dir_sha:
+            try:
+                from .plugin_host import compute_plugin_sha256
+                actual_dir_sha = compute_plugin_sha256(staging)
+            except Exception as exc:
+                raise UpdateChannelError('invalid_package', f'插件包内容校验失败：{exc}') from exc
+            if actual_dir_sha != expected_dir_sha:
+                raise UpdateChannelError(
+                    'invalid_package', '插件包内容 SHA256 与 manifest.integrity.sha256 不一致')
         entrypoint = str(staged_manifest.get('entrypoint') or '')
         if entrypoint:
             try:
@@ -1692,6 +1865,18 @@ def install_plugin_package(
             except OSError:
                 pass
         raise
+    if existing is None:
+        return {
+            'ok': True,
+            'status': 'installed',
+            'plugin_id': plugin_id,
+            'version': new_version,
+            'latest_version': new_version,
+            'previous_version': '',
+            'dir': str(target),
+            'message': f"插件「{manifest['name']}」已安装 v{new_version}",
+            'manifest': manifest,
+        }
     return {
         'ok': True,
         'status': 'updated',
@@ -1716,6 +1901,7 @@ def plugin_updates(
     public_key: str | None = None,
     require_signature: bool = False,
     enabled_ids=None,
+    fetcher=None,
 ) -> dict:
     """检查已安装插件的更新状态（仅已启用插件参与更新）。"""
     if plugins_dir is None and plugins_root is not None:
@@ -1736,11 +1922,15 @@ def plugin_updates(
             'message': '未安装插件，无需更新',
             'items': [],
         }
-    resolved_index = index_path or os.environ.get(PLUGIN_INDEX_ENV, '')
+    resolved_index = index_path
+    if not resolved_index:
+        resolved_index = _config_get(config, PLUGIN_UPDATE_INDEX_CONFIG_KEY, '')
+    if not resolved_index:
+        resolved_index = os.environ.get(PLUGIN_INDEX_ENV, '')
     candidates: dict[str, dict] = {}
     if resolved_index:
         try:
-            for doc in load_plugin_index(resolved_index):
+            for doc in load_plugin_index(resolved_index, fetcher=fetcher):
                 candidate_id = str(doc.get('id') or '').strip()
                 if candidate_id:
                     candidates[candidate_id] = doc
@@ -1783,7 +1973,10 @@ def plugin_updates(
             public_key=public_key,
             require_signature=require_signature,
         )
-        items.append({**base, **{k: v for k, v in evaluated.items() if k != 'plugin_id'}})
+        merged = {**base, **{k: v for k, v in evaluated.items() if k != 'plugin_id'}}
+        if merged.get('package_url'):
+            merged['package_url'] = _resolve_plugin_package_url(resolved_index, merged['package_url'])
+        items.append(merged)
     available = [item for item in items if item['state'] == 'update_available']
     errors = [item for item in items if item['state'] in ('error', 'incompatible')]
     if available:
@@ -1936,6 +2129,8 @@ class UpdateManager:
         core_version: str | None = None,
         public_key: str | None = None,
         require_plugin_signature: bool = False,
+        plugin_fetcher: Callable[..., object] | None = None,
+        plugin_downloader: Callable[..., str | os.PathLike] | None = None,
     ):
         normalized_channel = str(channel or STABLE_CHANNEL).strip().lower() or STABLE_CHANNEL
         if normalized_channel != STABLE_CHANNEL:
@@ -1953,6 +2148,8 @@ class UpdateManager:
         self.core_version = str(core_version or APP_VERSION)
         self.public_key = public_key
         self.require_plugin_signature = bool(require_plugin_signature)
+        self._plugin_fetcher = plugin_fetcher
+        self._plugin_downloader = plugin_downloader or download_plugin_update
         self._clock = clock or time.time
         self._app_fetcher = app_fetcher or (
             lambda timeout=5.0: latest_release(timeout=timeout, channel=STABLE_CHANNEL))
@@ -2168,6 +2365,7 @@ class UpdateManager:
             public_key=self.public_key,
             require_signature=self.require_plugin_signature,
             enabled_ids=kwargs.get('enabled_ids'),
+            fetcher=self._plugin_fetcher,
         )
         state = str(summary.get('state') or 'up_to_date')
         return UpdateChannelStatus(
@@ -2218,6 +2416,35 @@ class UpdateManager:
         result = install_plugin_package(package_path, **kwargs)
         self.invalidate(PLUGIN_CHANNEL)
         return result
+
+    def update_plugin_from_item(self, item=None, **kwargs) -> dict:
+        """按插件索引条目下载并更新（远程更新源）。"""
+        if not isinstance(item, dict):
+            status = self.check(PLUGIN_CHANNEL)
+            details = status.details if isinstance(status.details, dict) else {}
+            items = details.get('items') if isinstance(details.get('items'), list) else []
+            item = next(
+                (entry for entry in items
+                 if isinstance(entry, dict) and entry.get('state') == 'update_available'
+                 and entry.get('package_url')),
+                None,
+            )
+        if not isinstance(item, dict):
+            raise UpdateChannelError('no_update', '没有可远程更新的插件')
+        url = str(item.get('package_url') or '').strip()
+        if not url:
+            raise UpdateChannelError('no_package', '插件索引未提供更新包下载地址')
+        expected = str(item.get('package_sha256') or '').strip().lower()
+        cache = self.cache_dir / 'plugin-updates'
+        try:
+            downloaded = self._plugin_downloader(url, cache, expected_sha256=expected)
+        except UpdateChannelError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise UpdateChannelError('download_failed', f'下载插件更新包失败：{exc}') from exc
+        if expected:
+            kwargs.setdefault('expected_sha256', expected)
+        return self.update_plugin(downloaded, **kwargs)
 
     def auto_update(self, *, idle: bool, service_running: bool, **kwargs) -> dict:
         kwargs.setdefault('config', self.config)

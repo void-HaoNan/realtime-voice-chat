@@ -568,7 +568,8 @@ def test_ed25519_rfc8032_vector_and_signature_integration(tmp_path):
     plugins_dir = tmp_path / "plugins"
     marker = tmp_path / "started.txt"
     plugin_dir, sha = _make_plugin(plugins_dir, source=_basic_source(marker))
-    signature = _ed_sign(seed, sha.encode("ascii")).hex()
+    unsigned_doc = _manifest_doc(integrity={"sha256": sha})
+    signature = _ed_sign(seed, host_mod.manifest_signing_bytes(unsigned_doc)).hex()
     manifest_doc = _manifest_doc(integrity={"sha256": sha, "signature": signature})
     _rewrite_manifest(plugin_dir, manifest_doc)
 
