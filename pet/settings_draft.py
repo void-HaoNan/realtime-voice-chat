@@ -122,6 +122,35 @@ def reset_baseline(dialog) -> None:
     refresh_save_button(dialog)
 
 
+def mark_saved(dialog, row_keys) -> None:
+    """把指定行的基线条目替换为当前值（这些行已即时落盘成功）。
+
+    其它未保存改动照常标脏；调用方只在落盘成功后调用本函数。
+    ``row_keys`` 是行键（``SettingRow`` 的 objectName 去掉 ``settingRow_`` 前缀）。
+    """
+    if not shiboken6.isValid(dialog):
+        return
+    baseline = getattr(dialog, _BASELINE_ATTR, None)
+    if baseline is None:
+        return
+    wanted = {f"settingRow_{key}" for key in row_keys}
+    pages = _live_pages(dialog)
+    current: dict[str, tuple] = {}
+    for row in dialog.findChildren(SettingRow):
+        if not shiboken6.isValid(row) or not _row_is_mounted(row, pages):
+            continue
+        name = row.objectName()
+        if name in wanted:
+            current[name] = tuple(_iter_editable_controls(row.control))
+    if not current:
+        return
+    entries = [(name, values) for name, values in baseline if name not in current]
+    entries.extend(current.items())
+    entries.sort(key=lambda item: item[0])
+    setattr(dialog, _BASELINE_ATTR, tuple(entries))
+    refresh_save_button(dialog)
+
+
 def has_unsaved_changes(dialog) -> bool:
     """当前控件值是否与基线不同；尚未建立基线时视为干净。"""
     if not shiboken6.isValid(dialog):

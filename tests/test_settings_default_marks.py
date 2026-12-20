@@ -499,3 +499,19 @@ def test_default_values_come_from_config_itself(tmp_path):
     """默认值只有 Config 一份：本刀的表只登记路径，不抄默认值。"""
     empty = Config(base=tmp_path / "empty")
     assert settings_default_marks._config_default_data() == empty._initial_data()
+
+
+def test_immediate_save_row_stops_being_dirty_after_toggle(env):
+    """即时写盘行：落盘成功后草稿基线跟着更新，不再误报「有未保存修改」。"""
+    from pet import settings_draft
+
+    dialog, cfg, _tmp = env
+    row = _row(dialog, "click_sound")
+    _reveal(dialog, row)
+    assert settings_draft.refresh_save_button(dialog) is False
+
+    row.control.setChecked(False)
+    app.processEvents()
+    assert cfg.get("click_sound_enabled") is False, "即时写盘"
+    assert settings_draft.has_unsaved_changes(dialog) is False
+    assert settings_draft.refresh_save_button(dialog) is False

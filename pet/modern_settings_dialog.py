@@ -1536,19 +1536,23 @@ class ModernSettingsDialog(QDialog):
 
         写盘前先 reload（同 ``_write_config``）：``Config.save()`` 落的是整份内存
         视图，而设置默认跑在独立进程里，内存快照从启动起就陈旧——不重读就会把
-        设置窗开着期间外部（托盘/主进程）改过的其他键一起盖回去。
+        设置窗开着期间外部（托盘/主进程）改过的其他键一起盖回去。落盘成功后把该行
+        的草稿基线更新为当前值（不再误报「有未保存修改」）。
         """
         self.config.reload()
         agent_cfg = dict(self.config.get("agent_link", {}))
         agent_cfg["sound_enabled"] = bool(checked)
         self.config.set("agent_link", agent_cfg)
-        self.config.save()
+        if self.config.save():
+            settings_draft.mark_saved(self, ("agent_sound_enabled",))
 
     def _apply_click_sound_enabled_now(self, checked: bool) -> None:
         """点击音效开关即时生效，不等对话框关闭（写盘前 reload，理由同上）。"""
         self.config.reload()
         self.config.set("click_sound_enabled", bool(checked))
-        self.config.save()
+        saved = self.config.save()
+        if saved:
+            settings_draft.mark_saved(self, ("click_sound",))
         if bool(checked):
             # 开启后立即预热，保证不关闭对话框直接试听/点击也有声音。
             warm_click_sound_effects(
