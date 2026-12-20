@@ -2415,10 +2415,13 @@ class ModernSettingsDialog(QDialog):
         # 节日提醒设置页写回（仅写 festival_reminder_* / festival_custom_* 10 键）
         if self.festival_page is not None:
             self.festival_page.apply_to_config()
-        # 「模型与 API」域写回：识别/合成服务键 + 豆包密钥（只进钥匙串）；只要页面
-        # 构造了（voice_chat 或 voice 激活）就写，报时共用同一套合成配置。
+        # 「模型与 API」域写回：合成服务键 + 豆包密钥（只进钥匙串）——语音报时与语音对话
+        # 共享，页面构造了（voice_chat 或 voice 激活）就写；识别服务键归语音对话模块，
+        # 仅其激活时写回（只开报时的用户不再被写识别键）。
         if self.voice_chat_page is not None:
-            self.voice_chat_page.apply_model_to_config()
+            self.voice_chat_page.apply_tts_to_config()
+            if _fa.is_active("voice_chat"):
+                self.voice_chat_page.apply_asr_to_config()
         # 「语音对话」域写回：激活态只写行为键（开关/音量/设备/弹幕/断句）；
         # 未激活态没有任何 voice_chat_* 行为键可写——那一个「启用语音对话」开关改的是
         # 功能页的 pending 集（下方统一写回），绝不写行为配置键。

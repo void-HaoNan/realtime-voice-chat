@@ -15,9 +15,9 @@
 - 未激活态：域页**只有一行**「启用语音对话」开关 + 重启生效说明，不放别的设置行
   （没激活的模块不摆半套设置：看着能用、点下去全不生效才是误导）。
 
-**写回**：激活态调 ``voice_chat_page.apply_behavior_to_config()``（只写行为键；识别/合成
-服务键由对话框统一调 ``apply_model_to_config()`` 写回「模型与 API」域；云密钥进钥匙串不进
-config）。未激活态**不直接写 config**：``feature_activation`` 的「下次启动」
+**写回**：激活态调 ``voice_chat_page.apply_behavior_to_config()``（只写行为键；识别服务键
+由对话框按模块归属调 ``apply_asr_to_config()``、合成服务键调 ``apply_tts_to_config()``
+写回「模型与 API」域；云密钥进钥匙串不进 config）。未激活态**不直接写 config**：``feature_activation`` 的「下次启动」
 集在整个设置窗里只有一份真值——功能页的 staged pending 集（``settings_features``），
 本域只是那个开关的第二个界面：拨这里的开关立刻改功能页的 pending（卡片同步），落盘由
 功能页的统一写回（``FeaturesPage.write_to_config``）完成——同一套语义：只加/删

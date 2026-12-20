@@ -125,7 +125,7 @@ def test_user_can_override_model_weights_and_reference_and_save_roundtrip():
         page.tts_ref_text_edit.setPlainText("这是一段逐字对齐的参考文本。")
         page.tts_service_dir_edit.setText("D:/GPT-SoVITS")
         page.tts_url_edit.setText("http://127.0.0.1:9880")
-        page.apply_model_to_config()
+        page.apply_tts_to_config()
         assert cfg.data["voice_chat_tts_model_gpt"] == "D:/GPT-SoVITS/GPT_weights/voice.ckpt"
         assert cfg.data["voice_chat_tts_model_sovits"] == "D:/GPT-SoVITS/SoVITS_weights/voice.pth"
         assert cfg.data["voice_chat_tts_ref_audio"] == "D:/GPT-SoVITS/ref.wav"

@@ -14,7 +14,7 @@
 
 行为类设置（人设、场景扮演、系统通知、朗读、对话窗口、记忆）留在「AI 与对话」；语音对话的
 开关/音量/设备/弹幕/断句留在「语音对话」。本模块只做域页装配，保存由对话框统一接线
-（``voice_chat_page.apply_model_to_config()`` 与 ``ai_page.save()``）。
+（``voice_chat_page.apply_tts_to_config()`` / ``apply_asr_to_config()`` 与 ``ai_page.save()``；识别分区仅 ``voice_chat`` 激活时挂出）。
 """
 
 from __future__ import annotations
@@ -151,9 +151,11 @@ def _build_asr_section(content: QWidget, dialog, claim) -> QWidget | None:
     page = getattr(dialog, "voice_chat_page", None)
     if page is None:
         return None
+    # 行照常 claim（防掉「待分类」并保有控件），但识别分区只归语音对话模块：
+    # 只开「语音报时」时不挂出，也不写回识别键。
     primary_rows = claim(*ASR_PRIMARY_ROW_KEYS)
     extra_rows = claim(*ASR_EXTRA_ROW_KEYS)
-    if not primary_rows:
+    if not primary_rows or not _fa.is_active("voice_chat"):
         return None
     section = SettingsSection("语音识别", primary_rows, content)
     banner = LocalAsrStatusBanner(dialog.config, parent=section)

@@ -106,6 +106,27 @@ class FeatureSpec:
 MENU_LESS_FEATURES = frozenset({"file_interpret", "stream_capture", "cross_screen"})
 
 
+#: 合成配置与显卡探测缓存：语音报时（voice）与语音对话（voice_chat）**共享**——
+#: 任一激活即显示与写回（见 pet/settings_model_api.py 与 modern_settings_dialog._write_config）。
+#: 识别配置（voice_chat_asr_*）不在此列：它只归 voice_chat。
+SHARED_SPEECH_CONFIG_KEYS: tuple[str, ...] = (
+    "voice_chat_tts_backend",
+    "voice_chat_tts_url",
+    "voice_chat_tts_model_gpt",
+    "voice_chat_tts_model_sovits",
+    "voice_chat_tts_ref_audio",
+    "voice_chat_tts_ref_text",
+    "voice_chat_tts_language",
+    "voice_chat_tts_voice",
+    "voice_chat_tts_autostart",
+    "voice_chat_tts_service_dir",
+    "voice_chat_hw_gpu_name",
+    "voice_chat_hw_vram_mb",
+    "voice_chat_hw_local_recommended",
+    "voice_chat_hw_nvidia50",
+)
+
+
 # ---------------------------------------------------------------- 模块清单
 # 证据格式：`文件:行号`，全部取自 ENTRY-INVENTORY.md（2026-10-21 调查）。
 # 行号会随代码漂移，所以这里只作为「从哪来的」的索引，不作为断言来源——
@@ -254,6 +275,7 @@ FEATURES: dict[str, FeatureSpec] = {
             "click_show_self_talk",
             "self_talk_voice_precache_enabled",
             "self_talk_texts",
+            *SHARED_SPEECH_CONFIG_KEYS,
         ),
         needs_network=True,  # 合成线程按所选后端访问网络或本机 GPT-SoVITS 服务
         needs_paid=False,
@@ -288,22 +310,9 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chat_asr_autostart",
             "voice_chat_asr_model_dir",
             "voice_chat_asr_device",
-            "voice_chat_tts_backend",
-            "voice_chat_tts_url",
-            "voice_chat_tts_model_gpt",
-            "voice_chat_tts_model_sovits",
-            "voice_chat_tts_ref_audio",
-            "voice_chat_tts_ref_text",
-            "voice_chat_tts_language",
-            "voice_chat_tts_voice",
-            "voice_chat_tts_autostart",
-            "voice_chat_tts_service_dir",
+            *SHARED_SPEECH_CONFIG_KEYS,
             "voice_chat_local_retry_asr",
             "voice_chat_local_retry_tts",
-            "voice_chat_hw_gpu_name",
-            "voice_chat_hw_vram_mb",
-            "voice_chat_hw_local_recommended",
-            "voice_chat_hw_nvidia50",
             "voice_chat_input_device",
             "voice_chat_output_device",
             "voice_chat_interrupt_enabled",

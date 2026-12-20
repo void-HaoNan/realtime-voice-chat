@@ -153,7 +153,9 @@ def test_apply_writes_every_key(make_page):
     page.endpoint_long_ms_spin.setValue(520)
     page.endpoint_rms_spin.setValue(420)
 
-    page.apply_to_config()
+    page.apply_asr_to_config()
+    page.apply_tts_to_config()
+    page.apply_behavior_to_config()
 
     assert cfg.data["voice_chat_enabled"] is True
     assert cfg.data["voice_chat_interrupt_enabled"] is False
@@ -199,7 +201,7 @@ def test_apply_keeps_values_of_hidden_rows(make_page):
     QApplication.processEvents()
     assert not page.rows["voice_chat_tts_model_gpt"].isVisible()
 
-    page.apply_to_config()
+    page.apply_tts_to_config()
     assert cfg.data["voice_chat_tts_model_gpt"] == "D:/keep/gpt.ckpt"
     assert cfg.data["voice_chat_tts_ref_audio"] == "D:/keep/ref.wav"
 
@@ -278,7 +280,7 @@ def test_secret_is_written_to_keychain_not_config(make_page, monkeypatch):
     page, cfg = make_page()
 
     page.secret_edit.setText("sk-plain-text")
-    page.apply_to_config()
+    page.apply_tts_to_config()
 
     assert saved == {settings_page.DOUBAO_KEY_REF: "sk-plain-text"}
     assert settings_page.DOUBAO_KEY_REF not in cfg.data
@@ -297,7 +299,7 @@ def test_blank_secret_does_not_touch_saved_value(make_page, monkeypatch):
     page, _ = make_page()
 
     page.secret_edit.clear()
-    page.apply_to_config()
+    page.apply_tts_to_config()
 
     assert calls == [], "留空 = 不改动已保存的凭据"
 
@@ -498,7 +500,7 @@ def test_asr_language_options_follow_backend_and_hint(make_page):
     assert qwen_codes == ["zh", "en", "ja"]
     assert "中文、英语、日语" in page.rows["voice_chat_asr_language"].hint_label.text()
     page.asr_language_select.setCurrentData("ja")
-    page.apply_model_to_config()
+    page.apply_asr_to_config()
     assert cfg.data["voice_chat_asr_language"] == "ja"
 
     page.asr_backend_select.setCurrentData("doubao_cloud")
@@ -518,7 +520,7 @@ def test_tts_language_options_are_complete_and_follow_backend(make_page):
     assert cloud_codes == ["zh", "en", "ja"]
     assert page.rows["voice_chat_tts_language"].hint_label.text() == "支持中文、英语、日语。"
     page.tts_language_select.setCurrentData("ja")
-    page.apply_model_to_config()
+    page.apply_tts_to_config()
     assert cfg.data["voice_chat_tts_language"] == "ja"
 
     page.tts_backend_select.setCurrentData("gpt_sovits")
@@ -528,7 +530,7 @@ def test_tts_language_options_are_complete_and_follow_backend(make_page):
     assert "GPT-SoVITS" in page.rows["voice_chat_tts_language"].hint_label.text()
     assert page.tts_language_select.currentData() == "ja"
     page.tts_language_select.setCurrentData("ja")
-    page.apply_model_to_config()
+    page.apply_tts_to_config()
     assert cfg.data["voice_chat_tts_language"] == "ja"
 
 
@@ -536,7 +538,7 @@ def test_saved_legacy_dialect_code_falls_back_to_chinese(make_page):
     page, cfg = make_page({"voice_chat_tts_language": "zh-cn-x-beijing"})
     assert page.tts_language_select.currentData() == "zh"
     assert page.tts_language_select.currentText() == "中文"
-    page.apply_model_to_config()
+    page.apply_tts_to_config()
     assert cfg.data["voice_chat_tts_language"] == "zh"
 
 
@@ -653,17 +655,34 @@ def test_legacy_llm_key_ui_removed_and_not_written(make_page, monkeypatch):
 
 
 def test_apply_split_model_and_behavior_keys(make_page):
-    """保存拆分：行为键与模型键各归各的入口；apply_to_config 仍兼容两者都写。"""
+    """保存拆分：行为 / 识别 / 合成各归各的入口；apply_to_config 只写行为键。"""
     page, cfg = make_page()
     page.enabled_check.setChecked(True)
     page.asr_url_edit.setText("http://127.0.0.1:8001")
+    page.tts_voice_edit.setText("voice-x")
     page.apply_behavior_to_config()
     assert cfg.data["voice_chat_enabled"] is True
     assert "voice_chat_asr_url" not in cfg.data
+    assert "voice_chat_tts_voice" not in cfg.data
 
     page, cfg2 = make_page()
     page.asr_url_edit.setText("http://127.0.0.1:8001")
-    page.apply_model_to_config()
+    page.apply_asr_to_config()
     assert cfg2.data["voice_chat_asr_url"] == "http://127.0.0.1:8001"
     assert "voice_chat_enabled" not in cfg2.data
+    assert "voice_chat_tts_voice" not in cfg2.data
+
+    page, cfg3 = make_page()
+    page.tts_voice_edit.setText("voice-x")
+    page.apply_tts_to_config()
+    assert cfg3.data["voice_chat_tts_voice"] == "voice-x"
+    assert "voice_chat_asr_url" not in cfg3.data
+    assert "voice_chat_enabled" not in cfg3.data
+
+    page, cfg4 = make_page()
+    page.asr_url_edit.setText("http://127.0.0.1:8001")
+    page.tts_voice_edit.setText("voice-x")
+    page.apply_to_config()
+    assert "voice_chat_asr_url" not in cfg4.data, "apply_to_config 不再写识别键"
+    assert "voice_chat_tts_voice" not in cfg4.data, "apply_to_config 不再写合成键"
     page.close()

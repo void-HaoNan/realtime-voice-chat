@@ -1962,6 +1962,9 @@ def test_voice_chat_domain_inactive_shows_only_the_activate_row(tmp_path, monkey
         model_page = _domain_page(dlg, "模型与 API")
         assert model_page is not None
         assert model_page.findChild(SettingRow, "settingRow_voice_chat_tts_backend") is not None
+        # 识别分区只归语音对话模块：行照常认领（仍在对话框里），但不挂出
+        assert model_page.findChild(SettingRow, "settingRow_voice_chat_asr_backend") is None
+        assert dlg.findChild(SettingRow, "settingRow_voice_chat_asr_backend") is not None
         # 行键不是配置键：默认值标记链（「行键即顶层键」回落）不会把它当 config 键
         marked = {r.objectName() for r, _c, _d in getattr(dlg, "_default_mark_rows", ())}
         assert "settingRow_voice_chat_activate" not in marked
@@ -1970,6 +1973,25 @@ def test_voice_chat_domain_inactive_shows_only_the_activate_row(tmp_path, monkey
         written = set(writes)
         assert not (_VOICE_BEHAVIOR_KEYS & written), "未激活态绝不写语音对话行为键"
         assert "feature_activation" not in written, "开关没动过，激活集一个字都不许碰"
+        assert not [k for k in written if k.startswith("voice_chat_asr_")], (
+            "只开语音报时：识别键一个字都不写")
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
+def test_voice_chat_active_save_writes_asr_and_tts(tmp_path, monkeypatch):
+    """激活态：识别与合成键都写回（识别归语音对话，合成与报时共享）。"""
+    _freeze_with_voice_chat()
+    app, dlg = _build_dialog(tmp_path, monkeypatch)
+    try:
+        writes = _write_keys(dlg, monkeypatch)
+        assert dlg._write_config()
+        written = set(writes)
+        assert "voice_chat_asr_backend" in written
+        assert "voice_chat_asr_language" in written
+        assert "voice_chat_tts_backend" in written
+        assert "voice_chat_tts_voice" in written
     finally:
         dlg.close()
         app.processEvents()
@@ -2021,7 +2043,7 @@ def test_voice_chat_activate_toggle_stages_activation_without_config_keys(tmp_pa
 def test_every_action_and_key_has_single_owner():
     """菜单动作与配置键的归属必须唯一——同一入口归两个模块是门控漂移的开始。"""
     from pet.context_menus.registry import MENU_ACTIONS
-    from pet.features import FEATURES
+    from pet.features import FEATURES, SHARED_SPEECH_CONFIG_KEYS
 
     action_owners: dict[str, str] = {}
     for spec in FEATURES.values():
@@ -2033,11 +2055,17 @@ def test_every_action_and_key_has_single_owner():
     for action_id in action_owners:
         assert action_id in MENU_ACTIONS.ids, f"清单登记了注册表不存在的动作: {action_id}"
     key_owners: dict[str, str] = {}
+    shared = set(SHARED_SPEECH_CONFIG_KEYS)
     for spec in FEATURES.values():
         for key in spec.config_keys:
+            if key in shared:
+                continue  # 合成/显卡探测键：语音报时与语音对话共享（消费方定归属）
             assert key not in key_owners, (
                 f"配置键 {key} 同时归 {key_owners.get(key)} 与 {spec.id}")
             key_owners[key] = spec.id
+    for key in shared:
+        owners = [spec.id for spec in FEATURES.values() if key in spec.config_keys]
+        assert owners == ["voice", "voice_chat"], f"共享键 {key} 的声明方异常：{owners}"
 
 
 #: 永远不被门控的核心动作白名单（ds 目录化排查 4.3 节登记的守卫盲区）：

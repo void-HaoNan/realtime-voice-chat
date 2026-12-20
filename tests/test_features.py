@@ -341,6 +341,17 @@ def test_voice_chat_feature_config_keys_match_config_defaults():
     assert "hotkey_voice_chat" in Config._initial_data()
 
 
+def test_shared_speech_keys_are_declared_by_voice_and_voice_chat():
+    """合成/显卡探测键由两个模块共享声明（消费方定归属）。"""
+    from pet.features import SHARED_SPEECH_CONFIG_KEYS
+
+    assert SHARED_SPEECH_CONFIG_KEYS
+    assert all(key.startswith(("voice_chat_tts_", "voice_chat_hw_"))
+               for key in SHARED_SPEECH_CONFIG_KEYS)
+    assert set(SHARED_SPEECH_CONFIG_KEYS) <= set(FEATURES["voice"].config_keys)
+    assert set(SHARED_SPEECH_CONFIG_KEYS) <= set(FEATURES["voice_chat"].config_keys)
+
+
 def test_feature_top_level_config_keys_exist_in_config_defaults():
     from pet.config import Config
 

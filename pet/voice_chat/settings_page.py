@@ -14,9 +14,10 @@
 service ``dsh-pet-standalone``）。输入框只做一次性投递，保存后立即清空、从不回显已存的
 密钥；行提示只说「已保存 / 还没设置 / 没能保存上」。
 
-本页按「行为 / 模型服务」拆成两组行：``apply_behavior_to_config()`` 写开关/设备等
-行为键（由「语音对话」域调用）；``apply_model_to_config()`` 写识别/合成服务键与豆包密钥
-（由「模型与 API」域调用）；``apply_to_config()`` 保留为独立页兼容入口（两者都调）。
+本页按「行为 / 识别 / 合成」拆成三组行：``apply_behavior_to_config()`` 写开关/设备等
+行为键（由「语音对话」域调用）；``apply_asr_to_config()`` 写识别服务键（归语音对话模块，
+仅其激活时由对话框写回）；``apply_tts_to_config()`` 写合成服务键与豆包密钥（语音报时与
+语音对话共享，页面存在即写回）；``apply_to_config()`` 只写行为键。
 人设提示词与模型 API Key 分别归「AI 与对话 · 人设」和「模型与 API · 对话模型」，本页
 不再有重复入口。
 
@@ -791,12 +792,11 @@ class VoiceChatSettingsPage(QWidget):
         self._refresh_hw_recommendation()
 
     def apply_to_config(self) -> None:
-        """独立页兼容入口：模型/服务键 + 行为键一起写回。"""
-        self.apply_model_to_config()
+        """独立页兼容入口：只写行为键（识别/合成服务键由对话框按模块归属写回）。"""
         self.apply_behavior_to_config()
 
-    def apply_model_to_config(self) -> None:
-        """「模型与 API」域写回：识别/合成服务参数 + 豆包云密钥（只进钥匙串）。"""
+    def apply_asr_to_config(self) -> None:
+        """「模型与 API · 语音识别」写回：识别服务键（归语音对话模块）。"""
         if self.config is None:
             return
         set_value = self.config.set
@@ -808,6 +808,12 @@ class VoiceChatSettingsPage(QWidget):
         set_value("voice_chat_asr_autostart", self.asr_autostart_check.isChecked())
         set_value("voice_chat_asr_model_dir", self.asr_model_dir_edit.text().strip())
         set_value("voice_chat_asr_device", self.asr_device_select.currentData() or "auto")
+
+    def apply_tts_to_config(self) -> None:
+        """「模型与 API · 语音合成」写回：合成服务键 + 豆包云密钥（只进钥匙串）。"""
+        if self.config is None:
+            return
+        set_value = self.config.set
 
         set_value("voice_chat_tts_backend", self.tts_backend_select.currentData() or DEFAULT_TTS_BACKEND)
         set_value("voice_chat_tts_url", self.tts_url_edit.text().strip())
