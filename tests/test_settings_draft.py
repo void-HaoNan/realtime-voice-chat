@@ -187,3 +187,59 @@ def test_mark_saved_clears_dirty_for_that_row_only(tmp_path, monkeypatch):
     finally:
         dialog.close()
         _qapp().processEvents()
+
+
+def test_sync_rows_with_prefix_updates_only_plugin_rows(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+    from pet.settings_widgets import SettingRow, ToggleSwitch
+
+    dialog = _dialog(tmp_path, monkeypatch)
+    page = QWidget()
+    layout = QVBoxLayout(page)
+    toggle = ToggleSwitch(page)
+    toggle.setChecked(False)
+    row = SettingRow("plugin/demo/0/flag", "插件开关", "", toggle, page)
+    layout.addWidget(row)
+    dialog.pages.addWidget(page)
+    try:
+        assert dialog.pages.isAncestorOf(row)
+        # 新出现的 plugin 行未进基线 → 视为未保存
+        assert settings_draft.has_unsaved_changes(dialog) is True
+        settings_draft.sync_rows_with_prefix(dialog, "plugin/")
+        assert settings_draft.has_unsaved_changes(dialog) is False
+
+        # 另一个域的未保存改动不受影响
+        other = _row(dialog, "bubble_text_scale")
+        other_original = other.control.value()
+        other.control.setValue(
+            other_original - 5 if other_original > 5 else other_original + 5)
+        assert settings_draft.has_unsaved_changes(dialog) is True
+
+        # 修改 plugin 行后再同步：仅该前缀基线跟随当前值
+        toggle.setChecked(True)
+        settings_draft.sync_rows_with_prefix(dialog, "plugin/")
+        assert settings_draft.has_unsaved_changes(dialog) is True
+
+        other.control.setValue(other_original)
+        assert settings_draft.has_unsaved_changes(dialog) is False
+
+        # 行被移出页面后再同步：基线条目被删掉，不残留
+        layout.removeWidget(row)
+        row.setParent(None)
+        row.deleteLater()
+        settings_draft.sync_rows_with_prefix(dialog, "plugin/")
+        assert settings_draft.has_unsaved_changes(dialog) is False
+    finally:
+        dialog.close()
+        _qapp().processEvents()
+
+
+def test_sync_rows_with_prefix_noop_without_baseline(tmp_path, monkeypatch):
+    dialog = _dialog(tmp_path, monkeypatch)
+    try:
+        delattr(dialog, "_settings_draft_baseline")
+        settings_draft.sync_rows_with_prefix(dialog, "plugin/")
+        assert not hasattr(dialog, "_settings_draft_baseline")
+    finally:
+        dialog.close()
+        _qapp().processEvents()
