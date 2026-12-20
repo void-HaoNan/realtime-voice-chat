@@ -76,6 +76,8 @@ BUNDLED_APP_MODULES = (
     "pet.settings_draft",
     "pet.settings_memory_domain",
     "pet.settings_plugins_domain",
+    "pet.plugin_card",
+    "pet.plugin_update_panel",
     "pet.voice_component_ui",
     "pet.voice_component_consent",
     "pet.provider_templates",

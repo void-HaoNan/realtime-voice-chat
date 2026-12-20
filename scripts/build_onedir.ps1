@@ -387,6 +387,8 @@ if (-not $SkipBuild) {
         --hidden-import pet.settings_draft `
         --hidden-import pet.settings_memory_domain `
         --hidden-import pet.settings_plugins_domain `
+        --hidden-import pet.plugin_card `
+        --hidden-import pet.plugin_update_panel `
         --hidden-import pet.voice_component_ui `
         --hidden-import pet.voice_component_consent `
         --hidden-import pet.provider_templates `
