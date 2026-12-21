@@ -504,14 +504,18 @@ def test_new_top_level_domain_must_own_at_least_two_setting_groups(tmp_path, mon
 
 # ------------------------------------------------------------------ 5. 插件设置（卡片内，不再新增侧栏域）
 class _FakePluginHost:
-    def __init__(self, plugin=None, domains=None):
+    def __init__(self, plugin=None, domains=None, runtime=None):
         self.plugins = [plugin] if plugin else []
         self.domains = list(domains or [])
+        self.runtime = runtime
         self.plugins_dir = ""
         self.state_path = ""
 
     def settings_domains(self):
         return list(self.domains)
+
+    def plugin_runtime_status(self, plugin_id):
+        return self.runtime
 
     def status(self):
         return {"plugins": [dict(p) for p in self.plugins]}
@@ -545,6 +549,9 @@ class _SchemaDomain:
         self.applied.append(dict(values))
         self.data.update(values)
         return dict(self.data)
+
+    def run_action(self, key, *, parent=None, value=None):
+        return {"ok": True, "message": f"已执行 {key}"}
 
 
 def _fake_plugin_status(enabled=True):
@@ -667,6 +674,39 @@ def test_plugin_card_rebuild_refreshes_search_rows(tmp_path, monkeypatch):
         app.processEvents()
         assert "改名的插件" in dialog.search_status.text()
         dialog.search_edit.setText("")
+    finally:
+        dialog.close()
+        app.processEvents()
+
+
+def test_plugin_card_with_trial_license_fits_minimum_window(tmp_path, monkeypatch):
+    """720×500 最小窗：带 trial 许可徽标的真实卡片必须整卡落在插件页视口内。"""
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    domain = _SchemaDomain()
+    runtime = {"license": {
+        "state": "trial", "allowed": True, "trial_seconds": 30,
+        "remaining_seconds": 25.0,
+    }}
+    host = _FakePluginHost(_fake_plugin_status(), [domain], runtime=runtime)
+    dialog = settings_mod.ModernSettingsDialog(
+        Config(tmp_path / "with-plugin"), include_ai=False, plugin_host=host)
+    dialog.resize(720, 500)
+    dialog.show()
+    app.processEvents()
+    try:
+        assert dialog.select_page("插件") is True
+        _settle()
+        _page, scroll, root = _content_of(dialog, "插件")
+        assert root.width() <= scroll.viewport().width() + 1, (
+            f"插件页内容 {root.width()}px 宽过视口 {scroll.viewport().width()}px")
+        assert scroll.horizontalScrollBar().maximum() == 0
+        card = dialog._plugins_page.plugin_cards["dsh-pet-live"]["card"]
+        assert card.isVisible()
+        left = card.mapTo(root, card.rect().topLeft()).x()
+        assert left >= 0
+        assert left + card.width() <= root.width(), (
+            f"插件卡片右缘 {left + card.width()}px 超出内容宽 {root.width()}px")
     finally:
         dialog.close()
         app.processEvents()

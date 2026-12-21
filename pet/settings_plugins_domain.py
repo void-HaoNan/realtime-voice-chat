@@ -417,6 +417,7 @@ class PluginsDomain(QWidget):
         runtime = self._runtime_status(plugin_id) or {}
         license_doc = runtime.get("license") if isinstance(runtime, Mapping) else {}
         dialog_holder = {"dialog": None}
+        previous_message = self._action_message
 
         def submit(code: str) -> dict:
             result = self._invoke_license_action(
@@ -424,6 +425,9 @@ class PluginsDomain(QWidget):
                 parent=dialog_holder["dialog"] or self.window())
             if result.get("ok"):
                 self._last_activation_message = str(result.get("message") or "")
+            else:
+                # 失败文案只留在激活弹窗里；取消后页面状态栏不残留失败提示。
+                self._set_action_status(previous_message)
             return result
 
         dialog = PluginActivationDialog(
@@ -436,6 +440,7 @@ class PluginsDomain(QWidget):
             self._set_action_status(self._last_activation_message or "已激活")
             self.refresh()
             return True
+        self._set_action_status(previous_message)
         return False
 
     def _open_settings(self, plugin_id: str):

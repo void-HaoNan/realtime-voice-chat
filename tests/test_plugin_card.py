@@ -10,8 +10,9 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtCore import QPoint  # noqa: E402
 from PySide6.QtGui import QColor, QPixmap  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QWidget  # noqa: E402
 
 from pet.plugin_card import (  # noqa: E402
     PluginCard,
@@ -305,4 +306,59 @@ def test_card_diagnostics_fault_and_unsigned_badges():
         assert empty.diagnostics_label is None
     finally:
         empty.deleteLater()
+        app.processEvents()
+
+
+def test_card_geometry_fits_narrow_column_without_clipping():
+    """720×500 最小窗下卡片必须折行而不是横向裁切（主列可用宽约 320px）。"""
+    app = _qapp()
+    cards = []
+    for runtime in (
+        {"license": {"state": "trial", "allowed": True, "trial_seconds": 30,
+                     "remaining_seconds": 25.0}},
+        {"license": {"state": "not_started", "allowed": False,
+                     "trial_seconds": 30, "remaining_seconds": 0.0}},
+    ):
+        cards.append(PluginCard(
+            _status(),
+            runtime=runtime,
+            manifest_license={"trial_days": 7, "trial_seconds": 30},
+            update_item={"plugin_id": "dsh-pet-live", "latest_version": "2.0.0"},
+            on_toggle_enabled=lambda pid, val: None,
+            on_toggle_feature=lambda pid, fid, val: None,
+            on_open_settings=lambda pid: None,
+            on_start_trial=lambda pid: None,
+            on_activate=lambda pid: None,
+            on_update=lambda pid, item: None,
+        ))
+    try:
+        for card in cards:
+            assert card.minimumSizeHint().width() <= 430
+            target_height = card.heightForWidth(430)
+            assert target_height > 0, "卡片必须提供 heightForWidth 以便折行后量高"
+            card.resize(430, target_height)
+            card.show()
+            app.processEvents()
+            app.processEvents()
+            assert card.height() >= card.heightForWidth(430)
+            for child in card.findChildren(QWidget):
+                if child.isHidden():
+                    continue
+                pos = child.mapTo(card, QPoint(0, 0))
+                assert pos.x() >= 0 and pos.y() >= 0, (
+                    f"{child.objectName()} 越出卡片左上：{pos.x()},{pos.y()}")
+                assert pos.x() + child.width() <= card.width(), (
+                    f"{child.objectName()} 右侧超出卡片："
+                    f"{pos.x() + child.width()} > {card.width()}")
+                assert pos.y() + child.height() <= card.height(), (
+                    f"{child.objectName()} 底部超出卡片："
+                    f"{pos.y() + child.height()} > {card.height()}")
+            for button in (card.trial_button, card.update_button, card.settings_button):
+                if button is None:
+                    continue
+                assert button.mapTo(card, QPoint(0, 0)).x() + button.width() <= card.width()
+    finally:
+        for card in cards:
+            card.close()
+            card.deleteLater()
         app.processEvents()

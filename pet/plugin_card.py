@@ -8,11 +8,20 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 from .settings_widgets import ToggleSwitch
+from .speech_bubble import FlowLayout
 
 log = logging.getLogger(__name__)
 
@@ -288,6 +297,46 @@ def plugin_state_tooltip(status: dict) -> str:
     return f"{text}：{error}" if error else text
 
 
+
+class _FlowHost(QWidget):
+    """流式布局容器：宽窗按单行自然宽度，窄窗收缩到最宽子项并折行。
+
+    ``FlowLayout.sizeHint()`` 返回最宽子项（只保证折行下界）；放进 ``QHBoxLayout``
+    的按钮区需要单行总宽才能靠右排成一行，所以这里把 ``sizeHint()`` 还原为单行
+    总宽，``minimumSizeHint()`` 留给折行下界，并让 ``heightForWidth`` 透传给布局。
+    """
+
+    def __init__(self, parent=None, *, h_spacing: int = 6, v_spacing: int = 4,
+                 expanding: bool = True):
+        super().__init__(parent)
+        self._h_spacing = h_spacing
+        self.flow = FlowLayout(self, h_spacing=h_spacing, v_spacing=v_spacing)
+        horizontal = (QSizePolicy.Policy.Expanding if expanding
+                      else QSizePolicy.Policy.Preferred)
+        policy = QSizePolicy(horizontal, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def add(self, widget) -> None:
+        self.flow.addWidget(widget)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        items = [self.flow.itemAt(i) for i in range(self.flow.count())]
+        items = [item for item in items if item is not None]
+        if not items:
+            return super().sizeHint()
+        width = sum(item.sizeHint().width() for item in items)
+        width += self._h_spacing * max(0, len(items) - 1)
+        height = max(item.sizeHint().height() for item in items)
+        return QSize(width, height)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        return self.flow.minimumSize()
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt API
+        return self.flow.heightForWidth(width)
+
+
 class PluginCard(QFrame):
     """一张插件一张紧凑概览卡（图标 + 概览徽标 + 开关 + 明显动作）。"""
 
@@ -357,41 +406,39 @@ class PluginCard(QFrame):
         main = QVBoxLayout()
         main.setContentsMargins(0, 0, 0, 0)
         main.setSpacing(4)
-        head = QHBoxLayout()
-        head.setSpacing(6)
-        self.label = QLabel(name, self)
+        head_host = _FlowHost(self, h_spacing=6, v_spacing=4)
+        self.label = QLabel(name, head_host)
         self.label.setObjectName("pluginName")
-        head.addWidget(self.label)
+        head_host.add(self.label)
         version = str(self.status.get("version") or "").strip()
         if version:
-            version_label = QLabel(f"v{version}", self)
+            version_label = QLabel(f"v{version}", head_host)
             version_label.setObjectName("pluginVersion")
-            head.addWidget(version_label)
+            head_host.add(version_label)
         signed = bool(self.status.get("signature_verified"))
         self.signature_badge = self._badge(
             "已验签" if signed else "未验签", "ok" if signed else "warn",
             f"pluginSignatureBadge_{self.plugin_id}",
             "插件包已通过 Ed25519 签名与内容完整性校验" if signed else "插件包未通过签名校验",
         )
-        head.addWidget(self.signature_badge)
+        head_host.add(self.signature_badge)
         state_text, state_tone = self._state_badge(self.status)
         error = str(self.status.get("error") or "").strip()
         self.state_badge = self._badge(
             state_text, state_tone, f"pluginStateBadge_{self.plugin_id}",
             plugin_state_tooltip(self.status))
-        head.addWidget(self.state_badge)
+        head_host.add(self.state_badge)
         if self._license is not None:
             self.license_badge = self._badge(
                 self._license["badge"], self._license["tone"], f"pluginLicenseBadge_{self.plugin_id}")
-            head.addWidget(self.license_badge)
+            head_host.add(self.license_badge)
         if self._update_item is not None:
             latest = str(self._update_item.get("latest_version") or "").strip()
             self.update_badge = self._badge(
                 f"有新版本 v{latest}" if latest else "有新版本", "warn",
                 f"pluginUpdateBadge_{self.plugin_id}")
-            head.addWidget(self.update_badge)
-        head.addStretch(1)
-        main.addLayout(head)
+            head_host.add(self.update_badge)
+        main.addWidget(head_host)
 
         features = [
             feature for feature in (self.status.get("features") or [])
@@ -438,9 +485,10 @@ class PluginCard(QFrame):
 
         foot = QHBoxLayout()
         foot.setSpacing(8)
+        features_host = _FlowHost(self, h_spacing=8, v_spacing=4) if features else None
         for feature in features:
             feature_id = str(feature.get("id") or "").strip()
-            widget = QWidget(self)
+            widget = QWidget(features_host)
             row = QHBoxLayout(widget)
             row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(6)
@@ -455,35 +503,41 @@ class PluginCard(QFrame):
             row.addWidget(label)
             row.addWidget(toggle)
             self.feature_toggles[feature_id] = toggle
-            foot.addWidget(widget)
-        foot.addStretch(1)
+            features_host.add(widget)
+        if features_host is not None:
+            foot.addWidget(features_host, 1)
+        else:
+            foot.addStretch(1)
+
+        actions_host = _FlowHost(self, h_spacing=8, v_spacing=4, expanding=False)
         if self._license is not None:
             if self._license.get("can_start_trial") and callable(self._on_start_trial):
                 self.trial_button = QPushButton(
-                    f"开始 {format_duration(self._license['trial_seconds'])}试用", self)
+                    f"开始 {format_duration(self._license['trial_seconds'])}试用", actions_host)
                 self.trial_button.setObjectName(f"pluginTrialButton_{self.plugin_id}")
                 self.trial_button.setAutoDefault(False)
                 self.trial_button.clicked.connect(lambda _=False: self._on_start_trial(self.plugin_id))
-                foot.addWidget(self.trial_button)
+                actions_host.add(self.trial_button)
             elif (self._license.get("state") == "expired"
                   and self._license.get("can_activate") and callable(self._on_activate)):
-                self.activate_button = QPushButton("激活…", self)
+                self.activate_button = QPushButton("激活…", actions_host)
                 self.activate_button.setObjectName(f"pluginActivateButton_{self.plugin_id}")
                 self.activate_button.setAutoDefault(False)
                 self.activate_button.clicked.connect(lambda _=False: self._on_activate(self.plugin_id))
-                foot.addWidget(self.activate_button)
+                actions_host.add(self.activate_button)
         if self._update_item is not None and callable(self._on_update):
-            self.update_button = QPushButton("更新", self)
+            self.update_button = QPushButton("更新", actions_host)
             self.update_button.setObjectName(f"pluginUpdateButton_{self.plugin_id}")
             self.update_button.setAutoDefault(False)
             self.update_button.clicked.connect(
                 lambda _=False: self._on_update(self.plugin_id, dict(self._update_item)))
-            foot.addWidget(self.update_button)
-        self.settings_button = QPushButton("设置", self)
+            actions_host.add(self.update_button)
+        self.settings_button = QPushButton("设置", actions_host)
         self.settings_button.setObjectName(f"pluginSettingsButton_{self.plugin_id}")
         self.settings_button.setAutoDefault(False)
         self.settings_button.clicked.connect(lambda _=False: self._emit_open_settings())
-        foot.addWidget(self.settings_button)
+        actions_host.add(self.settings_button)
+        foot.addWidget(actions_host, 0)
         main.addLayout(foot)
         outer.addLayout(main, 1)
 

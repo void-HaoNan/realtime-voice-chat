@@ -8,7 +8,6 @@ import zipfile
 from pathlib import Path
 
 import pytest
-import time
 
 from pet import plugin_api, plugin_host, updater
 from pet.config import Config
@@ -452,6 +451,7 @@ def test_modern_settings_dialog_plugin_domain_and_save(tmp_path, monkeypatch):
     import pet.modern_settings_dialog as settings_mod
 
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    monkeypatch.setenv("DSH_PET_PLUGINS_DIR", str(tmp_path / "no-plugins"))
     config = Config(tmp_path / "cfg")
     dialog = settings_mod.ModernSettingsDialog(config, include_ai=False)
     try:
@@ -1063,6 +1063,124 @@ def test_plugins_domain_settings_dialog_open_and_close_refreshes(tmp_path, monke
         assert opened == ["dsh-pet-live"]
         new_card = page.plugin_cards["dsh-pet-live"]["card"]
         assert new_card is not old_card
+    finally:
+        page.shutdown()
+        page.deleteLater()
+        app.processEvents()
+
+
+def test_plugins_domain_license_timer_follows_visibility_and_expiry(tmp_path):
+    app = _qapp()
+    from pet import settings_plugins_domain as page_mod
+
+    host = _FakeLicenseHost(runtime={"license": {
+        "state": "trial", "allowed": True, "trial_seconds": 30,
+        "remaining_seconds": 25.0}})
+    domain = _LicenseDomain(host)
+    host.domains = [domain]
+    page = page_mod.PluginsDomain(None, Config(tmp_path / "cfg"), host)
+    try:
+        assert page._timer.isActive() is False
+        page.show()
+        app.processEvents()
+        assert page._timer.isActive() is True
+
+        page.hide()
+        app.processEvents()
+        assert page._timer.isActive() is False
+
+        page.show()
+        app.processEvents()
+        assert page._timer.isActive() is True
+
+        old_card = page.plugin_cards["dsh-pet-live"]["card"]
+        old_card._license_t0 -= 1000.0
+        host.runtime = {"license": {
+            "state": "expired", "allowed": False, "trial_seconds": 30,
+            "remaining_seconds": 0.0, "purchase_prompt": "试用已到期",
+            "contact": "联系作者"}}
+        page._tick_licenses()
+        app.processEvents()
+        new_card = page.plugin_cards["dsh-pet-live"]["card"]
+        assert new_card is not old_card
+        assert new_card.license_badge.text() == "试用已到期"
+        assert page._timer.isActive() is False
+    finally:
+        page.shutdown()
+        page.deleteLater()
+        app.processEvents()
+
+
+def test_plugins_domain_update_source_changed_signal_rebuilds_cards(tmp_path, monkeypatch):
+    app = _qapp()
+    from pet import settings_plugins_domain as page_mod
+
+    changes = []
+    host = _FakeLicenseHost()
+    page = page_mod.PluginsDomain(
+        None, Config(tmp_path / "cfg"), host,
+        on_changed=lambda: changes.append(1))
+    rebuilt_during_exec = []
+
+    class _FakeUpdatesDialog:
+        def __init__(self, dialog, config, plugin_host, *, manager=None,
+                     plugin_fetcher=None, auto_update_item=None, parent=None):
+            self.changed = _Signal()
+
+        def exec(self):
+            self.changed.emit()
+            rebuilt_during_exec.append(
+                page.plugin_cards["dsh-pet-live"]["card"])
+            return 0
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(page_mod, "PluginUpdatesDialog", _FakeUpdatesDialog)
+    try:
+        old_card = page.plugin_cards["dsh-pet-live"]["card"]
+        page.open_update_source()
+        app.processEvents()
+        assert rebuilt_during_exec and rebuilt_during_exec[0] is not old_card
+        assert len(changes) >= 2, "exec 内 changed 信号与 exec 后刷新都应通知对话框"
+    finally:
+        page.shutdown()
+        page.deleteLater()
+        app.processEvents()
+
+
+def test_plugins_domain_activation_cancel_does_not_leave_failure_status(tmp_path, monkeypatch):
+    app = _qapp()
+    from PySide6.QtWidgets import QDialog
+    from pet import settings_plugins_domain as page_mod
+
+    host = _FakeLicenseHost(runtime={"license": {
+        "state": "expired", "allowed": False, "trial_seconds": 30,
+        "remaining_seconds": 0.0, "purchase_prompt": "试用已到期",
+        "contact": "联系作者"}})
+    domain = _LicenseDomain(host)
+    host.domains = [domain]
+    page = page_mod.PluginsDomain(None, Config(tmp_path / "cfg"), host)
+
+    class _FakeActivationDialog:
+        def __init__(self, parent, plugin_name, license_doc, submit):
+            self.submit = submit
+
+        def exec(self):
+            self.submit("WRONG-CODE")
+            return QDialog.DialogCode.Rejected
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(page_mod, "PluginActivationDialog", _FakeActivationDialog)
+    try:
+        card = page.plugin_cards["dsh-pet-live"]["card"]
+        card.activate_button.click()
+        app.processEvents()
+        assert domain.actions[-1] == ("activate_license", "WRONG-CODE")
+        assert page.action_status_label.text() == ""
+        assert page.action_status_label.isHidden() is True
     finally:
         page.shutdown()
         page.deleteLater()
