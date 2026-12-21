@@ -114,7 +114,8 @@ def license_view(manifest_license: Any, runtime_status: Any) -> dict[str, Any] |
         view.update(badge="试用已到期", tone="error",
                     detail="\n".join(parts), can_activate=True)
     elif state == "licensed":
-        detail = f"已激活 · {edition or 'buyout'}（{includes_updates or 'all'} 更新）"
+        edition_label = "买断" if edition == "buyout" else edition
+        detail = f"已激活 · {edition_label or '买断'}（{includes_updates or 'all'} 更新）"
         if license_id:
             detail += f"\n授权编号：{license_id}"
         view.update(badge="已激活 · 买断版", tone="ok", detail=detail)
@@ -267,6 +268,27 @@ def row_key(plugin_id: str, domain_index: int, field_key: str) -> str:
     return f"plugin/{plugin_id}/{int(domain_index)}/{field_key}"
 
 
+def plugin_state_badge(status: dict) -> tuple[str, str]:
+    state = str(status.get("state") or "").strip()
+    enabled = bool(status.get("enabled"))
+    mapping = {
+        "running": ("运行中", "ok"),
+        "starting": ("启动中", "warn"),
+        "stopped": ("已启用未运行" if enabled else "已停止", "warn" if enabled else "muted"),
+        "disabled": ("未启用", "muted"),
+        "fault": ("故障", "error"),
+        "invalid": ("无效", "error"),
+        "incompatible": ("不兼容", "error"),
+    }
+    return mapping.get(state, (state or "未知", "muted"))
+
+
+def plugin_state_tooltip(status: dict) -> str:
+    text, _tone = plugin_state_badge(status)
+    error = str(status.get("error") or "").strip()
+    return f"{text}：{error}" if error else text
+
+
 class PluginCard(QFrame):
     """一张插件一张紧凑概览卡（图标 + 概览徽标 + 开关 + 明显动作）。"""
 
@@ -316,18 +338,7 @@ class PluginCard(QFrame):
 
     @staticmethod
     def _state_badge(status: dict) -> tuple[str, str]:
-        state = str(status.get("state") or "").strip()
-        enabled = bool(status.get("enabled"))
-        mapping = {
-            "running": ("运行中", "ok"),
-            "starting": ("启动中", "warn"),
-            "stopped": ("已启用未运行" if enabled else "已停止", "warn" if enabled else "muted"),
-            "disabled": ("未启用", "muted"),
-            "fault": ("故障", "error"),
-            "invalid": ("无效", "error"),
-            "incompatible": ("不兼容", "error"),
-        }
-        return mapping.get(state, (state or "未知", "muted"))
+        return plugin_state_badge(status)
 
     def _build_ui(self) -> None:
         self.setObjectName("pluginCard")
@@ -367,7 +378,8 @@ class PluginCard(QFrame):
         state_text, state_tone = self._state_badge(self.status)
         error = str(self.status.get("error") or "").strip()
         self.state_badge = self._badge(
-            state_text, state_tone, f"pluginStateBadge_{self.plugin_id}", error or state_text)
+            state_text, state_tone, f"pluginStateBadge_{self.plugin_id}",
+            plugin_state_tooltip(self.status))
         head.addWidget(self.state_badge)
         if self._license is not None:
             self.license_badge = self._badge(
