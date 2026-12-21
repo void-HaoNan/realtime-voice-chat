@@ -86,11 +86,22 @@ classDiagram
   `keyring_denied` diagnostic.
   Plugin settings are declared on `SettingsDomain` via declarative callbacks
   (`field_groups` / `values` / `run_action` / `action_status`; writes go through
-  `apply` with partial key maps) and rendered by the host inside each plugin's
-  card on the 「插件」 settings page (`pet/plugin_card.py`); `build_page` is a
-  custom-page fallback only and plugin settings never get a sidebar domain.
-  The 「更新」 page only manages app updates; plugin update state/actions live in
-  `pet/plugin_update_panel.py` inside the plugin page's 「更新与签名」 section.
+  `apply` with partial key maps) and rendered by the host inside a per-plugin
+  modal settings dialog (`pet/plugin_settings_dialog.py`); field rows live only
+  in that dialog (never in the main settings draft, default marks or main search).
+  The 「插件」 page (`pet/settings_plugins_domain.py`) renders one compact icon card
+  per plugin (`pet/plugin_card.py`: `manifest.icon` + `description`, signature/
+  state/license badges, feature + enable toggles, 「设置」 button, license quick
+  actions, update badge/button); `PluginCard.label` / `hint_label` are searchable
+  from the main settings search. License UI is driven only by the plugin runtime
+  `plugin_runtime_status()["license"]` dict (`state` / `allowed` / `message` /
+  `trial_days` / `trial_seconds` / `remaining_seconds` / `purchase_prompt` /
+  `contact` / `edition` / `includes_updates` / `license_id` / `licensee`) and standard actions
+  `start_trial` / `activate_license(value=code)`; no author-only backdoor.
+  `build_page` is a custom-page fallback only and plugin settings never get a
+  sidebar domain. Plugin update source/check/update live in
+  `pet/plugin_update_panel.py` (`PluginUpdatesDialog`); the 「更新」 page only
+  manages app updates.
 - `python -m pet` enters through `pet/__main__.py`; `PetApp` owns application services,
   `PetWindow` owns legacy interactive pet behavior, `MovieLibrary` owns animation media.
   Keep Qt objects on their owning thread and communicate across threads with queued signals.
