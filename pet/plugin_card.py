@@ -155,7 +155,7 @@ def load_plugin_icon(plugin_dir: Any, icon_rel: Any, name: str, plugin_id: str =
         try:
             root_path = Path(root).resolve()
             candidate = (root_path / rel).resolve()
-            if candidate.is_file() and candidate.is_relative_to(root_path):
+            if candidate.is_relative_to(root_path) and candidate.is_file():
                 pixmap = QPixmap(str(candidate))
                 if not pixmap.isNull():
                     scaled = pixmap.scaled(
@@ -163,7 +163,7 @@ def load_plugin_icon(plugin_dir: Any, icon_rel: Any, name: str, plugin_id: str =
                         Qt.TransformationMode.SmoothTransformation)
                     if not scaled.isNull():
                         return scaled
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             log.debug("加载插件图标失败：%s/%s", root, rel, exc_info=True)
     return _fallback_icon(name, plugin_id)
 
@@ -302,6 +302,7 @@ class PluginCard(QFrame):
         self.diagnostics_label = None
         self.label = None
         self.hint_label = None
+        self.description_label = None
         self._build_ui()
 
     def _badge(self, text: str, tone: str, object_name: str, tooltip: str = "") -> QLabel:
@@ -417,10 +418,12 @@ class PluginCard(QFrame):
                     parts.append(str(item))
             if error:
                 parts.append(error)
-            self.diagnostics_label = QLabel("；".join(p for p in parts if p), self)
-            self.diagnostics_label.setObjectName(f"pluginDiagnostics_{self.plugin_id}")
-            self.diagnostics_label.setWordWrap(True)
-            main.addWidget(self.diagnostics_label)
+            diagnostics_text = "；".join(p for p in parts if p)
+            if diagnostics_text:
+                self.diagnostics_label = QLabel(diagnostics_text, self)
+                self.diagnostics_label.setObjectName(f"pluginDiagnostics_{self.plugin_id}")
+                self.diagnostics_label.setWordWrap(True)
+                main.addWidget(self.diagnostics_label)
 
         foot = QHBoxLayout()
         foot.setSpacing(8)
@@ -446,12 +449,13 @@ class PluginCard(QFrame):
         if self._license is not None:
             if self._license.get("can_start_trial") and callable(self._on_start_trial):
                 self.trial_button = QPushButton(
-                    f"开始 {format_duration(self._license['trial_seconds'])} 试用", self)
+                    f"开始 {format_duration(self._license['trial_seconds'])}试用", self)
                 self.trial_button.setObjectName(f"pluginTrialButton_{self.plugin_id}")
                 self.trial_button.setAutoDefault(False)
                 self.trial_button.clicked.connect(lambda _=False: self._on_start_trial(self.plugin_id))
                 foot.addWidget(self.trial_button)
-            elif self._license.get("can_activate") and callable(self._on_activate):
+            elif (self._license.get("state") == "expired"
+                  and self._license.get("can_activate") and callable(self._on_activate)):
                 self.activate_button = QPushButton("激活…", self)
                 self.activate_button.setObjectName(f"pluginActivateButton_{self.plugin_id}")
                 self.activate_button.setAutoDefault(False)
@@ -511,6 +515,9 @@ class PluginCard(QFrame):
             if self.license_badge is not None:
                 self.license_badge.setText("试用已到期")
                 self.license_badge.setProperty("tone", "error")
+                self.license_badge.style().unpolish(self.license_badge)
+                self.license_badge.style().polish(self.license_badge)
+                self.license_badge.update()
             return True
         if self.license_badge is not None:
             self.license_badge.setText(f"试用中 · {format_remaining(remaining)}")

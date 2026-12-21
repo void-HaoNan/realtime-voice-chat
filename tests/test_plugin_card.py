@@ -10,7 +10,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtGui import QPixmap  # noqa: E402
+from PySide6.QtGui import QColor, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from pet.plugin_card import (  # noqa: E402
@@ -146,17 +146,26 @@ def test_normalize_field_groups_dedupes_keys_across_groups():
 
 
 def test_load_plugin_icon_reads_png_and_falls_back(tmp_path):
-    icon_dir = tmp_path / "assets"
-    icon_dir.mkdir()
+    plugin_root = tmp_path / "plugin"
+    icon_dir = plugin_root / "assets"
+    icon_dir.mkdir(parents=True)
     source = QPixmap(32, 32)
-    source.fill()
+    source.fill(QColor("#00ff00"))
     assert source.save(str(icon_dir / "icon.png"))
-    loaded = load_plugin_icon(tmp_path, "assets/icon.png", "DSH Pet Live", "dsh-pet-live")
+    outside_source = QPixmap(32, 32)
+    outside_source.fill(QColor("#ff00ff"))
+    assert outside_source.save(str(tmp_path / "outside.png"))
+    loaded = load_plugin_icon(plugin_root, "assets/icon.png", "DSH Pet Live", "dsh-pet-live")
     assert not loaded.isNull() and loaded.width() == 48 and loaded.height() == 48
-    fallback = load_plugin_icon(tmp_path, "assets/missing.png", "DSH Pet Live", "dsh-pet-live")
+    center = loaded.toImage().pixelColor(24, 24)
+    assert center.red() < 60 and center.green() > 200 and center.blue() < 60
+    fallback = load_plugin_icon(plugin_root, "assets/missing.png", "DSH Pet Live", "dsh-pet-live")
     assert not fallback.isNull()
-    outside = load_plugin_icon(tmp_path, "../outside.png", "DSH Pet Live", "dsh-pet-live")
+    outside = load_plugin_icon(plugin_root, "../outside.png", "DSH Pet Live", "dsh-pet-live")
     assert not outside.isNull()
+    outside_center = outside.toImage().pixelColor(24, 24)
+    assert not (outside_center.red() > 200 and outside_center.green() < 60 and outside_center.blue() > 200)
+    assert outside.toImage() == fallback.toImage()
 
 
 def test_card_overview_badges_feature_toggle_and_no_setting_rows():
@@ -225,6 +234,16 @@ def test_card_license_quick_actions_and_tick_expiry():
         runtime={"license": {"state": "trial", "allowed": True,
                              "trial_seconds": 30, "remaining_seconds": 0.0}},
         manifest_license={"trial_days": 7, "trial_seconds": 30},
+        on_start_trial=lambda pid: calls.append(("trial", pid)),
+        on_activate=lambda pid: calls.append(("activate", pid)),
+    )
+    card4 = PluginCard(
+        _status(),
+        runtime={"license": {"state": "licensed", "allowed": True,
+                             "trial_seconds": 30, "remaining_seconds": 0.0}},
+        manifest_license={"trial_days": 7, "trial_seconds": 30},
+        on_start_trial=lambda pid: calls.append(("trial", pid)),
+        on_activate=lambda pid: calls.append(("activate", pid)),
     )
     card3 = PluginCard(
         _status(),
@@ -233,20 +252,57 @@ def test_card_license_quick_actions_and_tick_expiry():
         manifest_license={"trial_days": 7, "trial_seconds": 30},
         on_start_trial=lambda pid: calls.append(("trial", pid)),
     )
-    card.show(); card2.show(); card3.show()
+    card.show(); card2.show(); card3.show(); card4.show()
     app.processEvents()
     try:
         assert card.activate_button is not None and card.trial_button is None
         card.activate_button.click()
         assert calls[-1] == ("activate", "dsh-pet-live")
         assert card3.trial_button is not None and card3.activate_button is None
-        assert "30 秒" in card3.trial_button.text()
+        assert card3.trial_button.text() == "开始 30 秒试用"
         card3.trial_button.click()
         assert calls[-1] == ("trial", "dsh-pet-live")
+        # trial 期间不显示快捷按钮（激活入口只在设置弹窗中）
+        assert card2.activate_button is None and card2.trial_button is None
+        # licensed 不显示试用/激活快捷按钮
+        assert card4.activate_button is None and card4.trial_button is None
+        assert card.needs_license_tick() is False
+        assert card2.needs_license_tick() is True
         # remaining=0 的 trial 卡首次 tick 返回 True（通知页面刷新）
         assert card2.tick_license() is True
         assert card2.tick_license() is False
+        assert card2.needs_license_tick() is False
     finally:
-        for w in (card, card2, card3):
+        for w in (card, card2, card3, card4):
             w.close(); w.deleteLater()
+        app.processEvents()
+
+
+def test_card_diagnostics_fault_and_unsigned_badges():
+    app = _qapp()
+    card = PluginCard(_status(
+        state="fault",
+        error="boom",
+        signature_verified=False,
+        diagnostics=[{"code": "E1", "message": "出错了"}],
+    ))
+    card.show()
+    app.processEvents()
+    try:
+        diag = card.findChild(QLabel, "pluginDiagnostics_dsh-pet-live")
+        assert diag is not None
+        assert "E1：出错了" in diag.text() and "boom" in diag.text()
+        sig = card.findChild(QLabel, "pluginSignatureBadge_dsh-pet-live")
+        assert sig.text() == "未验签" and sig.property("tone") == "warn"
+        state = card.findChild(QLabel, "pluginStateBadge_dsh-pet-live")
+        assert state.property("tone") == "error"
+    finally:
+        card.close()
+        card.deleteLater()
+        app.processEvents()
+    empty = PluginCard(_status(state="fault"))
+    try:
+        assert empty.diagnostics_label is None
+    finally:
+        empty.deleteLater()
         app.processEvents()
