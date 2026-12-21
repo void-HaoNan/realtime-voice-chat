@@ -85,6 +85,16 @@ QLabel#pageTitle { color: #f0f0f5; }
 QLabel#sectionTitle { color: #d8d8e0; }
 QLabel#sectionDescription { color: #8e8e97; }
 QFrame#settingsCard { background: #2a2a30; border: 1px solid #3a3a42; }
+QFrame#pluginCard { background: #2a2a30; border: 1px solid #3a3a42; border-radius: 12px; }
+QFrame#pluginCard[searchMatch="true"] { background: #2c3a4e; }
+QLabel#pluginName { color: #f0f0f5; font-size: 15px; font-weight: 600; }
+QLabel#pluginVersion { color: #9a9aa3; font-size: 11px; }
+QLabel[hintStyle="true"] { color: #9a9aa3; font-size: 12px; }
+QLabel[badge="true"] { padding: 1px 8px; border-radius: 9px; font-size: 11px; font-weight: 600; background: #33343a; color: #a9a9b2; }
+QLabel[badge="true"][tone="ok"] { background: #17331f; color: #4cc36a; }
+QLabel[badge="true"][tone="warn"] { background: #3a2c12; color: #e0a030; }
+QLabel[badge="true"][tone="error"] { background: #3d1d1d; color: #ff6b6b; }
+QLabel[badge="true"][tone="muted"] { background: #33343a; color: #a9a9b2; }
 QFrame#cardSeparator { background: #33333a; }
 QLabel#settingLabel { color: #e0e0e6; }
 QLabel#settingHint { color: #9a9aa3; }
@@ -385,6 +395,20 @@ QFrame#settingsCard {
     border: 1px solid #e2e4e8;
     border-radius: 12px;
 }
+QFrame#pluginCard {
+    background: #ffffff;
+    border: 1px solid #e2e4e8;
+    border-radius: 12px;
+}
+QFrame#pluginCard[searchMatch="true"] { background: #eaf3ff; }
+QLabel#pluginName { color: #171717; font-size: 15px; font-weight: 600; }
+QLabel#pluginVersion { color: #777777; font-size: 11px; }
+QLabel[hintStyle="true"] { color: #777777; font-size: 12px; }
+QLabel[badge="true"] { padding: 1px 8px; border-radius: 9px; font-size: 11px; font-weight: 600; background: #f0f1f3; color: #6e6e76; }
+QLabel[badge="true"][tone="ok"] { background: #e7f6ea; color: #2f9e44; }
+QLabel[badge="true"][tone="warn"] { background: #fff4e0; color: #c77700; }
+QLabel[badge="true"][tone="error"] { background: #fdecec; color: #d64545; }
+QLabel[badge="true"][tone="muted"] { background: #f0f1f3; color: #6e6e76; }
 QFrame#cardSeparator {
     background: #eceef1;
     border: none;

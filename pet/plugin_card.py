@@ -1,105 +1,171 @@
 # -*- coding: utf-8 -*-
-"""插件卡片（设置 → 插件页）：概览 + 功能开关 + 折叠的声明式设置区。"""
+"""插件卡片（设置 → 插件页）：紧凑图标卡片、许可视图、图标加载与字段 schema 归一。"""
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QPushButton,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from .settings_widgets import (
-    BrowserSpinBox,
-    ModernSelect,
-    SettingRow,
-    ToggleSwitch,
-)
+from .settings_widgets import ToggleSwitch
 
 log = logging.getLogger(__name__)
 
 _FIELD_TYPES = ("bool", "choice", "text", "int", "action")
 _DEFAULT_INT_MAX = 1_000_000_000
-_STATE_LABELS = {
-    "running": "运行中",
-    "starting": "启动中",
-    "stopped": "已停止",
-    "disabled": "未启用",
-    "fault": "故障",
-    "invalid": "无效",
-    "incompatible": "不兼容",
-}
+_ICON_SIZE = 48
+_FALLBACK_COLORS = ("#2563eb", "#0ea5e9", "#10b981", "#8b5cf6", "#f59e0b", "#ef4444")
 
 
-def format_plugin_state(status: dict) -> str:
-    state = str(status.get("state") or "").strip()
-    enabled = bool(status.get("enabled"))
-    if state == "stopped" and enabled:
-        label = "已启用（未运行）"
-    else:
-        label = _STATE_LABELS.get(state, state or "未知")
-    text = f"状态：{label}"
-    error = str(status.get("error") or "").strip()
-    if error:
-        text += f"（{error}）"
-    return text
+def format_duration(seconds: Any) -> str:
+    try:
+        total = max(0, int(round(float(seconds or 0))))
+    except (TypeError, ValueError):
+        total = 0
+    if total < 60:
+        return f"{total} 秒"
+    if total < 3600:
+        return f"{total // 60} 分钟"
+    if total % 86400 == 0:
+        return f"{total // 86400} 天"
+    if total < 86400:
+        hours = total // 3600
+        minutes = (total % 3600) // 60
+        return f"{hours} 小时" + (f" {minutes} 分" if minutes else "")
+    days = total // 86400
+    hours = (total % 86400) // 3600
+    return f"{days} 天" + (f" {hours} 小时" if hours else "")
 
 
-def format_plugin_diagnostics(status: dict, limit: int = 3) -> str:
-    diagnostics = status.get("diagnostics")
-    if not isinstance(diagnostics, list):
-        diagnostics = []
-    entries: list[str] = []
-    for item in diagnostics[-max(1, int(limit)):]:
-        if isinstance(item, dict):
-            code = str(item.get("code") or "").strip()
-            message = str(item.get("message") or "").strip()
-            value = f"{code}：{message}" if code and message else (message or code)
+def format_remaining(seconds: Any) -> str:
+    try:
+        total = max(0, int(float(seconds or 0)))
+    except (TypeError, ValueError):
+        total = 0
+    if total < 3600:
+        minutes, secs = divmod(total, 60)
+        return f"{minutes:02d}:{secs:02d}"
+    if total < 86400:
+        hours, rem = divmod(total, 3600)
+        return f"{hours} 小时 {rem // 60} 分"
+    days, rem = divmod(total, 86400)
+    return f"{days} 天 {rem // 3600} 小时"
+
+
+def license_view(manifest_license: Any, runtime_status: Any) -> dict[str, Any] | None:
+    lic = runtime_status.get("license") if isinstance(runtime_status, Mapping) else None
+    if not isinstance(lic, Mapping):
+        return None
+    manifest = manifest_license if isinstance(manifest_license, Mapping) else {}
+    state = str(lic.get("state") or "").strip()
+    raw_seconds = lic.get("trial_seconds")
+    if raw_seconds is None:
+        raw_seconds = manifest.get("trial_seconds")
+    try:
+        if raw_seconds is not None:
+            trial_seconds = max(0, int(raw_seconds))
         else:
-            value = str(item or "").strip()
-        if value:
-            entries.append(value)
-    return "诊断：" + ("；".join(entries) if entries else "无")
+            trial_seconds = max(0, int(lic.get("trial_days") or manifest.get("trial_days") or 0)) * 86400
+    except (TypeError, ValueError):
+        trial_seconds = 0
+    try:
+        remaining_seconds = float(lic.get("remaining_seconds") or 0.0)
+    except (TypeError, ValueError):
+        remaining_seconds = 0.0
+    if state == "trial" and remaining_seconds <= 0:
+        try:
+            ends = float(lic.get("trial_ends_at") or 0.0)
+        except (TypeError, ValueError):
+            ends = 0.0
+        if ends > 0:
+            remaining_seconds = max(0.0, ends - time.time())
+    purchase_prompt = str(lic.get("purchase_prompt") or "").strip()
+    contact = str(lic.get("contact") or "").strip()
+    edition = str(lic.get("edition") or manifest.get("edition") or "buyout").strip()
+    includes_updates = str(lic.get("includes_updates") or manifest.get("includes_updates") or "all").strip()
+    license_id = str(lic.get("license_id") or "").strip()
+    view: dict[str, Any] = {
+        "state": state, "allowed": bool(lic.get("allowed")),
+        "trial_seconds": trial_seconds, "remaining_seconds": remaining_seconds,
+        "message": str(lic.get("message") or "").strip(),
+        "purchase_prompt": purchase_prompt, "contact": contact,
+        "edition": edition, "includes_updates": includes_updates,
+        "license_id": license_id, "badge": state or "未知", "tone": "muted",
+        "detail": "", "can_start_trial": False, "can_activate": False,
+    }
+    if state == "not_started":
+        view.update(badge="未开始试用", tone="muted",
+                    detail=f"可免费试用 {format_duration(trial_seconds)}",
+                    can_start_trial=True, can_activate=True)
+    elif state == "trial":
+        remaining_label = format_remaining(remaining_seconds)
+        view.update(badge=f"试用中 · {remaining_label}", tone="ok",
+                    detail=f"试用中 · 剩余 {remaining_label}（{format_duration(trial_seconds)} 全功能试用）",
+                    can_activate=True)
+    elif state == "expired":
+        parts = [purchase_prompt or "免费试用已到期，付费功能已暂停。"]
+        if contact:
+            parts.append(contact)
+        view.update(badge="试用已到期", tone="error",
+                    detail="\n".join(parts), can_activate=True)
+    elif state == "licensed":
+        detail = f"已激活 · {edition or 'buyout'}（{includes_updates or 'all'} 更新）"
+        if license_id:
+            detail += f"\n授权编号：{license_id}"
+        view.update(badge="已激活 · 买断版", tone="ok", detail=detail)
+    else:
+        view["detail"] = str(lic.get("message") or "")
+    return view
 
 
-def _trial_fields(trial) -> tuple[str, str]:
-    if trial is None:
-        return "", ""
-    if isinstance(trial, dict):
-        return str(trial.get("state") or ""), str(trial.get("message") or "")
-    return str(getattr(trial, "state", "") or ""), str(getattr(trial, "message", "") or "")
+def _fallback_icon(name: str, plugin_id: str) -> QPixmap:
+    size = _ICON_SIZE * 2
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        seed = sum(ord(ch) for ch in (plugin_id or name or "p"))
+        color = QColor(_FALLBACK_COLORS[seed % len(_FALLBACK_COLORS)])
+        path = QPainterPath()
+        path.addRoundedRect(0.0, 0.0, float(size), float(size), size * 0.22, size * 0.22)
+        painter.fillPath(path, color)
+        text = (name or plugin_id or "P").strip()[:1].upper() or "P"
+        font = QFont()
+        font.setPixelSize(int(size * 0.48))
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, text)
+    finally:
+        painter.end()
+    return pixmap.scaled(_ICON_SIZE, _ICON_SIZE, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
 
 
-def format_plugin_license(status: dict, trial=None, runtime_status=None) -> str:
-    license_doc = status.get("license") if isinstance(status.get("license"), dict) else {}
-    name = str(license_doc.get("name") or license_doc.get("type") or "未声明").strip()
-    parts = [f"许可：{name}"]
-    trial_days = license_doc.get("trial_days")
-    if trial_days is not None:
-        parts.append(f"{trial_days} 天试用")
-    edition = str(license_doc.get("edition") or "").strip()
-    if edition:
-        parts.append(edition)
-    runtime_license = None
-    if isinstance(runtime_status, dict) and isinstance(runtime_status.get("license"), dict):
-        runtime_license = runtime_status["license"]
-    head = " · ".join(parts)
-    if isinstance(runtime_license, dict):
-        runtime_message = str(
-            runtime_license.get("message") or runtime_license.get("state") or ""
-        ).strip()
-        return f"{head}；当前：{runtime_message}" if runtime_message else head
-    state_text, message = _trial_fields(trial)
-    detail = message or state_text
-    return f"{head}；{detail}" if detail else head
+def load_plugin_icon(plugin_dir: Any, icon_rel: Any, name: str, plugin_id: str = "") -> QPixmap:
+    rel = str(icon_rel or "").strip()
+    root = str(plugin_dir or "").strip()
+    if rel and root:
+        try:
+            root_path = Path(root).resolve()
+            candidate = (root_path / rel).resolve()
+            if candidate.is_file() and candidate.is_relative_to(root_path):
+                pixmap = QPixmap(str(candidate))
+                if not pixmap.isNull():
+                    scaled = pixmap.scaled(
+                        _ICON_SIZE, _ICON_SIZE, Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation)
+                    if not scaled.isNull():
+                        return scaled
+        except (OSError, ValueError):
+            log.debug("加载插件图标失败：%s/%s", root, rel, exc_info=True)
+    return _fallback_icon(name, plugin_id)
 
 
 def _as_choices(raw: Any) -> list[tuple[Any, str]]:
@@ -133,15 +199,13 @@ def _normalize_field(raw: Any) -> dict[str, Any] | None:
     if field_type not in _FIELD_TYPES:
         log.debug("插件设置字段类型未知，已跳过：%s/%s", key, field_type)
         return None
-    label = str(raw.get("label") or "").strip() or key
-    hint = str(raw.get("hint") or "").strip()
     field: dict[str, Any] = {
         "key": key,
         "type": field_type,
-        "label": label,
-        "hint": hint,
+        "label": str(raw.get("label") or "").strip() or key,
+        "hint": str(raw.get("hint") or "").strip(),
         "default": raw.get("default"),
-        "button_text": str(raw.get("button_text") or "").strip() or label,
+        "button_text": str(raw.get("button_text") or "").strip() or (str(raw.get("label") or "").strip() or key),
     }
     if field_type == "choice":
         choices = _as_choices(raw.get("choices"))
@@ -175,9 +239,8 @@ def normalize_field_groups(raw_groups: Any) -> list[dict[str, Any]]:
     for raw_group in groups:
         if not isinstance(raw_group, Mapping):
             continue
-        raw_fields = raw_group.get("fields")
         try:
-            raw_fields = list(raw_fields or ())
+            raw_fields = list(raw_group.get("fields") or ())
         except TypeError:
             raw_fields = []
         fields: list[dict[str, Any]] = []
@@ -204,462 +267,251 @@ def row_key(plugin_id: str, domain_index: int, field_key: str) -> str:
     return f"plugin/{plugin_id}/{int(domain_index)}/{field_key}"
 
 
-def feature_row_key(plugin_id: str, feature_id: str) -> str:
-    return f"plugin/{plugin_id}/feature/{feature_id}"
-
-
 class PluginCard(QFrame):
-    """一张卡片 = 一个插件：概览/开关常驻，声明式设置折叠区。"""
+    """一张插件一张紧凑概览卡（图标 + 概览徽标 + 开关 + 明显动作）。"""
 
-    def __init__(self, status: dict, domains: list, *, runtime=None, trial=None,
-                 dialog=None, standalone: bool = False, expanded: bool = False,
-                 message: str = "", on_toggle_enabled=None, on_toggle_feature=None,
-                 on_expand=None, on_action=None, on_field_applied=None, parent=None):
+    def __init__(self, status: dict, *, runtime=None, manifest_license=None,
+                 update_item=None, on_toggle_enabled=None, on_toggle_feature=None,
+                 on_open_settings=None, on_start_trial=None, on_activate=None,
+                 on_update=None, parent=None):
         super().__init__(parent)
         self.status = dict(status or {})
         self.plugin_id = str(self.status.get("id") or "").strip()
-        self.domains = list(domains or [])
-        self.dialog = dialog
-        self.standalone = bool(standalone)
+        self.runtime = runtime if isinstance(runtime, dict) else None
+        self.manifest_license = manifest_license if isinstance(manifest_license, Mapping) else None
         self._on_toggle_enabled = on_toggle_enabled
         self._on_toggle_feature = on_toggle_feature
-        self._on_expand = on_expand
-        self._on_action = on_action
-        self._on_field_applied = on_field_applied
-        self._expanded = bool(expanded)
-        self._custom_pages: list[tuple[object, QWidget]] = []
-        self._custom_built = False
+        self._on_open_settings = on_open_settings
+        self._on_start_trial = on_start_trial
+        self._on_activate = on_activate
+        self._on_update = on_update
+        self._update_item = dict(update_item) if isinstance(update_item, Mapping) else None
+        self._license = license_view(self.manifest_license, self.runtime)
+        self._license_t0 = time.monotonic()
+        self._license_expired_local = False
+        self.enabled_toggle = None
         self.feature_toggles: dict[str, ToggleSwitch] = {}
-        self.rows: dict[str, SettingRow] = {}
-        self.has_settings = any(
-            callable(getattr(domain, "field_groups", None))
-            or callable(getattr(domain, "build_page", None))
-            for domain in self.domains
-        )
-        self._build_ui(runtime, trial, str(message or ""))
-        self.set_expanded(self._expanded)
+        self.settings_button = None
+        self.trial_button = None
+        self.activate_button = None
+        self.update_button = None
+        self.license_badge = None
+        self.update_badge = None
+        self.signature_badge = None
+        self.state_badge = None
+        self.diagnostics_label = None
+        self.label = None
+        self.hint_label = None
+        self._build_ui()
 
-    # ------------------------------------------------------------ 构建
+    def _badge(self, text: str, tone: str, object_name: str, tooltip: str = "") -> QLabel:
+        label = QLabel(text, self)
+        label.setObjectName(object_name)
+        label.setProperty("badge", True)
+        label.setProperty("tone", tone)
+        if tooltip:
+            label.setToolTip(tooltip)
+        return label
 
-    def _build_ui(self, runtime, trial, message: str) -> None:
-        self.setObjectName("settingsCard")
+    @staticmethod
+    def _state_badge(status: dict) -> tuple[str, str]:
+        state = str(status.get("state") or "").strip()
+        enabled = bool(status.get("enabled"))
+        mapping = {
+            "running": ("运行中", "ok"),
+            "starting": ("启动中", "warn"),
+            "stopped": ("已启用未运行" if enabled else "已停止", "warn" if enabled else "muted"),
+            "disabled": ("未启用", "muted"),
+            "fault": ("故障", "error"),
+            "invalid": ("无效", "error"),
+            "incompatible": ("不兼容", "error"),
+        }
+        return mapping.get(state, (state or "未知", "muted"))
+
+    def _build_ui(self) -> None:
+        self.setObjectName("pluginCard")
         self.setProperty("pluginId", self.plugin_id)
-        outer = QVBoxLayout(self)
+        outer = QHBoxLayout(self)
         outer.setContentsMargins(14, 12, 14, 12)
-        outer.setSpacing(8)
+        outer.setSpacing(12)
 
-        header = QHBoxLayout()
-        header.setSpacing(10)
-        info = QVBoxLayout()
-        info.setContentsMargins(0, 0, 0, 0)
-        info.setSpacing(3)
         name = str(self.status.get("name") or self.plugin_id).strip()
+        icon = QLabel(self)
+        icon.setObjectName(f"pluginIcon_{self.plugin_id}")
+        icon.setFixedSize(_ICON_SIZE, _ICON_SIZE)
+        icon.setPixmap(load_plugin_icon(
+            self.status.get("plugin_dir"), self.status.get("icon"), name, self.plugin_id))
+        outer.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
+
+        main = QVBoxLayout()
+        main.setContentsMargins(0, 0, 0, 0)
+        main.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self.label = QLabel(name, self)
+        self.label.setObjectName("pluginName")
+        head.addWidget(self.label)
         version = str(self.status.get("version") or "").strip()
-        self.title_label = QLabel(f"{name}  v{version}  ({self.plugin_id})", self)
-        self.title_label.setObjectName("pluginTitle")
-        self.title_label.setWordWrap(True)
-        info.addWidget(self.title_label)
-        self.state_label = QLabel(format_plugin_state(self.status), self)
-        self.state_label.setObjectName("pluginState")
-        self.state_label.setWordWrap(True)
-        info.addWidget(self.state_label)
-        self.license_label = QLabel(
-            format_plugin_license(self.status, trial, runtime), self)
-        self.license_label.setObjectName("pluginLicense")
-        self.license_label.setWordWrap(True)
-        info.addWidget(self.license_label)
-        self.purchase_prompt_label = QLabel("", self)
-        self.purchase_prompt_label.setObjectName("pluginPurchasePrompt")
-        self.purchase_prompt_label.setWordWrap(True)
-        runtime_license = runtime.get("license") if isinstance(runtime, dict) else None
-        if isinstance(runtime_license, dict) and runtime_license.get("allowed") is False:
-            prompt = str(runtime_license.get("purchase_prompt") or "").strip()
-            if prompt and runtime_license.get("state") != "not_started":
-                self.purchase_prompt_label.setText(prompt)
-        self.purchase_prompt_label.setVisible(bool(self.purchase_prompt_label.text()))
-        info.addWidget(self.purchase_prompt_label)
-        self.diagnostics_label = QLabel(format_plugin_diagnostics(self.status), self)
-        self.diagnostics_label.setObjectName("pluginDiagnostics")
-        self.diagnostics_label.setWordWrap(True)
-        info.addWidget(self.diagnostics_label)
-        header.addLayout(info, 1)
+        if version:
+            version_label = QLabel(f"v{version}", self)
+            version_label.setObjectName("pluginVersion")
+            head.addWidget(version_label)
+        signed = bool(self.status.get("signature_verified"))
+        self.signature_badge = self._badge(
+            "已验签" if signed else "未验签", "ok" if signed else "warn",
+            f"pluginSignatureBadge_{self.plugin_id}",
+            "插件包已通过 Ed25519 签名与内容完整性校验" if signed else "插件包未通过签名校验",
+        )
+        head.addWidget(self.signature_badge)
+        state_text, state_tone = self._state_badge(self.status)
+        error = str(self.status.get("error") or "").strip()
+        self.state_badge = self._badge(
+            state_text, state_tone, f"pluginStateBadge_{self.plugin_id}", error or state_text)
+        head.addWidget(self.state_badge)
+        if self._license is not None:
+            self.license_badge = self._badge(
+                self._license["badge"], self._license["tone"], f"pluginLicenseBadge_{self.plugin_id}")
+            head.addWidget(self.license_badge)
+        if self._update_item is not None:
+            latest = str(self._update_item.get("latest_version") or "").strip()
+            self.update_badge = self._badge(
+                f"有新版本 v{latest}" if latest else "有新版本", "warn",
+                f"pluginUpdateBadge_{self.plugin_id}")
+            head.addWidget(self.update_badge)
+        head.addStretch(1)
+        main.addLayout(head)
+
+        features = [
+            feature for feature in (self.status.get("features") or [])
+            if isinstance(feature, dict) and str(feature.get("id") or "").strip()
+        ]
+        description = str(self.status.get("description") or "").strip()
+        if not description and features:
+            description = str(features[0].get("desc") or "").strip()
+        if description:
+            self.description_label = QLabel(description, self)
+            self.description_label.setObjectName(f"pluginDescription_{self.plugin_id}")
+            self.description_label.setProperty("hintStyle", True)
+            self.description_label.setWordWrap(True)
+            self.description_label.setToolTip(description)
+            main.addWidget(self.description_label)
+        search_text = " ".join([
+            description, self.plugin_id,
+            " ".join(str(f.get("name") or f.get("id") or "") for f in features),
+            "已验签" if signed else "未验签",
+        ]).strip()
+        self.hint_label = QLabel(search_text, self)
+        self.hint_label.setObjectName(f"pluginSearchHint_{self.plugin_id}")
+        self.hint_label.hide()
+
+        diagnostics = self.status.get("diagnostics") if isinstance(self.status.get("diagnostics"), list) else []
+        state = str(self.status.get("state") or "").strip()
+        if diagnostics or error or state in ("fault", "invalid", "incompatible"):
+            parts = []
+            for item in diagnostics[-3:]:
+                if isinstance(item, Mapping):
+                    code = str(item.get("code") or "").strip()
+                    message = str(item.get("message") or "").strip()
+                    parts.append(f"{code}：{message}" if code and message else (message or code))
+                elif item:
+                    parts.append(str(item))
+            if error:
+                parts.append(error)
+            self.diagnostics_label = QLabel("；".join(p for p in parts if p), self)
+            self.diagnostics_label.setObjectName(f"pluginDiagnostics_{self.plugin_id}")
+            self.diagnostics_label.setWordWrap(True)
+            main.addWidget(self.diagnostics_label)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        for feature in features:
+            feature_id = str(feature.get("id") or "").strip()
+            widget = QWidget(self)
+            row = QHBoxLayout(widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            label = QLabel(str(feature.get("name") or feature_id), widget)
+            label.setObjectName("settingLabel")
+            toggle = ToggleSwitch(widget)
+            toggle.setObjectName(f"pluginFeature_{self.plugin_id}_{feature_id}")
+            toggle.setAccessibleName(str(feature.get("name") or feature_id))
+            toggle.setChecked(bool(feature.get("enabled")))
+            toggle.toggled.connect(
+                lambda checked, fid=feature_id: self._emit_feature(fid, bool(checked)))
+            row.addWidget(label)
+            row.addWidget(toggle)
+            self.feature_toggles[feature_id] = toggle
+            foot.addWidget(widget)
+        foot.addStretch(1)
+        if self._license is not None:
+            if self._license.get("can_start_trial") and callable(self._on_start_trial):
+                self.trial_button = QPushButton(
+                    f"开始 {format_duration(self._license['trial_seconds'])} 试用", self)
+                self.trial_button.setObjectName(f"pluginTrialButton_{self.plugin_id}")
+                self.trial_button.setAutoDefault(False)
+                self.trial_button.clicked.connect(lambda _=False: self._on_start_trial(self.plugin_id))
+                foot.addWidget(self.trial_button)
+            elif self._license.get("can_activate") and callable(self._on_activate):
+                self.activate_button = QPushButton("激活…", self)
+                self.activate_button.setObjectName(f"pluginActivateButton_{self.plugin_id}")
+                self.activate_button.setAutoDefault(False)
+                self.activate_button.clicked.connect(lambda _=False: self._on_activate(self.plugin_id))
+                foot.addWidget(self.activate_button)
+        if self._update_item is not None and callable(self._on_update):
+            self.update_button = QPushButton("更新", self)
+            self.update_button.setObjectName(f"pluginUpdateButton_{self.plugin_id}")
+            self.update_button.setAutoDefault(False)
+            self.update_button.clicked.connect(
+                lambda _=False: self._on_update(self.plugin_id, dict(self._update_item)))
+            foot.addWidget(self.update_button)
+        self.settings_button = QPushButton("设置", self)
+        self.settings_button.setObjectName(f"pluginSettingsButton_{self.plugin_id}")
+        self.settings_button.setAutoDefault(False)
+        self.settings_button.clicked.connect(lambda _=False: self._emit_open_settings())
+        foot.addWidget(self.settings_button)
+        main.addLayout(foot)
+        outer.addLayout(main, 1)
 
         self.enabled_toggle = ToggleSwitch(self)
         self.enabled_toggle.setObjectName(f"pluginEnabled_{self.plugin_id}")
         self.enabled_toggle.setAccessibleName(f"启用插件：{name}")
         self.enabled_toggle.setChecked(bool(self.status.get("enabled")))
         self.enabled_toggle.toggled.connect(self._emit_enabled)
-        header.addWidget(self.enabled_toggle, 0, Qt.AlignmentFlag.AlignTop)
-        outer.addLayout(header)
-
-        features = [
-            feature for feature in (self.status.get("features") or [])
-            if isinstance(feature, dict) and str(feature.get("id") or "").strip()
-        ]
-        if features:
-            feature_title = QLabel("功能", self)
-            feature_title.setObjectName("sectionTitle")
-            outer.addWidget(feature_title)
-            for index, feature in enumerate(features):
-                if index:
-                    outer.addWidget(self._separator(self))
-                outer.addWidget(self._build_feature_row(feature, self))
-
-        self.settings_toggle = QPushButton("设置", self)
-        self.settings_toggle.setObjectName(f"pluginSettingsToggle_{self.plugin_id}")
-        self.settings_toggle.setCheckable(True)
-        self.settings_toggle.setAutoDefault(False)
-        self.settings_toggle.setDefault(False)
-        self.settings_toggle.toggled.connect(self._handle_settings_toggled)
-        self.settings_toggle.setVisible(self.has_settings)
-        outer.addWidget(self.settings_toggle, 0, Qt.AlignmentFlag.AlignLeft)
-        self.settings_hint = QLabel(
-            "当前没有可用的插件设置；启用插件及其功能后显示。", self)
-        self.settings_hint.setObjectName(f"pluginSettingsHint_{self.plugin_id}")
-        self.settings_hint.setWordWrap(True)
-        self.settings_hint.setVisible(not self.has_settings)
-        outer.addWidget(self.settings_hint)
-
-        self.message_label = QLabel("", self)
-        self.message_label.setObjectName(f"pluginActionMessage_{self.plugin_id}")
-        self.message_label.setWordWrap(True)
-        self.message_label.setVisible(False)
-        outer.addWidget(self.message_label)
-
-        self.settings_body = QWidget(self)
-        self.settings_body.setObjectName(f"pluginSettingsBody_{self.plugin_id}")
-        body_layout = QVBoxLayout(self.settings_body)
-        body_layout.setContentsMargins(0, 4, 0, 0)
-        body_layout.setSpacing(8)
-        self._build_body(body_layout)
-        outer.addWidget(self.settings_body)
-        if message:
-            self.show_message(message)
-
-    def _separator(self, parent: QWidget) -> QFrame:
-        line = QFrame(parent)
-        line.setObjectName("cardSeparator")
-        line.setFixedHeight(1)
-        return line
-
-    def _build_feature_row(self, feature: dict, parent: QWidget) -> SettingRow:
-        feature_id = str(feature.get("id") or "").strip()
-        name = str(feature.get("name") or feature_id).strip()
-        desc = str(feature.get("desc") or "").strip()
-        toggle = ToggleSwitch(parent)
-        toggle.setObjectName(f"pluginFeature_{self.plugin_id}_{feature_id}")
-        toggle.setAccessibleName(name)
-        toggle.setChecked(bool(feature.get("enabled")))
-        toggle.toggled.connect(
-            lambda checked, fid=feature_id: self._emit_feature(fid, bool(checked)))
-        rkey = feature_row_key(self.plugin_id, feature_id)
-        row = SettingRow(rkey, name, desc, toggle, parent)
-        row._reveal_fold = self.expand
-        self.rows[rkey] = row
-        self.feature_toggles[feature_id] = toggle
-        return row
-
-    def _build_body(self, layout: QVBoxLayout) -> None:
-        rendered_any = False
-        for domain_index, domain in enumerate(self.domains):
-            groups_getter = getattr(domain, "field_groups", None)
-            builder = getattr(domain, "build_page", None)
-            if callable(groups_getter):
-                rendered_any = True
-                try:
-                    raw_groups = groups_getter()
-                except Exception as exc:
-                    log.exception("读取插件设置分组失败：%s", getattr(domain, "id", ""))
-                    self._add_body_message(layout, f"读取插件设置失败：{exc}")
-                    continue
-                groups = normalize_field_groups(raw_groups)
-                if not groups:
-                    self._add_body_message(layout, "此插件没有可配置的设置项。")
-                    continue
-                values = self._read_domain_values(domain)
-                statuses = self._read_action_status(domain)
-                for group in groups:
-                    if group["title"]:
-                        title = QLabel(group["title"], self.settings_body)
-                        title.setObjectName("sectionTitle")
-                        title.setWordWrap(True)
-                        layout.addWidget(title)
-                    for field_index, field in enumerate(group["fields"]):
-                        if field_index:
-                            layout.addWidget(self._separator(self.settings_body))
-                        row = self._build_field_row(
-                            domain_index, domain, field, values, statuses,
-                            self.settings_body,
-                        )
-                        layout.addWidget(row)
-                    rendered_any = True
-            elif callable(builder):
-                rendered_any = True
-                placeholder = QWidget(self.settings_body)
-                placeholder_layout = QVBoxLayout(placeholder)
-                placeholder_layout.setContentsMargins(0, 0, 0, 0)
-                placeholder_layout.setSpacing(4)
-                layout.addWidget(placeholder)
-                self._custom_pages.append((domain, placeholder))
-        if not rendered_any:
-            self._add_body_message(layout, "此插件没有可配置的设置项。")
-
-    def _add_body_message(self, layout: QVBoxLayout, text: str) -> None:
-        label = QLabel(text, self.settings_body)
-        label.setObjectName("settingHint")
-        label.setWordWrap(True)
-        layout.addWidget(label)
-
-    def _read_domain_values(self, domain) -> dict[str, Any]:
-        getter = getattr(domain, "values", None)
-        if not callable(getter):
-            return {}
-        try:
-            values = getter()
-        except Exception as exc:
-            log.exception("读取插件设置值失败：%s", getattr(domain, "id", ""))
-            self.show_message(f"读取插件设置失败：{exc}")
-            return {}
-        return dict(values) if isinstance(values, Mapping) else {}
-
-    def _read_action_status(self, domain) -> dict[str, str]:
-        getter = getattr(domain, "action_status", None)
-        if not callable(getter):
-            return {}
-        try:
-            raw = getter()
-        except Exception:
-            log.debug("读取插件动作状态失败", exc_info=True)
-            return {}
-        if not isinstance(raw, Mapping):
-            return {}
-        return {str(key): str(value) for key, value in raw.items() if value is not None}
-
-    def _build_field_row(self, domain_index: int, domain, field: dict,
-                         values: dict, statuses: dict, parent: QWidget) -> SettingRow:
-        field_type = field["type"]
-        key = field["key"]
-        rkey = row_key(self.plugin_id, domain_index, key)
-        initial = values.get(key, field.get("default"))
-        if field_type == "bool":
-            control = ToggleSwitch(parent)
-            control.setChecked(bool(initial))
-            state = {"value": bool(initial), "reverting": False}
-            control.toggled.connect(
-                lambda checked, c=control, k=key, d=domain, rk=rkey, st=state:
-                self._commit_field(
-                    k, bool(checked), d, rk, st,
-                    lambda value: c.setChecked(bool(value)),
-                )
-            )
-        elif field_type == "choice":
-            control = ModernSelect(parent)
-            for value, text in field["choices"]:
-                control.addItem(text, value)
-            index = control.findData(initial)
-            control.setCurrentIndex(index if index >= 0 else 0)
-            state = {"value": control.currentData(), "reverting": False}
-            control.currentIndexChanged.connect(
-                lambda _index, c=control, k=key, d=domain, rk=rkey, st=state:
-                self._commit_field(
-                    k, c.currentData(), d, rk, st,
-                    lambda value: self._revert_select(c, value),
-                )
-            )
-        elif field_type == "text":
-            control = QLineEdit(parent)
-            control.setText("" if initial is None else str(initial))
-            control.setClearButtonEnabled(True)
-            state = {"value": control.text(), "reverting": False}
-            control.editingFinished.connect(
-                lambda c=control, k=key, d=domain, rk=rkey, st=state:
-                self._commit_field(
-                    k, c.text(), d, rk, st,
-                    lambda value: c.setText(str(value or "")),
-                )
-            )
-        elif field_type == "int":
-            control = BrowserSpinBox(parent)
-            control.setRange(int(field["min"]), int(field["max"]))
-            suffix = str(field.get("suffix") or "")
-            if suffix:
-                control.setSuffix(suffix)
-            try:
-                number = int(initial)
-            except (TypeError, ValueError):
-                number = int(field["min"])
-            number = max(int(field["min"]), min(int(field["max"]), number))
-            control.setValue(number)
-            state = {"value": int(control.value()), "reverting": False}
-            control.valueChanged.connect(
-                lambda new_value, c=control, k=key, d=domain, rk=rkey, st=state:
-                self._commit_field(
-                    k, int(new_value), d, rk, st,
-                    lambda value: c.setValue(int(value)),
-                )
-            )
-        else:
-            control, state = self._build_action_control(domain, field, statuses, parent)
-        row = SettingRow(
-            rkey, field["label"], field["hint"], control, parent,
-            stacked=(field_type == "action"),
-        )
-        row._reveal_fold = self.expand
-        self.rows[rkey] = row
-        return row
-
-    def _build_action_control(self, domain, field: dict, statuses: dict,
-                              parent: QWidget) -> tuple[QWidget, dict]:
-        holder = QWidget(parent)
-        layout = QHBoxLayout(holder)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        button = QPushButton(field["button_text"], holder)
-        button.setObjectName(f"pluginActionButton_{self.plugin_id}_{field['key']}")
-        button.setAutoDefault(False)
-        button.setDefault(False)
-        status = QLabel(str(statuses.get(field["key"], "")), holder)
-        status.setObjectName(f"pluginActionStatus_{self.plugin_id}_{field['key']}")
-        status.setWordWrap(True)
-        layout.addWidget(button, 0)
-        layout.addWidget(status, 1)
-        if callable(getattr(domain, "run_action", None)):
-            button.clicked.connect(
-                lambda _checked=False, d=domain, k=field["key"]:
-                self._trigger_action(d, k)
-            )
-        else:
-            button.setEnabled(False)
-            button.setToolTip("该插件未提供操作实现")
-        return holder, {"value": None, "reverting": False}
-
-    @staticmethod
-    def _revert_select(control: ModernSelect, value) -> None:
-        if control.findData(value) >= 0:
-            control.setCurrentData(value)
-            return
-        control.blockSignals(True)
-        try:
-            control.setCurrentIndex(0)
-        finally:
-            control.blockSignals(False)
-
-    # ------------------------------------------------------------ 写盘
-
-    def _commit_field(self, field_key: str, new_value, domain, rkey: str,
-                      state: dict, revert_fn) -> bool:
-        if state["reverting"]:
-            return False
-        if new_value == state["value"]:
-            return False
-        apply_fn = getattr(domain, "apply", None)
-        ok = True
-        message = ""
-        if not callable(apply_fn):
-            ok = False
-            message = "插件未提供保存实现"
-        else:
-            try:
-                result = apply_fn({field_key: new_value})
-                if isinstance(result, Mapping) and result.get("ok") is False:
-                    ok = False
-                    message = str(result.get("message") or "保存失败")
-            except Exception as exc:
-                log.exception("写入插件设置失败：%s/%s", self.plugin_id, field_key)
-                ok = False
-                message = f"{type(exc).__name__}: {exc}"
-        if ok:
-            state["value"] = new_value
-            self.show_message("")
-            callback = self._on_field_applied
-            if callable(callback):
-                try:
-                    callback(self.plugin_id, rkey)
-                except Exception:
-                    log.debug("插件字段写回回调失败", exc_info=True)
-            return True
-        state["reverting"] = True
-        try:
-            revert_fn(state["value"])
-        except Exception:
-            log.debug("回滚插件字段控件失败", exc_info=True)
-        finally:
-            state["reverting"] = False
-        self.show_message(f"保存失败：{message}")
-        return False
-
-    # ------------------------------------------------------------ 交互/状态
+        outer.addWidget(self.enabled_toggle, 0, Qt.AlignmentFlag.AlignTop)
 
     def _emit_enabled(self, checked: bool) -> None:
-        callback = self._on_toggle_enabled
-        if callable(callback):
-            callback(self.plugin_id, bool(checked))
+        if callable(self._on_toggle_enabled):
+            self._on_toggle_enabled(self.plugin_id, bool(checked))
 
     def _emit_feature(self, feature_id: str, checked: bool) -> None:
-        callback = self._on_toggle_feature
-        if callable(callback):
-            callback(self.plugin_id, feature_id, bool(checked))
+        if callable(self._on_toggle_feature):
+            self._on_toggle_feature(self.plugin_id, feature_id, bool(checked))
 
-    def _trigger_action(self, domain, key: str) -> None:
-        callback = self._on_action
-        if callable(callback):
-            callback(self.plugin_id, domain, key)
+    def _emit_open_settings(self) -> None:
+        if callable(self._on_open_settings):
+            self._on_open_settings(self.plugin_id)
 
-    def _handle_settings_toggled(self, checked: bool) -> None:
-        self.set_expanded(bool(checked))
-        callback = self._on_expand
-        if callable(callback):
-            callback(self.plugin_id, bool(checked))
+    def needs_license_tick(self) -> bool:
+        return bool(
+            self._license is not None
+            and self._license.get("state") == "trial"
+            and not self._license_expired_local
+        )
 
-    def set_expanded(self, expanded: bool) -> None:
-        self._expanded = bool(expanded)
-        self.settings_toggle.blockSignals(True)
-        try:
-            self.settings_toggle.setChecked(self._expanded)
-        finally:
-            self.settings_toggle.blockSignals(False)
-        self.settings_toggle.setText("收起设置" if self._expanded else "设置")
-        self.settings_toggle.setAccessibleName(
-            "收起插件设置" if self._expanded else "展开插件设置")
-        self.settings_body.setVisible(self._expanded and self.has_settings)
-        if self._expanded and self.has_settings:
-            self._ensure_custom_pages_built()
-
-    def expand(self) -> None:
-        if not self.has_settings:
-            return
-        if not self._expanded:
-            self.settings_toggle.setChecked(True)
-
-    def show_message(self, text: str) -> None:
-        clean = str(text or "")
-        self.message_label.setText(clean)
-        self.message_label.setVisible(bool(clean))
-
-    def _ensure_custom_pages_built(self) -> None:
-        if self._custom_built or not self._custom_pages:
-            return
-        self._custom_built = True
-        for domain, host_widget in self._custom_pages:
-            layout = host_widget.layout()
-            builder = getattr(domain, "build_page", None)
-            try:
-                try:
-                    content = builder(self.dialog)
-                except TypeError:
-                    content = builder()
-            except Exception as exc:
-                log.exception("构建插件设置页失败：%s", getattr(domain, "id", ""))
-                label = QLabel(f"构建插件设置页失败：{exc}", host_widget)
-                label.setObjectName("settingHint")
-                label.setWordWrap(True)
-                layout.addWidget(label)
-                continue
-            if not isinstance(content, QWidget):
-                title = str(
-                    getattr(domain, "title", "") or getattr(domain, "id", "") or "插件设置")
-                placeholder = QLabel(title, host_widget)
-                placeholder.setWordWrap(True)
-                layout.addWidget(placeholder)
-                continue
-            layout.addWidget(content)
+    def tick_license(self) -> bool:
+        if not self.needs_license_tick():
+            return False
+        remaining = max(
+            0.0,
+            float(self._license.get("remaining_seconds") or 0.0)
+            - (time.monotonic() - self._license_t0),
+        )
+        if remaining <= 0:
+            self._license_expired_local = True
+            if self.license_badge is not None:
+                self.license_badge.setText("试用已到期")
+                self.license_badge.setProperty("tone", "error")
+            return True
+        if self.license_badge is not None:
+            self.license_badge.setText(f"试用中 · {format_remaining(remaining)}")
+        return False

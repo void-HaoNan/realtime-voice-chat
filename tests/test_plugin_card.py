@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""插件卡片声明式渲染与即时写盘闭环（pet/plugin_card.py）。"""
+"""插件卡片（pet/plugin_card.py）：紧凑图标卡片、许可视图与图标回退。"""
 from __future__ import annotations
 
 import os
@@ -10,20 +10,19 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton  # noqa: E402
+from PySide6.QtGui import QPixmap  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from pet.plugin_card import (  # noqa: E402
     PluginCard,
-    feature_row_key,
+    format_duration,
+    format_remaining,
+    license_view,
+    load_plugin_icon,
     normalize_field_groups,
     row_key,
 )
-from pet.settings_widgets import (  # noqa: E402
-    BrowserSpinBox,
-    ModernSelect,
-    SettingRow,
-    ToggleSwitch,
-)
+from pet.settings_widgets import SettingRow, ToggleSwitch  # noqa: E402
 
 
 def _qapp():
@@ -40,402 +39,214 @@ def _ensure_qapp():
 def _status(**overrides):
     doc = {
         "id": "dsh-pet-live",
-        "name": "直播插件",
+        "name": "DSH Pet Live",
         "version": "1.0.0",
+        "description": "直播弹幕与礼物事件接入，按策略筛选后转为外部对话回合。",
+        "icon": "assets/icon.png",
+        "plugin_dir": "",
         "enabled": True,
         "state": "running",
-        "features": [{
-            "id": "live_danmaku", "name": "直播弹幕",
-            "desc": "直播弹幕功能", "enabled": True,
-        }],
-        "license": {"name": "测试许可", "trial_days": 7},
+        "signature_verified": True,
+        "features": [{"id": "live_danmaku", "name": "直播弹幕", "desc": "弹幕", "enabled": True}],
         "diagnostics": [],
     }
     doc.update(overrides)
     return doc
 
 
-class _FakeDomain:
-    id = "live_danmaku"
-    title = "直播弹幕"
-    order = 55
-    feature_id = "live_danmaku"
-
-    def __init__(self, *, with_action=True, fail_apply=False):
-        self.data = {"enabled": True, "mode": "a", "room": "100", "delay": 2000}
-        self.applied = []
-        self.actions = []
-        self.fail_apply = fail_apply
-        if not with_action:
-            self.run_action = None
-
-    def field_groups(self):
-        return ({
-            "id": "main",
-            "title": "主设置",
-            "fields": (
-                {"key": "enabled", "label": "启用直播弹幕", "type": "bool",
-                 "default": True, "hint": "开关"},
-                {"key": "mode", "label": "模式", "type": "choice",
-                 "choices": (("a", "甲"), ("b", "乙")), "default": "a"},
-                {"key": "room", "label": "直播间号", "type": "text", "default": ""},
-                {"key": "delay", "label": "延迟", "type": "int", "min": 0,
-                 "max": 5000, "suffix": " ms", "default": 2000},
-                {"key": "probe", "label": "扫码登录", "type": "action",
-                 "button_text": "扫码", "hint": "测试动作"},
-                {"bad": "skip"},
-                {"key": "skipme", "label": "未知", "type": "nope"},
-                {"key": "enabled", "label": "重复", "type": "bool"},
-            ),
-        },)
-
-    def values(self):
-        return dict(self.data)
-
-    def apply(self, values):
-        self.applied.append(dict(values))
-        if self.fail_apply:
-            raise RuntimeError("disk full")
-        self.data.update(values)
-        return dict(self.data)
-
-    def run_action(self, key, *, parent=None):
-        self.actions.append((key, parent))
-        return {"ok": True, "message": f"已执行 {key}"}
-
-    def action_status(self):
-        return {"probe": "未登录"}
+def test_format_duration_and_remaining():
+    assert format_duration(30) == "30 秒"
+    assert format_duration(120) == "2 分钟"
+    assert format_duration(7 * 86400) == "7 天"
+    assert format_remaining(30) == "00:30"
+    assert format_remaining(65) == "01:05"
+    assert format_remaining(3660) == "1 小时 1 分"
+    assert format_remaining(2 * 86400 + 3 * 3600) == "2 天 3 小时"
 
 
-class _FallbackDomain:
-    id = "custom"
-    title = "自定义页"
+def test_license_view_states_use_trial_seconds_override():
+    manifest = {"trial_days": 7, "trial_seconds": 30, "edition": "buyout",
+                "includes_updates": "all"}
+    not_started = license_view(manifest, {"license": {
+        "state": "not_started", "allowed": False, "trial_days": 7,
+        "trial_seconds": 30, "remaining_seconds": 0.0,
+        "message": "未开始", "purchase_prompt": "请购买", "contact": "联系作者",
+    }})
+    assert not_started["badge"] == "未开始试用"
+    assert not_started["detail"] == "可免费试用 30 秒"
+    assert not_started["can_start_trial"] is True and not_started["can_activate"] is True
 
-    def __init__(self, error=None):
-        self.calls = []
-        self.error = error
+    trial = license_view(manifest, {"license": {
+        "state": "trial", "allowed": True, "trial_seconds": 30,
+        "remaining_seconds": 28.0, "message": "",
+    }})
+    assert trial["badge"] == "试用中 · 00:28"
+    assert trial["tone"] == "ok"
+    assert trial["can_activate"] is True and trial["can_start_trial"] is False
 
-    def build_page(self, dialog=None, parent=None):
-        self.calls.append(dialog)
-        if self.error is not None:
-            raise self.error
-        return QLabel("自定义插件页面")
+    expired = license_view(manifest, {"license": {
+        "state": "expired", "allowed": False, "trial_seconds": 30,
+        "remaining_seconds": 0.0, "purchase_prompt": "试用已到期，请联系作者",
+        "contact": "微信/QQ 联系作者",
+    }})
+    assert expired["badge"] == "试用已到期" and expired["tone"] == "error"
+    assert "联系作者" in expired["detail"]
+    assert expired["can_activate"] is True
+
+    licensed = license_view(manifest, {"license": {
+        "state": "licensed", "allowed": True, "edition": "buyout",
+        "includes_updates": "all", "license_id": "TEST-001",
+        "remaining_seconds": 0.0,
+    }})
+    assert licensed["badge"] == "已激活 · 买断版" and licensed["tone"] == "ok"
+    assert "TEST-001" in licensed["detail"]
+
+    # manifest 无 trial_seconds 时回退 trial_days
+    fallback = license_view({"trial_days": 7}, {"license": {
+        "state": "not_started", "allowed": False, "trial_days": 7,
+        "remaining_seconds": 0.0,
+    }})
+    assert fallback["detail"] == "可免费试用 7 天"
+    assert license_view(manifest, {"source": {}}) is None
 
 
 def test_normalize_field_groups_skips_invalid_and_dedupes():
-    groups = normalize_field_groups(_FakeDomain().field_groups())
+    raw = ({
+        "id": "main",
+        "title": "主设置",
+        "fields": (
+            {"key": "enabled", "label": "启用", "type": "bool"},
+            {"key": "mode", "label": "模式", "type": "choice",
+             "choices": (("a", "甲"), ("b", "乙"))},
+            {"key": "room", "label": "房间", "type": "text"},
+            {"key": "delay", "label": "延迟", "type": "int", "max": 5000},
+            {"key": "probe", "label": "扫码", "type": "action", "button_text": "扫码"},
+            {"bad": "skip"}, {"key": "x", "type": "unknown"},
+            {"key": "enabled", "label": "重复", "type": "bool"},
+        ),
+    }, {"id": "empty", "title": "空", "fields": ({"key": "y", "type": "nope"},)})
+    groups = normalize_field_groups(raw)
     assert [g["id"] for g in groups] == ["main"]
     fields = groups[0]["fields"]
     assert [f["key"] for f in fields] == ["enabled", "mode", "room", "delay", "probe"]
-    assert fields[0]["type"] == "bool" and fields[0]["label"] == "启用直播弹幕"
     assert fields[1]["choices"] == [("a", "甲"), ("b", "乙")]
     assert fields[3]["min"] == 0 and fields[3]["max"] == 5000
-    assert fields[3]["suffix"] == " ms"
     assert fields[4]["button_text"] == "扫码"
+    assert row_key("dsh-pet-live", 0, "room") == "plugin/dsh-pet-live/0/room"
     assert normalize_field_groups(None) == []
-    assert normalize_field_groups(42) == []
 
 
 def test_normalize_field_groups_dedupes_keys_across_groups():
     groups = normalize_field_groups((
-        {"id": "first", "title": "第一组", "fields": (
-            {"key": "room", "label": "直播间号", "type": "text"},
-        )},
-        {"id": "second", "title": "第二组", "fields": (
-            {"key": "room", "label": "重复直播间号", "type": "text"},
-            {"key": "delay", "label": "延迟", "type": "int"},
-        )},
+        {"id": "a", "fields": ({"key": "mode", "type": "choice", "choices": ("x",)},)},
+        {"id": "b", "fields": ({"key": "mode", "type": "text"}, {"key": "room", "type": "text"})},
     ))
-    assert [g["id"] for g in groups] == ["first", "second"]
-    assert [f["key"] for f in groups[0]["fields"]] == ["room"]
-    assert [f["key"] for f in groups[1]["fields"]] == ["delay"]
-    assert groups[0]["fields"][0]["label"] == "直播间号"
+    assert [g["id"] for g in groups] == ["a", "b"]
+    assert [f["key"] for f in groups[1]["fields"]] == ["room"]
 
 
-def test_card_renders_declarative_fields_and_overview():
+def test_load_plugin_icon_reads_png_and_falls_back(tmp_path):
+    icon_dir = tmp_path / "assets"
+    icon_dir.mkdir()
+    source = QPixmap(32, 32)
+    source.fill()
+    assert source.save(str(icon_dir / "icon.png"))
+    loaded = load_plugin_icon(tmp_path, "assets/icon.png", "DSH Pet Live", "dsh-pet-live")
+    assert not loaded.isNull() and loaded.width() == 48 and loaded.height() == 48
+    fallback = load_plugin_icon(tmp_path, "assets/missing.png", "DSH Pet Live", "dsh-pet-live")
+    assert not fallback.isNull()
+    outside = load_plugin_icon(tmp_path, "../outside.png", "DSH Pet Live", "dsh-pet-live")
+    assert not outside.isNull()
+
+
+def test_card_overview_badges_feature_toggle_and_no_setting_rows():
     app = _qapp()
-    domain = _FakeDomain()
-    card = PluginCard(_status(), [domain])
+    events = []
+    card = PluginCard(
+        _status(),
+        runtime={"license": {
+            "state": "trial", "allowed": True, "trial_seconds": 30,
+            "remaining_seconds": 25.0,
+        }},
+        manifest_license={"trial_days": 7, "trial_seconds": 30},
+        update_item={"plugin_id": "dsh-pet-live", "latest_version": "2.0.0"},
+        on_toggle_enabled=lambda pid, val: events.append(("enabled", pid, val)),
+        on_toggle_feature=lambda pid, fid, val: events.append(("feature", pid, fid, val)),
+        on_open_settings=lambda pid: events.append(("settings", pid)),
+        on_start_trial=lambda pid: events.append(("trial", pid)),
+        on_activate=lambda pid: events.append(("activate", pid)),
+        on_update=lambda pid, item: events.append(("update", pid, item)),
+    )
     card.show()
     app.processEvents()
     try:
-        assert card.objectName() == "settingsCard"
+        assert card.objectName() == "pluginCard"
         assert card.property("pluginId") == "dsh-pet-live"
-        assert card.findChild(QLabel, "pluginTitle").text().startswith("直播插件")
-        assert card.findChild(QLabel, "pluginState").text().startswith("状态：")
-        assert "许可：" in card.findChild(QLabel, "pluginLicense").text()
-        assert card.findChild(QLabel, "pluginDiagnostics").text().startswith("诊断：")
+        assert card.findChild(QLabel, "pluginName").text() == "DSH Pet Live"
+        assert card.findChild(QLabel, "pluginLicenseBadge_dsh-pet-live").text().startswith("试用中 · 00:")
+        assert card.findChild(QLabel, "pluginSignatureBadge_dsh-pet-live").text() == "已验签"
+        assert card.findChild(QLabel, "pluginStateBadge_dsh-pet-live").property("tone") == "ok"
+        assert card.findChild(QLabel, "pluginUpdateBadge_dsh-pet-live").text() == "有新版本 v2.0.0"
+        assert card.findChild(QLabel, "pluginDescription_dsh-pet-live") is not None
+        assert card.diagnostics_label is None
+        assert not card.findChildren(SettingRow)
+        assert card.label is not None and "DSH Pet Live" in card.label.text()
+        assert "dsh-pet-live" in card.hint_label.text()
         assert isinstance(card.enabled_toggle, ToggleSwitch)
-        assert card.enabled_toggle.isChecked() is True
-        assert card.feature_toggles["live_danmaku"].isChecked() is True
-
-        rk = row_key("dsh-pet-live", 0, "enabled")
-        assert rk == "plugin/dsh-pet-live/0/enabled"
-        assert set(card.rows) >= {
-            rk,
-            row_key("dsh-pet-live", 0, "mode"),
-            row_key("dsh-pet-live", 0, "room"),
-            row_key("dsh-pet-live", 0, "delay"),
-            row_key("dsh-pet-live", 0, "probe"),
-            feature_row_key("dsh-pet-live", "live_danmaku"),
-        }
-        row = card.findChild(SettingRow, f"settingRow_{rk}")
-        assert row is not None and isinstance(row.control, ToggleSwitch)
-        mode_row = card.findChild(
-            SettingRow, f"settingRow_{row_key('dsh-pet-live', 0, 'mode')}")
-        assert isinstance(mode_row.control, ModernSelect)
-        assert mode_row.control.currentData() == "a"
-        room_row = card.findChild(
-            SettingRow, f"settingRow_{row_key('dsh-pet-live', 0, 'room')}")
-        assert isinstance(room_row.control, QLineEdit)
-        assert room_row.control.text() == "100"
-        delay_row = card.findChild(
-            SettingRow, f"settingRow_{row_key('dsh-pet-live', 0, 'delay')}")
-        assert isinstance(delay_row.control, BrowserSpinBox)
-        assert delay_row.control.value() == 2000
-        assert delay_row.control.suffix() == " ms"
-        probe_row = card.findChild(
-            SettingRow, f"settingRow_{row_key('dsh-pet-live', 0, 'probe')}")
-        assert probe_row is not None
-        button = card.findChild(QPushButton, "pluginActionButton_dsh-pet-live_probe")
-        assert button is not None and button.text() == "扫码"
-        status = card.findChild(QLabel, "pluginActionStatus_dsh-pet-live_probe")
-        assert status is not None and status.text() == "未登录"
-        assert all(callable(getattr(r, "_reveal_fold", None)) for r in card.rows.values())
-        assert card.settings_body.isVisible() is False
-        assert card.settings_toggle.isChecked() is False
-        assert card.settings_toggle.text() == "设置"
-        assert card.message_label.isVisible() is False
+        assert isinstance(card.feature_toggles["live_danmaku"], ToggleSwitch)
+        card.enabled_toggle.setChecked(False)
+        card.feature_toggles["live_danmaku"].setChecked(False)
+        card.settings_button.click()
+        card.update_button.click()
+        assert ("enabled", "dsh-pet-live", False) in events
+        assert ("feature", "dsh-pet-live", "live_danmaku", False) in events
+        assert ("settings", "dsh-pet-live") in events
+        assert any(item[0] == "update" and item[1] == "dsh-pet-live" for item in events)
     finally:
         card.close()
         card.deleteLater()
         app.processEvents()
 
 
-def test_card_expand_toggle_and_reveal_fold():
+def test_card_license_quick_actions_and_tick_expiry():
     app = _qapp()
-    expanded = []
-    card = PluginCard(
-        _status(), [_FakeDomain()],
-        on_expand=lambda pid, val: expanded.append((pid, val)),
-    )
-    card.show()
-    app.processEvents()
-    try:
-        assert card.settings_body.isVisible() is False
-        card.settings_toggle.setChecked(True)
-        app.processEvents()
-        assert card.settings_body.isVisible() is True
-        assert card.settings_toggle.text() == "收起设置"
-        assert expanded == [("dsh-pet-live", True)]
-        card.settings_toggle.setChecked(False)
-        app.processEvents()
-        assert card.settings_body.isVisible() is False
-        assert card.settings_toggle.text() == "设置"
-        assert expanded[-1] == ("dsh-pet-live", False)
-        rk = row_key("dsh-pet-live", 0, "room")
-        card.rows[rk]._reveal_fold()
-        app.processEvents()
-        assert card.settings_body.isVisible() is True
-        assert expanded[-1] == ("dsh-pet-live", True)
-    finally:
-        card.close()
-        card.deleteLater()
-        app.processEvents()
-
-
-def test_card_instant_write_and_failure_revert():
-    app = _qapp()
-    domain = _FakeDomain()
-    applied_rows = []
-    card = PluginCard(
-        _status(), [domain],
-        on_field_applied=lambda pid, rk: applied_rows.append((pid, rk)),
-    )
-    card.show()
-    card.settings_toggle.setChecked(True)
-    app.processEvents()
-    try:
-        enabled_rk = row_key("dsh-pet-live", 0, "enabled")
-        enabled = card.rows[enabled_rk].control
-        enabled.setChecked(False)
-        assert domain.applied[-1] == {"enabled": False}
-        assert applied_rows[-1] == ("dsh-pet-live", enabled_rk)
-
-        mode_rk = row_key("dsh-pet-live", 0, "mode")
-        mode = card.rows[mode_rk].control
-        mode.setCurrentData("b")
-        assert domain.applied[-1] == {"mode": "b"}
-        assert mode.currentData() == "b"
-
-        room_rk = row_key("dsh-pet-live", 0, "room")
-        room = card.rows[room_rk].control
-        room.setText("200")
-        assert domain.applied[-1] == {"mode": "b"}
-        room.editingFinished.emit()
-        assert domain.applied[-1] == {"room": "200"}
-
-        delay_rk = row_key("dsh-pet-live", 0, "delay")
-        delay = card.rows[delay_rk].control
-        delay.setValue(1500)
-        assert domain.applied[-1] == {"delay": 1500}
-
-        count = len(domain.applied)
-        room.editingFinished.emit()
-        assert len(domain.applied) == count
-
-        domain.fail_apply = True
-        applied_count = len(applied_rows)
-        enabled.setChecked(True)
-        assert enabled.isChecked() is False
-        assert card.message_label.isVisible() is True
-        assert "保存失败" in card.message_label.text()
-        assert "disk full" in card.message_label.text()
-        assert len(applied_rows) == applied_count
-
-        domain.fail_apply = False
-        enabled.setChecked(True)
-        assert enabled.isChecked() is True
-        assert card.message_label.isVisible() is False
-    finally:
-        card.close()
-        card.deleteLater()
-        app.processEvents()
-
-
-def test_card_action_click_and_missing_runner():
-    app = _qapp()
-    domain = _FakeDomain()
     calls = []
     card = PluginCard(
-        _status(), [domain],
-        on_action=lambda pid, dom, key: calls.append((pid, dom, key)),
+        _status(),
+        runtime={"license": {"state": "expired", "allowed": False,
+                             "trial_seconds": 30, "remaining_seconds": 0.0,
+                             "purchase_prompt": "已到期", "contact": "联系作者"}},
+        manifest_license={"trial_days": 7, "trial_seconds": 30},
+        on_activate=lambda pid: calls.append(("activate", pid)),
+        on_start_trial=lambda pid: calls.append(("trial", pid)),
     )
-    card.show()
-    card.settings_toggle.setChecked(True)
+    card2 = PluginCard(
+        _status(),
+        runtime={"license": {"state": "trial", "allowed": True,
+                             "trial_seconds": 30, "remaining_seconds": 0.0}},
+        manifest_license={"trial_days": 7, "trial_seconds": 30},
+    )
+    card3 = PluginCard(
+        _status(),
+        runtime={"license": {"state": "not_started", "allowed": False,
+                             "trial_seconds": 30, "remaining_seconds": 0.0}},
+        manifest_license={"trial_days": 7, "trial_seconds": 30},
+        on_start_trial=lambda pid: calls.append(("trial", pid)),
+    )
+    card.show(); card2.show(); card3.show()
     app.processEvents()
     try:
-        button = card.findChild(QPushButton, "pluginActionButton_dsh-pet-live_probe")
-        assert button.isEnabled() is True
-        button.click()
-        assert calls == [("dsh-pet-live", domain, "probe")]
+        assert card.activate_button is not None and card.trial_button is None
+        card.activate_button.click()
+        assert calls[-1] == ("activate", "dsh-pet-live")
+        assert card3.trial_button is not None and card3.activate_button is None
+        assert "30 秒" in card3.trial_button.text()
+        card3.trial_button.click()
+        assert calls[-1] == ("trial", "dsh-pet-live")
+        # remaining=0 的 trial 卡首次 tick 返回 True（通知页面刷新）
+        assert card2.tick_license() is True
+        assert card2.tick_license() is False
     finally:
-        card.close()
-        card.deleteLater()
-        app.processEvents()
-
-    plain = _FakeDomain(with_action=False)
-    card2 = PluginCard(_status(), [plain])
-    card2.show()
-    card2.settings_toggle.setChecked(True)
-    app.processEvents()
-    try:
-        btn2 = card2.findChild(QPushButton, "pluginActionButton_dsh-pet-live_probe")
-        assert btn2.isEnabled() is False
-        assert "未提供操作实现" in btn2.toolTip()
-    finally:
-        card2.close()
-        card2.deleteLater()
-        app.processEvents()
-
-
-def test_card_build_page_fallback_lazy_error_and_precedence():
-    app = _qapp()
-    fallback = _FallbackDomain()
-    card = PluginCard(_status(), [fallback])
-    card.show()
-    app.processEvents()
-    try:
-        assert fallback.calls == []
-        card.settings_toggle.setChecked(True)
-        app.processEvents()
-        assert fallback.calls == [None]
-        texts = [lbl.text() for lbl in card.findChildren(QLabel)]
-        assert "自定义插件页面" in texts
-        card.settings_toggle.setChecked(False)
-        card.settings_toggle.setChecked(True)
-        app.processEvents()
-        assert len(fallback.calls) == 1
-    finally:
-        card.close()
-        card.deleteLater()
-        app.processEvents()
-
-    broken = _FallbackDomain(error=RuntimeError("boom"))
-    card2 = PluginCard(_status(), [broken])
-    card2.show()
-    card2.settings_toggle.setChecked(True)
-    app.processEvents()
-    try:
-        texts = [lbl.text() for lbl in card2.findChildren(QLabel)]
-        assert any("构建插件设置页失败" in text for text in texts)
-    finally:
-        card2.close()
-        card2.deleteLater()
-        app.processEvents()
-
-    class _Both(_FakeDomain):
-        def build_page(self, dialog=None, parent=None):
-            raise AssertionError("声明式优先，不应调用 build_page")
-
-    card3 = PluginCard(_status(), [_Both()])
-    card3.show()
-    card3.settings_toggle.setChecked(True)
-    app.processEvents()
-    try:
-        assert row_key("dsh-pet-live", 0, "room") in card3.rows
-    finally:
-        card3.close()
-        card3.deleteLater()
-        app.processEvents()
-
-
-def test_card_without_domains_hides_settings_and_shows_hint():
-    app = _qapp()
-    card = PluginCard(_status(), [])
-    card.show()
-    app.processEvents()
-    try:
-        assert card.settings_toggle.isVisible() is False
-        assert card.settings_hint.isVisible() is True
-        assert "当前没有可用的插件设置" in card.settings_hint.text()
-        assert card.settings_body.isVisible() is False
-    finally:
-        card.close()
-        card.deleteLater()
-        app.processEvents()
-
-
-def test_card_purchase_prompt_shown_only_when_expired():
-    app = _qapp()
-    expired = {"license": {
-        "allowed": False, "state": "expired",
-        "message": "已到期", "purchase_prompt": "请购买授权",
-    }}
-    card = PluginCard(_status(), [], runtime=expired)
-    card.show()
-    app.processEvents()
-    try:
-        prompt = card.findChild(QLabel, "pluginPurchasePrompt")
-        assert prompt is not None and prompt.isVisible() is True
-        assert prompt.text() == "请购买授权"
-        assert "当前：" in card.findChild(QLabel, "pluginLicense").text()
-    finally:
-        card.close()
-        card.deleteLater()
-        app.processEvents()
-
-    not_started = {"license": {
-        "allowed": False, "state": "not_started",
-        "message": "未开始", "purchase_prompt": "请购买授权",
-    }}
-    card2 = PluginCard(_status(), [], runtime=not_started)
-    card2.show()
-    app.processEvents()
-    try:
-        prompt2 = card2.findChild(QLabel, "pluginPurchasePrompt")
-        assert prompt2.isVisible() is False
-    finally:
-        card2.close()
-        card2.deleteLater()
+        for w in (card, card2, card3):
+            w.close(); w.deleteLater()
         app.processEvents()
