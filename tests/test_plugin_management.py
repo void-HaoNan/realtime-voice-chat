@@ -356,7 +356,9 @@ def test_remote_index_relative_package_and_update_manager(tmp_path):
 
 def test_plugins_domain_install_enable_feature_and_config(tmp_path, monkeypatch):
     app = _qapp()
+    from PySide6.QtWidgets import QFrame, QLabel, QPushButton
     from pet import settings_plugins_domain as page_mod
+    from pet.settings_widgets import SettingRow
 
     monkeypatch.setattr(page_mod, "PLUGIN_TRUSTED_PUBLIC_KEY", TEST_PUBLIC)
     root = tmp_path / "plugins"
@@ -370,31 +372,56 @@ def test_plugins_domain_install_enable_feature_and_config(tmp_path, monkeypatch)
         None, config, host, standalone=False, on_changed=lambda: changes.append(1))
     try:
         page.refresh()
-        assert page.findChild(type(page.action_status_label), "pluginEmptyLabel") is not None
-        assert page.manage_section is not None
-        assert page.update_section is not None
-        assert page.index_edit.objectName() == "pluginUpdateIndexEdit"
+        assert page.findChild(QFrame, "pluginEmptyCard") is not None
+        assert page.findChild(QLabel, "pluginEmptyTitle").text() == "尚未安装插件"
+        assert page.findChild(QPushButton, "pluginEmptyInstallZipButton") is not None
+        assert page.findChild(QPushButton, "pluginEmptyInstallDirButton") is not None
+        assert page.install_zip_button.objectName() == "pluginInstallZipButton"
+        assert page.install_dir_button.objectName() == "pluginInstallDirButton"
+        assert page.refresh_button.objectName() == "pluginRefreshButton"
+        assert page.update_source_button.objectName() == "pluginUpdateSourceButton"
+        assert page.action_status_label.isHidden() is True
+        assert page.findChild(QLabel, "pluginPageHint") is not None
+        assert not hasattr(page, "write_to_config")
+        assert not hasattr(page, "update_section")
+        assert not hasattr(page, "index_edit")
+        assert not hasattr(page, "manage_section")
 
         unsigned = _write_plugin_zip(
             tmp_path / "pkg" / "unsigned.zip",
             _base_manifest(version="1.0.0", plugin_id="unsigned-plugin"))
         assert page.install_package(str(unsigned)) is False
         assert "签名" in page.action_status_label.text()
+        assert page.action_status_label.isHidden() is False
 
         signed = _write_plugin_zip(
             tmp_path / "pkg" / "dsh-pet-live-1.0.0.zip",
-            _base_manifest(version="1.0.0"), sign_seed=TEST_SEED)
+            _base_manifest(version="1.0.0", description="直播弹幕插件",
+                           icon="assets/icon.png"),
+            sign_seed=TEST_SEED)
         assert page.install_package(str(signed)) is True
         assert "已安装" in page.action_status_label.text()
         assert "dsh-pet-live" in page.plugin_cards
+        assert page.empty_card is None
         card = page.plugin_cards["dsh-pet-live"]
+        card_widget = card["card"]
+        assert card_widget.objectName() == "pluginCard"
         assert card["enabled"].isChecked() is False
+        assert card["enabled"].objectName() == "pluginEnabled_dsh-pet-live"
         assert "live_danmaku" in card["features"]
-        feature_check = card["features"]["live_danmaku"]
-        assert feature_check.isChecked() is False
-        assert card["card"].findChild(type(page.action_status_label), "pluginState").text().startswith("状态：")
-        assert "许可：" in card["card"].findChild(type(page.action_status_label), "pluginLicense").text()
-        assert card["card"].findChild(type(page.action_status_label), "pluginDiagnostics").text().startswith("诊断：")
+        assert card["features"]["live_danmaku"].isChecked() is False
+        assert card_widget.findChild(QLabel, "pluginName").text() == "直播插件"
+        assert card_widget.findChild(
+            QLabel, "pluginDescription_dsh-pet-live").text() == "直播弹幕插件"
+        assert card_widget.findChild(
+            QLabel, "pluginStateBadge_dsh-pet-live").text() == "未启用"
+        assert card_widget.findChild(
+            QLabel, "pluginSignatureBadge_dsh-pet-live").text() == "已验签"
+        assert card_widget.findChild(QLabel, "pluginDiagnostics_dsh-pet-live") is None
+        assert not card_widget.findChildren(SettingRow)
+        assert card_widget.settings_button.objectName() == "pluginSettingsButton_dsh-pet-live"
+        assert card_widget.settings_button.text() == "设置"
+        assert hasattr(page, "_timer")
 
         card["enabled"].setChecked(True)
         app.processEvents()
@@ -402,6 +429,8 @@ def test_plugins_domain_install_enable_feature_and_config(tmp_path, monkeypatch)
         assert host.is_running("dsh-pet-live") is True
         assert host.settings_domains() == []
         card = page.plugin_cards["dsh-pet-live"]
+        assert card["card"].findChild(
+            QLabel, "pluginStateBadge_dsh-pet-live").text() == "运行中"
         card["features"]["live_danmaku"].setChecked(True)
         app.processEvents()
         assert host.is_feature_enabled("dsh-pet-live", "live_danmaku") is True
@@ -411,10 +440,6 @@ def test_plugins_domain_install_enable_feature_and_config(tmp_path, monkeypatch)
         page.plugin_cards["dsh-pet-live"]["enabled"].setChecked(False)
         app.processEvents()
         assert host.is_enabled("dsh-pet-live") is False
-
-        page.index_edit.setText("https://example.invalid/plugin-index.json")
-        page.write_to_config(config)
-        assert config.get("plugin_update_index_url") == "https://example.invalid/plugin-index.json"
     finally:
         page.shutdown()
         page.deleteLater()
@@ -423,6 +448,7 @@ def test_plugins_domain_install_enable_feature_and_config(tmp_path, monkeypatch)
 
 def test_modern_settings_dialog_plugin_domain_and_save(tmp_path, monkeypatch):
     app = _qapp()
+    from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton
     import pet.modern_settings_dialog as settings_mod
 
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
@@ -433,14 +459,13 @@ def test_modern_settings_dialog_plugin_domain_and_save(tmp_path, monkeypatch):
         assert "插件" in labels
         index = labels.index("插件")
         page = dialog.pages.widget(index)
-        row = page.findChild(settings_mod.SettingRow, "settingRow_plugin_update_index_url")
-        assert row is not None
-        from PySide6.QtWidgets import QLineEdit
-        edit = page.findChild(QLineEdit, "pluginUpdateIndexEdit")
-        assert edit is not None
-        edit.setText("https://example.invalid/index.json")
+        assert page.findChild(QLabel, "pluginPageHint") is not None
+        assert page.findChild(QPushButton, "pluginUpdateSourceButton") is not None
+        assert page.findChild(QLineEdit, "pluginUpdateIndexEdit") is None
+        assert page.findChild(
+            settings_mod.SettingRow, "settingRow_plugin_update_index_url") is None
         assert dialog._write_config() is True
-        assert Config(tmp_path / "cfg").get("plugin_update_index_url") == "https://example.invalid/index.json"
+        assert not Config(tmp_path / "cfg").get("plugin_update_index_url")
     finally:
         dialog.close()
         app.processEvents()
@@ -454,52 +479,49 @@ def test_build_update_manager_enforces_plugin_signature_by_default(tmp_path):
     assert manager.public_key == plugin_api.PLUGIN_TRUSTED_PUBLIC_KEY
 
 
-def test_plugins_domain_update_panel_uses_remote_item_package_url(tmp_path):
+def test_plugins_domain_update_badge_and_update_source_dialog(tmp_path, monkeypatch):
     app = _qapp()
+    from PySide6.QtWidgets import QLabel
     from pet import settings_plugins_domain as page_mod
 
-    calls = []
-
-    class _FakeManager:
-        def cached_status(self, channel):
-            return None
-
-        def check(self, channel, *, force=False):
-            return {}
-
-        def update_plugin_from_item(self, item):
-            calls.append(item)
-            return {"ok": True, "status": "updated", "version": "2.0.0",
-                    "message": "插件「直播插件」已更新到 v2.0.0"}
-
-    config = Config(tmp_path / "cfg")
-    host = PluginHost(
-        plugins_dir=tmp_path / "plugins", state_path=config.dir / "plugins.json",
-        data_dir=config.dir / "plugin-data", core_version="0.1.0",
-        public_key=TEST_PUBLIC)
+    manager = _FakeUpdateManager(cached=_update_status())
+    host = _FakeLicenseHost()
     page = page_mod.PluginsDomain(
-        None, config, host, update_manager=_FakeManager())
-    finished = []
-    page.update_panel.action_finished.connect(finished.append)
+        None, Config(tmp_path / "cfg"), host, update_manager=manager)
+    opened = []
+
+    class _FakeUpdatesDialog:
+        def __init__(self, dialog, config, plugin_host, *, manager=None,
+                     plugin_fetcher=None, auto_update_item=None, parent=None):
+            opened.append(dict(auto_update_item) if auto_update_item else None)
+            self.changed = _Signal()
+
+        def exec(self):
+            return 0
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(page_mod, "PluginUpdatesDialog", _FakeUpdatesDialog)
     try:
-        status = updater.UpdateChannelStatus(
-            channel="plugin", state="update_available", message="发现插件新版本",
-            update_available=True, can_update=True,
-            details={"items": [{
-                "plugin_id": "dsh-pet-live", "state": "update_available",
-                "enabled": True, "installed": True, "installed_version": "1.0.0",
-                "latest_version": "2.0.0",
-                "package_url": "https://example.invalid/dsh-pet-live-2.0.0.zip",
-                "package_sha256": "00" * 32,
-            }]},
-        )
-        page.update_panel._apply_status(status)
-        assert page.update_panel.choose_and_update_plugin() is True
-        deadline = time.monotonic() + 3.0
-        while not finished and time.monotonic() < deadline:
-            app.processEvents()
-        assert calls and calls[0]["package_url"].endswith("dsh-pet-live-2.0.0.zip")
-        assert "已更新到 v2.0.0" in page.update_panel.action_label.text()
+        page.refresh()
+        assert "plugin" in manager.cached_channels
+        assert all(channel == "plugin" for channel in manager.cached_channels)
+        card = page.plugin_cards["dsh-pet-live"]["card"]
+        assert card.update_button is not None and card.update_button.text() == "更新"
+        assert card.findChild(
+            QLabel, "pluginUpdateBadge_dsh-pet-live").text() == "有新版本 v2.0.0"
+        assert page.update_source_button.text() == "更新源设置…（1）"
+
+        card.update_button.click()
+        app.processEvents()
+        assert opened and opened[-1] is not None
+        assert opened[-1]["plugin_id"] == "dsh-pet-live"
+        assert opened[-1]["package_url"].endswith("dsh-pet-live-2.0.0.zip")
+
+        page.update_source_button.click()
+        app.processEvents()
+        assert opened[-1] is None
     finally:
         page.shutdown()
         page.deleteLater()
@@ -698,6 +720,145 @@ def create_plugin():
 '''
 
 
+class _Signal:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def emit(self, *args):
+        for slot in list(self.slots):
+            slot(*args)
+
+
+class _FakeUpdateManager:
+    def __init__(self, cached=None):
+        self.cached = cached
+        self.cached_channels = []
+
+    def cached_status(self, channel):
+        self.cached_channels.append(channel)
+        return self.cached
+
+
+def _update_status(item=None):
+    return updater.UpdateChannelStatus(
+        channel="plugin", state="update_available",
+        message="发现插件新版本", update_available=True, can_update=True,
+        details={"items": [item or {
+            "plugin_id": "dsh-pet-live", "state": "update_available",
+            "enabled": True, "installed": True, "installed_version": "1.0.0",
+            "latest_version": "2.0.0",
+            "package_url": "https://example.invalid/dsh-pet-live-2.0.0.zip",
+            "package_sha256": "00" * 32,
+        }]},
+    )
+
+
+class _FakeLicenseHost:
+    plugins_dir = ""
+    state_path = ""
+
+    def __init__(self, *, runtime=None, domains=None, status_doc=None):
+        self.status_doc = dict(status_doc or {
+            "id": "dsh-pet-live", "name": "直播插件", "version": "1.0.0",
+            "enabled": True, "state": "running", "signature_verified": True,
+            "features": [{"id": "live_danmaku", "name": "直播弹幕",
+                          "desc": "直播弹幕功能", "enabled": True}],
+            "license": {"trial_days": 7, "trial_seconds": 30,
+                        "edition": "buyout", "includes_updates": "all"},
+            "diagnostics": [],
+        })
+        self.runtime = runtime
+        self.domains = list(domains or [])
+        self.reloads = 0
+        self.enabled_calls = []
+        self.feature_calls = []
+
+    def discover(self):
+        return [dict(self.status_doc)]
+
+    def status(self):
+        return {"plugins": [dict(self.status_doc)]}
+
+    def plugin_status(self, plugin_id):
+        if plugin_id == self.status_doc.get("id"):
+            return dict(self.status_doc)
+        return None
+
+    def settings_domains(self):
+        return list(self.domains)
+
+    def plugin_runtime_status(self, plugin_id):
+        return dict(self.runtime) if isinstance(self.runtime, dict) else self.runtime
+
+    def enable(self, plugin_id, *, start=None):
+        self.enabled_calls.append((plugin_id, bool(start)))
+        self.status_doc["enabled"] = True
+        self.status_doc["state"] = "running"
+        return True
+
+    def disable(self, plugin_id):
+        self.status_doc["enabled"] = False
+        self.status_doc["state"] = "disabled"
+        return True
+
+    def set_feature_enabled(self, plugin_id, feature_id, enabled):
+        self.feature_calls.append((plugin_id, feature_id, bool(enabled)))
+        return True
+
+    def restart_plugin(self, plugin_id):
+        return True
+
+    def reload(self):
+        self.reloads += 1
+        return []
+
+
+class _LicenseDomain:
+    id = "live_danmaku"
+    title = "直播弹幕"
+    order = 55
+    feature_id = "live_danmaku"
+    plugin_id = "dsh-pet-live"
+    keywords = ("直播",)
+
+    def __init__(self, host, *, activated_code="DSHL1.good"):
+        self.host = host
+        self.activated_code = activated_code
+        self.actions = []
+
+    def field_groups(self):
+        return ({"id": "platform", "title": "直播平台", "fields": (
+            {"key": "enabled", "label": "启用直播弹幕", "type": "bool"},)},)
+
+    def values(self):
+        return {"enabled": True}
+
+    def apply(self, values):
+        return dict(values)
+
+    def run_action(self, key, *, parent=None, value=None):
+        self.actions.append((key, value))
+        if key == "start_trial":
+            self.host.runtime = {"license": {
+                "state": "trial", "allowed": True, "trial_seconds": 30,
+                "remaining_seconds": 25.0, "message": "试用中",
+                "purchase_prompt": "请购买", "contact": "联系作者"}}
+            return {"ok": True, "message": "已开始试用"}
+        if key == "activate_license":
+            if value == self.activated_code:
+                self.host.runtime = {"license": {
+                    "state": "licensed", "allowed": True, "trial_seconds": 30,
+                    "remaining_seconds": 0.0, "edition": "buyout",
+                    "includes_updates": "all", "license_id": "TEST-001",
+                    "message": "已激活"}}
+                return {"ok": True, "message": "已激活 · 买断授权"}
+            return {"ok": False, "message": "激活码格式不正确"}
+        return {"ok": False, "message": f"未知操作：{key}"}
+
+
 def _schema_page(tmp_path, monkeypatch):
     from pet import settings_plugins_domain as page_mod
 
@@ -717,102 +878,191 @@ def _schema_page(tmp_path, monkeypatch):
     return page, host, changes
 
 
-def test_plugins_domain_card_declarative_write_and_action(tmp_path, monkeypatch):
+def test_plugin_settings_dialog_with_real_host_domain_writes_and_actions(tmp_path, monkeypatch):
     app = _qapp()
-    from PySide6.QtWidgets import QPushButton
+    from PySide6.QtWidgets import QLabel, QPushButton
+    from pet.plugin_settings_dialog import PluginSettingsDialog
 
-    page, host, changes = _schema_page(tmp_path, monkeypatch)
-    try:
-        card = page.plugin_cards["dsh-pet-live"]
-        assert card["settings_toggle"].isVisible() is False
-        assert "当前没有可用的插件设置" in card["card"].settings_hint.text()
-
-        card["enabled"].setChecked(True)
-        app.processEvents()
-        page.plugin_cards["dsh-pet-live"]["features"]["live_danmaku"].setChecked(True)
-        app.processEvents()
-        assert [d.id for d in host.settings_domains()] == ["live"]
-
-        card = page.plugin_cards["dsh-pet-live"]
-        assert card["settings_toggle"].isVisible() is True
-        domain = host.get_record("dsh-pet-live").runtime.plugin.domain
-        expected_rows = {
-            "plugin/dsh-pet-live/0/enabled",
-            "plugin/dsh-pet-live/0/mode",
-            "plugin/dsh-pet-live/0/room",
-            "plugin/dsh-pet-live/0/delay",
-            "plugin/dsh-pet-live/0/probe",
-            "plugin/dsh-pet-live/feature/live_danmaku",
-        }
-        assert set(card["rows"]) == expected_rows
-        assert card["settings_body"].isHidden() is True
-        card["settings_toggle"].setChecked(True)
-        app.processEvents()
-        assert card["settings_body"].isHidden() is False
-
-        # 展开态在重建后保持
-        page.refresh()
-        assert "dsh-pet-live" in page._expanded
-        assert page.plugin_cards["dsh-pet-live"]["settings_body"].isHidden() is False
-
-        card = page.plugin_cards["dsh-pet-live"]
-        card["rows"]["plugin/dsh-pet-live/0/enabled"].control.setChecked(False)
-        assert domain.applied[-1] == {"enabled": False}
-        card["rows"]["plugin/dsh-pet-live/0/mode"].control.setCurrentData("b")
-        assert domain.applied[-1] == {"mode": "b"}
-        room = card["rows"]["plugin/dsh-pet-live/0/room"].control
-        room.setText("200")
-        assert domain.applied[-1] == {"mode": "b"}
-        room.editingFinished.emit()
-        assert domain.applied[-1] == {"room": "200"}
-        card["rows"]["plugin/dsh-pet-live/0/delay"].control.setValue(1500)
-        assert domain.applied[-1] == {"delay": 1500}
-        assert domain.data["room"] == "200"
-        assert domain.data["delay"] == 1500
-        assert changes, "启停/功能/刷新必须通知对话框"
-
-        button = card["card"].findChild(
-            QPushButton, "pluginActionButton_dsh-pet-live_probe")
-        assert button is not None
-        button.click()
-        app.processEvents()
-        assert domain.data["actions"] == 1
-        card = page.plugin_cards["dsh-pet-live"]
-        assert card["message_label"].text() == "已执行 probe"
-
-        # 动作异常：消息行显示 操作失败：…
-        domain.fail_action = "no bit"
-        card["card"].findChild(
-            QPushButton, "pluginActionButton_dsh-pet-live_probe").click()
-        app.processEvents()
-        card = page.plugin_cards["dsh-pet-live"]
-        assert "操作失败" in card["message_label"].text()
-        assert "no bit" in card["message_label"].text()
-    finally:
-        page.shutdown()
-        page.deleteLater()
-        app.processEvents()
-
-
-def test_plugins_domain_field_write_failure_reverts_and_reports(tmp_path, monkeypatch):
-    app = _qapp()
     page, host, _changes = _schema_page(tmp_path, monkeypatch)
     try:
         page.plugin_cards["dsh-pet-live"]["enabled"].setChecked(True)
         app.processEvents()
         page.plugin_cards["dsh-pet-live"]["features"]["live_danmaku"].setChecked(True)
         app.processEvents()
+        assert [d.id for d in host.settings_domains()] == ["live"]
         domain = host.get_record("dsh-pet-live").runtime.plugin.domain
+        dlg = PluginSettingsDialog(None, page.config, host, "dsh-pet-live")
+        try:
+            assert set(dlg.rows) == {
+                "plugin/dsh-pet-live/0/enabled",
+                "plugin/dsh-pet-live/0/mode",
+                "plugin/dsh-pet-live/0/room",
+                "plugin/dsh-pet-live/0/delay",
+                "plugin/dsh-pet-live/0/probe",
+            }
+            enabled_row = dlg.rows["plugin/dsh-pet-live/0/enabled"]
+            assert enabled_row.control.isChecked() is True
+            enabled_row.control.setChecked(False)
+            assert domain.applied[-1] == {"enabled": False}
+            mode_row = dlg.rows["plugin/dsh-pet-live/0/mode"]
+            mode_row.control.setCurrentData("b")
+            assert domain.applied[-1] == {"mode": "b"}
+            room = dlg.rows["plugin/dsh-pet-live/0/room"].control
+            room.setText("200")
+            room.editingFinished.emit()
+            assert domain.applied[-1] == {"room": "200"}
+            dlg.rows["plugin/dsh-pet-live/0/delay"].control.setValue(1500)
+            assert domain.applied[-1] == {"delay": 1500}
+            assert domain.data["room"] == "200"
+            assert domain.data["delay"] == 1500
 
-        domain.fail_apply = "disk full"
-        card = page.plugin_cards["dsh-pet-live"]
-        toggle_row = card["rows"]["plugin/dsh-pet-live/0/enabled"]
-        assert toggle_row.control.isChecked() is True
-        toggle_row.control.setChecked(False)
+            probe_row = dlg.rows["plugin/dsh-pet-live/0/probe"]
+            button = probe_row.findChild(
+                QPushButton, "pluginActionButton_dsh-pet-live_probe")
+            assert button is not None
+            button.click()
+            app.processEvents()
+            assert domain.data["actions"] == 1
+            assert dlg.findChild(
+                QLabel, "pluginActionStatus_dsh-pet-live_probe").text() == "未登录"
+            assert dlg.message_label.text() == "已执行 probe"
+
+            domain.fail_action = "no bit"
+            button.click()
+            app.processEvents()
+            assert "操作失败" in dlg.message_label.text()
+            assert "no bit" in dlg.message_label.text()
+
+            domain.fail_apply = "disk full"
+            toggle = dlg.rows["plugin/dsh-pet-live/0/enabled"].control
+            toggle.setChecked(True)
+            assert toggle.isChecked() is False
+            assert "保存失败" in dlg.message_label.text()
+            assert "disk full" in dlg.message_label.text()
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            app.processEvents()
+    finally:
+        page.shutdown()
+        page.deleteLater()
         app.processEvents()
-        assert toggle_row.control.isChecked() is True
-        assert "保存失败" in card["message_label"].text()
-        assert "disk full" in card["message_label"].text()
+
+
+def test_plugins_domain_license_quick_actions_and_activation(tmp_path, monkeypatch):
+    app = _qapp()
+    from PySide6.QtWidgets import QDialog
+    from pet import settings_plugins_domain as page_mod
+
+    host = _FakeLicenseHost(runtime={"license": {
+        "state": "not_started", "allowed": False, "trial_seconds": 30,
+        "remaining_seconds": 0.0, "message": "未开始",
+        "purchase_prompt": "请购买", "contact": "联系作者"}})
+    domain = _LicenseDomain(host)
+    host.domains = [domain]
+    page = page_mod.PluginsDomain(None, Config(tmp_path / "cfg"), host)
+    try:
+        card = page.plugin_cards["dsh-pet-live"]["card"]
+        assert card.license_badge.text() == "未开始试用"
+        assert card.trial_button is not None
+        assert card.trial_button.text() == "开始 30 秒试用"
+        assert card.activate_button is None
+
+        card.trial_button.click()
+        app.processEvents()
+        assert domain.actions == [("start_trial", None)]
+        card = page.plugin_cards["dsh-pet-live"]["card"]
+        assert card.license_badge.text() == "试用中 · 00:25"
+        assert card.trial_button is None and card.activate_button is None
+
+        host.runtime = {"license": {
+            "state": "expired", "allowed": False, "trial_seconds": 30,
+            "remaining_seconds": 0.0, "purchase_prompt": "试用已到期，请购买",
+            "contact": "联系作者"}}
+        page.refresh()
+        card = page.plugin_cards["dsh-pet-live"]["card"]
+        assert card.license_badge.text() == "试用已到期"
+        assert card.activate_button is not None
+        assert card.activate_button.text() == "激活…"
+
+        calls = []
+
+        class _FakeActivationDialog:
+            def __init__(self, parent, plugin_name, license_doc, submit):
+                self.submit = submit
+                self.plugin_name = plugin_name
+                calls.append(("init", plugin_name))
+
+            def exec(self):
+                result = self.submit("DSHL1.good")
+                calls.append(("submit", result))
+                return (QDialog.DialogCode.Accepted if result.get("ok")
+                        else QDialog.DialogCode.Rejected)
+
+            def deleteLater(self):
+                pass
+
+        monkeypatch.setattr(page_mod, "PluginActivationDialog", _FakeActivationDialog)
+        card.activate_button.click()
+        app.processEvents()
+        assert calls and calls[0] == ("init", "直播插件")
+        assert domain.actions[-1] == ("activate_license", "DSHL1.good")
+        card = page.plugin_cards["dsh-pet-live"]["card"]
+        assert card.license_badge.text() == "已激活 · 买断版"
+        assert card.activate_button is None
+        assert "已激活" in page.action_status_label.text()
+    finally:
+        page.shutdown()
+        page.deleteLater()
+        app.processEvents()
+
+
+def test_plugins_domain_license_buttons_require_run_action(tmp_path):
+    app = _qapp()
+    from pet import settings_plugins_domain as page_mod
+
+    host = _FakeLicenseHost(runtime={"license": {
+        "state": "not_started", "allowed": False, "trial_seconds": 30,
+        "remaining_seconds": 0.0}})
+    page = page_mod.PluginsDomain(None, Config(tmp_path / "cfg"), host)
+    try:
+        card = page.plugin_cards["dsh-pet-live"]["card"]
+        assert card.trial_button is None
+        assert card.activate_button is None
+        assert card.license_badge.text() == "未开始试用"
+    finally:
+        page.shutdown()
+        page.deleteLater()
+        app.processEvents()
+
+
+def test_plugins_domain_settings_dialog_open_and_close_refreshes(tmp_path, monkeypatch):
+    app = _qapp()
+    from pet import settings_plugins_domain as page_mod
+
+    host = _FakeLicenseHost()
+    page = page_mod.PluginsDomain(None, Config(tmp_path / "cfg"), host)
+    opened = []
+
+    class _FakeSettingsDialog:
+        def __init__(self, dialog, config, plugin_host, plugin_id, *,
+                     standalone=False, parent=None):
+            opened.append(plugin_id)
+
+        def exec(self):
+            return 1
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(page_mod, "PluginSettingsDialog", _FakeSettingsDialog)
+    try:
+        old_card = page.plugin_cards["dsh-pet-live"]["card"]
+        old_card.settings_button.click()
+        app.processEvents()
+        assert opened == ["dsh-pet-live"]
+        new_card = page.plugin_cards["dsh-pet-live"]["card"]
+        assert new_card is not old_card
     finally:
         page.shutdown()
         page.deleteLater()

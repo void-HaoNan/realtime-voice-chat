@@ -151,37 +151,6 @@ def mark_saved(dialog, row_keys) -> None:
     refresh_save_button(dialog)
 
 
-def sync_rows_with_prefix(dialog, row_key_prefix: str) -> None:
-    """把行键以 ``row_key_prefix`` 开头的基线条目整体替换为当前挂载值。
-
-    用于插件卡片等「重建会换掉整批行对象」的区域：增行、删行、改值都同步；
-    其它前缀的基线条目原样保留（其它域未保存改动照常标脏）。基线尚未建立
-    （设置窗装配中）或 dialog 失效时静默返回。
-    """
-    if dialog is None or not shiboken6.isValid(dialog):
-        return
-    baseline = getattr(dialog, _BASELINE_ATTR, None)
-    if baseline is None:
-        return
-    name_prefix = f"settingRow_{row_key_prefix}"
-    pages = _live_pages(dialog)
-    current: dict[str, tuple] = {}
-    for row in dialog.findChildren(SettingRow):
-        if not shiboken6.isValid(row) or not _row_is_mounted(row, pages):
-            continue
-        name = row.objectName()
-        if name.startswith(name_prefix):
-            current[name] = tuple(_iter_editable_controls(row.control))
-    entries = [
-        (name, values) for name, values in baseline
-        if not name.startswith(name_prefix)
-    ]
-    entries.extend(current.items())
-    entries.sort(key=lambda item: item[0])
-    setattr(dialog, _BASELINE_ATTR, tuple(entries))
-    refresh_save_button(dialog)
-
-
 def has_unsaved_changes(dialog) -> bool:
     """当前控件值是否与基线不同；尚未建立基线时视为干净。"""
     if not shiboken6.isValid(dialog):

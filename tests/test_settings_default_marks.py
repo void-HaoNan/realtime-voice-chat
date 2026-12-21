@@ -77,15 +77,6 @@ def _row_key(row) -> str:
     return row.objectName()[len("settingRow_"):]
 
 
-def _is_dynamic_plugin_row(key: str) -> bool:
-    """插件卡片行随本机已安装插件动态出现，不属于固定设置表。
-
-    行键形如 ``plugin/<id>/<domain>/<field>`` 或 ``plugin/<id>/feature/<id>``；
-    按设计它们不登记默认值、不显示标记，也不进 ``NO_DEFAULT_ROWS`` 快照。
-    """
-    return key.startswith("plugin/")
-
-
 def _row(dialog, key) -> SettingRow:
     row = dialog.findChild(SettingRow, f"settingRow_{key}")
     assert row is not None, f"缺少设置行 {key}"
@@ -455,9 +446,7 @@ def test_supported_rows_without_default_are_a_frozen_set(env):
         if _is_supported(row.control)
     }
     registered = {_row_key(row) for row, _c, _d in dialog._default_mark_rows}
-    dynamic = {key for key in supported if _is_dynamic_plugin_row(key)}
-    assert supported - dynamic - registered == set(NO_DEFAULT_ROWS)
-    assert not (dynamic & registered), "插件卡片行不应登记默认值标记"
+    assert supported - registered == set(NO_DEFAULT_ROWS)
 
 
 def test_macos_only_rows_align_with_the_same_snapshot(tmp_path, monkeypatch):
@@ -481,11 +470,7 @@ def test_macos_only_rows_align_with_the_same_snapshot(tmp_path, monkeypatch):
         }
         registered = {_row_key(row) for row, _c, _d in dialog._default_mark_rows}
         assert "dock_icon" in supported, "前提：darwin 下 Dock 图标行真的建出来了"
-        static = {key for key in supported if not _is_dynamic_plugin_row(key)}
-        assert not any(_is_dynamic_plugin_row(key) for key in registered), (
-            "插件卡片行不应登记默认值标记"
-        )
-        unregistered = static - registered
+        unregistered = supported - registered
         assert unregistered == set(NO_DEFAULT_ROWS), (
             f"darwin 专属行缺默认值映射：{sorted(unregistered - set(NO_DEFAULT_ROWS))}"
         )

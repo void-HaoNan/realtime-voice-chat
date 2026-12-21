@@ -70,6 +70,8 @@ def _scale_fonts(root: QWidget, scale: float) -> None:
 def _dialog(tmp_path: Path, monkeypatch, *, width: int = 800, height: int = 560,
             font_scale: float = 1.0):
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
+    # 隔离开发机真实安装的插件：默认插件目录会把本机插件卡片带进宽度/准入用例。
+    monkeypatch.setenv("DSH_PET_PLUGINS_DIR", str(tmp_path / "no-plugins"))
     dialog = settings_mod.ModernSettingsDialog(Config(base=tmp_path), include_ai=True)
     dialog.resize(width, height)
     dialog.show()
@@ -454,6 +456,9 @@ def test_save_and_exit_button_asks_for_the_save_icon(tmp_path, monkeypatch):
 #: 「记忆」（2026-12-19，Q6 A）：用户指令把它从「AI 与对话」域末尾迁出成独立侧栏域；
 #: 它承接原「记忆」单组四行，组数 1 是原样搬家，不是新增单薄域。
 DOMAINS_WITH_ONE_GROUP = {"文件识别", "更新", "语音对话", "记忆"}
+#: 「插件」（2026-12-21 插件页 v2）：页面不设分区大标题，工具条 + 单列图标卡片 + 空态，
+#: 不承载任何 ``SettingsSection``；卡片随本机安装动态出现，不属于固定设置组。
+DOMAINS_WITHOUT_SETTING_GROUPS = {"插件"}
 
 
 def test_new_top_level_domain_must_own_at_least_two_setting_groups(tmp_path, monkeypatch):
@@ -476,7 +481,8 @@ def test_new_top_level_domain_must_own_at_least_two_setting_groups(tmp_path, mon
             groups[name] = len(page.findChildren(SettingsSection))
 
         thin = {name: count for name, count in groups.items()
-                if count < 2 and name not in DOMAINS_WITH_ONE_GROUP}
+                if count < 2 and name not in DOMAINS_WITH_ONE_GROUP
+                and name not in DOMAINS_WITHOUT_SETTING_GROUPS}
         assert not thin, (
             f"这些一级域只有 {thin} 个设置组：新增一级域须 ≥2 个稳定设置组，"
             f"否则改做同域页内标签（判据见 docs/SETTINGS-CHANGE-GATES.md「准入记录」）")
@@ -486,6 +492,12 @@ def test_new_top_level_domain_must_own_at_least_two_setting_groups(tmp_path, mon
                 f"「{name}」已不是单组域（{groups[name]} 组）：请更新 DOMAINS_WITH_ONE_GROUP 快照")
         stale = DOMAINS_WITH_ONE_GROUP - set(groups)
         assert not stale, f"快照里的 {sorted(stale)} 已不在侧栏：请更新 DOMAINS_WITH_ONE_GROUP"
+        for name in sorted(DOMAINS_WITHOUT_SETTING_GROUPS & set(groups)):
+            assert groups[name] == 0, (
+                f"「{name}」不再是零分组页（{groups[name]} 组）："
+                f"请更新 DOMAINS_WITHOUT_SETTING_GROUPS 快照")
+        stale = DOMAINS_WITHOUT_SETTING_GROUPS - set(groups)
+        assert not stale, f"快照里的 {sorted(stale)} 已不在侧栏：请更新 DOMAINS_WITHOUT_SETTING_GROUPS"
     finally:
         dialog.close()
 
@@ -555,8 +567,11 @@ def _labels(dialog):
     return [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())]
 
 
-def test_plugin_settings_render_in_plugin_card_not_sidebar(tmp_path, monkeypatch):
+def test_plugin_card_renders_in_plugin_page_not_sidebar_and_not_in_main_search(tmp_path, monkeypatch):
     from pet import settings_draft
+    from pet.plugin_card import PluginCard
+    from pet.plugin_settings_dialog import PluginSettingsDialog
+    from pet.settings_widgets import SettingRow, ToggleSwitch
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
@@ -571,7 +586,6 @@ def test_plugin_settings_render_in_plugin_card_not_sidebar(tmp_path, monkeypatch
     dialog.show()
     app.processEvents()
     try:
-        # isVisible() 要求「插件」页是当前侧栏页；否则卡片内控件被 QStackedWidget 隐藏。
         assert dialog.select_page("插件") is True
         app.processEvents()
         assert _labels(dialog) == expected
@@ -579,31 +593,49 @@ def test_plugin_settings_render_in_plugin_card_not_sidebar(tmp_path, monkeypatch
         page = dialog._plugins_page
         card_info = page.plugin_cards["dsh-pet-live"]
         card = card_info["card"]
-        row = card.findChild(
-            settings_mod.SettingRow, "settingRow_plugin/dsh-pet-live/0/room")
-        assert row is not None
-        assert card.findChild(
-            settings_mod.SettingRow,
-            "settingRow_plugin/dsh-pet-live/0/enabled") is not None
-        assert card_info["settings_body"].isVisible() is False
+        assert isinstance(card, PluginCard)
+        assert card.objectName() == "pluginCard"
+        assert isinstance(card_info["enabled"], ToggleSwitch)
+        assert not card.findChildren(SettingRow)
+        assert card.findChild(QLabel, "pluginName").text() == "直播插件"
 
-        card_info["settings_toggle"].setChecked(True)
-        app.processEvents()
-        assert card_info["settings_body"].isVisible() is True
-        row.control.setText("200")
-        row.control.editingFinished.emit()
-        app.processEvents()
-        assert domain.applied == [{"room": "200"}]
-        assert settings_draft.has_unsaved_changes(dialog) is False
+        search_rows = dialog._collect_search_rows()
+        assert card in search_rows
+        assert not any(
+            isinstance(row, SettingRow) and "plugin/" in row.objectName()
+            for row in search_rows)
 
-        card_info["settings_toggle"].setChecked(False)
+        dialog.search_edit.setText("直播插件")
         app.processEvents()
-        assert card_info["settings_body"].isVisible() is False
+        assert "直播插件" in dialog.search_status.text()
+        assert card.property("searchMatch") is True
+        assert dialog.sidebar.currentItem().text() == "插件"
+
         dialog.search_edit.setText("直播间号")
         app.processEvents()
-        assert card_info["settings_body"].isVisible() is True
-        assert "直播间号" in dialog.search_status.text()
+        assert "未找到匹配的设置" in dialog.search_status.text()
         dialog.search_edit.setText("")
+
+        field_dlg = PluginSettingsDialog(dialog, dialog.config, host, "dsh-pet-live")
+        try:
+            field_row = field_dlg.findChild(
+                SettingRow, "settingRow_plugin/dsh-pet-live/0/room")
+            assert field_row is not None
+            field_row.control.setText("200")
+            field_row.control.editingFinished.emit()
+            app.processEvents()
+            assert domain.applied[-1] == {"room": "200"}
+            assert settings_draft.has_unsaved_changes(dialog) is False
+            rows_after = dialog._collect_search_rows()
+            assert not any(row_after is field_row for row_after in rows_after)
+            dialog.search_edit.setText("直播间号")
+            app.processEvents()
+            assert "未找到匹配的设置" in dialog.search_status.text()
+            dialog.search_edit.setText("")
+        finally:
+            field_dlg.close()
+            field_dlg.deleteLater()
+            app.processEvents()
     finally:
         dialog.close()
         app.processEvents()
@@ -618,19 +650,23 @@ def test_plugin_card_rebuild_refreshes_search_rows(tmp_path, monkeypatch):
     dialog = settings_mod.ModernSettingsDialog(
         Config(tmp_path), include_ai=False, plugin_host=host)
     try:
-        dialog.search_edit.setText("直播间号")
+        dialog.search_edit.setText("直播插件")
         app.processEvents()
-        assert any(
-            row.objectName() == "settingRow_plugin/dsh-pet-live/0/room"
-            for row in dialog._search_rows)
-        host.domains = []
+        old_card = dialog._plugins_page.plugin_cards["dsh-pet-live"]["card"]
+        assert old_card in dialog._search_rows
+        assert "直播插件" in dialog.search_status.text()
+        host.plugins = [dict(_fake_plugin_status(), name="改名的插件")]
         dialog._plugins_page.refresh()
         app.processEvents()
-        # 插件功能开关行仍随插件存在；被移除的是该插件域内的设置行。
-        assert not any(
-            row.objectName().startswith("settingRow_plugin/dsh-pet-live/0/")
-            for row in dialog._search_rows)
+        new_card = dialog._plugins_page.plugin_cards["dsh-pet-live"]["card"]
+        assert new_card is not old_card
+        assert new_card in dialog._search_rows
+        assert old_card not in dialog._search_rows
         assert "未找到匹配的设置" in dialog.search_status.text()
+        dialog.search_edit.setText("直播弹幕")
+        app.processEvents()
+        assert "改名的插件" in dialog.search_status.text()
+        dialog.search_edit.setText("")
     finally:
         dialog.close()
         app.processEvents()

@@ -1,53 +1,47 @@
 # -*- coding: utf-8 -*-
-"""设置页「插件」独立侧栏域：安装/启停/功能开关、插件卡片内设置与插件更新源。"""
+"""设置页「插件」独立侧栏域：图标卡片列表、安装/启停、设置/激活弹窗与更新源入口。"""
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
 
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from . import __version__ as CORE_VERSION
-from . import settings_draft
 from .plugin_api import PLUGIN_TRUSTED_PUBLIC_KEY
-from .plugin_card import (
-    PluginCard,
-    format_plugin_diagnostics,
-    format_plugin_license,
-    format_plugin_state,
+from .plugin_card import PluginCard, load_plugin_icon
+from .plugin_settings_dialog import (
+    UNSUPPORTED_ACTION_MESSAGE,
+    PluginActivationDialog,
+    PluginSettingsDialog,
+    call_run_action,
 )
-from .plugin_update_panel import PluginUpdatePanel
-from .settings_widgets import SettingRow, SettingsSection
+from .plugin_update_panel import (
+    PluginUpdatesDialog,
+    cached_plugin_status,
+    update_items_by_plugin,
+)
 
 log = logging.getLogger(__name__)
 
-_INDEX_HINT = (
-    "远程插件更新索引的 https 地址，或本机索引文件路径；留空则不检查远程插件更新。"
-    "索引中的插件包会强制校验签名与内容完整性。"
-)
-_SIGNATURE_HINT = (
-    "所有安装与更新的插件包都必须通过 Ed25519 签名和内容完整性校验；公钥内置在主程序中。"
-)
+_PAGE_HINT = "管理已安装插件；点「设置」配置插件自己的选项。"
+_EMPTY_TEXT = "尚未安装插件。安装插件包后，可在这里配置功能与许可。"
 
-__all__ = [
-    "PluginsDomain",
-    "build_domain",
-    "format_plugin_diagnostics",
-    "format_plugin_license",
-    "format_plugin_state",
-]
+__all__ = ["PluginsDomain", "build_domain"]
 
 
 class PluginsDomain(QWidget):
-    """「插件」域页：管理已安装插件、卡片内插件设置与远程更新源。"""
+    """「插件」域页：工具条 + 单列图标卡片 + 空态 + 许可倒计时。"""
 
     def __init__(self, dialog, config, plugin_host, *, standalone: bool = False,
                  on_changed=None, owned_host=None, update_manager=None,
@@ -60,89 +54,122 @@ class PluginsDomain(QWidget):
         self.standalone = bool(standalone)
         self._on_changed = on_changed
         self._owned_host = owned_host
-        self.plugin_cards: dict[str, dict] = {}
-        self._expanded: set[str] = set()
-        self._action_messages: dict[str, str] = {}
         self._update_manager_injected = update_manager
         self._plugin_fetcher = plugin_fetcher
+        self.plugin_cards: dict[str, dict] = {}
+        self._update_items: dict[str, dict] = {}
+        self._action_message = ""
+        self._last_activation_message = ""
+        self.empty_card = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self._tick_licenses)
         self._build_ui()
         self._rebuild_cards()
+
+    # ------------------------------------------------------------ 构建
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(18)
+        layout.setSpacing(12)
+
+        page_hint = QLabel(_PAGE_HINT, self)
+        page_hint.setObjectName("pluginPageHint")
+        page_hint.setWordWrap(True)
+        layout.addWidget(page_hint)
 
         panel = QWidget(self)
         panel.setObjectName("pluginsPanel")
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(0, 0, 0, 0)
         panel_layout.setSpacing(10)
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
         self.install_zip_button = QPushButton("安装插件包…", panel)
         self.install_zip_button.setObjectName("pluginInstallZipButton")
-        self.install_zip_button.clicked.connect(self._choose_zip)
+        self.install_zip_button.setAutoDefault(False)
+        self.install_zip_button.clicked.connect(lambda _checked=False: self._choose_zip())
         self.install_dir_button = QPushButton("从文件夹安装…", panel)
         self.install_dir_button.setObjectName("pluginInstallDirButton")
-        self.install_dir_button.clicked.connect(self._choose_dir)
+        self.install_dir_button.setAutoDefault(False)
+        self.install_dir_button.clicked.connect(lambda _checked=False: self._choose_dir())
         self.refresh_button = QPushButton("刷新", panel)
         self.refresh_button.setObjectName("pluginRefreshButton")
-        self.refresh_button.clicked.connect(self.refresh)
-        actions.addWidget(self.install_zip_button)
-        actions.addWidget(self.install_dir_button)
-        actions.addWidget(self.refresh_button)
-        actions.addStretch(1)
-        panel_layout.addLayout(actions)
+        self.refresh_button.setAutoDefault(False)
+        self.refresh_button.clicked.connect(lambda _checked=False: self.refresh())
+        toolbar.addWidget(self.install_zip_button)
+        toolbar.addWidget(self.install_dir_button)
+        toolbar.addWidget(self.refresh_button)
+        toolbar.addStretch(1)
+        self.update_source_button = QPushButton("更新源设置…", panel)
+        self.update_source_button.setObjectName("pluginUpdateSourceButton")
+        self.update_source_button.setAutoDefault(False)
+        self.update_source_button.clicked.connect(
+            lambda _checked=False: self._open_update_source())
+        toolbar.addWidget(self.update_source_button)
+        panel_layout.addLayout(toolbar)
+
         self.action_status_label = QLabel("", panel)
         self.action_status_label.setObjectName("pluginActionStatus")
         self.action_status_label.setWordWrap(True)
+        self.action_status_label.hide()
         panel_layout.addWidget(self.action_status_label)
+
         self.list_host = QWidget(panel)
         self.list_host.setObjectName("pluginListHost")
         self.list_layout = QVBoxLayout(self.list_host)
         self.list_layout.setContentsMargins(0, 0, 0, 0)
-        self.list_layout.setSpacing(8)
+        self.list_layout.setSpacing(10)
         panel_layout.addWidget(self.list_host)
-        self.manage_section = SettingsSection("插件管理", [panel], self)
-        layout.addWidget(self.manage_section)
-
-        self.index_edit = QLineEdit(self)
-        self.index_edit.setObjectName("pluginUpdateIndexEdit")
-        try:
-            raw_index = (
-                self.config.get("plugin_update_index_url", "")
-                if self.config is not None else "")
-        except Exception:  # noqa: BLE001
-            raw_index = ""
-        self.index_edit.setText(str(raw_index or "").strip())
-        self.index_edit.setPlaceholderText("https://…/plugin-index.json")
-        self.index_edit.setClearButtonEnabled(True)
-        self.index_row = SettingRow(
-            "plugin_update_index_url", "插件更新索引地址", _INDEX_HINT,
-            self.index_edit, self)
-        self.signature_label = QLabel("强制 Ed25519", self)
-        self.signature_label.setObjectName("pluginSignaturePolicy")
-        self.signature_row = SettingRow(
-            "plugin_signature_policy", "插件签名校验", _SIGNATURE_HINT,
-            self.signature_label, self)
-        self.update_panel = PluginUpdatePanel(
-            self.config, plugin_host=self.plugin_host,
-            manager=self._update_manager_injected, fetcher=self._plugin_fetcher,
-            parent=self)
-        self.update_panel.plugins_changed.connect(self.refresh)
-        self.update_section = SettingsSection(
-            "更新与签名", [self.update_panel, self.index_row, self.signature_row], self)
-        layout.addWidget(self.update_section)
+        layout.addWidget(panel)
         layout.addStretch(1)
 
-    def write_to_config(self, config) -> None:
-        if config is None:
-            return
-        try:
-            config.set("plugin_update_index_url", self.index_edit.text().strip())
-        except Exception:  # noqa: BLE001
-            log.debug("写入插件更新索引地址失败", exc_info=True)
+    def _set_action_status(self, text: str) -> None:
+        self._action_message = str(text or "")
+        self.action_status_label.setText(self._action_message)
+        self.action_status_label.setVisible(bool(self._action_message))
+
+    def _build_empty_state(self) -> QFrame:
+        card = QFrame(self.list_host)
+        card.setObjectName("pluginEmptyCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(10)
+        icon = QLabel(card)
+        icon.setObjectName("pluginEmptyIcon")
+        icon.setFixedSize(48, 48)
+        icon.setPixmap(load_plugin_icon("", "", "插件", "plugin"))
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon, 0, Qt.AlignmentFlag.AlignHCenter)
+        title = QLabel("尚未安装插件", card)
+        title.setObjectName("pluginEmptyTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+        hint = QLabel(_EMPTY_TEXT, card)
+        hint.setObjectName("settingHint")
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(hint)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addStretch(1)
+        zip_button = QPushButton("安装插件包…", card)
+        zip_button.setObjectName("pluginEmptyInstallZipButton")
+        zip_button.setAutoDefault(False)
+        zip_button.clicked.connect(lambda _checked=False: self._choose_zip())
+        dir_button = QPushButton("从文件夹安装…", card)
+        dir_button.setObjectName("pluginEmptyInstallDirButton")
+        dir_button.setAutoDefault(False)
+        dir_button.clicked.connect(lambda _checked=False: self._choose_dir())
+        actions.addWidget(zip_button)
+        actions.addWidget(dir_button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        return card
+
+    # ------------------------------------------------------------ 卡片重建
 
     def _notify_changed(self) -> None:
         callback = self._on_changed
@@ -154,6 +181,7 @@ class PluginsDomain(QWidget):
 
     def _clear_cards(self) -> None:
         self.plugin_cards = {}
+        self.empty_card = None
         while self.list_layout.count():
             item = self.list_layout.takeAt(0)
             widget = item.widget()
@@ -176,6 +204,28 @@ class PluginsDomain(QWidget):
             if str(getattr(domain, "plugin_id", "") or "") == plugin_id
         ]
 
+    def _runtime_status(self, plugin_id: str):
+        fn = getattr(self.plugin_host, "plugin_runtime_status", None)
+        if not callable(fn):
+            return None
+        try:
+            data = fn(plugin_id)
+        except Exception:  # noqa: BLE001
+            log.debug("读取插件运行状态失败", exc_info=True)
+            return None
+        return data if isinstance(data, Mapping) else None
+
+    def _read_update_items(self) -> dict[str, dict]:
+        status = cached_plugin_status(
+            self.config, plugin_host=self.plugin_host,
+            manager=self._update_manager_injected, fetcher=self._plugin_fetcher)
+        return update_items_by_plugin(status)
+
+    def _update_source_button_text(self) -> None:
+        count = len(self._update_items)
+        self.update_source_button.setText(
+            f"更新源设置…（{count}）" if count else "更新源设置…")
+
     def _rebuild_cards(self) -> None:
         host = self.plugin_host
         if host is None:
@@ -191,57 +241,42 @@ class PluginsDomain(QWidget):
             status_doc = host.status() if callable(getattr(host, "status", None)) else {}
         except Exception:  # noqa: BLE001
             status_doc = {}
-        plugins = list((status_doc or {}).get("plugins") or []) if isinstance(status_doc, dict) else []
+        plugins = (
+            list(status_doc.get("plugins") or [])
+            if isinstance(status_doc, Mapping) else []
+        )
+        self._update_items = self._read_update_items()
+        self._update_source_button_text()
         if not plugins:
-            empty = QLabel(
-                "尚未安装插件。点击「安装插件包…」选择 zip，或从文件夹安装。",
-                self.list_host)
-            empty.setObjectName("pluginEmptyLabel")
-            empty.setWordWrap(True)
-            self.list_layout.addWidget(empty)
+            self.empty_card = self._build_empty_state()
+            self.list_layout.addWidget(self.empty_card)
         else:
             for status in plugins:
                 if isinstance(status, dict):
                     self.list_layout.addWidget(self._build_card(status))
-        self.list_layout.addStretch(1)
-        self._sync_draft_rows()
-
-    def _sync_draft_rows(self) -> None:
-        if self.dialog is None:
-            return
-        try:
-            settings_draft.sync_rows_with_prefix(self.dialog, "plugin/")
-        except Exception:  # noqa: BLE001
-            log.debug("同步插件设置草稿基线失败", exc_info=True)
+        self._sync_timer()
 
     def _build_card(self, status: dict) -> PluginCard:
         host = self.plugin_host
         plugin_id = str(status.get("id") or "").strip()
-        runtime = None
-        runtime_fn = getattr(host, "plugin_runtime_status", None)
-        if callable(runtime_fn):
-            try:
-                runtime = runtime_fn(plugin_id)
-            except Exception:  # noqa: BLE001
-                runtime = None
-        trial = None
-        trial_fn = getattr(host, "trial_status", None)
-        if callable(trial_fn):
-            try:
-                trial = trial_fn(plugin_id)
-            except Exception:  # noqa: BLE001
-                trial = None
+        runtime = self._runtime_status(plugin_id)
         domains = self._plugin_domains(host, plugin_id)
+        has_run_action = any(
+            callable(getattr(domain, "run_action", None)) for domain in domains)
+        manifest_license = (
+            status.get("license") if isinstance(status.get("license"), Mapping) else None)
+        item = self._update_items.get(plugin_id)
         card = PluginCard(
-            status, domains, runtime=runtime, trial=trial,
-            dialog=self.dialog, standalone=self.standalone,
-            expanded=plugin_id in self._expanded,
-            message=self._action_messages.get(plugin_id, ""),
+            status,
+            runtime=runtime,
+            manifest_license=manifest_license,
+            update_item=item,
             on_toggle_enabled=self._toggle_plugin,
             on_toggle_feature=self._toggle_feature,
-            on_expand=self._set_expanded,
-            on_action=self._run_action,
-            on_field_applied=self._on_field_applied,
+            on_open_settings=self._open_settings,
+            on_start_trial=(self._start_trial if has_run_action else None),
+            on_activate=(self._open_activation if has_run_action else None),
+            on_update=(self._update_plugin if item is not None else None),
             parent=self.list_host,
         )
         self.plugin_cards[plugin_id] = {
@@ -249,10 +284,6 @@ class PluginsDomain(QWidget):
             "enabled": card.enabled_toggle,
             "features": card.feature_toggles,
             "status": status,
-            "settings_toggle": card.settings_toggle,
-            "settings_body": card.settings_body,
-            "rows": card.rows,
-            "message_label": card.message_label,
         }
         return card
 
@@ -260,14 +291,48 @@ class PluginsDomain(QWidget):
         self._rebuild_cards()
         self._notify_changed()
 
-    def _set_expanded(self, plugin_id: str, expanded: bool) -> None:
-        if expanded:
-            self._expanded.add(plugin_id)
+    # ------------------------------------------------------------ 许可倒计时
+
+    def _sync_timer(self) -> None:
+        needs = any(
+            bool(getattr(info.get("card"), "needs_license_tick", lambda: False)())
+            for info in self.plugin_cards.values()
+        )
+        if needs and self.isVisible():
+            if not self._timer.isActive():
+                self._timer.start()
         else:
-            self._expanded.discard(plugin_id)
+            self._timer.stop()
+
+    def _tick_licenses(self) -> None:
+        expired = False
+        for info in list(self.plugin_cards.values()):
+            card = info.get("card")
+            ticker = getattr(card, "tick_license", None)
+            if callable(ticker):
+                try:
+                    if ticker():
+                        expired = True
+                except Exception:  # noqa: BLE001
+                    log.debug("插件许可倒计时更新失败", exc_info=True)
+        if expired:
+            self.refresh()
+        else:
+            self._sync_timer()
+
+    def showEvent(self, event):  # noqa: N802 - Qt API
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event):  # noqa: N802 - Qt API
+        self._timer.stop()
+        super().hideEvent(event)
+
+    # ------------------------------------------------------------ 卡片动作
 
     def _toggle_plugin(self, plugin_id: str, enabled: bool) -> bool:
         host = self.plugin_host
+        self._set_action_status("")
         try:
             if enabled:
                 fn = getattr(host, "enable", None)
@@ -277,17 +342,20 @@ class PluginsDomain(QWidget):
                 ok = bool(fn(plugin_id)) if callable(fn) else False
         except Exception as exc:  # noqa: BLE001
             ok = False
-            self.action_status_label.setText(f"操作失败：{exc}")
-        if not ok and not self.action_status_label.text():
-            self.action_status_label.setText("插件状态更新失败。")
-        self._action_messages.pop(plugin_id, None)
+            self._set_action_status(f"操作失败：{exc}")
+        if not ok and not self._action_message:
+            self._set_action_status("插件状态更新失败。")
         self.refresh()
         return ok
 
     def _toggle_feature(self, plugin_id: str, feature_id: str, enabled: bool) -> bool:
         host = self.plugin_host
+        self._set_action_status("")
         try:
-            fn = getattr(host, "set_feature_enabled", None) or getattr(host, "enable_feature", None)
+            fn = (
+                getattr(host, "set_feature_enabled", None)
+                or getattr(host, "enable_feature", None)
+            )
             ok = bool(fn(plugin_id, feature_id, enabled)) if callable(fn) else False
             if ok and not self.standalone:
                 restart = getattr(host, "restart_plugin", None)
@@ -298,47 +366,111 @@ class PluginsDomain(QWidget):
                         log.debug("插件重启失败", exc_info=True)
         except Exception as exc:  # noqa: BLE001
             ok = False
-            self.action_status_label.setText(f"功能开关更新失败：{exc}")
-        if not ok and not self.action_status_label.text():
-            self.action_status_label.setText("功能开关更新失败。")
+            self._set_action_status(f"功能开关更新失败：{exc}")
+        if not ok and not self._action_message:
+            self._set_action_status("功能开关更新失败。")
         self.refresh()
         return ok
 
-    def _run_action(self, plugin_id: str, domain, field_key: str) -> bool:
-        runner = getattr(domain, "run_action", None)
-        if not callable(runner):
-            self._action_messages[plugin_id] = "该插件未提供操作实现。"
-            self.refresh()
-            return False
-        ok = True
-        message = ""
+    def _plugin_status(self, plugin_id: str) -> dict:
+        host = self.plugin_host
+        getter = getattr(host, "plugin_status", None) if host is not None else None
         try:
-            result = runner(field_key, parent=self.window())
-        except Exception as exc:  # noqa: BLE001
-            log.exception("执行插件动作失败：%s/%s", plugin_id, field_key)
-            ok = False
-            message = f"操作失败：{exc}"
-        else:
-            if result is None:
-                ok, message = True, ""
-            elif isinstance(result, Mapping):
-                ok = bool(result.get("ok", True))
-                message = str(result.get("message") or "")
-            else:
-                ok, message = True, str(result)
-            if not ok and not message:
-                message = "操作失败。"
-        self._action_messages[plugin_id] = message
-        self.refresh()
-        return ok
-
-    def _on_field_applied(self, plugin_id: str, row_key: str) -> None:
-        if self.dialog is None:
-            return
-        try:
-            settings_draft.mark_saved(self.dialog, [row_key])
+            if callable(getter):
+                doc = getter(plugin_id)
+                if isinstance(doc, Mapping):
+                    return dict(doc)
+            status_doc = host.status() if callable(getattr(host, "status", None)) else {}
+            items = status_doc.get("plugins") if isinstance(status_doc, Mapping) else None
+            for item in items or []:
+                if isinstance(item, Mapping) and str(item.get("id") or "") == plugin_id:
+                    return dict(item)
         except Exception:  # noqa: BLE001
-            log.debug("标记插件设置行已保存失败", exc_info=True)
+            log.debug("读取插件状态失败", exc_info=True)
+        return {}
+
+    def _invoke_license_action(self, plugin_id: str, key: str, *, value=None,
+                               with_value: bool = False, parent=None) -> dict:
+        domains = self._plugin_domains(self.plugin_host, plugin_id)
+        domain = next(
+            (d for d in domains if callable(getattr(d, "run_action", None))), None)
+        if domain is None:
+            result = {"ok": False, "message": UNSUPPORTED_ACTION_MESSAGE}
+        else:
+            result = call_run_action(
+                domain, key, parent=parent if parent is not None else self.window(),
+                value=value, with_value=with_value)
+        message = str(result.get("message") or "")
+        if not result.get("ok") and not message:
+            message = "操作失败。"
+        self._set_action_status(message)
+        return result
+
+    def _start_trial(self, plugin_id: str) -> dict:
+        result = self._invoke_license_action(plugin_id, "start_trial")
+        self.refresh()
+        return result
+
+    def _open_activation(self, plugin_id: str) -> bool:
+        status = self._plugin_status(plugin_id)
+        name = str(status.get("name") or plugin_id).strip()
+        runtime = self._runtime_status(plugin_id) or {}
+        license_doc = runtime.get("license") if isinstance(runtime, Mapping) else {}
+        dialog_holder = {"dialog": None}
+
+        def submit(code: str) -> dict:
+            result = self._invoke_license_action(
+                plugin_id, "activate_license", value=code, with_value=True,
+                parent=dialog_holder["dialog"] or self.window())
+            if result.get("ok"):
+                self._last_activation_message = str(result.get("message") or "")
+            return result
+
+        dialog = PluginActivationDialog(
+            self.window(), name,
+            license_doc if isinstance(license_doc, Mapping) else {}, submit)
+        dialog_holder["dialog"] = dialog
+        code = dialog.exec()
+        dialog.deleteLater()
+        if code == QDialog.DialogCode.Accepted:
+            self._set_action_status(self._last_activation_message or "已激活")
+            self.refresh()
+            return True
+        return False
+
+    def _open_settings(self, plugin_id: str):
+        return self.open_plugin_settings(plugin_id)
+
+    def open_plugin_settings(self, plugin_id: str):
+        dialog = PluginSettingsDialog(
+            self.dialog, self.config, self.plugin_host, plugin_id,
+            standalone=self.standalone, parent=self.window())
+        dialog.exec()
+        dialog.deleteLater()
+        self.refresh()
+        return dialog
+
+    def _update_plugin(self, plugin_id: str, item: dict) -> None:
+        self.open_update_source(auto_update_item=item)
+
+    def _open_update_source(self):
+        return self.open_update_source()
+
+    def open_update_source(self, *, auto_update_item=None):
+        dialog = PluginUpdatesDialog(
+            self.dialog, self.config, self.plugin_host,
+            manager=self._update_manager_injected,
+            plugin_fetcher=self._plugin_fetcher,
+            auto_update_item=auto_update_item,
+            parent=self.window())
+        dialog.changed.connect(self._on_update_dialog_changed)
+        dialog.exec()
+        dialog.deleteLater()
+        self.refresh()
+        return dialog
+
+    def _on_update_dialog_changed(self) -> None:
+        self.refresh()
 
     def _choose_zip(self) -> None:
         selected, _filter = QFileDialog.getOpenFileName(
@@ -354,7 +486,7 @@ class PluginsDomain(QWidget):
     def install_package(self, package_path: str) -> bool:
         path = str(package_path or "").strip()
         if not path:
-            self.action_status_label.setText("未选择插件包。")
+            self._set_action_status("未选择插件包。")
             return False
         try:
             from . import updater
@@ -369,14 +501,15 @@ class PluginsDomain(QWidget):
                 require_enabled=False,
             )
         except Exception as exc:  # noqa: BLE001
-            self.action_status_label.setText(f"安装失败：{exc}")
+            self._set_action_status(f"安装失败：{exc}")
             return False
         message = str((result or {}).get("message") or "插件包已安装。")
-        self.action_status_label.setText(message)
+        self._set_action_status(message)
         self.refresh()
         return True
 
     def shutdown(self) -> None:
+        self._timer.stop()
         if self._owned_host is None:
             return
         stop_all = getattr(self._owned_host, "stop_all", None)

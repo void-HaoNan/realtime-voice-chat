@@ -87,6 +87,9 @@ QLabel#sectionDescription { color: #8e8e97; }
 QFrame#settingsCard { background: #2a2a30; border: 1px solid #3a3a42; }
 QFrame#pluginCard { background: #2a2a30; border: 1px solid #3a3a42; border-radius: 12px; }
 QFrame#pluginCard[searchMatch="true"] { background: #2c3a4e; }
+QFrame#pluginEmptyCard { background: #2a2a30; border: 1px solid #3a3a42; border-radius: 12px; }
+QLabel#pluginEmptyTitle { color: #f0f0f5; font-size: 16px; font-weight: 600; }
+QLabel#pluginPageHint { color: #9a9aa3; font-size: 12px; }
 QLabel#pluginName { color: #f0f0f5; font-size: 15px; font-weight: 600; }
 QLabel#pluginVersion { color: #9a9aa3; font-size: 11px; }
 QLabel[hintStyle="true"] { color: #9a9aa3; font-size: 12px; }
@@ -407,6 +410,9 @@ QFrame#pluginCard {
     border-radius: 12px;
 }
 QFrame#pluginCard[searchMatch="true"] { background: #eaf3ff; }
+QFrame#pluginEmptyCard { background: #ffffff; border: 1px solid #e2e4e8; border-radius: 12px; }
+QLabel#pluginEmptyTitle { color: #171717; font-size: 16px; font-weight: 600; }
+QLabel#pluginPageHint { color: #777777; font-size: 12px; }
 QLabel#pluginName { color: #171717; font-size: 15px; font-weight: 600; }
 QLabel#pluginVersion { color: #777777; font-size: 11px; }
 QLabel[hintStyle="true"] { color: #777777; font-size: 12px; }

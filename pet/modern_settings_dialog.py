@@ -1657,13 +1657,19 @@ class ModernSettingsDialog(QDialog):
         self.sidebar.addItem(settings_sidebar_item(self, label, icon_name))
         self.pages.addWidget(page)
 
-    def _collect_search_rows(self) -> list[SettingRow]:
-        """收集仍挂载在各域页上的搜索候选行（设置行 + 更新页作者行）。"""
+    def _collect_search_rows(self) -> list:
+        """收集仍挂载在各域页上的搜索候选（设置行 + 更新页作者行 + 插件卡片）。"""
+        from .plugin_card import PluginCard
         from .settings_about import AuthorRow
 
         live_pages = [self.pages.widget(i) for i in range(self.pages.count())]
+        candidates = (
+            self.findChildren(SettingRow)
+            + self.findChildren(AuthorRow)
+            + self.findChildren(PluginCard)
+        )
         return [
-            row for row in self.findChildren(SettingRow) + self.findChildren(AuthorRow)
+            row for row in candidates
             if any(page is not None and page.isAncestorOf(row) for page in live_pages)
         ]
 
@@ -2447,8 +2453,6 @@ class ModernSettingsDialog(QDialog):
         # 不同才 set（未改动不碰，避免无谓写盘触发主进程 watcher）；不自己 save。
         if self._features_page is not None:
             self._features_page.write_to_config(self.config)
-        if self._plugins_page is not None:
-            self._plugins_page.write_to_config(self.config)
         ok = self.config.save()
         if not ok:
             self._write_failure = settings_close_flow.failure_of(self)
