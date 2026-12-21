@@ -409,6 +409,7 @@ class PluginManifest:
     integrity: IntegrityInfo = field(default_factory=IntegrityInfo)
     license: LicenseInfo = field(default_factory=LicenseInfo)
     description: str = ""
+    icon: str = ""
     features: tuple[dict, ...] = ()
     #: 允许只读/清除的旧命名空间钥匙串引用（一次性迁移用；写一律拒绝）
     legacy_keyring_refs: tuple[str, ...] = ()
@@ -432,6 +433,7 @@ class PluginManifest:
             "integrity": self.integrity.to_dict(),
             "license": license_to_dict(self.license),
             "description": self.description,
+            "icon": self.icon,
             "features": [dict(item) for item in self.features],
             "legacy_keyring_refs": list(self.legacy_keyring_refs),
         }
@@ -498,6 +500,21 @@ def _parse_legacy_keyring_refs(value) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _parse_icon(value) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    normalized = text.replace("\\", "/")
+    if "\\" in text or text.startswith("/") or ":" in text:
+        raise PluginManifestError("manifest.icon 必须是插件目录内的相对 .png 路径")
+    parts = normalized.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise PluginManifestError("manifest.icon 必须是插件目录内的相对 .png 路径")
+    if not normalized.lower().endswith(".png"):
+        raise PluginManifestError("manifest.icon 必须是插件目录内的相对 .png 路径")
+    return normalized
+
+
 def parse_manifest(doc) -> PluginManifest:
     """校验并解析插件 manifest；未知字段忽略，非法值抛 ``PluginManifestError``。"""
     if not isinstance(doc, dict):
@@ -532,6 +549,7 @@ def parse_manifest(doc) -> PluginManifest:
     except LicenseError as exc:
         raise PluginManifestError(str(exc)) from exc
     description = str(doc.get("description") or "").strip()
+    icon = _parse_icon(doc.get("icon"))
     features = _parse_features(doc.get("features"))
     legacy_refs = _parse_legacy_keyring_refs(doc.get("legacy_keyring_refs"))
     return PluginManifest(
@@ -547,6 +565,7 @@ def parse_manifest(doc) -> PluginManifest:
         integrity=integrity,
         license=license_info,
         description=description,
+        icon=icon,
         features=features,
         legacy_keyring_refs=legacy_refs,
         raw_doc=copy.deepcopy(doc),

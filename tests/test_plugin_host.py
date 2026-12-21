@@ -1608,3 +1608,41 @@ def test_settings_domain_declarative_fields_roundtrip_and_coerce():
                              run_action=run_action, action_status=action_status)
     assert callable(mapping.field_groups)
     assert mapping.action_status() == {"login": "未登录"}
+
+def test_license_info_trial_seconds_optional_override():
+    parsed = lic.parse_license({"trial_days": 7, "trial_seconds": 30})
+    assert parsed.trial_seconds == 30
+    assert lic.license_to_dict(parsed)["trial_seconds"] == 30
+    default = lic.parse_license({"trial_days": 7})
+    assert default.trial_seconds is None
+    assert lic.license_to_dict(default)["trial_seconds"] is None
+    for bad in (-1, "abc", True):
+        with pytest.raises(lic.LicenseError, match="trial_seconds"):
+            lic.parse_license({"trial_seconds": bad})
+
+
+def test_manifest_icon_field_parsed_validated_and_serialized():
+    from pet.plugin_api import PluginManifestError, parse_manifest
+
+    parsed = parse_manifest(_manifest_doc(icon="assets/icon.png"))
+    assert parsed.icon == "assets/icon.png"
+    assert parsed.to_dict()["icon"] == "assets/icon.png"
+    assert parse_manifest(_manifest_doc()).icon == ""
+    for bad in ("/abs/icon.png", "../icon.png", "assets\\icon.png", "assets/icon.jpg"):
+        with pytest.raises(PluginManifestError, match="icon"):
+            parse_manifest(_manifest_doc(icon=bad))
+
+
+def test_host_status_exposes_manifest_icon(tmp_path):
+    plugin_dir = tmp_path / "plugins" / "dsh-pet-live" / "1.0.0"
+    plugin_dir.mkdir(parents=True)
+    doc = _manifest_doc(icon="assets/icon.png")
+    doc["integrity"] = {"sha256": "0" * 64}
+    (plugin_dir / "manifest.json").write_text(
+        json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    host = PluginHost(
+        plugins_dir=tmp_path / "plugins", state_path=tmp_path / "plugins.json",
+        data_dir=tmp_path / "data", core_version="0.1.0")
+    status = host.discover()[0]
+    assert status["icon"] == "assets/icon.png"
+

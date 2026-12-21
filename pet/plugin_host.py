@@ -1527,6 +1527,7 @@ class PluginRegistry:
             "id": rec.plugin_id,
             "name": manifest.name if manifest else "",
             "description": manifest.description if manifest else "",
+            "icon": manifest.icon if manifest else "",
             "version": manifest.version if manifest else "",
             "api_version": manifest.api_version if manifest else None,
             "core_requires": manifest.core_requires if manifest else "",

@@ -85,6 +85,7 @@ class LicenseInfo:
     version: str = DEFAULT_LICENSE_VERSION
     url: str = ""
     trial_days: int = DEFAULT_TRIAL_DAYS
+    trial_seconds: int | None = None
     edition: str = DEFAULT_EDITION
     includes_updates: str = DEFAULT_INCLUDES_UPDATES
     activation: LicenseActivation = field(default_factory=LicenseActivation)
@@ -113,6 +114,20 @@ def _parse_trial_days(value) -> int:
     if days < 0:
         raise LicenseError(f"license.trial_days 不能为负数：{value!r}")
     return days
+
+
+def _parse_trial_seconds(value) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise LicenseError(f"license.trial_seconds 必须是非负整数：{value!r}")
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise LicenseError(f"license.trial_seconds 必须是非负整数：{value!r}") from exc
+    if seconds < 0:
+        raise LicenseError(f"license.trial_seconds 不能为负数：{value!r}")
+    return seconds
 
 
 def _parse_activation(doc) -> LicenseActivation:
@@ -153,6 +168,7 @@ def parse_license(doc) -> LicenseInfo:
         version=str(doc.get("version") or DEFAULT_LICENSE_VERSION).strip() or DEFAULT_LICENSE_VERSION,
         url=str(doc.get("url") or "").strip(),
         trial_days=_parse_trial_days(doc.get("trial_days")),
+        trial_seconds=_parse_trial_seconds(doc.get("trial_seconds")),
         edition=str(doc.get("edition") or DEFAULT_EDITION).strip() or DEFAULT_EDITION,
         includes_updates=includes_updates,
         activation=_parse_activation(doc.get("activation")),
@@ -169,6 +185,7 @@ def license_to_dict(info: LicenseInfo | None) -> dict | None:
         "version": info.version,
         "url": info.url,
         "trial_days": info.trial_days,
+        "trial_seconds": info.trial_seconds,
         "edition": info.edition,
         "includes_updates": info.includes_updates,
         "activation": info.activation.to_dict(),
