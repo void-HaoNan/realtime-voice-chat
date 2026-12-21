@@ -114,8 +114,7 @@ def license_view(manifest_license: Any, runtime_status: Any) -> dict[str, Any] |
         view.update(badge="试用已到期", tone="error",
                     detail="\n".join(parts), can_activate=True)
     elif state == "licensed":
-        edition_label = "买断" if edition == "buyout" else edition
-        detail = f"已激活 · {edition_label or '买断'}（{includes_updates or 'all'} 更新）"
+        detail = f"已激活 · {edition or 'buyout'}（{includes_updates or 'all'} 更新）"
         if license_id:
             detail += f"\n授权编号：{license_id}"
         view.update(badge="已激活 · 买断版", tone="ok", detail=detail)

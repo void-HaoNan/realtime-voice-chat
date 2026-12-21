@@ -264,11 +264,33 @@ def test_dialog_license_counts_down_and_expires_then_shows_activation():
         dlg2.refresh_state()
         assert dlg2.license_badge.text() == "已激活 · 买断版"
         assert dlg2.license_badge.property("tone") == "ok"
-        assert "买断" in dlg2.license_detail.text()
+        assert "buyout" in dlg2.license_detail.text()
         assert "TEST-001" in dlg2.license_detail.text()
         assert dlg2.activate_button is None and dlg2.trial_button is None
     finally:
         _dispose(dlg2)
+
+
+def test_dialog_trial_countdown_ticks_do_not_double_decay(monkeypatch):
+    app = _qapp()
+    fake = {"now": 1000.0}
+    monkeypatch.setattr(psd.time, "monotonic", lambda: fake["now"])
+    host = _FakeHost(runtime={"license": _license("trial", remaining_seconds=25.0)})
+    host.domains = [_Domain()]
+    dlg = PluginSettingsDialog(None, None, host, "dsh-pet-live")
+    try:
+        assert dlg.license_badge.text() == "试用中 · 00:25"
+        fake["now"] += 0.5
+        dlg._on_tick()
+        assert dlg.license_badge.text() == "试用中 · 00:24"
+        assert dlg.license["remaining_seconds"] == pytest.approx(24.5)
+        fake["now"] += 0.5
+        dlg._on_tick()
+        assert dlg.license_badge.text() == "试用中 · 00:24"
+        assert dlg.license["remaining_seconds"] == pytest.approx(24.0)
+        assert dlg.license["remaining_seconds"] != pytest.approx(23.5)
+    finally:
+        _dispose(dlg)
 
 
 def test_activation_dialog_validation_retry_and_accept():
@@ -479,6 +501,14 @@ def test_dialog_fields_render_instant_apply_action_reload_and_rollback():
         delay_row.control.setValue(1600)
         assert delay_row.control.value() == 1500
         assert dlg.message_label.text() == "保存失败：nope"
+
+        domain.reject_apply = None
+        domain.fail_apply = "disk full"
+        mode_row.control.setCurrentData("a")
+        app.processEvents()
+        assert mode_row.control.currentData() == "b"
+        assert "保存失败" in dlg.message_label.text()
+        assert "disk full" in dlg.message_label.text()
     finally:
         _dispose(dlg)
 
@@ -585,8 +615,37 @@ def test_call_run_action_compat_and_error_handling():
     bad = call_run_action(_Flaky(), "probe", parent="w")
     assert bad["ok"] is False and "操作失败：boom" in bad["message"]
     none = call_run_action(object(), "probe")
-    assert none["ok"] is False and "未提供操作实现" in none["message"]
+    assert none["ok"] is False and "不支持该操作" in none["message"]
     value = _Value()
     assert call_run_action(
         value, "activate_license", parent="w", value="CODE", with_value=True)["ok"] is True
     assert value.seen == ("activate_license", "CODE")
+
+    class _InternalTypeError:
+        def __init__(self):
+            self.calls = 0
+
+        def run_action(self, key, *, parent=None, value=None):
+            self.calls += 1
+            raise TypeError("helper() takes 1 positional argument but 2 were given")
+
+    broken = _InternalTypeError()
+    broken_result = call_run_action(broken, "probe", parent="w")
+    assert broken_result["ok"] is False
+    assert "操作失败" in broken_result["message"]
+    assert broken.calls == 1
+
+    class _UnknownAction:
+        def run_action(self, key, *, parent=None, value=None):
+            return {"ok": False, "message": f"未知操作：{key}"}
+
+    unknown = call_run_action(_UnknownAction(), "foo")
+    assert unknown["ok"] is False
+    assert unknown["message"] == psd.UNSUPPORTED_ACTION_MESSAGE
+    assert psd.UNSUPPORTED_ACTION_MESSAGE == "当前插件版本不支持该操作，请更新插件"
+
+    class _StringOk:
+        def run_action(self, key, *, parent=None, value=None):
+            return {"ok": "false", "message": "x"}
+
+    assert call_run_action(_StringOk(), "probe")["ok"] is False

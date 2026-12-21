@@ -2,6 +2,7 @@
 """插件设置弹窗：许可与激活、声明式设置字段（即时保存）与动作按钮。"""
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from collections.abc import Mapping
@@ -40,31 +41,41 @@ from .settings_widgets import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["PluginActivationDialog", "PluginSettingsDialog", "call_run_action"]
+__all__ = [
+    "PluginActivationDialog",
+    "PluginSettingsDialog",
+    "UNSUPPORTED_ACTION_MESSAGE",
+    "call_run_action",
+]
+
+UNSUPPORTED_ACTION_MESSAGE = "当前插件版本不支持该操作，请更新插件"
 
 
 def _invoke_runner(runner, key: str, parent, value, with_value: bool):
-    attempts = []
+    try:
+        signature = inspect.signature(runner)
+    except (TypeError, ValueError):
+        if with_value:
+            return runner(key, parent=parent, value=value)
+        return runner(key, parent=parent)
+    parameters = signature.parameters
+    accepts_kwargs = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    keyword_kinds = (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+    kwargs: dict[str, Any] = {}
+    parent_param = parameters.get("parent")
+    if accepts_kwargs or (parent_param is not None and parent_param.kind in keyword_kinds):
+        kwargs["parent"] = parent
     if with_value:
-        attempts.append(lambda: runner(key, parent=parent, value=value))
-        attempts.append(lambda: runner(key, parent=parent))
-        attempts.append(lambda: runner(key))
-    else:
-        attempts.append(lambda: runner(key, parent=parent))
-        attempts.append(lambda: runner(key))
-    for index, call in enumerate(attempts):
-        try:
-            return call()
-        except TypeError as exc:
-            text = str(exc)
-            signature_mismatch = (
-                "unexpected keyword argument" in text
-                or "positional argument" in text
-                or "takes" in text
-            )
-            if not signature_mismatch or index == len(attempts) - 1:
-                raise
-    return None
+        value_param = parameters.get("value")
+        if accepts_kwargs or (value_param is not None and value_param.kind in keyword_kinds):
+            kwargs["value"] = value
+    return runner(key, **kwargs)
 
 
 def call_run_action(domain, key: str, *, parent=None, value=None,
@@ -72,7 +83,7 @@ def call_run_action(domain, key: str, *, parent=None, value=None,
     """调用插件设置域的 run_action，统一返回 {ok, message} 并兼容旧签名。"""
     runner = getattr(domain, "run_action", None)
     if not callable(runner):
-        return {"ok": False, "message": "该插件未提供操作实现。"}
+        return {"ok": False, "message": UNSUPPORTED_ACTION_MESSAGE}
     try:
         result = _invoke_runner(runner, key, parent, value, with_value)
     except Exception as exc:  # noqa: BLE001 - 动作异常转可读文案
@@ -82,8 +93,14 @@ def call_run_action(domain, key: str, *, parent=None, value=None,
         return {"ok": True, "message": ""}
     if isinstance(result, Mapping):
         payload = dict(result)
-        payload["ok"] = bool(payload.get("ok", True))
+        raw_ok = payload.get("ok", True)
+        if isinstance(raw_ok, str):
+            payload["ok"] = raw_ok.strip().lower() not in ("", "0", "false", "no")
+        else:
+            payload["ok"] = bool(raw_ok)
         payload["message"] = str(payload.get("message") or "")
+        if not payload["ok"] and payload["message"].startswith("未知操作"):
+            payload["message"] = UNSUPPORTED_ACTION_MESSAGE
         if not payload["ok"] and not payload["message"]:
             payload["message"] = "操作失败。"
         return payload
@@ -366,28 +383,34 @@ class PluginSettingsDialog(QDialog):
 
         action_domain = self._action_domain()
         state = self.license.get("state")
-        buttons_widget = QWidget(self.license_card)
-        buttons = QHBoxLayout(buttons_widget)
-        buttons.setContentsMargins(0, 0, 0, 0)
-        buttons.setSpacing(8)
-        if action_domain is not None and self.license.get("can_start_trial"):
-            self.trial_button = QPushButton(
-                f"开始 {format_duration(self.license['trial_seconds'])}试用", buttons_widget)
-            self.trial_button.setObjectName("pluginTrialButton")
-            self.trial_button.setAutoDefault(False)
-            self.trial_button.setDefault(False)
-            self.trial_button.clicked.connect(lambda _checked=False: self._start_trial())
-            buttons.addWidget(self.trial_button)
-        if (action_domain is not None and state in ("trial", "expired")
-                and self.license.get("can_activate")):
-            self.activate_button = QPushButton("输入激活码…", buttons_widget)
-            self.activate_button.setObjectName("pluginActivateButton")
-            self.activate_button.setAutoDefault(False)
-            self.activate_button.setDefault(state == "expired")
-            self.activate_button.clicked.connect(lambda _checked=False: self._open_activation())
-            buttons.addWidget(self.activate_button)
-        buttons.addStretch(1)
-        if self.trial_button is not None or self.activate_button is not None:
+        show_trial = bool(
+            action_domain is not None and self.license.get("can_start_trial"))
+        show_activate = bool(
+            action_domain is not None
+            and state in ("trial", "expired")
+            and self.license.get("can_activate"))
+        if show_trial or show_activate:
+            buttons_widget = QWidget(self.license_card)
+            buttons = QHBoxLayout(buttons_widget)
+            buttons.setContentsMargins(0, 0, 0, 0)
+            buttons.setSpacing(8)
+            if show_trial:
+                self.trial_button = QPushButton(
+                    f"开始 {format_duration(self.license['trial_seconds'])}试用", buttons_widget)
+                self.trial_button.setObjectName("pluginTrialButton")
+                self.trial_button.setAutoDefault(False)
+                self.trial_button.setDefault(False)
+                self.trial_button.clicked.connect(lambda _checked=False: self._start_trial())
+                buttons.addWidget(self.trial_button)
+            if show_activate:
+                self.activate_button = QPushButton("输入激活码…", buttons_widget)
+                self.activate_button.setObjectName("pluginActivateButton")
+                self.activate_button.setAutoDefault(False)
+                self.activate_button.setDefault(state == "expired")
+                self.activate_button.clicked.connect(
+                    lambda _checked=False: self._open_activation())
+                buttons.addWidget(self.activate_button)
+            buttons.addStretch(1)
             self._license_layout.addWidget(buttons_widget)
         self._sync_timer()
 
@@ -442,9 +465,9 @@ class PluginSettingsDialog(QDialog):
         layout = holder.layout()
         builder = getattr(domain, "build_page", None)
         try:
-            try:
+            if self._builder_accepts_positional(builder):
                 content = builder(self.dialog)
-            except TypeError:
+            else:
                 content = builder()
         except Exception as exc:  # noqa: BLE001
             log.exception("构建插件设置页失败：%s", getattr(domain, "id", ""))
@@ -462,6 +485,21 @@ class PluginSettingsDialog(QDialog):
             layout.addWidget(placeholder)
             return
         layout.addWidget(content)
+
+    @staticmethod
+    def _builder_accepts_positional(builder) -> bool:
+        try:
+            signature = inspect.signature(builder)
+        except (TypeError, ValueError):
+            return True
+        return any(
+            parameter.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for parameter in signature.parameters.values()
+        )
 
     def _build_field_row(self, domain_index: int, domain, field: dict,
                          values: dict, statuses: dict) -> SettingRow:
@@ -538,7 +576,7 @@ class PluginSettingsDialog(QDialog):
                     lambda _checked=False, d=domain, k=key: self._trigger_action(d, k))
             else:
                 button.setEnabled(False)
-                button.setToolTip("该插件未提供操作实现")
+                button.setToolTip(UNSUPPORTED_ACTION_MESSAGE)
             state = {"value": None, "reverting": False}
         row = SettingRow(
             rkey, field["label"], field["hint"], control, self.body,
@@ -695,7 +733,7 @@ class PluginSettingsDialog(QDialog):
     def _start_trial(self) -> None:
         domain = self._action_domain()
         if domain is None:
-            self._show_message("该插件未提供操作实现。")
+            self._show_message(UNSUPPORTED_ACTION_MESSAGE)
             return
         result = call_run_action(domain, "start_trial", parent=self)
         self._show_message(str(result.get("message") or ""))
@@ -705,7 +743,7 @@ class PluginSettingsDialog(QDialog):
     def _submit_activation(self, code: str) -> dict[str, Any]:
         domain = self._action_domain()
         if domain is None:
-            return {"ok": False, "message": "该插件未提供操作实现。"}
+            return {"ok": False, "message": UNSUPPORTED_ACTION_MESSAGE}
         result = call_run_action(
             domain, "activate_license", parent=self, value=code, with_value=True)
         self._last_activation_result = dict(result)
@@ -762,11 +800,11 @@ class PluginSettingsDialog(QDialog):
             self.license_detail.setText(
                 f"试用中 · 剩余 {label}"
                 f"（{format_duration(self.license['trial_seconds'])} 全功能试用）")
+        self._license_t0 = time.monotonic()
 
     def showEvent(self, event):  # noqa: N802 - Qt API
-        self._license_t0 = time.monotonic()
         super().showEvent(event)
-        self._sync_timer()
+        self.refresh_state()
 
     def hideEvent(self, event):  # noqa: N802 - Qt API
         self._timer.stop()
