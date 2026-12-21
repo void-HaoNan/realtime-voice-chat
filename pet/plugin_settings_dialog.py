@@ -451,8 +451,11 @@ class PluginSettingsDialog(QDialog):
                 holder_layout.setSpacing(4)
                 self._body_layout.addWidget(holder)
                 self._build_custom_page(domain, holder)
-        if not rendered_any and self.license is None:
-            self._add_body_hint("此插件没有可配置的设置项。")
+        if not rendered_any:
+            if self.license is None:
+                self._add_body_hint("此插件没有可配置的设置项。")
+            elif self._action_domain() is None:
+                self._add_body_hint("启用插件功能后可开始试用并配置设置。")
         self._body_layout.addStretch(1)
 
     def _add_body_hint(self, text: str) -> None:

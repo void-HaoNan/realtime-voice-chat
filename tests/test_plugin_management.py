@@ -1019,6 +1019,8 @@ def test_plugins_domain_license_quick_actions_and_activation(tmp_path, monkeypat
 
 def test_plugins_domain_license_buttons_require_run_action(tmp_path):
     app = _qapp()
+    from PySide6.QtWidgets import QLabel
+
     from pet import settings_plugins_domain as page_mod
 
     host = _FakeLicenseHost(runtime={"license": {
@@ -1030,6 +1032,7 @@ def test_plugins_domain_license_buttons_require_run_action(tmp_path):
         assert card.trial_button is None
         assert card.activate_button is None
         assert card.license_badge.text() == "未开始试用"
+        assert card.findChild(QLabel, "pluginLicenseHint_dsh-pet-live") is not None
     finally:
         page.shutdown()
         page.deleteLater()

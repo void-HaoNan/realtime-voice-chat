@@ -46,12 +46,12 @@
 | **记忆** | 独立侧栏域（`pet/settings_memory_domain.py`）：`chat_memory_enabled`、`chat_memory_auto_extract`、`chat_memory_extract_interval`、`semantic/external/voice` 开关、`chat_memory_manage`；行仍由 `_AiSettingsPage` 构造，保存走 `ai_page.save()`；`include_ai=False` 时整域隐藏。 | 模块归属仍是 `chat`；不是新功能模块。 |
 | **语音对话** | 只留行为行：开关/打断/气泡/主音量/清空上下文/设备/断句 + 本地服务状态条。 | 不重复模型 API/密钥/TTS 引擎；合成引擎去「模型与 API → 语音合成」。 |
 | **语音报时**（「语音」域内） | 报时行为：启用/频率/自定义时间点/失败回退/音量/气泡/台词/试听/自定义台词 + 「合成引擎 → 去配置」入口；节日提醒同域。 | 不再保留独立 TTS 引擎/密钥字段；统一走豆包 / GPT-SoVITS。 |
-| **插件** | 安装插件包（zip / 文件夹）、启用/停用插件、显式开关插件功能（`live_danmaku` 等默认关闭项）、运行状态/诊断/许可信息；「更新与签名」分组配置 `plugin_update_index_url` 并说明强制 Ed25519 签名口径。装配在 `pet/settings_plugins_domain.py`。 | 不复制 App/插件更新通道状态（仍在「更新」域）；插件包解析走 `updater.install_plugin_package`，宿主加载走 `PluginHost`。 |
+| **插件** | 安装插件包（zip / 文件夹）、启用/停用插件、显式开关插件功能（`live_danmaku` 等默认关闭项）、运行状态/诊断/许可徽标；每插件一张图标卡片，「设置」打开独立插件设置弹窗（许可与激活 + 声明式字段），「更新源设置…」打开更新源弹窗（配置 `plugin_update_index_url` 并说明强制 Ed25519 签名口径）。装配在 `pet/settings_plugins_domain.py` / `pet/plugin_card.py` / `pet/plugin_settings_dialog.py` / `pet/plugin_update_panel.py`。 | 不复制 App 更新通道状态（仍在「更新」域；插件更新入口与状态在插件页「更新源设置…」弹窗）；插件包解析走 `updater.install_plugin_package`，宿主加载走 `PluginHost`。 |
 | **更新** | 应用更新（稳定版，自动更新默认关闭）、插件更新两个通道；首次向导重开；本机环境体检 `EnvironmentCheckPanel`（显卡缓存 / 本地 ASR·TTS 状态条 / 磁盘空间 / `VoiceComponentSummary` 只读汇总，均只读不联网）。 | 体检面板只读、不承担安装动作。 |
 
 ## 四、当前设置口径（摘要）
 
-- **插件**：`plugin_update_index_url` 保存插件远程更新索引（https 地址或本地索引文件路径，空串 = 未配置）；安装/更新强制 Ed25519 签名（内置 `PLUGIN_TRUSTED_PUBLIC_KEY`）与内容 SHA-256 校验；插件状态/配置走 `<数据目录>/plugins.json` 与 `plugin-data/<id>/`，不写入 `config.json`。
+- **插件**：`plugin_update_index_url` 在「更新源设置…」弹窗保存插件远程更新索引（https 地址或本地索引文件路径，空串 = 未配置）；安装/更新强制 Ed25519 签名（内置 `PLUGIN_TRUSTED_PUBLIC_KEY`）与内容 SHA-256 校验；插件状态/配置走 `<数据目录>/plugins.json` 与 `plugin-data/<id>/`，不写入 `config.json`。
 - **配置键**：`voice_chat_asr_backend` / `voice_chat_tts_backend` 沿用（`doubao_cloud`/`whisper`/`qwen3`/`gpt_sovits`）；`voice_chat_asr_service_dir/autostart/model_dir/device`、`voice_chat_tts_service_dir/ref_audio/ref_text/model_gpt/model_sovits/language`；模型语言只保留 zh/en/ja（豆包云 ASR 仅 zh/en；不支持的语言值保存时归一回落默认）。
 - **归属与退役键（2026-12-20 收口）**：识别配置（`voice_chat_asr_*`）只归「语音对话」模块，仅其激活时显示与写回；合成配置（`voice_chat_tts_*`、豆包语音 Key、`voice_chat_hw_*`）由「语音报时」与「语音对话」共享（`pet/features.py::SHARED_SPEECH_CONFIG_KEYS`），任一激活即显示与写回。已退役且不再读取的键：`voice_chime_tts_backend` / `voice_chime_doubao_speaker` / `voice_chime_doubao_pitch` / `voice_chat_startup_dialog_seen`（旧 `config.json` 残留读取期忽略、不崩）。报时合成后端只认共享键 `voice_chat_tts_backend`；豆包音色取 `voice_chat_tts_voice`，音调固定为 provider 常量 15。
 - **本地语音组件**：`pet/voice_components.py` 是就绪与安装的单一来源——faster-whisper / Qwen3 模型存 `<数据>/models/`（或本地模型发现目录），GPT-SoVITS 存 `<数据>/packs/tts-gpt-sovits` 或手填 `voice_chat_tts_service_dir`；`component_ready()` 判文件就绪 / 本地模型发现 / `configured_tts_service_dir()`；`resolve_tts_service_dir()` 返回手填优先的回退目录。

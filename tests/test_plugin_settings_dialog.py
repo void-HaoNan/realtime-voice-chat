@@ -582,6 +582,7 @@ def test_dialog_build_page_fallback_error_and_empty_placeholder():
     try:
         texts = [lbl.text() for lbl in dlg5.findChildren(QLabel)]
         assert "此插件没有可配置的设置项。" not in texts
+        assert "启用插件功能后可开始试用并配置设置。" in texts
         assert dlg5.license_card.isHidden() is False
     finally:
         _dispose(dlg5)

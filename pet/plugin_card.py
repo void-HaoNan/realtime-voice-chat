@@ -68,7 +68,7 @@ def format_remaining(seconds: Any) -> str:
 
 def license_view(manifest_license: Any, runtime_status: Any) -> dict[str, Any] | None:
     lic = runtime_status.get("license") if isinstance(runtime_status, Mapping) else None
-    if not isinstance(lic, Mapping):
+    if not isinstance(lic, Mapping) or not lic:
         return None
     manifest = manifest_license if isinstance(manifest_license, Mapping) else {}
     state = str(lic.get("state") or "").strip()
@@ -366,6 +366,7 @@ class PluginCard(QFrame):
         self.activate_button = None
         self.update_button = None
         self.license_badge = None
+        self.license_hint_label = None
         self.update_badge = None
         self.signature_badge = None
         self.state_badge = None
@@ -454,6 +455,21 @@ class PluginCard(QFrame):
             self.description_label.setWordWrap(True)
             self.description_label.setToolTip(description)
             main.addWidget(self.description_label)
+        if self._license is not None and not any(
+            callable(cb) for cb in (self._on_start_trial, self._on_activate)
+        ):
+            state = str(self._license.get("state") or "")
+            hint_text = ""
+            if state == "not_started":
+                hint_text = "启用插件功能后可开始试用并配置设置。"
+            elif state == "expired":
+                hint_text = "启用插件功能后可激活并配置设置。"
+            if hint_text:
+                self.license_hint_label = QLabel(hint_text, self)
+                self.license_hint_label.setObjectName(f"pluginLicenseHint_{self.plugin_id}")
+                self.license_hint_label.setProperty("hintStyle", True)
+                self.license_hint_label.setWordWrap(True)
+                main.addWidget(self.license_hint_label)
         search_text = " ".join([
             description, self.plugin_id,
             " ".join(str(f.get("name") or f.get("id") or "") for f in features),

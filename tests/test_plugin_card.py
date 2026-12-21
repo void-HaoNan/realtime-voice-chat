@@ -109,6 +109,44 @@ def test_license_view_states_use_trial_seconds_override():
     }})
     assert fallback["detail"] == "可免费试用 7 天"
     assert license_view(manifest, {"source": {}}) is None
+    assert license_view({}, {"license": {}}) is None
+
+
+def test_card_license_hint_without_callbacks():
+    app = _qapp()
+    manifest = {"trial_days": 7, "trial_seconds": 30}
+    card = PluginCard(
+        _status(),
+        runtime={"license": {"state": "not_started", "allowed": False,
+                             "trial_seconds": 30, "remaining_seconds": 0.0}},
+        manifest_license=manifest,
+    )
+    card_with_cb = PluginCard(
+        _status(),
+        runtime={"license": {"state": "not_started", "allowed": False,
+                             "trial_seconds": 30, "remaining_seconds": 0.0}},
+        manifest_license=manifest,
+        on_start_trial=lambda pid: None,
+    )
+    card_expired = PluginCard(
+        _status(),
+        runtime={"license": {"state": "expired", "allowed": False,
+                             "trial_seconds": 30, "remaining_seconds": 0.0}},
+        manifest_license=manifest,
+    )
+    app.processEvents()
+    try:
+        hint = card.findChild(QLabel, "pluginLicenseHint_dsh-pet-live")
+        assert hint is not None
+        assert "启用插件功能后可开始试用并配置设置。" in hint.text()
+        assert card_with_cb.findChild(QLabel, "pluginLicenseHint_dsh-pet-live") is None
+        expired_hint = card_expired.findChild(QLabel, "pluginLicenseHint_dsh-pet-live")
+        assert expired_hint is not None
+        assert "可激活" in expired_hint.text()
+    finally:
+        for widget in (card, card_with_cb, card_expired):
+            widget.deleteLater()
+        app.processEvents()
 
 
 def test_normalize_field_groups_skips_invalid_and_dedupes():
