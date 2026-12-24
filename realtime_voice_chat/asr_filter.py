@@ -54,18 +54,18 @@ def peak_frame_rms(pcm16: bytes, *, frame_bytes: int = _FRAME_BYTES) -> float:
 
 
 def is_low_information_transcript(text: str, *, audio_ms: float = 0.0,
-                                  peak_rms: float = 0.0) -> bool:
-    """True = 该 ASR 结果应丢弃（纯标点，或短语音里只有语气词）。
+                                  peak_rms: float | None = None) -> bool:
+    """True = 该 ASR 结果应丢弃（纯标点，或低能量短语音里只有语气词）。
 
-    长句里即使含“嗯”也不丢；只有整段归一化后全部是语气词且语音较短
-    （<= ``FILLER_MAX_AUDIO_MS``）或能量很低时才判定为噪声/幻觉。
+    长句里即使含“嗯”也不丢；整段归一化后全部是语气词时，只有能量低
+    （``peak_rms < 300``）才判定为噪声/幻觉——用户清楚说出的短「嗯/好/停」
+    必须保留。未提供能量信息（None）时保留旧的短语音保守回退。
     """
     normalized = speech_text_only(text)
     if not normalized:
         return True
     if all(ch in FILLER_CHARS for ch in normalized):
-        if audio_ms <= FILLER_MAX_AUDIO_MS:
-            return True
-        if peak_rms and peak_rms < 300.0:
-            return True
+        if peak_rms is None:
+            return audio_ms <= FILLER_MAX_AUDIO_MS
+        return float(peak_rms) < 300.0
     return False

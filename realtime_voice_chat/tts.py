@@ -82,27 +82,33 @@ class TtsStream:
         self._chunks = chunks
         self._closer = closer
         self._closed = False
+        self._chunks_closed = False
 
     def __iter__(self):
         return iter(self._chunks)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        chunks = self._chunks
-        close_chunks = getattr(chunks, "close", None)
-        if callable(close_chunks):
-            try:
-                close_chunks()
-            except Exception:
-                pass
-        closer, self._closer = self._closer, None
-        if callable(closer):
-            try:
-                closer()
-            except Exception:
-                pass
+        # 底层响应关闭只做一次（立即解除阻塞读）；生成器若正在别的线程执行，
+        # 首次 close 会失败，保留重试机会（播放线程收尾/finally 再关一次）。
+        if not self._closed:
+            self._closed = True
+            closer, self._closer = self._closer, None
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+        if not self._chunks_closed:
+            chunks = self._chunks
+            close_chunks = getattr(chunks, "close", None)
+            if callable(close_chunks):
+                try:
+                    close_chunks()
+                    self._chunks_closed = True
+                except Exception:
+                    pass
+            else:
+                self._chunks_closed = True
 
 
 class GptSovitsLocalTts:
@@ -179,8 +185,12 @@ class GptSovitsLocalTts:
 
         def _chunks():
             try:
+                read = getattr(resp, "read1", None)
+                if not callable(read):
+                    read = resp.read
                 while True:
-                    buf = resp.read(65536)
+                    # read1 返回当前可读块即走（read(65536) 会攒满 64KB 才返回）
+                    buf = read(16384)
                     if not buf:
                         break
                     yield buf

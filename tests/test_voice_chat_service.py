@@ -101,7 +101,9 @@ def test_final_sends_llm_with_system_and_user(qapp):
     assert len(chat.sent) == 1
     rid, messages = chat.sent[0]
     assert messages[0]["role"] == "system"
-    assert messages[-1] == {"role": "user", "content": "你好"}
+    assert messages[-1]["role"] == "user"
+    assert messages[-1]["content"].startswith("你好")
+    assert "<time_context>" in messages[-1]["content"]
     assert svc._llm_rid == rid
     assert svc.state == "thinking"
 
@@ -160,7 +162,7 @@ def test_speculative_send_then_final_differs_resends(qapp):
     svc._on_final("你好世界")
     assert chat.stops == 1
     assert len(chat.sent) == 2
-    assert chat.sent[1][1][-1]["content"] == "你好世界"
+    assert chat.sent[1][1][-1]["content"].startswith("你好世界")
 
 
 def test_speculative_same_text_keeps_request(qapp):
@@ -397,7 +399,7 @@ def test_speculative_error_clears_state_and_final_resends(qapp):
     assert svc.state == "listening"
     svc._on_final("你好")
     assert len(chat.sent) == 2
-    assert chat.sent[-1][1][-1]["content"] == "你好"
+    assert chat.sent[-1][1][-1]["content"].startswith("你好")
 
 
 def test_new_turn_resets_playing_flags(qapp):
@@ -559,7 +561,7 @@ def test_local_asr_late_final_accepted_after_new_session(qapp, monkeypatch):
     old.callbacks[1]("上一句")
     svc._pump()
     assert len(chat.sent) == 1
-    assert chat.sent[0][1][-1]["content"] == "上一句"
+    assert chat.sent[0][1][-1]["content"].startswith("上一句")
 
 
 def test_local_asr_start_failure_reports_clear_error(qapp, monkeypatch):

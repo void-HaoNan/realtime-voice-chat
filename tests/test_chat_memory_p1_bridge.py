@@ -277,11 +277,11 @@ def test_sqlite_apply_ops_keeps_archive_dedup_forget_and_trust_semantics(tmp_pat
 
 def test_sqlite_add_enforces_entry_and_char_limits(tmp_path):
     mem = ChatMemory(memory_path(tmp_path, "", "c"), clock=_clock(), max_entries=3)
-    mem.add("常用偏好")
-    mem.add("常用偏好")
-    mem.add("常用偏好")
+    mem.add("常用偏好", source="auto")
+    mem.add("常用偏好", source="auto")
+    mem.add("常用偏好", source="auto")
     for index in range(3):
-        mem.add(f"事实-{index}")
+        mem.add(f"事实-{index}", source="auto")
     entries = mem.load()
     assert len(entries) == 3
     texts = {entry["text"] for entry in entries}
@@ -294,7 +294,7 @@ def test_sqlite_add_enforces_entry_and_char_limits(tmp_path):
         max_total_chars=1000,
     )
     for index in range(4):
-        char_mem.add(f"{index:02d}-" + "长" * 400)
+        char_mem.add(f"{index:02d}-" + "长" * 400, source="auto")
     loaded = char_mem.load()
     assert sum(len(entry["text"]) for entry in loaded) <= 1000
     assert len(loaded) == 2
@@ -364,7 +364,7 @@ def test_prompt_builder_prefix_cache_layout_and_external_memory_block(tmp_path):
             message_id="m2",
         ),
     ]
-    payload = memory_payload(mem, True, now=now)
+    payload = memory_payload(mem, True, now=now, query="文件摘要内容")
     assert payload.external_text
     assert "<external_memory" in payload.external_text
     assert "文件摘要内容" in payload.external_text
@@ -513,7 +513,7 @@ def test_prompt_dynamic_blocks_respect_budget_and_system_static(tmp_path):
         ChatMessage("user", "上一轮", created_at=(now - timedelta(minutes=5)).isoformat()),
         ChatMessage("assistant", "回复", created_at=(now - timedelta(minutes=4)).isoformat()),
     ]
-    payload = memory_payload(mem, True, now=now)
+    payload = memory_payload(mem, True, now=now, query="文件摘要内容")
     assert len(payload.external_text) <= 400
     builder = PromptBuilder()
     settings = ChatSettings()

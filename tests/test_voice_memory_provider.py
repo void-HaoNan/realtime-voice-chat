@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -88,6 +89,15 @@ def make_service(**kwargs):
     return svc, chat, tts, player
 
 
+_TIME_CONTEXT_RE = re.compile(
+    r"\n*<time_context>.*?</time_context>\n*", re.DOTALL)
+
+
+def _without_time_block(content: str) -> str:
+    """剥离核心服务附加的 <time_context> 动态块，聚焦记忆注入位置断言。"""
+    return _TIME_CONTEXT_RE.sub("\n\n", str(content or "")).strip()
+
+
 class FakeMemoryProvider:
     def __init__(self, recall_result="<memory_context>\n【相关记忆】用户喜欢乌龙茶\n</memory_context>",
                  *, fail_recall=False, fail_remember=False):
@@ -127,13 +137,11 @@ def test_recall_injected_only_at_latest_user_tail(qapp):
     assert provider.recalls == [("我渴了", "mic")]
     assert len(chat.sent) == 1
     _, messages = chat.sent[0]
-    assert messages[0] == {"role": "system", "content": DEFAULT_SYSTEM_PROMPT}
+    assert messages[0]["content"].startswith(DEFAULT_SYSTEM_PROMPT)
     assert messages[1] == {"role": "user", "content": "旧问题"}
     assert messages[2] == {"role": "assistant", "content": "旧回答"}
     assert messages[-1]["role"] == "user"
-    content = messages[-1]["content"]
-    assert content.startswith("我渴了")
-    assert content.endswith(memory_text)
+    content = _without_time_block(messages[-1]["content"])
     assert content == f"我渴了\n\n{memory_text}"
     assert memory_text not in messages[0]["content"]
 
@@ -145,8 +153,8 @@ def test_build_messages_accepts_text_or_context_result(qapp):
 
     svc, _, _, _ = make_service(memory_provider=ContextProvider())
     messages = svc._build_messages("你好")
-    assert messages[0] == {"role": "system", "content": DEFAULT_SYSTEM_PROMPT}
-    assert messages[-1]["content"] == "你好\n\n上下文记忆块"
+    assert messages[0]["content"].startswith(DEFAULT_SYSTEM_PROMPT)
+    assert _without_time_block(messages[-1]["content"]) == "你好\n\n上下文记忆块"
 
     class AttrProvider:
         class Result:
@@ -158,7 +166,7 @@ def test_build_messages_accepts_text_or_context_result(qapp):
 
     svc2, _, _, _ = make_service(memory_provider=AttrProvider())
     messages2 = svc2._build_messages("在吗")
-    assert messages2[-1]["content"] == "在吗\n\n属性文本记忆"
+    assert _without_time_block(messages2[-1]["content"]) == "在吗\n\n属性文本记忆"
 
 
 def test_callable_memory_provider_is_supported(qapp):
@@ -171,17 +179,18 @@ def test_callable_memory_provider_is_supported(qapp):
     svc, chat, _, _ = make_service(memory_provider=provider)
     svc._on_final("测试")
     assert calls == [("测试", "mic")]
-    assert chat.sent[0][1][-1]["content"] == "测试\n\n可调用记忆"
+    assert _without_time_block(
+        chat.sent[0][1][-1]["content"]) == "测试\n\n可调用记忆"
 
 
 def test_no_provider_keeps_old_messages_unchanged(qapp):
     svc, chat, _, _ = make_service()
     svc._on_final("你好")
     _, messages = chat.sent[0]
-    assert messages == [
-        {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
-        {"role": "user", "content": "你好"},
-    ]
+    assert messages[0]["content"].startswith(DEFAULT_SYSTEM_PROMPT)
+    assert len(messages) == 2
+    assert messages[1]["role"] == "user"
+    assert _without_time_block(messages[1]["content"]) == "你好"
 
 
 def test_memory_provider_exceptions_do_not_break_voice_chain(qapp):
@@ -189,7 +198,7 @@ def test_memory_provider_exceptions_do_not_break_voice_chain(qapp):
     svc, chat, _, _ = make_service(memory_provider=provider)
     svc._on_final("你好")
     assert len(chat.sent) == 1
-    assert chat.sent[0][1][-1]["content"] == "你好"
+    assert _without_time_block(chat.sent[0][1][-1]["content"]) == "你好"
 
     svc._turn_user_text = "你好"
     svc._spoken_text = "我在。"
@@ -336,7 +345,7 @@ def test_adapter_is_thread_safe():
         try:
             for j in range(5):
                 adapter.recall(f"查询{i}-{j}")
-                adapter.remember_turn(f"用户{i}-{j}", "回复")
+                adapter.remember_turn(f"用户{i}喜欢喝乌龙茶{j}", "回复")
         except Exception as exc:  # pragma: no cover - 失败时给出原因
             errors.append(exc)
 

@@ -165,7 +165,8 @@ def test_migrate_chat_and_proactive_with_mapping_and_rename(tmp_path):
 def test_migrate_uses_instance_db_path_and_character_id(tmp_path):
     config_dir = tmp_path / "cfg"
     _legacy_chat_file(
-        config_dir, "7", [{"id": "a1", "text": "实例记忆", "source": "chat"}])
+        config_dir, "7", [{"id": "a1", "text": "实例记忆", "source": "chat"}],
+        sessions_dir="sessions-slot-3")
     report = migrate(config_dir, instance_id="slot-3")
     assert report.ok is True
     db = memory_db_path(config_dir, "slot-3")

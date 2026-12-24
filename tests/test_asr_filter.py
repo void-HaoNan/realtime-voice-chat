@@ -26,9 +26,16 @@ def test_speech_text_only_strips_punctuation_and_space():
     assert speech_text_only("你好，世界。") == "你好世界"
 
 
-@pytest.mark.parametrize("text", ["嗯。", "嗯嗯。", "啊", "哦哦哦！", "。", "……", "   "])
-def test_short_filler_or_punctuation_is_dropped(text):
+@pytest.mark.parametrize("text", ["嗯。", "嗯嗯。", "啊", "哦哦哦！"])
+def test_short_filler_low_energy_is_dropped_but_clear_speech_is_kept(text):
+    assert is_low_information_transcript(text, audio_ms=600.0, peak_rms=100.0) is True
+    assert is_low_information_transcript(text, audio_ms=600.0, peak_rms=1200.0) is False
+
+
+@pytest.mark.parametrize("text", ["。", "……", "   "])
+def test_punctuation_only_is_dropped_regardless_of_energy(text):
     assert is_low_information_transcript(text, audio_ms=600.0, peak_rms=800.0) is True
+    assert is_low_information_transcript(text, audio_ms=600.0, peak_rms=0.0) is True
 
 
 def test_sentence_containing_filler_is_kept():

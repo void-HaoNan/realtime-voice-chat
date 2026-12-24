@@ -46,6 +46,13 @@ ENV_MODEL_DIR = "PET_MEMORY_MODEL_DIR"
 
 _HASH_CHUNK = 1024 * 1024
 
+_VERIFY_CACHE: dict[tuple[Any, ...], "ModelCheck"] = {}
+_VERIFY_CACHE_LOCK = threading.Lock()
+_VERIFY_CACHE_LIMIT = 32
+
+_SHARED_ENCODERS: dict[str, "EmbeddingEncoder"] = {}
+_SHARED_ENCODERS_LOCK = threading.Lock()
+
 
 def default_model_dir() -> Path:
     """默认模型目录：``resources/memory_models/``，环境变量可覆盖。
@@ -144,6 +151,33 @@ def _read_manifest(model_dir: Path) -> tuple[dict[str, str], dict[str, int]] | N
     return _normalize_manifest(raw)
 
 
+def _file_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (int(stat.st_mtime_ns), int(stat.st_size))
+
+
+def _verify_cache_key(
+    base: Path,
+    hashes: dict[str, str],
+    sizes: dict[str, int],
+) -> tuple[Any, ...] | None:
+    names = [MODEL_FILE, TOKENIZER_FILE, MANIFEST_FILE, *sorted(set(hashes) | set(sizes))]
+    signature: list[tuple[str, tuple[int, int] | None]] = []
+    for name in dict.fromkeys(names):
+        signature.append((name, _file_signature(base / name)))
+    manifest_items = tuple(sorted(hashes.items()))
+    size_items = tuple(sorted(sizes.items()))
+    return (
+        str(base.resolve()) if base.exists() else str(base),
+        tuple(signature),
+        manifest_items,
+        size_items,
+    )
+
+
 def verify_model_files(
     model_dir: str | os.PathLike[str] | None = None,
     manifest: dict[str, Any] | None = None,
@@ -152,11 +186,34 @@ def verify_model_files(
 
     ``manifest`` 显式传入时优先使用；否则尝试读取目录内 ``manifest.json``。
     清单列出的文件缺失、大小不符或 SHA256 不符都判失败；不抛异常。
+    校验结果按「路径 + 文件 mtime/size + 清单内容」缓存，避免重复哈希大模型文件。
     """
     try:
         base = Path(model_dir) if model_dir is not None else default_model_dir()
     except Exception as exc:  # 路径非法
         return ModelCheck(ok=False, error=str(exc))
+    normalized = _normalize_manifest(manifest) if manifest is not None else _read_manifest(base)
+    hashes, sizes = normalized if normalized is not None else ({}, {})
+    cache_key = _verify_cache_key(base, hashes, sizes)
+    if cache_key is not None:
+        with _VERIFY_CACHE_LOCK:
+            cached = _VERIFY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    result = _verify_model_files_uncached(base, hashes, sizes)
+    if cache_key is not None:
+        with _VERIFY_CACHE_LOCK:
+            if len(_VERIFY_CACHE) >= _VERIFY_CACHE_LIMIT:
+                _VERIFY_CACHE.clear()
+            _VERIFY_CACHE[cache_key] = result
+    return result
+
+
+def _verify_model_files_uncached(
+    base: Path,
+    hashes: dict[str, str],
+    sizes: dict[str, int],
+) -> ModelCheck:
     model_path = base / MODEL_FILE
     if not model_path.is_file():
         return ModelCheck(
@@ -172,8 +229,6 @@ def verify_model_files(
             model_file=MODEL_FILE,
             error="tokenizer file missing",
         )
-    normalized = _normalize_manifest(manifest) if manifest is not None else _read_manifest(base)
-    hashes, sizes = normalized if normalized is not None else ({}, {})
     missing: list[str] = []
     mismatched: list[str] = []
     size_mismatched: list[str] = []
@@ -649,6 +704,50 @@ class EmbeddingEncoder:
         return [self.encode(t, is_query=is_query) for t in texts]
 
 
+def shared_encoder(model_dir: str | os.PathLike[str] | None = None) -> "EmbeddingEncoder":
+    """进程级共享编码器：同一模型目录只有一个 ONNX 会话与一份校验缓存。"""
+    from pathlib import Path as _Path
+
+    base = _Path(model_dir) if model_dir is not None else default_model_dir()
+    try:
+        key = str(base.resolve())
+    except OSError:
+        key = str(base)
+    with _SHARED_ENCODERS_LOCK:
+        encoder = _SHARED_ENCODERS.get(key)
+        if encoder is None:
+            encoder = EmbeddingEncoder(base)
+            _SHARED_ENCODERS[key] = encoder
+        return encoder
+
+
+def schedule_warmup(encoder: Any) -> Any:
+    """后台预热编码器（有 warmup 的编码器才预热；失败静默）。"""
+    if encoder is None:
+        return None
+    warmup = getattr(encoder, "warmup", None)
+    if not callable(warmup):
+        return None
+    try:
+        return warmup()
+    except Exception:  # noqa: BLE001 - 预热失败降级为懒加载
+        return None
+
+
+def reset_shared_encoder_for_tests() -> None:
+    """测试用：释放并清空进程共享编码器。"""
+    with _SHARED_ENCODERS_LOCK:
+        encoders = list(_SHARED_ENCODERS.values())
+        _SHARED_ENCODERS.clear()
+    for encoder in encoders:
+        close = getattr(encoder, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 __all__ = [
     "BM25_WEIGHT",
     "COSINE_THRESHOLD",
@@ -670,6 +769,9 @@ __all__ = [
     "default_model_dir",
     "encode_vector",
     "merge_rrf",
+    "reset_shared_encoder_for_tests",
+    "schedule_warmup",
     "sha256_file",
+    "shared_encoder",
     "verify_model_files",
 ]

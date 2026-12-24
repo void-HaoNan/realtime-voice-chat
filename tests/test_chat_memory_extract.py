@@ -280,7 +280,7 @@ def test_apply_ops_update_miss_becomes_add(tmp_path):
 
 def test_apply_ops_forget_hit_removes_and_miss_ignored(tmp_path):
     mem = ChatMemory(tmp_path / "memory.json")
-    mem.add("要忘掉的")
+    mem.add("要忘掉的", source="auto")
     mem.add("要保留的")
     mem.apply_ops(
         [{"op": "FORGET", "text": "要忘掉的"}, {"op": "FORGET", "text": "不存在的"}],

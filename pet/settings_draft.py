@@ -214,3 +214,24 @@ def stop_monitor(dialog) -> None:
     timer = getattr(dialog, _TIMER_ATTR, None)
     if timer is not None and shiboken6.isValid(timer):
         timer.stop()
+
+
+MISSING_KEY = object()
+
+
+def values_equal(left, right) -> bool:
+    try:
+        return bool(left == right)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def skip_unchanged_external_write(key, value, *, sync_values: dict, external_values: dict) -> bool:
+    """控件自上次同步未改动而磁盘已被外部写者改动时跳过，保护外部写者的新值。"""
+    if key not in sync_values:
+        return False
+    sync_value = sync_values[key]
+    if not values_equal(value, sync_value):
+        return False
+    disk_value = external_values.get(key, MISSING_KEY)
+    return disk_value is not MISSING_KEY and not values_equal(sync_value, disk_value)

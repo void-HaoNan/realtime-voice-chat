@@ -264,8 +264,8 @@ QLineEdit#settingsSearch:focus {
     padding: 0 7px;
 }
 QPushButton#saveAndExit {
-    min-height: 34px;
-    padding: 2px 12px;
+    min-height: 30px;
+    padding: 1px 12px;
     text-align: center;
     background: #0a84ff;
     border: 1px solid transparent;
@@ -278,8 +278,8 @@ QPushButton#saveAndExit:pressed { background: #0068d6; }
 QPushButton#saveAndExit:focus { border: 2px solid #9cc9ff; padding: 1px 11px; }
 QPushButton#saveAndExit:disabled { background: #9cc9ff; color: #ffffff; }
 QPushButton#settingsMoreButton {
-    min-height: 30px;
-    padding: 2px 10px;
+    min-height: 26px;
+    padding: 1px 10px;
     background: transparent;
     border: 1px solid transparent;
     border-radius: 8px;

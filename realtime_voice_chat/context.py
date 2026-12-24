@@ -27,24 +27,33 @@ CONTEXT_FILE_NAME = "voice-chat-context.json"
 _REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
 
 
+#: 历史条目可携带的扩展字段（落盘/裁剪保留；渲染时只读不改存储）
+_EXTRA_FIELDS = ("source", "trust", "created_at", "label")
+
+
 class HistoryEntry(dict):
-    """上下文历史条目：``role/content`` + 可选 ``source``/``trust``。
+    """上下文历史条目：``role/content`` + 可选 ``source``/``trust``/``created_at``/``label``。
 
     与不带扩展字段的等价 dict 相等——旧契约断言与窗口裁剪语义不变；
-    ``_sanitize``/``_build_messages`` 落盘与送 LLM 前只保留 ``role/content``。
+    ``_sanitize`` 保留已知扩展字段（类型安全），未知键丢弃。
     """
 
     def __init__(self, role: str, content: str, source: str | None = None,
-                 trust: str | None = None):
+                 trust: str | None = None, created_at: float | None = None,
+                 label: str | None = None):
         super().__init__(role=role, content=content)
         if source is not None:
             self["source"] = source
         if trust is not None:
             self["trust"] = trust
+        if created_at is not None:
+            self["created_at"] = created_at
+        if label is not None:
+            self["label"] = label
 
     def __eq__(self, other):
         if isinstance(other, dict):
-            extra = [k for k in ("source", "trust") if k in self and k not in other]
+            extra = [k for k in _EXTRA_FIELDS if k in self and k not in other]
             if extra:
                 base = {k: v for k, v in self.items() if k not in extra}
                 return dict.__eq__(base, other)
@@ -78,27 +87,55 @@ def _sanitize(history) -> list[dict]:
         content = item.get("content")
         if role not in ("user", "assistant") or not isinstance(content, str):
             continue
-        clean.append({"role": role, "content": content})
+        entry = {"role": role, "content": content}
+        source = item.get("source")
+        if isinstance(source, str) and source:
+            entry["source"] = source
+        trust = item.get("trust")
+        if isinstance(trust, str) and trust:
+            entry["trust"] = trust
+        created_at = item.get("created_at")
+        if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
+            entry["created_at"] = float(created_at)
+        label = item.get("label")
+        if isinstance(label, str) and label:
+            entry["label"] = label
+        clean.append(entry)
     return clean
 
 
 def trim_history(history, max_turns: int, max_chars: int) -> list[dict]:
-    """成对删除最旧消息直到满足轮数/字数预算（与编排层窗口口径一致）。"""
+    """成对删除最旧消息直到满足轮数/字数预算（与编排层窗口口径一致）。
+
+    最新一对消息永不丢弃：仅剩一对/单条仍超预算时按预算尾保留截断内容。
+    """
     out = _sanitize(history)
     max_messages = max(0, int(max_turns)) * 2
     budget = max(0, int(max_chars))
     if max_messages == 0:
         return []
-    while len(out) > max_messages or sum(len(m["content"]) for m in out) > budget:
+    while len(out) > max_messages:
         if len(out) >= 2:
             del out[:2]
-            continue
-        if out:
-            if budget <= 0:
-                out = []
-            else:
-                out[0] = {**out[0], "content": out[0]["content"][-budget:]}
-        break
+        else:
+            return []
+    if budget <= 0:
+        return []
+    while len(out) >= 4 and sum(len(m["content"]) for m in out) > budget:
+        del out[:2]
+    total = sum(len(m["content"]) for m in out)
+    if total > budget and out:
+        count = len(out)
+        base = budget // count
+        extra = budget % count
+        allocs = [base] * count
+        for i in range(extra):
+            allocs[count - 1 - i] += 1
+        trimmed_items = []
+        for item, alloc in zip(out, allocs):
+            content = item["content"]
+            trimmed_items.append({**item, "content": content[-alloc:] if alloc > 0 else ""})
+        out = trimmed_items
     return out
 
 

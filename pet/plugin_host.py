@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -480,6 +481,7 @@ class PluginRegistry:
         on_proposal: Callable[[str, TurnProposal], Any] | None = None,
         on_event: Callable[[str, InputEvent], Any] | None = None,
         on_source_status: Callable[[str, Any, Any], Any] | None = None,
+        on_cancel: Callable[..., Any] | None = None,
         license_state_path: str | os.PathLike | None = None,
         fault_threshold: int = MAX_CONSECUTIVE_FAILURES,
         data_dir: str | os.PathLike | None = None,
@@ -505,6 +507,7 @@ class PluginRegistry:
         self._on_proposal = on_proposal
         self._on_event = on_event
         self._on_source_status = on_source_status
+        self._on_cancel = on_cancel
         self._records: dict[str, PluginRecord] = {}
         self._discovered = False
         self._started = False
@@ -568,6 +571,8 @@ class PluginRegistry:
                     children = []
                 for plugin_dir in children:
                     if not plugin_dir.is_dir():
+                        continue
+                    if plugin_dir.name.startswith("."):
                         continue
                     try:
                         pid = _safe_component(plugin_dir.name, "插件目录名")
@@ -942,6 +947,8 @@ class PluginRegistry:
                 api_version=self.api_version,
                 plugin_data_dir=str(data_dir),
                 legacy_config=self.legacy_config,
+                cancel_handler=lambda source=None, _pid=plugin_id: self.cancel_proposal(
+                    _pid, source),
             )
             runtime.context = context
             rec.runtime = runtime
@@ -1176,12 +1183,19 @@ class PluginRegistry:
         return False
 
     def _plugin_runtime_failure(self, plugin_id: str, message: str) -> None:
+        runtime = None
         with self._lock:
             rec = self._records.get(plugin_id)
             if rec is None or rec.state == "fault":
                 return
+            previous_state = rec.state
             self._add_diagnostic(rec, "runtime_error", message)
-            self._record_failure_locked(rec, message, runtime=True)
+            if self._record_failure_locked(rec, message, runtime=True):
+                if previous_state == "running":
+                    runtime = rec.runtime
+                    rec.runtime = _Runtime()
+        if runtime is not None:
+            self._shutdown_runtime_parts(runtime, plugin_id)
 
     def _is_plugin_active(self, plugin_id: str) -> bool:
         with self._lock:
@@ -1262,37 +1276,160 @@ class PluginRegistry:
             return False
         return True if result is None else bool(result)
 
+    def cancel_proposal(self, plugin_id: str, source: str | None = None) -> bool:
+        """请求宿主取消某插件的外部回合（麦克风抢占/插件级取消）。"""
+        with self._lock:
+            rec = self._active_record(plugin_id)
+            if rec is None:
+                return False
+            handler = self._on_cancel
+        if handler is None:
+            return False
+        try:
+            try:
+                result = handler(plugin_id, source)
+            except TypeError:
+                result = handler(plugin_id)
+        except Exception as exc:  # noqa: BLE001
+            self._plugin_runtime_failure(plugin_id, f"取消外部回合异常：{exc}")
+            return False
+        return True if result is None else bool(result)
+
+    @staticmethod
+    def _coerce_input_event(event: Any) -> InputEvent | None:
+        """把插件事件（宿主 InputEvent / Mapping / 鸭子类型 / to_dict）归一为 InputEvent。"""
+        if isinstance(event, InputEvent):
+            return event
+        data: dict[str, Any]
+        if isinstance(event, Mapping):
+            data = dict(event)
+        elif callable(getattr(event, "to_dict", None)):
+            try:
+                raw = event.to_dict()
+            except Exception:  # noqa: BLE001
+                return None
+            data = dict(raw) if isinstance(raw, Mapping) else {}
+        elif event is not None and any(
+                hasattr(event, name) for name in ("text", "who", "content", "kind", "type")):
+            data = {}
+            for name in ("source", "platform", "kind", "type", "who", "nickname", "user",
+                         "nick", "text", "content", "message", "user_id", "uid",
+                         "native_id", "ts", "ts_ms", "trust", "meta", "room"):
+                if hasattr(event, name):
+                    data[name] = getattr(event, name)
+        else:
+            return None
+        meta_raw = data.get("meta")
+        meta = dict(meta_raw) if isinstance(meta_raw, Mapping) else {}
+        who_raw = (
+            data.get("who") or data.get("nickname") or data.get("nick")
+            or (data.get("user") if isinstance(data.get("user"), str) else "")
+            or meta.get("who") or meta.get("nickname") or ""
+        )
+        who = str(who_raw or "").strip()
+        text = str(data.get("text") or data.get("content") or data.get("message") or "")
+        kind = str(data.get("kind") or data.get("type") or "message").strip().lower() or "message"
+        if kind in ("super_chat", "醒目留言"):
+            kind = "superchat"
+        if not text.strip() and not who:
+            return None
+        source = str(data.get("source") or data.get("platform") or meta.get("platform") or "")
+        ts_value: Any = data.get("ts_ms")
+        try:
+            if ts_value is not None and str(ts_value).strip() != "":
+                ts = float(ts_value) / 1000.0
+            else:
+                ts = float(data.get("ts") or data.get("timestamp") or 0.0) or 0.0
+                if ts > 1e11:
+                    ts = ts / 1000.0
+        except (TypeError, ValueError):
+            ts = 0.0
+        if who:
+            meta.setdefault("who", who)
+        meta.setdefault("kind", kind)
+        if "room" in data and data.get("room") is not None:
+            meta.setdefault("room", str(data.get("room") or ""))
+        trust = str(data.get("trust") or "external")
+        return InputEvent(
+            source=source,
+            kind=kind,
+            who=who,
+            text=text,
+            user_id=str(data.get("user_id") or data.get("uid") or ""),
+            native_id=str(data.get("native_id") or ""),
+            ts=ts,
+            trust=trust,
+            meta=meta,
+        )
+
     def _source_emit(self, plugin_id: str):
+        last_invalid: dict[str, Any] = {"message": "", "ts": 0.0}
+
         def _emit(event) -> None:
             if not self._is_plugin_active(plugin_id):
                 return
-            if not isinstance(event, InputEvent):
-                with self._lock:
-                    rec = self._records.get(plugin_id)
-                    if rec is not None:
-                        self._add_diagnostic(rec, "invalid_event", "事件源 emit 需要 InputEvent 对象")
+            coerced = self._coerce_input_event(event)
+            if coerced is None:
+                message = "事件源 emit 需要带文本的 InputEvent 或可转换事件"
+                now = time.time()
+                if message != last_invalid["message"] or now - last_invalid["ts"] >= 30.0:
+                    last_invalid["message"] = message
+                    last_invalid["ts"] = now
+                    with self._lock:
+                        rec = self._records.get(plugin_id)
+                        if rec is not None:
+                            self._add_diagnostic(rec, "invalid_event", message)
                 return
             handler = self._on_event
             if handler is None:
                 return
             try:
-                handler(plugin_id, event)
+                handler(plugin_id, coerced)
             except Exception as exc:  # noqa: BLE001
                 self._plugin_runtime_failure(plugin_id, f"事件处理异常：{exc}")
 
         return _emit
 
+    @staticmethod
+    def _normalize_source_status(state: Any, detail: Any = None) -> tuple[str, Any, dict]:
+        if detail is None and isinstance(state, Mapping):
+            payload = dict(state)
+            state_str = str(payload.get("state") or payload.get("status") or "").strip()
+            detail_value: Any = payload
+        else:
+            state_str = str(state or "").strip()
+            detail_value = dict(detail) if isinstance(detail, Mapping) else detail
+        normalized: dict[str, Any] = {
+            "state": state_str,
+            "detail": detail_value,
+        }
+        for candidate in (detail_value,):
+            if isinstance(candidate, Mapping):
+                for key in ("connected", "error", "hint", "room",
+                            "platform", "reconnects", "running", "message"):
+                    if key in candidate and key not in normalized:
+                        normalized[key] = candidate[key]
+                nested = candidate.get("detail")
+                if isinstance(nested, Mapping):
+                    for key in ("connected", "error", "hint", "room", "platform",
+                                "reconnects", "running", "message"):
+                        if key in nested and key not in normalized:
+                            normalized[key] = nested[key]
+        return state_str, detail_value, normalized
+
     def _source_status(self, plugin_id: str):
         def _status(state, detail=None) -> None:
+            state_str, detail_value, normalized = self._normalize_source_status(state, detail)
+            normalized["ts"] = time.time()
             with self._lock:
                 rec = self._records.get(plugin_id)
                 if rec is None:
                     return
-                rec.last_source_status = {"state": state, "detail": detail, "ts": time.time()}
+                rec.last_source_status = normalized
             handler = self._on_source_status
             if handler is not None:
                 try:
-                    handler(plugin_id, state, detail)
+                    handler(plugin_id, state_str, detail_value)
                 except Exception as exc:  # noqa: BLE001
                     self._plugin_runtime_failure(plugin_id, f"事件源状态回调异常：{exc}")
 
@@ -1586,14 +1723,36 @@ class PluginRegistry:
         with self._lock:
             rec = self._records.get(plugin_id)
             plugin = rec.runtime.plugin if rec is not None else None
+            last_status = copy.deepcopy(rec.last_source_status) if rec is not None else {}
         fn = getattr(plugin, "status", None)
-        if not callable(fn):
+        data: dict = {}
+        if callable(fn):
+            try:
+                raw = fn()
+            except Exception:  # noqa: BLE001 - 插件状态查询异常不影响宿主
+                raw = None
+            if isinstance(raw, Mapping):
+                data = copy.deepcopy(dict(raw))
+        if plugin is None:
             return None
-        try:
-            data = fn()
-        except Exception:  # noqa: BLE001 - 插件状态查询异常不影响宿主
+        if not callable(fn) and not data and not last_status:
             return None
-        return copy.deepcopy(data) if isinstance(data, dict) else None
+        source = data.get("source")
+        if not isinstance(source, Mapping) or not source:
+            if last_status:
+                source = {
+                    key: last_status.get(key)
+                    for key in ("state", "connected", "error", "hint", "room",
+                                "platform", "reconnects")
+                    if last_status.get(key) is not None
+                }
+                if last_status.get("detail") and "detail" not in source:
+                    source["detail"] = last_status.get("detail")
+            else:
+                source = {}
+        data["source"] = dict(source)
+        data.setdefault("last_source_status", last_status)
+        return data
 
     # ------------------------------------------------------------ 许可/试用
     def license_info(self, plugin_id: str) -> LicenseInfo | None:

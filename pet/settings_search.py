@@ -239,3 +239,112 @@ def find_matches(rows, query: str) -> list[SettingRow]:
         seen.add(id(row))
         ordered.append(row)
     return ordered
+
+
+SEARCH_HIDDEN_PREREQUISITES: dict[str, str] = {
+    "spawn_scale": "spawn_inherit_size",
+    "self_talk_min": "self_talk",
+    "self_talk_max": "self_talk",
+    "self_talk_image_scale": "self_talk",
+    "self_talk_duration": "self_talk",
+    "self_talk_texts": "self_talk",
+    "self_talk_images": "self_talk",
+    "self_talk_image_chance": "self_talk",
+    "click_self_talk_speak": "click_self_talk",
+    "click_self_talk_precache": "click_self_talk",
+    "click_talk_bindings": "click_self_talk",
+    "click_sound_pack": "click_sound",
+    "click_sound_volume": "click_sound",
+    "click_sound_preview": "click_sound",
+    "golden_spin_direct": "golden_spin_click",
+    "agent_sound_start": "agent_sound_enabled",
+    "agent_sound_done": "agent_sound_enabled",
+    "agent_sound_error": "agent_sound_enabled",
+    "agent_sound_volume": "agent_sound_enabled",
+    "agent_sound_cooldown": "agent_sound_enabled",
+    "egg_title": "egg_enabled",
+    "egg_hint": "egg_enabled",
+    "egg_avatar": "egg_enabled",
+    "egg_image_dir": "egg_enabled",
+    "menu_opacity": "menu_translucent",
+    "collision_sound_enabled": "collision_enabled",
+    "collision_restitution": "collision_enabled",
+    "collision_friction": "collision_enabled",
+    "collision_mass_scale": "collision_enabled",
+    "collision_impulse_cap": "collision_enabled",
+    "collision_sound_volume": "collision_enabled",
+    "proactive_dry_run": "proactive_enabled",
+    "proactive_preset": "proactive_enabled",
+    "proactive_dwell": "proactive_enabled",
+    "proactive_cooldown": "proactive_enabled",
+    "proactive_min_interval": "proactive_enabled",
+    "proactive_daily_cap": "proactive_enabled",
+    "proactive_require_idle": "proactive_enabled",
+    "proactive_idle_seconds": "proactive_require_idle",
+    "proactive_through": "proactive_enabled",
+    "proactive_pre_cue": "proactive_enabled",
+    "proactive_free": "proactive_enabled",
+    "proactive_whitelist": "proactive_enabled",
+    "proactive_whitelist_add": "proactive_enabled",
+    "proactive_memory_clear": "proactive_enabled",
+    "voice_chat_doubao_key": "voice_chat_tts_backend",
+}
+
+PREREQUISITE_OFF_KEYS: frozenset[str] = frozenset({"spawn_inherit_size"})
+PREREQUISITE_ADJUST_KEYS: frozenset[str] = frozenset({"voice_chat_tts_backend"})
+
+DEPENDENCY_ROW_KEYS: dict[str, str] = {
+    "self_talk_content": "self_talk",
+    "self_talk": "self_talk",
+    "click_self_talk": "click_self_talk",
+    "spawn_inherit_size": "spawn_inherit_size",
+    "egg_enabled": "egg_enabled",
+    "collision_enabled": "collision_enabled",
+    "collision_sound_enabled": "collision_sound_enabled",
+    "proactive_enabled": "proactive_enabled",
+    "proactive_require_idle": "proactive_require_idle",
+    "menu_translucent": "menu_translucent",
+}
+
+
+def find_hidden_prerequisite_row(dialog, row: SettingRow) -> SettingRow | None:
+    """命中行被前置条件隐藏时，沿显隐依赖找到需要先调整的可见前置行。"""
+    import shiboken6
+
+    seen: set[str] = set()
+    current = row
+    while shiboken6.isValid(current):
+        key = current.objectName()[len("settingRow_"):]
+        if key in seen:
+            return None
+        seen.add(key)
+        source = None
+        source_id = SEARCH_HIDDEN_PREREQUISITES.get(key)
+        if source_id:
+            source = dialog.findChild(SettingRow, f"settingRow_{source_id}")
+        if source is None:
+            dependencies = getattr(current, "_visibility_dependencies", {}) or {}
+            for dependency, visible in dependencies.items():
+                if visible:
+                    continue
+                row_key = DEPENDENCY_ROW_KEYS.get(dependency, dependency)
+                source = dialog.findChild(SettingRow, f"settingRow_{row_key}")
+                if source is not None:
+                    break
+        if source is None:
+            return None
+        if not source.isHidden():
+            return source
+        current = source
+    return None
+
+
+def prerequisite_note_text(source: SettingRow) -> str:
+    """返回「需先开启/关闭/调整『标题』」提示；绝不自动改用户配置。"""
+    key = source.objectName()[len("settingRow_"):]
+    title = source.label.text()
+    if key in PREREQUISITE_ADJUST_KEYS:
+        return f"需先调整「{title}」"
+    if key in PREREQUISITE_OFF_KEYS:
+        return f"需先关闭「{title}」"
+    return f"需先开启「{title}」"

@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__ as CORE_VERSION
 from .plugin_api import PLUGIN_TRUSTED_PUBLIC_KEY
-from .plugin_card import PluginCard, load_plugin_icon
+from .plugin_card import PluginCard, load_plugin_icon, source_status_view
 from .plugin_settings_dialog import (
     UNSUPPORTED_ACTION_MESSAGE,
     PluginActivationDialog,
@@ -38,6 +38,13 @@ _PAGE_HINT = "管理已安装插件；点「设置」配置插件自己的选项
 _EMPTY_TEXT = "尚未安装插件。安装插件包后，可在这里配置功能与许可。"
 
 __all__ = ["PluginsDomain", "build_domain"]
+
+
+def _card_source_status(status: Mapping, runtime) -> dict | None:
+    view = source_status_view(status, runtime)
+    if view is None:
+        return None
+    return dict(view)
 
 
 class PluginsDomain(QWidget):
@@ -260,6 +267,10 @@ class PluginsDomain(QWidget):
         host = self.plugin_host
         plugin_id = str(status.get("id") or "").strip()
         runtime = self._runtime_status(plugin_id)
+        status = dict(status)
+        source = _card_source_status(status, runtime)
+        if source:
+            status["source"] = source
         domains = self._plugin_domains(host, plugin_id)
         has_run_action = any(
             callable(getattr(domain, "run_action", None)) for domain in domains)
@@ -294,7 +305,11 @@ class PluginsDomain(QWidget):
     # ------------------------------------------------------------ 许可倒计时
 
     def _sync_timer(self) -> None:
-        needs = any(
+        has_live_status = any(
+            bool(getattr(info.get("card"), "_source_view", None))
+            for info in self.plugin_cards.values()
+        )
+        needs = has_live_status or any(
             bool(getattr(info.get("card"), "needs_license_tick", lambda: False)())
             for info in self.plugin_cards.values()
         )
@@ -304,7 +319,25 @@ class PluginsDomain(QWidget):
         else:
             self._timer.stop()
 
+    def _refresh_source_statuses(self) -> None:
+        visible_changed = False
+        for plugin_id, info in list(self.plugin_cards.items()):
+            card = info.get("card")
+            updater = getattr(card, "update_source_status", None)
+            if not callable(updater):
+                continue
+            before = bool(getattr(card, "_source_view", None))
+            try:
+                updater(self._runtime_status(plugin_id))
+            except Exception:  # noqa: BLE001
+                log.debug("刷新插件直播状态失败：%s", plugin_id, exc_info=True)
+            if before != bool(getattr(card, "_source_view", None)):
+                visible_changed = True
+        if visible_changed:
+            self._sync_timer()
+
     def _tick_licenses(self) -> None:
+        self._refresh_source_statuses()
         expired = False
         for info in list(self.plugin_cards.values()):
             card = info.get("card")

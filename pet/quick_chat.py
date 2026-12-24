@@ -93,6 +93,7 @@ class QuickChatBubble(QFrame):
         self._page = 0
         self._pages: list[str] = []
         self._deactivate_check_pending = False
+        self._previous_active_window = None
 
         self._build()
         self._connect()
@@ -130,6 +131,7 @@ class QuickChatBubble(QFrame):
         self.output_scroll.setMinimumHeight(60)
         self.output_scroll.setMaximumHeight(220)
         self.output_scroll.setWidget(self.output)
+        self.output_scroll.setVisible(False)
         layout.addWidget(self.output_scroll)
 
         self.page_widget = QWidget()
@@ -200,8 +202,9 @@ class QuickChatBubble(QFrame):
 
     def _connect(self) -> None:
         self.close_btn.clicked.connect(self.close)
-        self.send_btn.clicked.connect(self._send)
-        self.input.returnPressed.connect(self._send)
+        self.send_btn.clicked.connect(self._on_send_clicked)
+        self.input.returnPressed.connect(self._on_return_pressed)
+        self.input.installEventFilter(self)
         self.prev_btn.clicked.connect(lambda: self._show_page(self._page - 1))
         self.next_btn.clicked.connect(lambda: self._show_page(self._page + 1))
         self.open_chat_btn.clicked.connect(self._open_full_chat)
@@ -297,8 +300,10 @@ class QuickChatBubble(QFrame):
         self._page = 0
         self._pages = []
         self.page_widget.setVisible(False)
+        self.output_scroll.setVisible(False)
         self._render_reply()
         self.hint_label.setText("")
+        self._sync_send_button()
 
     def _new_session(self):
         session = self.store.create(
@@ -393,27 +398,85 @@ class QuickChatBubble(QFrame):
     def show_for_pet(self, pet_window=None) -> None:
         if pet_window is not None:
             self.pet_window = pet_window
+        try:
+            previous = QApplication.activeWindow()
+            if previous is not None and previous is not self:
+                self._previous_active_window = previous
+        except Exception:
+            pass
         rearm_service(self.service)
         self.position_near_pet()
         self.show()
         self.raise_()
         self.activateWindow()
         self.input.setFocus()
+        self._sync_send_button()
 
     def _chat_memory(self) -> ChatMemory:
         return ChatMemory(self.store.root / self.character_id / "memory.json")
 
-    def _memory_injection(self) -> MemoryPayload:
+    def _memory_injection(self, query: str | None = None) -> MemoryPayload:
         """与完整聊天窗同一份角色记忆、同一个 chat_memory_enabled 开关。"""
-        return memory_payload(
-            self._chat_memory(),
-            bool(self.config.get("chat_memory_enabled", True)),
-        )
+        memory = self._chat_memory()
+        enabled = bool(self.config.get("chat_memory_enabled", True))
+        if query:
+            try:
+                return memory_payload(memory, enabled, query=query)
+            except TypeError:
+                pass
+        return memory_payload(memory, enabled)
 
     # ------------------------------------------------------------ 发送
-    def _send(self) -> None:
+    def _is_generating(self) -> bool:
         if self.service.busy:
+            return True
+        worker = getattr(self.service, "_worker", None)
+        return bool(self._active_request_id is not None and worker is not None)
+
+    def _sync_send_button(self) -> None:
+        generating = self._is_generating()
+        self.send_btn.setText("停止" if generating else "发送")
+        self.send_btn.setToolTip("停止生成" if generating else "发送")
+
+    def _on_send_clicked(self) -> None:
+        if self._is_generating():
             self.service.stop()
+            self._sync_send_button()
+            return
+        self._send()
+
+    def _on_return_pressed(self) -> None:
+        if self._is_generating():
+            return
+        self._send()
+
+    def _handle_remember_command(self, display_text: str, command: str) -> None:
+        """「记住：……」指令落记忆 + 气泡确认，与完整聊天窗同一口径。"""
+        if command:
+            result = self._chat_memory().add(command)
+            if result is None:
+                reply = "这条我没存下来（记忆文件写入失败或被占用），稍后再试一次？"
+            else:
+                _entry, created = result
+                reply = f"好，我记住了：{command}" if created else f"这条我本来就记得：{command}"
+        else:
+            reply = "要记点什么？在「记住：」后面写上内容，比如「记住：我不吃辣」。"
+        synced, _absorbed = self.store.append_messages(
+            self.session,
+            [ChatMessage("user", display_text), ChatMessage("assistant", reply)],
+        )
+        if synced is None:
+            self.session.messages.append(ChatMessage("user", display_text))
+            self.session.messages.append(ChatMessage("assistant", reply))
+            self.store.save(self.session)
+        else:
+            self.session = synced
+        self.hint_label.setText("")
+        self._set_reply_text(reply)
+        self._render_reply()
+
+    def _send(self) -> None:
+        if self._is_generating():
             return
         text = self.input.text().strip()
         if not text:
@@ -422,6 +485,18 @@ class QuickChatBubble(QFrame):
         # 记忆开关后，气泡不需要关闭重开就立即生效。
         self.refresh_shared_settings()
         rearm_service(self.service)
+        from .chat.memory import parse_remember_command
+
+        remember = parse_remember_command(text)
+        if remember is not None:
+            self.input.clear()
+            try:
+                self._handle_remember_command(text, remember)
+            except Exception:
+                self.input.setText(text)
+                self._set_reply_text("记住指令没能保存，请稍后再试。")
+                self._render_reply()
+            return
         self.input.clear()
         # 陈旧快照防护（DS-M7 → R3 P1 硬修）：原子「读-追加-提交」
         synced, _absorbed = self.store.append_message(
@@ -437,21 +512,40 @@ class QuickChatBubble(QFrame):
         self._page = 0
         self._pages = []
         self.page_widget.setVisible(False)
+        self.output_scroll.setVisible(False)
         self.hint_label.setText("思考中…")
-        self.settings, config = resolve_provider(self.config, self.settings)
-        # 与完整聊天窗同一份角色记忆、同一套场景卡与人设（可复用资产只有一个源）。
-        messages = self.prompt_builder.build_messages(
-            self.settings, self.character_id, self.session.messages[:-1], text,
-            memory_payload=self._memory_injection(),
-            **roleplay_kwargs(self.config),
-        )
-        self._request_pet_window = self.pet_window
-        self._active_request_id = self.service.send(messages, config)
+        config = None
+        try:
+            self.settings, config = resolve_provider(self.config, self.settings)
+            # 与完整聊天窗同一份角色记忆、同一套场景卡与人设（可复用资产只有一个源）。
+            messages = self.prompt_builder.build_messages(
+                self.settings, self.character_id, self.session.messages[:-1], text,
+                memory_payload=self._memory_injection(text),
+                **roleplay_kwargs(self.config),
+            )
+            self._request_pet_window = self.pet_window
+            self._active_request_id = self.service.send(messages, config)
+        except Exception as exc:
+            try:
+                from .chat.providers import redact_config_secrets
+                detail = redact_config_secrets(str(exc) or type(exc).__name__, config)
+            except Exception:
+                detail = str(exc) or type(exc).__name__
+            if not self.input.text().strip():
+                self.input.setText(text)
+            self._active_request_id = None
+            self.hint_label.setText("")
+            self._set_reply_text(f"AI 服务未就绪：{detail}，请检查「模型与 API」设置")
+            self._render_reply()
+            self._sync_send_button()
+            return
+        self._sync_send_button()
 
     def _started(self, request_id: str) -> None:
         if request_id != self._active_request_id:
             return
-        self.hint_label.setText("生成中…")
+        self.hint_label.setText("正在生成…（点「停止」中止）")
+        self._sync_send_button()
 
     def _activity(self, request_id: str, kind: str, text: str) -> None:
         if request_id != self._active_request_id or self._reply_full:
@@ -490,6 +584,8 @@ class QuickChatBubble(QFrame):
             self.session = synced
         self._active_request_id = None
         self.hint_label.setText("")
+        self._sync_send_button()
+        QTimer.singleShot(0, self, self._sync_send_button)
         if self._request_presentation_valid():
             self._render_reply()
         else:
@@ -500,6 +596,7 @@ class QuickChatBubble(QFrame):
             return
         self._active_request_id = None
         self.hint_label.setText("")
+        self._sync_send_button()
         self._set_reply_text(f"请求失败：{text}")
         self._render_reply()
 
@@ -508,6 +605,7 @@ class QuickChatBubble(QFrame):
             return
         self._active_request_id = None
         self.hint_label.setText("已停止")
+        self._sync_send_button()
 
     def request_in_flight(self) -> bool:
         """是否有自己发出的、尚未到终态的请求在途。
@@ -538,6 +636,7 @@ class QuickChatBubble(QFrame):
 
     def _render_reply(self) -> None:
         text = self._reply_text
+        self.output_scroll.setVisible(bool(text))
         if len(text) > _PAGE_SIZE:
             self._pages = [text[i:i + _PAGE_SIZE] for i in range(0, len(text), _PAGE_SIZE)]
             self._show_page(0)
@@ -591,14 +690,50 @@ class QuickChatBubble(QFrame):
                 QTimer.singleShot(0, self, self._close_if_still_inactive)
         return super().event(event)
 
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "input", None) and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.close()
+                return True
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if self._is_generating():
+                    return True  # 生成中回车不发送也不误触停止（停止只走按钮）
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _close_if_still_inactive(self) -> None:
         self._deactivate_check_pending = False
         if self.isVisible() and QApplication.activeWindow() is not self:
             self.close()
 
+    def _restore_previous_active_window(self) -> None:
+        previous = getattr(self, "_previous_active_window", None)
+        self._previous_active_window = None
+        if previous is None or previous is self:
+            return
+        try:
+            import shiboken6
+            if not shiboken6.isValid(previous):
+                return
+        except Exception:
+            pass
+        try:
+            if previous.isVisible():
+                previous.raise_()
+                previous.activateWindow()
+        except RuntimeError:
+            pass
+
     def closeEvent(self, event) -> None:  # noqa: N802
         self._active_request_id = None
         self.hint_label.setText("")
+        self._sync_send_button()
         detach_and_wait_service(self.service)
         if self._capture_compat and self._capture_host is not None:
             setter = getattr(self._capture_host, "set_capture_headroom", None)
@@ -608,3 +743,4 @@ class QuickChatBubble(QFrame):
                 except RuntimeError:
                     pass  # 宿主窗口已在销毁中
         super().closeEvent(event)
+        self._restore_previous_active_window()

@@ -17,7 +17,7 @@
 
 `realtime_voice_chat.gpu_gate`、`realtime_voice_chat.asr_filter`、`pet.onboarding_wizard`、`pet.voice_components`、`pet.voice_fallback`、`pet.voice_fallback_dialog`、`pet.settings_environment`、`pet.settings_draft`、`pet.settings_memory_domain`、`pet.settings_plugins_domain`、`pet.plugin_card`、`pet.plugin_settings_dialog`、`pet.plugin_update_panel`、`pet.voice_component_ui`、`pet.voice_component_consent`、`pet.provider_templates`、`pet.memory.service`、`pet.memory.store`、`pet.memory.migrate`、`pet.memory.policy`、`pet.memory.retrieval`、`pet.memory.embedding`、`pet.memory.extract`、`pet.memory.consolidate`、`pet.memory.scheduler`、`pet.memory.sinks`、`pet.memory.voice_adapter`。
 
-仅 chat 变体要求（`CHAT_APP_MODULES`）：`pet.chat.ai_context`、`pet.chat.http_pool`。Windows 专属兜底：`win32ctypes.pywin32.win32cred`（keyring 后端依赖）。新增懒加载模块必须同步三端脚本与门禁清单。
+仅 chat 变体要求（`CHAT_APP_MODULES`）：`pet.chat.ai_context`、`pet.chat.http_pool`。Windows 专属兜底：`win32ctypes.pywin32.win32cred`（keyring 后端依赖）。只有经 `importlib` / 字符串模块名动态加载、或运行时 seam 挂载导致 PyInstaller 静态分析收不全的模块，才必须同步三端脚本与门禁清单；普通静态 `from` 导入（包括函数体内静态 `from pet.tts.weights_sync import ...`）会被 PyInstaller 自动跟随收录。非 provider 的 `pet/tts/` 辅助模块（如 `weights_sync.py`）不要放进 `pet/tts/__init__.py` 注册列表。
 
 ### 1.2 随包资源与合规
 
@@ -45,7 +45,7 @@
 
 - `app`（应用更新）：稳定版频道；启动时每次运行检查一次；自动更新默认关闭（仅空闲且语音服务未运行时执行）；安装包保留上一版用于失败恢复。
 - `plugin`（插件更新）：仅已安装且启用的插件；支持远程索引（设置「插件 → 更新源设置…」弹窗（`pet/plugin_update_panel.py::PluginUpdatesDialog`）的 `plugin_update_index_url`，https 地址或本地索引文件路径）与索引条目里的 `package {url, sha256, size}` 下载信息；安装/更新强制 Ed25519 签名与插件目录 SHA-256 完整性校验；公开核心不 import 私有插件包，插件安装到插件目录并由 `PluginHost` 加载。
-- 插件安装与管理：设置「插件」页提供「安装插件包…」「从文件夹安装…」、刷新与「更新源设置…」入口，每插件一张图标卡片（启用/停用、显式功能开关（如 `live_danmaku` 默认关闭）、运行状态/诊断/许可徽标）与独立「设置」弹窗（许可与激活 + 声明式字段）；`PluginHost` 通过 manifest 的 `features` 预声明在启动前就能展示功能目录。首次安装使用 `updater.install_plugin_package(..., allow_new=True, require_signature=True)`，旧版本目录保留用于回滚。
+- 插件安装与管理：设置「插件」页提供「安装插件包…」「从文件夹安装…」、刷新与「更新源设置…」入口，每插件一张图标卡片（启用/停用、显式功能开关（如 `live_danmaku` 默认关闭）、运行状态/诊断/许可徽标）与独立「设置」弹窗（许可与激活 + 声明式字段）；`PluginHost` 通过 manifest 的 `features` 预声明在启动前就能展示功能目录。首次安装使用 `updater.install_plugin_package(..., allow_new=True, require_signature=True)`，旧版本目录保留用于回滚。`PluginHost` 只从 `default_plugins_dir()/<plugin_id>/<version>/` 加载已安装目录（不直接加载仓库源码目录），同版本号包重复安装默认返回 `up_to_date` 不替换——本地改插件调试时须升版本号重签安装（私有 dsh-pet-live 仓内用其构建脚本（在该仓根目录运行 scripts/build_plugin_package.py，带 --sign <私钥文件> 与 --update-manifest）构建），或对本地已有插件目录调用 `install_plugin_package(..., force=True)`，重启插件/应用后生效。
 - 插件签名口径：签名内容为去掉 `integrity.signature` 与 `integrity.signed` 后的 manifest 规范化 JSON（`sort_keys=True`、紧凑分隔、UTF-8）；`integrity.sha256` 覆盖插件目录内除根 `manifest.json` 外的文件内容；`integrity.algorithm` 固定为 `ed25519`；索引条目的 `package` 字段不参与 manifest 签名验证。官方公钥内置为 `pet.plugin_api.PLUGIN_TRUSTED_PUBLIC_KEY`。
 - 插件目录与状态路径（2026-12-20 收口）：代码目录单一来源 `plugin_host.default_plugins_dir()`（`DSH_PET_PLUGINS_DIR` 优先，否则 `%LOCALAPPDATA%`）；状态文件 `plugin_host.default_state_path(config_dir)`。`updater.resolve_plugins_root` 不再回落 `config.dir/plugins`；`updater.plugin_enabled` 只读宿主状态文件（不再认 `feature_activation` / `plugins` / `plugin_<id>_enabled` / 插件目录里的 `state.json`、`enabled.json`）。
 - 清单校验单一来源：`updater.parse_plugin_manifest` 是 `plugin_api.parse_manifest` + `check_compatibility` 的薄封装，验签委托 `plugin_host.verify_ed25519`，`updater.PluginManifestError` 即 `plugin_api.PluginManifestError`——更新通道与宿主对同一份 manifest 结论一致。

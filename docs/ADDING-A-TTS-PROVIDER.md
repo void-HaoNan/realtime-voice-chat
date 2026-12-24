@@ -9,6 +9,13 @@
 > GPT-SoVITS，复用 `voice_chat_tts_*` 配置）。历史 edge / MiMo / SAPI 后端已彻底退役。
 > 契约由 `tests/test_voice_chime_backends.py::test_active_providers_satisfy_the_contract`
 > 机器化守卫。
+>
+> **`pet/tts/` 目录里还有非注册表模块**：`pet/tts/weights_sync.py`（`WeightSyncedTts`）是语音对话
+> 本地 GPT-SoVITS 的权重同步代理（首播前把 `voice_chat_tts_model_gpt` / `voice_chat_tts_model_sovits`
+> 发到 `/set_gpt_weights` / `/set_sovits_weights`），**不是** `TtsProvider`，不要加进
+> `pet/tts/__init__.py` 的注册 import。语音对话的流式合成接口本身在 `realtime_voice_chat/tts.py`
+> （`DoubaoCloudTts` / `GptSovitsLocalTts`，`open_stream` 流式 PCM 接口，GPT-SoVITS 用 `read1` 边到边播），
+> 与报时这里「合成落盘文件 `synth`」的接口是两条链路；报时后端的 `resolve_tts_backend` 见下文说明。
 
 > **报时后端怎么选**：报时没有自己的后端键。合成后端跟随语音对话的共享键
 > `voice_chat_tts_backend`（`gpt_sovits` → 本地，其余 → 豆包云，见
@@ -17,6 +24,9 @@
 > 注册就出现在报时里：`Config` 把 `voice_chat_tts_backend` 归一到
 > `VOICE_CHAT_TTS_BACKENDS`，要接入新后端必须同时改 `pet/config.py` 的
 > `VOICE_CHAT_TTS_BACKENDS` 与 `pet/voice_chime.py::_resolve_backend`。
+> 语音对话侧的后端解析在 `pet/voice_factory.py::resolve_tts_backend`：显式选过后端
+> （`voice_chat_tts_backend_explicit=True`）时不再被显卡推荐覆盖；只有未动过默认值的
+> 环境才在硬件推荐本地 + 已填参考音频时自动切 `gpt_sovits`。
 
 ---
 

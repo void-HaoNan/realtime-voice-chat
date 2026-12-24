@@ -35,6 +35,7 @@ def _turn_injection(
     now,
     time_text: str,
     note_hits=None,
+    vector_search=None,
 ):
     """用新 retrieval.build_injection 生成本轮动态注入；首轮只出 user 快照。"""
     query = str(user_text or "").strip()
@@ -55,6 +56,7 @@ def _turn_injection(
         now=now,
         seen=seen,
         time_text=time_text,
+        vector_search=vector_search,
     )
     if history and result.seen:
         with _SEEN_LOCK:
@@ -227,6 +229,7 @@ class PromptBuilder:
         if memory_payload is not None:
             payload_text=str(memory_payload.text or '').strip()
             entries=list(memory_payload.entries or [])
+            vector_search=getattr(memory_payload, 'vector_search', None)
             has_user=any(
                 isinstance(entry, dict) and layer_of(entry)=='user'
                 for entry in entries
@@ -242,12 +245,14 @@ class PromptBuilder:
                 now=now,
                 time_text=build_time,
                 note_hits=memory_payload.note_hits,
+                vector_search=vector_search,
             )
             context_text=result.context
             if payload_text and not result.user_section and payload_text not in context_text:
                 fallback=build_injection(
                     [], '', now=now,
                     time_text='\n\n'.join(part for part in (time_text,payload_text) if part),
+                    vector_search=vector_search,
                 )
                 context_text=fallback.context
             external_text=(
@@ -267,13 +272,39 @@ class PromptBuilder:
         if blocks:
             user_content=append_to_user_text(user_content, *blocks)
         trimmed=self.trim_history(history,settings.history_message_limit,settings.history_char_limit)
+        trimmed=self.clean_alternation(trimmed)
         return [{'role':'system','content':system},*({'role':m.role,'content':stamp_message(m)} for m in trimmed),{'role':'user','content':user_content}]
     @staticmethod
+    def clean_alternation(history):
+        """让历史成为干净的 user/assistant 交替序列（紧跟 system 之后）。
+
+        - 中间连续同角色只保留最新一条（失败轮可能留下连续 user 或连续 assistant）；
+        - 若历史里有已完成的 assistant 轮次，末尾未获回复的 user 消息丢弃
+          （紧接着会追加本轮 user 消息，保留会形成连续 user）；只有孤立 user
+          的历史原样保留，避免丢掉唯一上下文。
+        """
+        messages=list(history or [])
+        cleaned=[]
+        for message in messages:
+            if cleaned and cleaned[-1].role==message.role:
+                cleaned[-1]=message
+            else:
+                cleaned.append(message)
+        if any(m.role=='assistant' for m in cleaned):
+            while cleaned and cleaned[-1].role=='user':
+                cleaned.pop()
+        return cleaned
+    @staticmethod
     def trim_history(history,message_limit,char_limit):
+        """按条数/字符预算保留最新消息；绝不返回以 assistant 开头的孤儿历史。"""
         result=[]; used=0; limit=max(100,char_limit)
-        for m in reversed(history):
-            if result and (len(result)>=max(1,message_limit) or used+len(m.content)>limit): break
+        limit_count=max(1,message_limit)
+        for m in reversed(history or []):
+            if result and (len(result)>=limit_count or used+len(m.content)>limit): break
             if not result and len(m.content)>limit:
                 result.append(ChatMessage(m.role,m.content[-limit:],m.created_at,m.message_id)); break
             result.append(m); used+=len(m.content)
-        return list(reversed(result))
+        result.reverse()
+        while result and result[0].role!='user':
+            result.pop(0)
+        return result

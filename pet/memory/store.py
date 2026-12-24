@@ -94,15 +94,16 @@ class MemoryStore:
     def fts_mode(self) -> str:
         return schema.FTS_MODE_FTS5 if self._fts_enabled else schema.FTS_MODE_BM25
 
-    def close(self) -> None:
+    def close(self, *, checkpoint: bool = False) -> None:
         with self._lock:
             if self._conn is None:
                 return
-            try:
-                if self._fts_enabled:
-                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except sqlite3.Error:
-                pass
+            if checkpoint:
+                try:
+                    if self._fts_enabled:
+                        self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except sqlite3.Error:
+                    pass
             self._conn.close()
             self._conn = None
 
@@ -773,6 +774,38 @@ class MemoryStore:
             cursor = self._connection().execute(
                 "DELETE FROM embeddings WHERE entry_id = ?", (str(entry_id),))
             return cursor.rowcount > 0
+
+    def get_embeddings(
+        self,
+        entry_ids: Iterable[str],
+        *,
+        model: str = "",
+    ) -> list[EmbeddingRecord]:
+        """按 id 批量读取向量记录（供写入时复用已存向量做相似去重）。"""
+        ids = [str(item) for item in entry_ids if str(item or "")]
+        if not ids:
+            return []
+        with self._lock:
+            records: list[EmbeddingRecord] = []
+            chunk_size = 200
+            for start in range(0, len(ids), chunk_size):
+                chunk = ids[start:start + chunk_size]
+                placeholders = ", ".join("?" for _ in chunk)
+                sql = f"SELECT * FROM embeddings WHERE entry_id IN ({placeholders})"
+                params: list[Any] = list(chunk)
+                if model:
+                    sql += " AND model = ?"
+                    params.append(str(model))
+                rows = self._connection().execute(sql, params).fetchall()
+                for row in rows:
+                    records.append(EmbeddingRecord(
+                        entry_id=str(row["entry_id"]),
+                        model=str(row["model"]),
+                        dim=int(row["dim"]),
+                        vec=bytes(row["vec"]),
+                        updated_at=str(row["updated_at"]),
+                    ))
+            return records
 
     def list_embeddings(self, *, model: str = "") -> list[EmbeddingRecord]:
         """批量读取向量记录（可选按模型过滤；供检索一次查询替代逐条取）。"""

@@ -291,6 +291,97 @@ def plugin_state_badge(status: dict) -> tuple[str, str]:
     return mapping.get(state, (state or "未知", "muted"))
 
 
+def _source_status_mapping(status: Any, runtime: Any) -> dict[str, Any] | None:
+    for container in (runtime, status):
+        if not isinstance(container, Mapping):
+            continue
+        for key in ("source", "last_source_status"):
+            value = container.get(key)
+            if isinstance(value, Mapping) and value:
+                merged = dict(value)
+                detail = merged.get("detail")
+                if isinstance(detail, Mapping):
+                    for field in ("state", "connected", "error", "hint", "room",
+                                  "platform", "reconnects"):
+                        if field not in merged and detail.get(field) is not None:
+                            merged[field] = detail.get(field)
+                return merged
+    return None
+
+
+def source_status_view(status: Any, runtime: Any = None) -> dict[str, Any] | None:
+    """把插件运行时 source 状态归一成卡片/弹窗的一行摘要（无状态返回 None）。"""
+    source = _source_status_mapping(status, runtime)
+    if not source:
+        return None
+    raw_state = source.get("state")
+    if isinstance(raw_state, Mapping):
+        nested = dict(raw_state)
+        raw_state = nested.get("state") or nested.get("status") or ""
+        for field in ("connected", "error", "hint", "room", "platform", "reconnects"):
+            if source.get(field) is None and nested.get(field) is not None:
+                source[field] = nested.get(field)
+    state = str(raw_state or "").strip().lower()
+    if not state:
+        return None
+    platform = str(source.get("platform") or "").strip().lower()
+    platform_label = {"bili": "B站", "douyin": "抖音"}.get(platform, platform)
+    room = str(source.get("room") or source.get("room_id") or "").strip()
+    location = " ".join(part for part in (platform_label, f"房间 {room}" if room else "") if part)
+    connected = bool(source.get("connected"))
+    if connected is False and state == "running":
+        connected = False
+    error = str(source.get("error") or source.get("message") or "").strip()
+    hint = str(source.get("hint") or "").strip()
+    try:
+        reconnects = int(source.get("reconnects") or 0)
+    except (TypeError, ValueError):
+        reconnects = 0
+
+    if state in ("running", "connected") and connected:
+        text = "直播连接：已连接"
+        if location:
+            text += f"（{location}）"
+        return {"state": state, "tone": "ok", "text": text,
+                "connected": True, "error": error, "hint": hint,
+                "platform": platform, "room": room, "reconnects": reconnects}
+    if state in ("connecting", "starting"):
+        text = "直播连接：连接中…"
+        if location:
+            text += f"（{location}）"
+        return {"state": state, "tone": "warn", "text": text,
+                "connected": False, "error": error, "hint": hint,
+                "platform": platform, "room": room, "reconnects": reconnects}
+    if state == "reconnecting":
+        suffix = f"（第 {reconnects} 次）" if reconnects > 0 else "…"
+        text = f"直播连接：重连中{suffix}"
+        if error:
+            text += f" · {error}"
+        return {"state": state, "tone": "warn", "text": text,
+                "connected": False, "error": error, "hint": hint,
+                "platform": platform, "room": room, "reconnects": reconnects}
+    if state in ("error", "service_not_running", "failed", "license_expired"):
+        reason = error or ("免费试用已到期，付费功能已关闭" if state == "license_expired" else "连接失败")
+        text = f"直播连接：错误：{reason}"
+        if hint and hint not in reason:
+            text += f"（{hint}）"
+        return {"state": state, "tone": "error", "text": text,
+                "connected": False, "error": error, "hint": hint,
+                "platform": platform, "room": room, "reconnects": reconnects}
+    if state in ("disabled", "stopped", "manual_stopped", "inactive", "off"):
+        if state == "inactive":
+            return None
+        reason = error
+        text = "直播连接：未连接" + (f" · {reason}" if reason else "")
+        return {"state": state, "tone": "muted", "text": text,
+                "connected": False, "error": error, "hint": hint,
+                "platform": platform, "room": room, "reconnects": reconnects}
+    text = f"直播连接：{state}" + (f" · {error}" if error else "")
+    return {"state": state, "tone": "muted" if not error else "warn",
+            "text": text, "connected": connected, "error": error, "hint": hint,
+            "platform": platform, "room": room, "reconnects": reconnects}
+
+
 def plugin_state_tooltip(status: dict) -> str:
     text, _tone = plugin_state_badge(status)
     error = str(status.get("error") or "").strip()
@@ -374,7 +465,10 @@ class PluginCard(QFrame):
         self.label = None
         self.hint_label = None
         self.description_label = None
+        self.source_status_label = None
+        self._source_view = source_status_view(self.status, self.runtime)
         self._build_ui()
+        self.update_source_status(self.runtime)
 
     def _badge(self, text: str, tone: str, object_name: str, tooltip: str = "") -> QLabel:
         label = QLabel(text, self)
@@ -392,9 +486,13 @@ class PluginCard(QFrame):
     def _build_ui(self) -> None:
         self.setObjectName("pluginCard")
         self.setProperty("pluginId", self.plugin_id)
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(14, 12, 14, 12)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(14, 12, 14, 12)
+        root_layout.setSpacing(8)
+        outer = QHBoxLayout()
+        outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(12)
+        root_layout.addLayout(outer, 0)
 
         name = str(self.status.get("name") or self.plugin_id).strip()
         icon = QLabel(self)
@@ -455,6 +553,12 @@ class PluginCard(QFrame):
             self.description_label.setWordWrap(True)
             self.description_label.setToolTip(description)
             main.addWidget(self.description_label)
+        self.source_status_label = QLabel("", self)
+        self.source_status_label.setObjectName(f"pluginSourceStatus_{self.plugin_id}")
+        self.source_status_label.setWordWrap(True)
+        self.source_status_label.setProperty("hintStyle", True)
+        self.source_status_label.hide()
+        main.addWidget(self.source_status_label)
         if self._license is not None and not any(
             callable(cb) for cb in (self._on_start_trial, self._on_activate)
         ):
@@ -501,29 +605,7 @@ class PluginCard(QFrame):
 
         foot = QHBoxLayout()
         foot.setSpacing(8)
-        features_host = _FlowHost(self, h_spacing=8, v_spacing=4) if features else None
-        for feature in features:
-            feature_id = str(feature.get("id") or "").strip()
-            widget = QWidget(features_host)
-            row = QHBoxLayout(widget)
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(6)
-            label = QLabel(str(feature.get("name") or feature_id), widget)
-            label.setObjectName("settingLabel")
-            toggle = ToggleSwitch(widget)
-            toggle.setObjectName(f"pluginFeature_{self.plugin_id}_{feature_id}")
-            toggle.setAccessibleName(str(feature.get("name") or feature_id))
-            toggle.setChecked(bool(feature.get("enabled")))
-            toggle.toggled.connect(
-                lambda checked, fid=feature_id: self._emit_feature(fid, bool(checked)))
-            row.addWidget(label)
-            row.addWidget(toggle)
-            self.feature_toggles[feature_id] = toggle
-            features_host.add(widget)
-        if features_host is not None:
-            foot.addWidget(features_host, 1)
-        else:
-            foot.addStretch(1)
+        foot.addStretch(1)
 
         actions_host = _FlowHost(self, h_spacing=8, v_spacing=4, expanding=False)
         if self._license is not None:
@@ -557,12 +639,60 @@ class PluginCard(QFrame):
         main.addLayout(foot)
         outer.addLayout(main, 1)
 
+        # 与功能页一致：总开关与插件功能开关全部贴在卡片最右边，右缘对齐。
         self.enabled_toggle = ToggleSwitch(self)
         self.enabled_toggle.setObjectName(f"pluginEnabled_{self.plugin_id}")
         self.enabled_toggle.setAccessibleName(f"启用插件：{name}")
         self.enabled_toggle.setChecked(bool(self.status.get("enabled")))
         self.enabled_toggle.toggled.connect(self._emit_enabled)
-        outer.addWidget(self.enabled_toggle, 0, Qt.AlignmentFlag.AlignTop)
+        outer.addWidget(
+            self.enabled_toggle, 0,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        for feature in features:
+            feature_id = str(feature.get("id") or "").strip()
+            widget = QWidget(self)
+            row = QHBoxLayout(widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            label = QLabel(str(feature.get("name") or feature_id), widget)
+            label.setObjectName("settingLabel")
+            toggle = ToggleSwitch(widget)
+            toggle.setObjectName(f"pluginFeature_{self.plugin_id}_{feature_id}")
+            toggle.setAccessibleName(str(feature.get("name") or feature_id))
+            toggle.setChecked(bool(feature.get("enabled")))
+            toggle.toggled.connect(
+                lambda checked, fid=feature_id: self._emit_feature(fid, bool(checked)))
+            row.addWidget(label, 1)
+            row.addWidget(toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+            self.feature_toggles[feature_id] = toggle
+            root_layout.addWidget(widget, 0)
+
+    def update_source_status(self, runtime: Any = None) -> bool:
+        """刷新直播连接状态行（只改文本不重建卡片，避免闪烁）。"""
+        if runtime is not None:
+            self.runtime = runtime if isinstance(runtime, dict) else None
+        view = source_status_view(self.status, self.runtime)
+        label = self.source_status_label
+        if label is None:
+            return False
+        if view is None:
+            changed = (not label.isHidden()) or self._source_view is not None
+            if not label.isHidden():
+                label.hide()
+            self._source_view = None
+            return changed
+        changed = self._source_view != view or label.text() != view["text"]
+        self._source_view = view
+        if not changed:
+            return False
+        label.setText(view["text"])
+        label.setToolTip("\n".join(part for part in (view["text"], view.get("hint", "")) if part))
+        label.setProperty("tone", view["tone"])
+        label.show()
+        label.style().unpolish(label)
+        label.style().polish(label)
+        label.update()
+        return True
 
     def _emit_enabled(self, checked: bool) -> None:
         if callable(self._on_toggle_enabled):

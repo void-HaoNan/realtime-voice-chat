@@ -54,6 +54,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -65,9 +66,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -321,6 +324,7 @@ class OnboardingWizard(QDialog):
         self._voice_pages_initialized = False
         self._voice_busy = False
         self._voice_busy_stage = ""
+        self._close_confirmed = False
         self._voice_jobs_remaining = []
         self._voice_job = None
         self._voice_installed_titles: list[str] = []
@@ -661,8 +665,46 @@ class OnboardingWizard(QDialog):
         self.later_button.clicked.connect(self._skip)
         return page
     # ------------------------------------------------------------ 对话框高度适配
+    def _page_content(self, stack_widget):
+        """页内容本体：被滚动区包裹时取内层页，测试与布局量测都用同一口径。"""
+        if isinstance(stack_widget, QScrollArea):
+            return stack_widget.widget()
+        return stack_widget
+
+    def _wrap_pages_in_scroll_areas(self, page_heights: dict) -> None:
+        """屏幕装不下时把各页包进滚动区：窗口按屏幕收缩，页内控件仍完整可达。"""
+        current = self.stack.currentIndex()
+        for index in range(self.stack.count()):
+            existing = self.stack.widget(index)
+            if isinstance(existing, QScrollArea):
+                page = existing.widget()
+                if page is not None and id(page) in page_heights:
+                    page.setMinimumHeight(max(1, int(page_heights[id(page)])))
+                continue
+            page = existing
+            if page is None:
+                continue
+            self.stack.removeWidget(page)
+            scroll = QScrollArea(self.stack)
+            scroll.setObjectName("onboardingPageScroll")
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            scroll.setMinimumHeight(0)
+            scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            scroll.setStyleSheet(
+                "QScrollArea#onboardingPageScroll { background: transparent; border: none; }"
+                "QScrollArea#onboardingPageScroll > QWidget > QWidget { background: transparent; }")
+            if id(page) in page_heights:
+                page.setMinimumHeight(max(1, int(page_heights[id(page)])))
+            scroll.setWidget(page)
+            self.stack.insertWidget(index, scroll)
+        if self.stack.currentIndex() != current:
+            self.stack.setCurrentIndex(current)
+
     def _fit_dialog_to_pages(self) -> None:
-        """按各页内容（含自动换行高度）计算所需高度，避免切页后压缩/裁切选项。"""
+        """按各页内容（含自动换行高度）计算所需高度；屏幕装不下时收缩为可滚动窗口。"""
         if getattr(self, "_fit_in_progress", False):
             return
         root = self.layout()
@@ -671,11 +713,22 @@ class OnboardingWizard(QDialog):
         self._fit_in_progress = True
         try:
             margins = root.contentsMargins()
+            screen = self.screen() or QApplication.primaryScreen()
+            available = screen.availableGeometry() if screen is not None else None
+            max_w = int(available.width() * 0.92) if available is not None else 0
+            max_h = int(available.height() * 0.92) if available is not None else 0
+            if available is not None:
+                inner_min_w = min(int(self.minimumWidth()), max(420, int(available.width() * 0.9)))
+                if self.minimumWidth() > inner_min_w:
+                    self.setMinimumWidth(inner_min_w)
             width = max(int(self.width()), int(self.minimumWidth()), 600)
+            if max_w > 0:
+                width = min(width, max(max_w, int(self.minimumWidth())))
             content_width = max(1, width - margins.left() - margins.right())
             max_page_h = 0
+            page_heights: dict[int, int] = {}
             for index in range(self.stack.count()):
-                page = self.stack.widget(index)
+                page = self._page_content(self.stack.widget(index))
                 if page is None:
                     continue
                 page_layout = page.layout()
@@ -690,7 +743,9 @@ class OnboardingWizard(QDialog):
                         page_h = page_layout.sizeHint().height()
                 if not page_h or page_h <= 0:
                     page_h = page.sizeHint().height()
-                max_page_h = max(max_page_h, int(page_h))
+                page_h = int(page_h)
+                page_heights[id(page)] = page_h
+                max_page_h = max(max_page_h, page_h)
             chrome_h = 0
             stepper = getattr(self, "_stepper_widget", None)
             if stepper is not None:
@@ -708,6 +763,16 @@ class OnboardingWizard(QDialog):
                 chrome_h += 40
             needed = (margins.top() + margins.bottom() + max_page_h
                       + chrome_h + 8)
+            if max_h > 0 and needed > max_h:
+                self._wrap_pages_in_scroll_areas(page_heights)
+                chrome_total = margins.top() + margins.bottom() + chrome_h + 8
+                stack_budget = max(160, max_h - chrome_total)
+                if self.stack.minimumHeight() != min(max_page_h, stack_budget):
+                    self.stack.setMinimumHeight(min(max_page_h, stack_budget))
+                if self.minimumHeight() != max_h:
+                    self.setMinimumHeight(max_h)
+                self.resize(width, max_h)
+                return
             if self.stack.minimumHeight() != max_page_h:
                 self.stack.setMinimumHeight(max_page_h)
             if self.minimumHeight() != needed:
@@ -2696,7 +2761,8 @@ class OnboardingWizard(QDialog):
             job.start()
         except Exception as exc:
             log.exception("启动语音包下载作业失败")
-            self._on_voice_pack_failed(f"启动语音包安装失败：{type(exc).__name__}: {exc}")
+            detail = str(exc).strip() or "无法启动安装进程"
+            self._on_voice_pack_failed(f"启动语音包安装失败：{detail}")
             return
         self._voice_job = job
         bar, label = self._stage_progress_widgets(stage)
@@ -2829,6 +2895,61 @@ class OnboardingWizard(QDialog):
         else:
             self._tts_failed_note = reason
             self._save_tts_and_finish()
+
+    # ------------------------------------------------------------ 关闭语义
+    def _cancel_voice_job_for_close(self) -> None:
+        job = self._voice_job
+        if job is not None:
+            try:
+                job.cancel()
+            except Exception:
+                pass
+        timer = self._voice_pack_timer
+        if timer is not None:
+            timer.stop()
+
+    def _confirm_close_while_busy(self) -> bool:
+        """下载/安装进行中关闭窗口需确认（程序化 done() 不走这条，测试与内部路径不受阻）。"""
+        if not self._voice_busy or self._close_confirmed:
+            return True
+        answer = QMessageBox.question(
+            self,
+            "正在下载语音组件",
+            "语音组件正在下载/安装中，现在关闭将中断安装，确定取消并关闭吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self._close_confirmed = True
+        return True
+
+    def _record_closed_state(self) -> None:
+        """用户显式关闭（X / Esc）与「跳过」同语义：记为已处理，避免每次启动重复弹出。"""
+        if self.handled:
+            return
+        self.skipped = True
+        self.handled = True
+        try:
+            self.config.set("onboarding_version", ONBOARDING_VERSION)
+            self.config.save()
+        except Exception:
+            log.exception("关闭首次向导时保存处理状态失败")
+
+    def reject(self) -> None:  # noqa: D401 - QDialog API
+        if not self._confirm_close_while_busy():
+            return
+        self._cancel_voice_job_for_close()
+        self._record_closed_state()
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if not self._confirm_close_while_busy():
+            event.ignore()
+            return
+        self._cancel_voice_job_for_close()
+        self._record_closed_state()
+        super().closeEvent(event)
 
     def done(self, result: int) -> None:  # noqa: D401 - QDialog API
         job = self._voice_job

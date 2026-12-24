@@ -9,6 +9,7 @@
     _tts_ref_audio / _tts_ref_text / _tts_language / _tts_voice
     voice_chat_input_device / _output_device
     voice_chat_endpoint_short_ms / _endpoint_long_ms / _endpoint_rms
+    voice_chat_context_turns / _context_chars
 
 云密钥不进 config：走 ``pet.tts_secrets``（secret_ref ``voice_chat/doubao_key``，钥匙串
 service ``dsh-pet-standalone``）。输入框只做一次性投递，保存后立即清空、从不回显已存的
@@ -88,12 +89,16 @@ DEFAULT_BUBBLE = True
 DEFAULT_ENDPOINT_SHORT_MS = 160
 DEFAULT_ENDPOINT_LONG_MS = 450
 DEFAULT_ENDPOINT_RMS = 300
+DEFAULT_CONTEXT_TURNS = 12
+DEFAULT_CONTEXT_CHARS = 4000
 DEFAULT_PET_VOLUME = 100
 PET_VOLUME_RANGE = (0, 100)
 DEVICE_DEFAULT = -1
 ENDPOINT_SHORT_RANGE = (0, 10000)
 ENDPOINT_LONG_RANGE = (0, 10000)
-ENDPOINT_RMS_RANGE = (0, 32768)
+ENDPOINT_RMS_RANGE = (20, 32768)
+CONTEXT_TURNS_RANGE = (1, 60)
+CONTEXT_CHARS_RANGE = (1000, 50000)
 
 HW_RECOMMEND_ROW_KEY = "voice_chat_hw_recommend"
 INSTALL_GUIDE_NAME = "GPT-SOVITS-安装指引.md"
@@ -353,6 +358,17 @@ class VoiceChatSettingsPage(QWidget):
         self.endpoint_rms_spin.setRange(*ENDPOINT_RMS_RANGE)
         self.endpoint_rms_spin.setToolTip("环境噪声大就调高；太低会把噪声当成说话")
 
+        # ---- 上下文窗口 ----
+        self.context_turns_spin = BrowserSpinBox(self)
+        self.context_turns_spin.setRange(*CONTEXT_TURNS_RANGE)
+        self.context_turns_spin.setSuffix(" 轮")
+        self.context_turns_spin.setToolTip("语音对话保留最近多少轮问答作为上下文")
+        self.context_chars_spin = BrowserSpinBox(self)
+        self.context_chars_spin.setRange(*CONTEXT_CHARS_RANGE)
+        self.context_chars_spin.setSingleStep(500)
+        self.context_chars_spin.setSuffix(" 字")
+        self.context_chars_spin.setToolTip("语音对话上下文最多保留多少字符")
+
         # ---- 显卡推荐 ----
         self.hw_recommend_label = QLabel("", self)
         self.hw_recommend_label.setObjectName("voiceChatHwRecommendText")
@@ -386,12 +402,19 @@ class VoiceChatSettingsPage(QWidget):
             self._row("voice_chat_enabled", "启用语音对话",
                       "对着麦克风说话，桌宠用语音回你。", self.enabled_check),
             self._row("voice_chat_interrupt_enabled", "允许插话打断",
-                      "桌宠朗读时你开口，它立刻停下来听。", self.interrupt_check),
+                      "桌宠朗读时你开口，它立刻停下来听。保存后生效（正在进行的语音对话会重新接入）。",
+                      self.interrupt_check),
             self._row("voice_chat_bubble_enabled", "回复气泡",
                       "朗读的同时在头顶显示文字。", self.bubble_check),
             self._row("pet_volume", "桌宠音量",
                       "点击与碰撞音、语音对话共用的总音量；报时与朗读仍由「语音」页单独控制。",
                       self.pet_volume_spin),
+            self._row("voice_chat_context_turns", "上下文轮数",
+                      "语音对话记住最近多少轮问答；越大越连贯，也越占用生成时间。",
+                      self.context_turns_spin),
+            self._row("voice_chat_context_chars", "上下文字符上限",
+                      "语音对话上下文最多保留多少字符；超出后从最早的问答开始丢弃。",
+                      self.context_chars_spin),
             self._row(VOICE_CONTEXT_CLEAR_ROW_KEY, "清空对话记忆",
                       "清空已保存的语音对话上下文；运行中的语音对话会立即同步，下次开启从空白开始。",
                       clear_context_box),
@@ -411,11 +434,14 @@ class VoiceChatSettingsPage(QWidget):
         self._section("断句与灵敏度", behavior)
         for row in (
             self._row("voice_chat_endpoint_short_ms", "短句停顿",
-                      "停顿这么久就先抢着回一句。", self.endpoint_short_ms_spin),
+                      "停顿这么久就先抢着回一句。保存后生效（正在进行的语音对话会重新接入）。",
+                      self.endpoint_short_ms_spin),
             self._row("voice_chat_endpoint_long_ms", "整句停顿",
-                      "停顿这么久就算你说完了。", self.endpoint_long_ms_spin),
+                      "停顿这么久就算你说完了。保存后生效（正在进行的语音对话会重新接入）。",
+                      self.endpoint_long_ms_spin),
             self._row("voice_chat_endpoint_rms", "说话音量阈值",
-                      "低于这个音量算安静；环境吵就调高。", self.endpoint_rms_spin),
+                      "低于这个音量算安静；环境吵就调高（不低于 20）。保存后生效。",
+                      self.endpoint_rms_spin),
         ):
             self._mount(row, behavior)
 
@@ -786,6 +812,12 @@ class VoiceChatSettingsPage(QWidget):
         self.endpoint_rms_spin.setValue(
             clean_int(get("voice_chat_endpoint_rms", DEFAULT_ENDPOINT_RMS),
                       DEFAULT_ENDPOINT_RMS, ENDPOINT_RMS_RANGE))
+        self.context_turns_spin.setValue(
+            clean_int(get("voice_chat_context_turns", DEFAULT_CONTEXT_TURNS),
+                      DEFAULT_CONTEXT_TURNS, CONTEXT_TURNS_RANGE))
+        self.context_chars_spin.setValue(
+            clean_int(get("voice_chat_context_chars", DEFAULT_CONTEXT_CHARS),
+                      DEFAULT_CONTEXT_CHARS, CONTEXT_CHARS_RANGE))
 
         self.secret_edit.clear()
         self._refresh_dependencies()
@@ -849,6 +881,8 @@ class VoiceChatSettingsPage(QWidget):
         set_value("voice_chat_endpoint_short_ms", self.endpoint_short_ms_spin.value())
         set_value("voice_chat_endpoint_long_ms", self.endpoint_long_ms_spin.value())
         set_value("voice_chat_endpoint_rms", self.endpoint_rms_spin.value())
+        set_value("voice_chat_context_turns", self.context_turns_spin.value())
+        set_value("voice_chat_context_chars", self.context_chars_spin.value())
 
     # ------------------------------------------------------------ 凭据
     def _apply_secret_field(self, edit: QLineEdit, ref: str, title: str) -> None:

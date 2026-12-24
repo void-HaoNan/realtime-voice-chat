@@ -56,27 +56,88 @@ classDiagram
   - `secrets` (`realtime_voice_chat.secrets` protocol) — the pet adapter passes
     `pet.tts_secrets` (keyring).
 - Keep top-level imports light: heavy dependencies load at use points. Pure logic
-  (endpoint, barge-in, arbiter, relevance, speech splitting, context window, language
+  (endpoint, barge-in, arbiter/relevance, speech splitting, context window, language
   options, speech text) must stay unit-testable without audio hardware or network.
 - Module map: audio chain `mic / endpoint / asr / tts / tts_service / player / winmm /
-  barge_in`; orchestration `service / context / arbiter / relevance / hwprobe /
-  gpu_gate / trace`; local engines `asr_worker / qwen3_asr_worker / asr_service /
-  asr_filter`; utilities `scheduler / speech_text / secrets / language_options`.
+  barge_in`; orchestration `service / context / arbiter / hwprobe / gpu_gate /
+  trace`; local engines `asr_worker / qwen3_asr_worker / asr_service / asr_filter`;
+  utilities `scheduler / speech_text / secrets / language_options`.
 
 ### Desktop pet adapter (`pet/`)
 
 - `pet/voice_factory.py` builds `VoiceChatService` from pet config + keyring + current
   chat provider and injects Qt seams. `pet/voice_chat/` holds the voice behavior settings
   page; `pet/settings_model_api.py` assembles the 「模型与 API」 domain.
+  - `VoiceChatService` also takes `context_turns` / `context_chars` (config keys
+    `voice_chat_context_turns` default 12, `voice_chat_context_chars` default 4000),
+    `language` (`zh` default; `en`/`ja` add a spoken-language rule so replies match
+    `tts_language`), and injectable `clock`. It exposes thread-safe
+    `cancel_external(source=None)` and callback attributes `on_turn_finished_cb`
+    (once per finished/cancelled/errored turn, with source) and `on_mic_activity_cb`
+    (bool on speech start/end); `AppShell` wires these to running plugins.
+  - `resolve_tts_backend` respects `voice_chat_tts_backend_explicit` (set automatically
+    by `Config.set("voice_chat_tts_backend", ...)`): an explicit `doubao_cloud` choice
+    is never overridden by GPU recommendation + reference audio. Non-empty
+    `voice_chat_tts_model_gpt` / `voice_chat_tts_model_sovits` weight paths are applied
+    to GPT-SoVITS `/set_gpt_weights` and `/set_sovits_weights` by
+    `pet/tts/weights_sync.py::WeightSyncedTts` (voice-chat TTS helper, not a chime
+    provider — do not register it in `pet/tts/__init__.py`). `GptSovitsLocalTts` uses
+    `read1` so streaming chunks play as they arrive, and active TTS streams are closed
+    on barge-in / cancel / stop.
+  - `resolve_llm_provider` passes the chat `web_search` settings onto the voice
+    `ProviderConfig`. Mic turns inject `<time_context>` (current local time/weekday/
+    timezone and elapsed since last `created_at`) into the latest rendered user
+    message only — never into stored history or the static system prompt.
 - **Local voice components**: `pet/voice_components.py` is the single source of truth for
   readiness and installation (faster-whisper / Qwen3 models under `<data>/models/`;
   GPT-SoVITS under `<data>/packs/tts-gpt-sovits` or user-configured
   `voice_chat_tts_service_dir`). `pet/voice_component_ui.py` + `pet/voice_component_consent.py`
   render the status card, consent dialog and background install job.
 - **Chat providers**: `pet/chat/` holds the shared AI context (`ai_context`), providers,
-  model list dialog, chat windows (modern + classic style), memory, and the settings page.
-  Provider templates live in `pet/provider_templates.py` (shared with the onboarding wizard).
-  LLM keys always come from the active chat provider (or a same-endpoint provider).
+  model list dialog, chat windows (modern + classic style), memory facade, and the
+  settings page. Provider templates live in `pet/provider_templates.py` (shared with the
+  onboarding wizard). LLM keys always come from the active chat provider (or a same-endpoint
+  provider).
+  - `PromptBuilder` (`pet/chat/prompt.py`) keeps system static for prefix cache, stamps
+    historical user messages with their local send time, puts current time + recalled
+    memory in `<memory_context>` on the latest user message, and pair/alternation-trims
+    history so it never starts with an orphan assistant message. `ChatWindow` keeps the
+    built user text (with `<memory_context>`) when attaching images and resolves the
+    configured vision model for image turns.
+  - `ChatWindow` (`pet/chat/widgets.py`) persists/flushes any pending finished assistant
+    reply before starting another turn or switching sessions (idempotent by request id,
+    so completed replies cannot be dropped mid-typewriter), persists non-empty stopped
+    partials, keeps unsent drafts per session, and exposes 「重新生成」 on the last reply.
+  - `OpenAICompatibleProvider` redacts API/web-search keys from every error string and
+    logs, maps HTTP 401/403/429/5xx to actionable Chinese messages, retries transient
+    failures (429/502/503/504/network) at most twice with bounded `Retry-After` backoff
+    **only before any content/reasoning token is emitted** (cancel-aware), falls back to
+    parsing non-SSE JSON completions, and bounds the web-research planner (12s per call,
+    25s total budget; pure clock/date questions skip web research). `_urlopen` uses
+    `_SameOriginRedirectHandler` (same scheme/host/port only) and still follows system
+    proxy via `urllib` default handlers; `pet/chat/web_search.py` reuses that guarded
+    opener and refuses non-loopback plain HTTP when an API key is attached.
+- **Memory** (`pet/memory/` + `pet/chat/memory.py` facade): one SQLite DB per instance
+  (`memory[-instance].db`, WAL) isolated by `character_id`. `MemoryService`/`policy.py`
+  owns trust, sanitization/injection filtering, `UPDATE`/`SUPERSEDE` conflict supersede
+  and `enforce_entry_limits` (internal active cap 100 entries / 4000 chars; overflow is
+  **soft-archived** with `meta.evicted=True`, never deleting `manual` or `layer="user"`
+  manual entries). `ChatMemory.apply_ops` applies the same policy hygiene (auto FORGET
+  never hard-deletes manual/user-layer entries and only soft-deletes).
+  - Retrieval uses bigram-union keywords for FTS5/BM25 plus optional vector recall via
+    process-wide `pet/memory/embedding.py::shared_encoder()` (one ONNX session, cached
+    model hash, background warmup, embeddings computed outside SQLite write transactions,
+    dedup similarity against stored vectors). Chat recall receives `vector_search` via
+    `MemoryPayload.vector_search` → `PromptBuilder`; external entries are query-ranked
+    (top 3) and wrapped `<external_memory>`; danmaku `who` is kept in `meta` and rendered.
+  - `VoiceMemoryAdapter` filters non-explicit mic utterances locally
+    (`is_voice_memory_worthy`: skip questions/commands/greetings/fillers/time queries) and
+    writes survivors as `trust="derived"` facts, never `user` facts. Explicit
+    `记住偏好：/记住教训：/记住话题：/记住：` commands reuse `parse_remember_command` and
+    store `manual` entries in the mapped layer, working even with `chat_memory_auto_extract`
+    off. Switches are read from config live per call; consolidation protects
+    `manual`/`layer="user"`/pinned entries (not all `trust="user"`). Legacy `memory.json`
+    migration filters legacy `sessions*` dirs by `instance_id`.
 - Live-danmaku sources/login/policy/UI live in the private `dsh-pet-live` plugin repo; the
   public core only has generic external `TurnProposal` / `submit_external` and
   `pet/plugin_api.py` / `pet/plugin_host.py`. `pet/` also owns the pet shell
@@ -102,6 +163,31 @@ classDiagram
   sidebar domain. Plugin update source/check/update live in
   `pet/plugin_update_panel.py` (`PluginUpdatesDialog`); the 「更新」 page only
   manages app updates.
+  - TurnProposal / event / status interop: core `arbiter.coerce_proposal` accepts core
+    `TurnProposal`, `Mapping`, duck-typed objects (incl. `to_dict()`, such as
+    `pet.plugin_api.TurnProposal.to_dict()` with full `items` carrying `who`/`meta`),
+    and normalizes `deadline_ms <= 0` to `None`. `PluginVoiceProxy.cancel_external`
+    routes to `VoiceChatService.cancel_external`. `PluginHost._source_emit` coerces
+    `pet.plugin_api.InputEvent`, `Mapping`, `to_dict()` and `.text` duck objects (keeping
+    `who`/`kind`/`user_id`/`meta`) instead of rejecting foreign `InputEvent` classes;
+    `_source_status` accepts either `(state, detail)` or one mapping and stores string
+    `state` plus flattened `detail` fields; `plugin_runtime_status()` exposes normalized
+    `source` status.
+  - Lifecycle & danmaku memory: `AppShell` forwards `on_turn_finished` / `set_mic_active`
+    to running plugins from the voice service callbacks (plugin orchestrator must not
+    treat `source="mic"` turn-finished as an external slot release — that is handled by
+    `set_mic_active(False)`), `enable_plugin_feature` restarts a running plugin, and
+    `_on_plugin_event` lazily feeds `DanmakuMemorySink` (`session_id` = plugin
+    `platform:room`, gated by chat feature + `chat_memory_enabled` +
+    `chat_memory_external_write`, flushed on close).
+  - Plugin UI: `PluginCard` renders a live source-status line (`pluginSourceStatus_<id>`)
+    refreshed in place on timer; `PluginSettingsDialog` shows source status + latest
+    diagnostic at top and polls `action_status` every 1.5s while visible. Declarative
+    `apply` returning `{"ok": False, "message": ...}` rolls back with a humanized message
+    (no exception class names). Plugin packages are only loaded from
+    `default_plugins_dir()/<id>/<version>` after Ed25519 + SHA-256 verification; same
+    version re-install requires `force=True` or a version bump, and plugin changes take
+    effect after restarting the plugin/app.
 - `python -m pet` enters through `pet/__main__.py`; `PetApp` owns application services,
   `PetWindow` owns legacy interactive pet behavior, `MovieLibrary` owns animation media.
   Keep Qt objects on their owning thread and communicate across threads with queued signals.
@@ -140,15 +226,20 @@ classDiagram
    3000ms; gifts/guards/superchats pass at full relevance.
 4. **Barge-in**: energy threshold ×3 during playback, 200ms consecutive, 300ms tail guard;
    interrupt does `gen++` → cancel turn → reset player → asynchronously re-arm ASR.
-5. **Multi-turn context**: in-memory rolling window 12 turns / 2000 chars, pair-trimmed;
-   only **spoken** text enters history; persona system prompt stays first.
+5. **Multi-turn context**: in-memory rolling window (default 12 turns / 4000 chars,
+   pair-trimmed keeping newest pair); per-entry timestamp, source/trust and speaker label
+   preserved and surfaced to the model alongside current time; only **spoken** text enters
+   history; persona system prompt stays first.
 6. **Master volume**: `pet_volume` (0–100) scales PCM samples in `StreamPlayer`; never
    touches system volume.
-7. **External services**: an already-running GPT-SoVITS local service is a client target only —
-   never take over, never kill unless this process started it. `bit` CLI is referenced, never
-   bundled, installed or logged out.
-8. **Secrets**: Doubao/LLM keys and danmaku cookies live in keyring only — never in
-   `config.json`, never in logs.
+7. **External services**: an already-running GPT-SoVITS or `douyinLive` service is a client
+   target only — never take over, never kill unless this process started it (`stop_owned`
+   stops owned instances only). `bit` CLI and `douyinLive` packages are never bundled and
+   never installed or logged out automatically; installs run only on explicit user-clicked
+   plugin action buttons in background threads with visible progress.
+8. **Secrets**: Doubao/LLM/search API keys and danmaku cookies live in keyring only — never in
+   `config.json`, never in logs; keys are redacted from surfaced provider errors and are
+   never forwarded across cross-origin or protocol-downgrade redirects.
 9. **Languages**: the product supports only Chinese / English / Japanese (Doubao cloud ASR
    supports Chinese / English). Options come from `realtime_voice_chat/language_options.py`.
 

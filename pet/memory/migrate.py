@@ -95,8 +95,26 @@ class MigrationReport:
         return [result.path for result in self.results]
 
 
-def discover_legacy_files(config_dir: str | Path) -> list[LegacyFile]:
-    """按稳定顺序发现待迁移旧文件。"""
+def _matches_instance_dir_name(name: str, instance_id: str | None) -> bool:
+    if instance_id is None:
+        return name == "sessions" or name.startswith("sessions-")
+    identity = str(instance_id or "").strip()
+    if identity in ("", "slot-0"):
+        return name in ("sessions", "sessions-slot-0")
+    return name == f"sessions-{identity}"
+
+
+def discover_legacy_files(
+    config_dir: str | Path,
+    *,
+    instance_id: str | None = None,
+) -> list[LegacyFile]:
+    """按稳定顺序发现待迁移旧文件。
+
+    ``instance_id=None`` 保持旧的「全部 sessions* 目录」发现口径；显式传实例 id
+    时只扫描该实例自己的 sessions 目录（主实例兼容 sessions 与 sessions-slot-0），
+    避免多实例首启动把其他实例的旧文件迁走并改名。
+    """
     root = Path(config_dir)
     found: list[LegacyFile] = []
     if not root.is_dir():
@@ -112,7 +130,7 @@ def discover_legacy_files(config_dir: str | Path) -> list[LegacyFile]:
         except OSError:
             continue
         name = child.name
-        if name != "sessions" and not name.startswith("sessions-"):
+        if not _matches_instance_dir_name(name, instance_id):
             continue
         try:
             char_dirs = sorted(child.iterdir(), key=lambda item: item.name)
@@ -127,12 +145,17 @@ def discover_legacy_files(config_dir: str | Path) -> list[LegacyFile]:
                     found.append(LegacyFile("chat", memory_file, char_dir.name))
             except OSError:
                 continue
+    include_proactive = (
+        instance_id is None
+        or str(instance_id or "").strip() in ("", "slot-0")
+    )
     proactive = root / "proactive_screen_memory.json"
-    try:
-        if proactive.is_file():
-            found.append(LegacyFile("proactive", proactive, ""))
-    except OSError:
-        pass
+    if include_proactive:
+        try:
+            if proactive.is_file():
+                found.append(LegacyFile("proactive", proactive, ""))
+        except OSError:
+            pass
     return found
 
 
@@ -386,14 +409,21 @@ def migrate(
     db_path: str | Path | None = None,
     *,
     store: MemoryStore | None = None,
-    instance_id: str = "",
+    instance_id: str | None = None,
     rename: bool = True,
     clock: Callable[[], Any] | None = None,
     network_check: Callable[[str | Path], bool] | None = None,
     enable_fts: bool | None = None,
 ) -> MigrationReport:
-    """把 config_dir 下旧 JSON 记忆幂等迁入 SQLite。"""
-    legacy_files = discover_legacy_files(config_dir)
+    """把 config_dir 下旧 JSON 记忆幂等迁入 SQLite。
+
+    ``instance_id=None``（缺省）扫描全部 sessions* 目录；显式传入实例 id 时只迁移
+    该实例对应的旧文件，避免多实例互相抢迁/改名。
+    """
+    legacy_files = discover_legacy_files(
+        config_dir,
+        instance_id=instance_id,
+    )
     owns_store = store is None
     active_store = store
     if active_store is None:

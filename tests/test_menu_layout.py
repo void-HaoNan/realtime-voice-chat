@@ -262,7 +262,8 @@ def test_menu_editor_customizes_alias_icon_separator_and_shows_runtime_state():
     ]
     quick_launch = editor.item_for_action("quick_launch")
     assert quick_launch is not None
-    assert quick_launch.text(1) == "已停用"
+    assert quick_launch.text(1) == "停用"
+    assert "快捷启动" in quick_launch.toolTip(1)
     assert quick_launch.flags() & __import__("PySide6").QtCore.Qt.ItemFlag.ItemIsEnabled
 
     editor.set_item_alias("chat", "和鲸鱼聊聊")
@@ -681,7 +682,7 @@ def test_settings_menu_editor_commits_visibility_draft(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
     config = Config(tmp_path)
-    dialog = ModernSettingsDialog(config, include_ai=False)
+    dialog = ModernSettingsDialog(config, include_ai=True)
 
     sidebar_labels = [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())]
     assert "菜单" in sidebar_labels
@@ -749,9 +750,9 @@ def test_menu_editor_reorders_and_promotes_actions_with_button_controls():
     app.processEvents()
 
 
-def test_menu_editor_reset_restores_the_versioned_default():
+def test_menu_editor_reset_restores_the_versioned_default(monkeypatch):
     from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
 
     from pet.modern_settings_dialog import MenuLayoutEditor
 
@@ -762,6 +763,17 @@ def test_menu_editor_reset_restores_the_versioned_default():
     editor.move_menu.aboutToShow.emit()
     next(action for action in editor.move_menu.actions() if action.data() == "__root__").trigger()
 
+    # 菜单动作带确认：取消时不改动；选「是」才恢复默认
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Cancel,
+    )
+    editor.reset_action.trigger()
+    assert editor.item_for_action("chat").checkState(0) == Qt.CheckState.Unchecked
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+    )
     editor.reset_action.trigger()
 
     assert editor.value()["nodes"] == load_default_menu_layout()["nodes"]
@@ -1377,8 +1389,8 @@ def test_runtime_toggles_refresh_menu_status_without_rewriting_tree(tmp_path, mo
     dialog.quick_launch_editor._sync_content_height()
     app.processEvents()
 
-    assert dialog.menu_layout_editor.item_for_action("ojingjing").text(1) == "已停用"
-    assert dialog.menu_layout_editor.item_for_action("quick_launch").text(1) == "已停用"
+    assert dialog.menu_layout_editor.item_for_action("ojingjing").text(1) == "停用"
+    assert dialog.menu_layout_editor.item_for_action("quick_launch").text(1) == "停用"
     assert dialog.menu_layout_editor.value()["nodes"] == before
     dialog.reject()
     app.processEvents()
@@ -2004,10 +2016,9 @@ def test_menu_editor_uses_settings_cards_instead_of_native_table_chrome():
     assert editor.tree.objectName() == "menuLayoutTree"
     assert editor.tree.uniformRowHeights()
     assert editor.tree.indentation() == 18
-    assert all(
-        editor.tree.header().sectionResizeMode(column) == QHeaderView.ResizeMode.Interactive
-        for column in range(3)
-    )
+    assert editor.tree.header().sectionResizeMode(0) == QHeaderView.ResizeMode.Interactive
+    assert editor.tree.header().sectionResizeMode(1) == QHeaderView.ResizeMode.ResizeToContents
+    assert editor.tree.header().sectionResizeMode(2) == QHeaderView.ResizeMode.Interactive
     assert not editor.tree.header().stretchLastSection()
     assert editor.tree.columnWidth(2) == 92
     assert editor.preview.header().isHidden()
@@ -2151,10 +2162,10 @@ def test_compact_settings_menu_action_bar_fits_scroll_viewport(tmp_path, monkeyp
     app.processEvents()
 
 
-def test_menu_editor_retains_but_marks_platform_unavailable_action(tmp_path, monkeypatch):
+def test_menu_editor_removes_platform_unavailable_action(tmp_path, monkeypatch):
+    """平台不可用的动作从编辑器里清干净（不再灰着显示/写回）。"""
     import sys
 
-    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
     from pet import modern_settings_dialog as settings_mod
@@ -2166,11 +2177,7 @@ def test_menu_editor_retains_but_marks_platform_unavailable_action(tmp_path, mon
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(settings_mod.autostart_mod, "is_enabled", lambda: False)
     dialog = ModernSettingsDialog(Config(tmp_path), include_ai=True)
-    item = dialog.menu_layout_editor.item_for_action("proactive_screen")
-
-    assert item is not None
-    assert item.text(1) == "此平台不可用"
-    assert not item.flags() & Qt.ItemFlag.ItemIsEnabled
+    assert dialog.menu_layout_editor.item_for_action("proactive_screen") is None
     assert "主动识屏" not in [
         dialog.menu_layout_editor.preview.topLevelItem(i).text(0)
         for i in range(dialog.menu_layout_editor.preview.topLevelItemCount())
@@ -2488,10 +2495,9 @@ def test_menu_editor_header_columns_are_user_resizable():
     app.processEvents()
 
     header = editor.tree.header()
-    assert all(
-        header.sectionResizeMode(index) == QHeaderView.ResizeMode.Interactive
-        for index in range(3)
-    )
+    assert header.sectionResizeMode(0) == QHeaderView.ResizeMode.Interactive
+    assert header.sectionResizeMode(1) == QHeaderView.ResizeMode.ResizeToContents
+    assert header.sectionResizeMode(2) == QHeaderView.ResizeMode.Interactive
     assert not header.sectionsMovable()
     original = editor.tree.columnWidth(0)
     header.resizeSection(0, original + 48)

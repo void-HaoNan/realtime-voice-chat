@@ -688,16 +688,48 @@ class TurnProposal:
     def __post_init__(self) -> None:
         if not isinstance(self.items, tuple):
             object.__setattr__(self, "items", tuple(self.items or ()))
+        raw_bubble = self.bubble
+        if not isinstance(raw_bubble, bool):
+            text = str(raw_bubble or "").strip()
+            object.__setattr__(self, "bubble", bool(text))
+            if text and not str(self.display_prefix or "").strip():
+                object.__setattr__(self, "display_prefix", text)
+
+    @staticmethod
+    def _item_to_dict(item: Any) -> dict:
+        if isinstance(item, Mapping):
+            data = dict(item)
+        elif callable(getattr(item, "to_dict", None)):
+            data = dict(item.to_dict())
+        else:
+            data = {}
+            for name in ("text", "who", "kind", "user_id", "native_id", "tier",
+                         "speak", "ts_ms", "source", "room", "meta"):
+                if hasattr(item, name):
+                    data[name] = getattr(item, name)
+        meta = data.get("meta")
+        meta_dict = dict(meta) if isinstance(meta, Mapping) else {}
+        who = str(data.get("who") or meta_dict.get("who") or "" or "")
+        data["who"] = who
+        if who:
+            meta_dict["who"] = who
+        data["text"] = str(data.get("text") or "")
+        kind = str(data.get("kind") or meta_dict.get("kind") or "").strip()
+        if kind:
+            data["kind"] = kind
+            meta_dict.setdefault("kind", kind)
+        data["meta"] = meta_dict
+        return data
 
     def to_dict(self) -> dict:
         return {
             "source": self.source,
             "tier": self.tier,
-            "items": list(self.items),
+            "items": [self._item_to_dict(item) for item in self.items],
             "prompt": self.prompt,
-            "speak": self.speak,
-            "bubble": self.bubble,
-            "display_prefix": self.display_prefix,
+            "speak": bool(self.speak),
+            "bubble": bool(self.bubble),
+            "display_prefix": str(self.display_prefix or ""),
             "created_ms": self.created_ms,
             "deadline_ms": self.deadline_ms,
         }
@@ -1144,8 +1176,9 @@ class PluginMetrics:
 class PluginVoiceProxy:
     """voice.submit(proposal) 入口：只提交提案，不直接触碰 TTS/播放器。"""
 
-    def __init__(self, ctx: "PluginContext"):
+    def __init__(self, ctx: "PluginContext", cancel_handler: Callable | None = None):
         self._ctx = ctx
+        self._cancel_handler = cancel_handler
 
     def submit(self, proposal: TurnProposal) -> bool:
         if not self._ctx._ensure_open():
@@ -1163,6 +1196,27 @@ class PluginVoiceProxy:
             self._ctx._note_diagnostic("submit_error", f"提交语音回合提案失败：{exc}")
             return False
 
+    def cancel_external(self, source: str | None = None) -> bool:
+        """请求宿主取消当前外部回合（麦克风抢占 / 插件级取消）。"""
+        if not self._ctx._ensure_open():
+            return False
+        if not self._ctx.has_capability(Capability.VOICE_EXTERNAL_INPUT):
+            self._ctx._note_disabled(Capability.VOICE_EXTERNAL_INPUT, "voice.cancel_external")
+            return False
+        handler = self._cancel_handler
+        if not callable(handler):
+            return False
+        try:
+            try:
+                result = handler(source)
+            except TypeError:
+                result = handler()
+            return True if result is None else bool(result)
+        except Exception as exc:  # noqa: BLE001
+            self._ctx.log.exception("取消外部语音回合失败")
+            self._ctx._note_diagnostic("cancel_error", f"取消外部语音回合失败：{exc}")
+            return False
+
 
 class PluginContext:
     """插件访问宿主的唯一入口（由宿主构造并注入 ``start(ctx)``）。"""
@@ -1178,6 +1232,7 @@ class PluginContext:
         plugin_data_dir: str | None = None,
         legacy_config: Any = None,
         feature_checker: Callable[[str], bool] | None = None,
+        cancel_handler: Callable | None = None,
     ):
         self.plugin_id = plugin_id
         self.manifest = manifest
@@ -1193,7 +1248,7 @@ class PluginContext:
         self.config = PluginConfigNamespace(self)
         self.keyring = PluginKeyringNamespace(self)
         self.metrics = PluginMetrics(self)
-        self.voice = PluginVoiceProxy(self)
+        self.voice = PluginVoiceProxy(self, cancel_handler=cancel_handler)
 
     @property
     def secrets(self) -> PluginKeyringNamespace:

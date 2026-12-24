@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
 )
@@ -115,7 +118,7 @@ class VoiceFallbackDialog(QDialog):
         self.title_label.setObjectName("voiceFallbackTitle")
         root.addWidget(self.title_label)
 
-        self.message_label = QLabel("", self)
+        self.message_label = QLabel("")
         self.message_label.setObjectName("voiceFallbackMessage")
         self.message_label.setWordWrap(True)
         self.message_label.setAlignment(
@@ -123,9 +126,22 @@ class VoiceFallbackDialog(QDialog):
         self.message_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         self.message_label.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        self.message_label.setMaximumHeight(220)
-        root.addWidget(self.message_label, 1)
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        # 长文案不再被 220px 高度硬裁：放进滚动区，短文案按内容自适应（不出滚动条），
+        # 长文案可滚动读完；最大高度随可用屏幕收缩。
+        self.message_scroll = QScrollArea(self)
+        self.message_scroll.setObjectName("voiceFallbackMessageScroll")
+        self.message_scroll.setWidgetResizable(True)
+        self.message_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.message_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.message_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.message_scroll.setStyleSheet(
+            "QScrollArea#voiceFallbackMessageScroll { background: transparent; border: none; }"
+            "QScrollArea#voiceFallbackMessageScroll > QWidget > QWidget { background: transparent; }")
+        self.message_scroll.setWidget(self.message_label)
+        root.addWidget(self.message_scroll, 1)
 
         footer = QHBoxLayout()
         footer.setSpacing(8)
@@ -147,12 +163,55 @@ class VoiceFallbackDialog(QDialog):
         footer.addWidget(self.switch_cloud_button)
         root.addLayout(footer)
 
+    def _message_max_height(self) -> int:
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            return max(160, min(380, int(available.height() * 0.45)))
+        return 380
+
+    def _sync_message_height(self) -> None:
+        """按当前宽度量文案所需高度：短文案贴内容高（无滚动条），长文案封顶可滚。"""
+        if not hasattr(self, "message_scroll"):
+            return
+        text = self.message_label.text()
+        if not text:
+            self.message_scroll.setFixedHeight(0)
+            return
+        width = max(520, self.width())
+        max_h = self._message_max_height()
+        need = 0
+        metrics = self.message_label.fontMetrics()
+        for _pass in range(2):
+            with_bar = need > max_h
+            content_w = max(120, width - 44 - 24 - 2 - (16 if with_bar else 0))
+            bounds = metrics.boundingRect(
+                QRect(0, 0, content_w, 100000),
+                int(Qt.TextFlag.TextWordWrap),
+                text,
+            )
+            text_h = bounds.height()
+            need = int(text_h) + 34
+        self.message_label.setMinimumHeight(need)
+        self.message_scroll.setFixedHeight(min(need, max_h))
+
     def update_prompt(self, prompt):
         self.prompt = prompt
         message = _prompt_message(prompt) or (
             "本地语音服务当前不可用。是否切换到豆包云，或重试本地语音服务？")
         self.message_label.setText(message)
+        self._sync_message_height()
         self.adjustSize()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        if getattr(self, "_syncing_message", False):
+            return
+        self._syncing_message = True
+        try:
+            self._sync_message_height()
+        finally:
+            self._syncing_message = False
 
     def _invoke(self, callback, label: str):
         if not callable(callback):

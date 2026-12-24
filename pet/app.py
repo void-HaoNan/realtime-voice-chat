@@ -2043,12 +2043,40 @@ class AppShell:
         service = getattr(self, "voice_chat_service", None)
         submit = getattr(service, "submit_external", None)
         if not callable(submit):
+            self._warn_plugin_proposal("插件弹幕提案未投递：语音对话未开启", state="no_service")
             return False
         try:
-            return bool(submit(proposal))
+            result = bool(submit(proposal))
         except Exception:
             logging.exception("提交外部语音回合失败")
+            self._warn_plugin_proposal("插件弹幕提案未投递：提交异常", state="error")
             return False
+        if not result:
+            self._warn_plugin_proposal(
+                "插件弹幕提案未投递：语音对话未就绪或宿主拒绝", state="rejected")
+        else:
+            self._plugin_proposal_warn_state = None
+            self._plugin_proposal_warn_at = 0.0
+        return result
+
+    def _warn_plugin_proposal(self, message: str, *, state: str = "") -> None:
+        """插件提案投递失败日志：同一状态 30 秒内最多记一次，避免逐批刷屏。"""
+        state_key = str(state or message)
+        now = time.monotonic()
+        last_state = getattr(self, "_plugin_proposal_warn_state", None)
+        last_at = float(getattr(self, "_plugin_proposal_warn_at", 0.0) or 0.0)
+        if last_state == state_key and now - last_at < 30.0:
+            return
+        self._plugin_proposal_warn_state = state_key
+        self._plugin_proposal_warn_at = now
+        log_fn = getattr(self, "_log", None)
+        if callable(log_fn):
+            try:
+                log_fn(message)
+                return
+            except Exception:
+                pass
+        logging.getLogger("dsh-pet-standalone").warning("%s", message)
 
     def _voice_chat_log(self, message: str) -> None:
         """服务日志缝（服务默认 ``print``；宿主统一落 logging）。"""
@@ -2118,6 +2146,7 @@ class AppShell:
                 on_proposal=self._on_plugin_proposal,
                 on_event=self._on_plugin_event,
                 on_source_status=self._on_plugin_source_status,
+                on_cancel=self._on_plugin_cancel,
             )
             kwargs["legacy_config"] = provider
             host = PluginHost(**kwargs)
@@ -2137,16 +2166,159 @@ class AppShell:
         """插件外部回合提案：转发到当前语音服务；服务未启动/无窗口返回 False。"""
         service = getattr(self, "voice_chat_service", None)
         if service is None:
+            self._warn_plugin_proposal("插件弹幕提案未投递：语音对话未开启", state="no_service")
             return False
         if getattr(self, "_voice_chat_started", None) is False:
+            self._warn_plugin_proposal("插件弹幕提案未投递：语音对话未启动", state="not_started")
             return False
         return self._voice_chat_submit_external(proposal)
+
+    def _on_plugin_cancel(self, plugin_id, source=None) -> bool:
+        """插件请求取消外部回合（麦克风抢占/插件级取消）：转发到语音服务。"""
+        service = getattr(self, "voice_chat_service", None)
+        cancel = getattr(service, "cancel_external", None)
+        if not callable(cancel):
+            return False
+        try:
+            try:
+                result = cancel(source)
+            except TypeError:
+                result = cancel()
+        except Exception:
+            logging.exception("取消外部语音回合失败：%s", plugin_id)
+            return False
+        return True if result is None else bool(result)
 
     def _on_plugin_event(self, plugin_id, event) -> None:
         try:
             logging.debug("插件事件（%s）：%s", plugin_id, event)
         except Exception:
             pass
+        try:
+            self._ingest_plugin_danmaku_memory(plugin_id, event)
+        except Exception:
+            logging.debug("弹幕记忆写入失败（%s）", plugin_id, exc_info=True)
+
+    def _ingest_plugin_danmaku_memory(self, plugin_id, event) -> None:
+        """插件事件 → DanmakuMemorySink（懒单例；受记忆总开关与外部写入开关约束）。"""
+        if not getattr(self, "_enable_chat", True):
+            return
+        try:
+            if not feature_activation_mod.is_active("chat"):
+                return
+        except Exception:
+            return
+        try:
+            from .memory.sinks import memory_external_write_enabled
+        except Exception:
+            return
+        if not memory_external_write_enabled(self.config):
+            return
+        mapping = self._danmaku_event_mapping(plugin_id, event)
+        if mapping is None:
+            return
+        sink = self._ensure_danmaku_memory_sink(str(mapping.get("session_id") or plugin_id))
+        if sink is None:
+            return
+        try:
+            sink.ingest(mapping)
+        except Exception:
+            logging.warning("弹幕记忆写入失败：%s", plugin_id, exc_info=True)
+
+    def _danmaku_event_mapping(self, plugin_id, event) -> dict | None:
+        if event is None:
+            return None
+        kind_raw = str(getattr(event, "kind", "") or "message").strip().lower()
+        kind_map = {
+            "message": "chat", "danmaku": "chat", "chat": "chat",
+            "superchat": "superchat", "super_chat": "superchat",
+            "醒目留言": "superchat", "gift": "gift", "guard": "guard",
+        }
+        kind = kind_map.get(kind_raw, kind_raw)
+        if kind not in ("chat", "superchat", "gift", "guard"):
+            return None
+        text_value = str(getattr(event, "text", "") or "").strip()
+        meta = getattr(event, "meta", None)
+        meta = dict(meta) if isinstance(meta, dict) else {}
+        who = str(getattr(event, "who", "") or meta.get("who") or "").strip()
+        user_id = str(getattr(event, "user_id", "") or meta.get("user_id") or "").strip()
+        if not text_value and not meta.get("gift") and not who:
+            return None
+        session_id = self._plugin_danmaku_session_id(plugin_id)
+        mapping = {
+            "type": kind,
+            "kind": kind,
+            "text": text_value,
+            "source": str(getattr(event, "source", "") or meta.get("platform") or ""),
+            "who": who,
+            "user": who,
+            "nickname": who,
+            "user_id": user_id,
+            "native_id": str(getattr(event, "native_id", "") or ""),
+            "session_id": session_id,
+            "ts": float(getattr(event, "ts", 0.0) or 0.0),
+            "room": str(meta.get("room") or ""),
+        }
+        for key in ("gift", "gift_name", "count", "guard_level"):
+            if meta.get(key) is not None:
+                mapping[key] = meta[key]
+        return mapping
+
+    def _plugin_danmaku_session_id(self, plugin_id: str) -> str:
+        """从插件运行设置推导稳定的弹幕场次标识（平台:房间），失败回退插件 id。"""
+        values: dict = {}
+        try:
+            for domain in self.plugin_settings_domains():
+                if str(getattr(domain, "plugin_id", "") or "") != str(plugin_id or ""):
+                    continue
+                getter = getattr(domain, "values", None)
+                if callable(getter):
+                    snapshot = getter()
+                    if isinstance(snapshot, dict) and snapshot:
+                        values = snapshot
+                        break
+        except Exception:
+            values = {}
+        platform = str(values.get("platform") or "").strip()
+        room = str(
+            values.get("bili_room_id") or values.get("douyin_live_id")
+            or values.get("room_id") or "").strip()
+        if platform and room:
+            return f"{platform}:{room}"
+        return str(plugin_id or "danmaku")
+
+    def _ensure_danmaku_memory_sink(self, session_id: str):
+        key = str(session_id or "danmaku")
+        sink = getattr(self, "_danmaku_memory_sink", None)
+        if sink is not None and getattr(self, "_danmaku_memory_sink_key", None) == key:
+            return sink
+        if sink is not None:
+            try:
+                sink.close()
+            except Exception:
+                pass
+        try:
+            from .memory.sinks import DanmakuMemorySink
+            sink = DanmakuMemorySink(self.config, session_id=key)
+        except Exception:
+            logging.warning("创建弹幕记忆 sink 失败", exc_info=True)
+            self._danmaku_memory_sink = None
+            self._danmaku_memory_sink_key = None
+            return None
+        self._danmaku_memory_sink = sink
+        self._danmaku_memory_sink_key = key
+        return sink
+
+    def _close_danmaku_memory_sink(self) -> None:
+        sink = getattr(self, "_danmaku_memory_sink", None)
+        self._danmaku_memory_sink = None
+        self._danmaku_memory_sink_key = None
+        if sink is None:
+            return
+        try:
+            sink.close()
+        except Exception:
+            logging.debug("关闭弹幕记忆 sink 失败", exc_info=True)
 
     def _on_plugin_source_status(self, plugin_id, state, detail=None) -> None:
         try:
@@ -2253,7 +2425,21 @@ class AppShell:
             setter = getattr(host, "set_feature_enabled", None) or getattr(host, "enable_feature", None)
             if not callable(setter):
                 return False
-            return bool(setter(plugin_id, feature_id, bool(enabled)))
+            ok = bool(setter(plugin_id, feature_id, bool(enabled)))
+            if ok:
+                try:
+                    running = getattr(host, "is_running", None)
+                    is_running = bool(running(plugin_id)) if callable(running) else False
+                except Exception:
+                    is_running = False
+                if is_running:
+                    restart = getattr(host, "restart_plugin", None)
+                    if callable(restart):
+                        try:
+                            restart(plugin_id)
+                        except Exception:
+                            logging.exception("功能开关变化后重启插件失败：%s", plugin_id)
+            return ok
         except Exception:
             logging.exception("设置插件功能开关失败：%s/%s", plugin_id, feature_id)
             return False
@@ -2552,6 +2738,72 @@ class AppShell:
         if hasattr(service, "on_error"):
             # 服务错误可见（ASR/LLM/TTS/采集失败不再只进日志）：通知带「去设置」出路
             service.on_error = self._voice_chat_error_notify
+        if hasattr(service, "on_turn_finished_cb"):
+            # 外部回合结束/取消/出错：通知插件编排器释放活动回合占位
+            service.on_turn_finished_cb = self._on_voice_turn_finished
+        if hasattr(service, "on_mic_activity_cb"):
+            # 麦克风起止：通知插件编排器暂停/恢复弹幕回合（麦克风绝对优先）
+            service.on_mic_activity_cb = self._on_voice_mic_activity
+
+    def _plugin_instances(self) -> list:
+        host = getattr(self, "plugin_host", None)
+        if host is None:
+            return []
+        plugins = []
+        try:
+            ids = host.plugin_ids() if callable(getattr(host, "plugin_ids", None)) else []
+        except Exception:
+            ids = []
+        for pid in list(ids or []):
+            try:
+                record = host.get_record(pid)
+                plugin = getattr(getattr(record, "runtime", None), "plugin", None)
+            except Exception:
+                plugin = None
+            if plugin is not None:
+                plugins.append(plugin)
+        return plugins
+
+    def _on_voice_turn_finished(self, source=None) -> None:
+        """语音服务外部回合结束回调：通知运行中的插件编排器释放活动状态。"""
+        for plugin in self._plugin_instances():
+            method = getattr(plugin, "on_turn_finished", None)
+            if not callable(method):
+                method = getattr(plugin, "notify_turn_finished", None)
+            if not callable(method):
+                continue
+            try:
+                if source is None:
+                    method()
+                else:
+                    try:
+                        method(source)
+                    except TypeError:
+                        method()
+            except Exception:
+                logging.debug("通知插件回合结束失败", exc_info=True)
+
+    def _on_voice_mic_activity(self, active: bool) -> None:
+        """语音服务麦克风起止回调：通知运行中的插件编排器（弹幕让位麦克风）。"""
+        for plugin in self._plugin_instances():
+            method = getattr(plugin, "set_mic_active", None)
+            if not callable(method):
+                method = getattr(plugin, "on_mic_active", None)
+            if not callable(method):
+                continue
+            try:
+                method(bool(active))
+            except Exception:
+                logging.debug("通知插件麦克风状态失败", exc_info=True)
+
+    def _voice_error_settings_page(self, source: str, text: str) -> str:
+        lower = str(text or "").lower()
+        if source in ("asr", "tts", "llm"):
+            return "models"
+        if any(key in lower for key in (
+                "api key", "密钥", "模型", "缺少", "未安装", "不可用")):
+            return "models"
+        return "voice_chat"
 
     def _voice_chat_error_notify(self, source: str, message: str) -> None:
         """服务错误友好通知：来源标签 + 主句 + 「去设置」点击出路（复用 on_click）。"""
@@ -2561,8 +2813,9 @@ class AppShell:
         notify = getattr(self, "system_notify", None)
         if callable(notify) and bool(self.config.get("system_notifications_enabled", True)):
             try:
+                page = self._voice_error_settings_page(source, str(message or ""))
                 notify(f"{label}出问题", str(message or "请检查语音设置"),
-                       on_click=self._open_voice_chat_settings)
+                       on_click=lambda _page=page: self._open_voice_settings_page(_page))
             except Exception:
                 logging.exception("语音服务错误通知失败")
         logging.warning("[voice-error/%s] %s", source, message)
@@ -2572,8 +2825,9 @@ class AppShell:
                 self._maybe_schedule_voice_fallback_dialog(error_text=text)
             except Exception:
                 logging.exception("收集本地语音回退候选失败")
-        if any(key in text for key in (
-                "缺少", "密钥", "API Key", "未启动", "未安装", "不可用", "模型未")):
+        lower = text.lower()
+        if any(key in lower for key in (
+                "缺少", "密钥", "api key", "未启动", "未安装", "不可用", "模型未")):
             self._schedule_voice_setup_dialog()
 
     def _open_voice_chat_settings(self) -> None:
@@ -2727,6 +2981,34 @@ class AppShell:
                 dialog.close()
             except Exception:
                 logging.debug("关闭语音配置弹窗失败", exc_info=True)
+
+    def _refresh_voice_setup_dialog_if_open(self) -> None:
+        """设置保存/配置收敛后刷新仍打开的语音缺项弹窗（无缺项则关闭）。"""
+        dialog = getattr(self, "_voice_setup_dialog", None)
+        if dialog is None:
+            return
+        try:
+            valid = bool(shiboken6.isValid(dialog))
+        except Exception:
+            valid = True
+        if not valid:
+            self._voice_setup_dialog = None
+            return
+        try:
+            if not dialog.isVisible():
+                return
+        except Exception:
+            return
+        issues = self._collect_voice_setup_issues()
+        if not issues:
+            self._close_voice_setup_dialog()
+            return
+        updater = getattr(dialog, "update_issues", None)
+        if callable(updater):
+            try:
+                updater(issues)
+            except Exception:
+                logging.debug("刷新语音配置弹窗失败", exc_info=True)
 
     # ------------------------------------------------------------ 本地语音回退（Q10 B / Q12 A）
     def _apply_voice_config_updates(self, updates) -> bool:
@@ -3472,6 +3754,10 @@ class AppShell:
             rms,
             _int("voice_chat_input_device", -1),
             _int("voice_chat_output_device", -1),
+            _int("voice_chat_context_turns", 12),
+            _int("voice_chat_context_chars", 2000),
+            bool(self.config.get("voice_chat_memory_enabled", True)),
+            bool(self.config.get("memory_semantic_enabled", True)),
             persona,
             provider_sig,
             persona_sig,
@@ -3515,6 +3801,7 @@ class AppShell:
                 return
             if getattr(self, "voice_chat_service", None) is not service:
                 self.voice_chat_service = service
+            self._wire_voice_chat_callbacks(service)
             if getattr(self, "_voice_chat_config_sig", None) is None:
                 self._voice_chat_config_sig = signature
             if not getattr(self, "_voice_chat_started", False):
@@ -3587,6 +3874,10 @@ class AppShell:
                 self._start_voice_startup_orchestrator()
             except Exception:
                 logging.exception("运行期语音服务启动后拉起进度气泡失败")
+        try:
+            self._refresh_voice_setup_dialog_if_open()
+        except Exception:
+            logging.debug("刷新语音配置弹窗失败", exc_info=True)
 
     # ------------------------------------------------------------ 主音量（pet_volume）
     def set_pet_volume(self, value) -> None:
@@ -5135,6 +5426,7 @@ class AppShell:
         self._run_exit_step("收口启动编排器", self._teardown_voice_startup_orchestrator)
         self._run_exit_step("关闭语音配置弹窗", self._close_voice_setup_dialog)
         self._run_exit_step("关闭语音回退弹窗", self._close_voice_fallback_dialog)
+        self._run_exit_step("收口弹幕记忆", self._close_danmaku_memory_sink)
         # 本地合成/识别服务随桌宠退出（仅本进程自拉起的；用户自启的不接管不杀）。
         self._run_exit_step(
             "停止本地 TTS 服务",
@@ -5442,6 +5734,12 @@ class AppShell:
                         close_fallback()
                     except Exception:
                         logging.debug("测试收口本地语音回退弹窗失败", exc_info=True)
+                close_danmaku_memory = getattr(shell, "_close_danmaku_memory_sink", None)
+                if callable(close_danmaku_memory):
+                    try:
+                        close_danmaku_memory()
+                    except Exception:
+                        logging.debug("测试收口弹幕记忆失败", exc_info=True)
                 if getattr(shell, "instance", None) is not None:
                     win = getattr(shell.instance, "win", None)
                     lib = getattr(win, "lib", None)

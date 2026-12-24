@@ -406,12 +406,23 @@ def _normalize_danmaku_event(event: Any) -> dict[str, Any] | None:
     item = dict(event)
     if not kind:
         return None
-    if not any(
-        item.get(key)
-        for key in ("user_id", "uid", "user", "nickname", "nick")
-    ):
-        who = str(item.get("who") or "").strip()
-        if who:
+    who = str(
+        item.get("who") or item.get("speaker") or item.get("nickname")
+        or item.get("nick") or ""
+    ).strip()
+    if not who:
+        for key in ("user_id", "uid", "user"):
+            value = str(item.get(key) or "").strip()
+            if value:
+                who = value
+                break
+    if who:
+        item.setdefault("who", who)
+        item["speaker"] = who
+        if not any(
+            item.get(key)
+            for key in ("user_id", "uid", "user", "nickname", "nick")
+        ):
             item["user"] = who
     if kind in ("gift", "guard") and not item.get("kind"):
         item["kind"] = kind

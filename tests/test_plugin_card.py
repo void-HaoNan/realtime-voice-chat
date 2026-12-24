@@ -400,3 +400,40 @@ def test_card_geometry_fits_narrow_column_without_clipping():
             card.close()
             card.deleteLater()
         app.processEvents()
+
+
+def test_card_source_status_line_renders_tones_and_updates_without_rebuild():
+    app = _qapp()
+    card = PluginCard(
+        _status(),
+        runtime={"source": {"state": "running", "connected": True,
+                            "platform": "bili", "room": "12345"}},
+    )
+    try:
+        label = card.findChild(QLabel, "pluginSourceStatus_dsh-pet-live")
+        assert label is not None
+        assert not label.isHidden()
+        assert "已连接" in label.text() and "B站" in label.text() and "12345" in label.text()
+        assert label.property("tone") == "ok"
+
+        assert card.update_source_status({"source": {
+            "state": "reconnecting", "connected": False, "error": "网络断开",
+            "reconnects": 3}}) is True
+        assert "重连中" in label.text() and "第 3 次" in label.text()
+        assert label.property("tone") == "warn"
+
+        assert card.update_source_status({"source": {
+            "state": "error", "connected": False,
+            "error": "Cookie 已失效，请重新扫码登录"}}) is True
+        assert "Cookie 已失效" in label.text()
+        assert label.property("tone") == "error"
+        assert card.update_source_status({"source": {
+            "state": "error", "connected": False,
+            "error": "Cookie 已失效，请重新扫码登录"}}) is False
+
+        assert card.update_source_status({"source": {"state": "inactive"}}) is True
+        assert label.isHidden() is True
+    finally:
+        card.close()
+        card.deleteLater()
+        app.processEvents()

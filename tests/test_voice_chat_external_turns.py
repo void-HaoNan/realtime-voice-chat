@@ -114,7 +114,8 @@ def test_mic_cancels_active_external_turn_via_service(qapp):
     assert svc.status()["mic_active"] is True
     assert svc.status()["external_active"] is False
     assert len(chat.sent) == 2
-    assert chat.sent[-1][1][-1] == {"role": "user", "content": "我在"}
+    assert chat.sent[-1][1][-1]["role"] == "user"
+    assert chat.sent[-1][1][-1]["content"].startswith("我在")
     # 旧外部回合 rid 的迟到回调被 generation/rid 守卫丢弃
     svc._on_delta(old_rid, "旧外部回复。")
     assert svc._buffer == ""
@@ -160,7 +161,8 @@ def test_external_pending_merged_into_mic_mixed_reply(qapp):
 
     # 新麦回合到达：取消外部回合，无 pending 时保持原话
     svc._on_final("换我问")
-    assert chat.sent[-1][1][-1]["content"] == "换我问"
+    assert chat.sent[-1][1][-1]["content"].startswith("换我问")
+    assert "顺带回应外部消息" not in chat.sent[-1][1][-1]["content"]
     assert svc.status()["turn_source"] == MIC
 
 

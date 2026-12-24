@@ -193,6 +193,9 @@ RELOAD_WHITELIST_SNAPSHOT = frozenset(
         "voice_chat_endpoint_short_ms",
         "voice_chat_endpoint_long_ms",
         "voice_chat_endpoint_rms",
+        "voice_chat_context_turns",
+        "voice_chat_context_chars",
+        "voice_chat_tts_backend_explicit",
         "voice_chime_custom_quotes_en",
         "voice_chime_custom_quotes_zh",
         "voice_chime_custom_times",
@@ -451,7 +454,7 @@ def test_dirty_voice_chat_keys_are_normalized(tmp_path):
     assert cfg.data["voice_chat_interrupt_enabled"] is False
     assert cfg.data["voice_chat_bubble_enabled"] is True
     assert cfg.data["voice_chat_endpoint_short_ms"] == 160
-    assert cfg.data["voice_chat_endpoint_long_ms"] == 0
+    assert cfg.data["voice_chat_endpoint_long_ms"] == 160, "长停顿不得短于短停顿（向上补齐）"
     assert cfg.data["voice_chat_endpoint_rms"] == 32768
     assert cfg.data["hotkey_voice_chat"] == "", "无修饰键不得注册成全局热键"
 
@@ -544,7 +547,8 @@ def test_set_normalizes_voice_chat_keys(tmp_path):
 
 
 def test_voice_chat_endpoint_zero_values_are_preserved(tmp_path):
-    """端点三键的 0 是合法配置（设置页范围下限），归一化不得回退默认值。"""
+    """端点三键的 0 是合法配置（短/长停顿下限），但音量阈值下限钳到 20：
+    0 阈值会让 rms >= 阈值 恒真、静音也锁死说话态（与 EndpointDetector 一致）。"""
     cfg = _load_with(
         tmp_path,
         voice_chat_endpoint_short_ms=0,
@@ -553,7 +557,7 @@ def test_voice_chat_endpoint_zero_values_are_preserved(tmp_path):
     )
     assert cfg.data["voice_chat_endpoint_short_ms"] == 0
     assert cfg.data["voice_chat_endpoint_long_ms"] == 0
-    assert cfg.data["voice_chat_endpoint_rms"] == 0
+    assert cfg.data["voice_chat_endpoint_rms"] == 20
 
 
 def test_voice_chat_keys_survive_save_and_reload(tmp_path):

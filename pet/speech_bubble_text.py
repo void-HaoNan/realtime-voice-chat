@@ -5,7 +5,8 @@
 - 文本规整与行数上限（normalize_bubble_text / bubble_max_lines）；
 - 省略与分页（elide_bubble_text / paginate_bubble_text，换行带避头尾禁则）；
 - 自适应列宽（bubble_column_for_text）与源头截断（truncate_bubble_text）；
-- 分页节奏与页码（page_dwell_ms / page_dwells_ms / page_dots 与 PAGE_* 常量）；
+- 分页节奏与页码（page_dwell_ms / page_dwells_ms / page_dots 与 PAGE_* 常量，
+  以及自动翻页预算 bounded_bubble_pages / append_continuation_marker）；
 - 定位与尺寸（bubble_rect_for_anchor / breath_bubble_size_for_anchor /
   breath_bubble_size_for_scale）；
 - 自言自语图片清单（list_self_talk_images + SELF_TALK_IMAGE_SUFFIXES）。
@@ -15,7 +16,9 @@ Qt 依赖面最小化：只导入纯函数实际使用的 Qt 类型。
 """
 from __future__ import annotations
 
+import html
 import re
+import textwrap
 from math import ceil
 from pathlib import Path
 
@@ -147,23 +150,112 @@ def list_self_talk_images(directory: str | Path) -> list[Path]:
         return []
 
 
+_NUL = "\x00"
+_PLACEHOLDER_RE = re.compile(r"\x00(\d+)\x00")
+_FENCED_CODE_RE = re.compile(
+    r"^[ \t]{0,3}`{3,}[^\n]*\n(?P<body>.*?)(?:^[ \t]{0,3}`{3,}[ \t]*$|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)")
+_ESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!~|>])")
+_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_AUTOLINK_RE = re.compile(r"<((?:https?|ftp)://[^>\s]+)>")
+_HTML_BREAK_RE = re.compile(r"<(?:br|hr)\s*/?>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(
+    r"</?(?:b|strong|i|em|u|s|del|ins|mark|small|sub|sup|span|div|p|"
+    r"ul|ol|li|code|pre|font|h[1-6])(?:\s[^>]*)?/?>",
+    re.IGNORECASE,
+)
+_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]*", re.MULTILINE)
+_BULLET_RE = re.compile(r"^[ \t]*[-*+][ \t]+", re.MULTILINE)
+_QUOTE_RE = re.compile(r"^[ \t]{0,3}>[ \t]?", re.MULTILINE)
+_TABLE_SEPARATOR_RE = re.compile(r"^[|\s:-]+$")
+
+
+def _normalize_table_lines(value: str) -> str:
+    lines: list[str] = []
+    for line in value.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            if "-" in stripped and _TABLE_SEPARATOR_RE.match(stripped):
+                continue
+            line = " " + line.replace("|", " ") + " "
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def normalize_bubble_text(text: str, *, keep_breaks: bool = False) -> str:
     """Convert model-flavoured Markdown into compact plain bubble text.
+
+    代码块/行内代码/转义字符先替换成临时占位符，后续强调标记清理不会碰它们；
+    URL 查询串与 snake_case 标识符里的 ``_``、算式里的 ``*`` 都属于正文，
+    只有成对且紧贴非空白内容的强调标记才会被去掉。
 
     ``keep_breaks=True`` 时保留调用方自己写好的换行（只压掉行内多余空白），
     用于"标题一行 + 内容一行"这类需要固定分行的文案；默认仍是把所有空白
     （含换行）折叠成空格，即原有行为。
     """
-    value = str(text or "").replace("```", " ")
-    value = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", value)
-    value = re.sub(r"(?m)^\s*[-*+]\s+", "", value)
-    value = re.sub(r"[*_`]+", "", value)
+    value = str(text or "").replace(_NUL, "")
+    stored: list[str] = []
+
+    def protect(content: str) -> str:
+        stored.append(content)
+        return f"{_NUL}{len(stored) - 1}{_NUL}"
+
+    def _fence_sub(match: re.Match) -> str:
+        body = match.group("body") or ""
+        if keep_breaks:
+            body = textwrap.dedent(body).strip("\n")
+            body = "\n".join(line.rstrip() for line in body.split("\n"))
+        else:
+            body = re.sub(r"\s+", " ", body).strip()
+        return f" {protect(body)} " if body else " "
+
+    value = _FENCED_CODE_RE.sub(_fence_sub, value)
+
+    def _inline_code_sub(match: re.Match) -> str:
+        content = match.group(2)
+        if not keep_breaks and "\n" in content:
+            content = re.sub(r"\s+", " ", content)
+        return protect(content)
+
+    value = _INLINE_CODE_RE.sub(_inline_code_sub, value)
+    value = _ESCAPE_RE.sub(lambda m: protect(m.group(1)), value)
+    value = _IMAGE_RE.sub(lambda m: m.group(1), value)
+    value = _LINK_RE.sub(lambda m: m.group(1), value)
+    value = _AUTOLINK_RE.sub(lambda m: m.group(1), value)
+    value = _HTML_BREAK_RE.sub("\n", value)
+    value = _HTML_TAG_RE.sub("", value)
+    value = html.unescape(value)
+    value = re.sub(r"~~(?=\S)(.+?)(?<=\S)~~", r"\1", value)
+    value = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"\1", value)
+    value = re.sub(
+        r"(?<![A-Za-z0-9_])__(?=\S)(.+?)(?<=\S)__(?![A-Za-z0-9_])", r"\1", value
+    )
+    value = re.sub(
+        r"(?<![A-Za-z0-9*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![A-Za-z0-9*])", r"\1", value
+    )
+    value = re.sub(
+        r"(?<![A-Za-z0-9_])_(?=\S)([^_\n]+?)(?<=\S)_(?![A-Za-z0-9_])", r"\1", value
+    )
+    value = _HEADING_RE.sub("", value)
+    value = _QUOTE_RE.sub("", value)
+    value = _BULLET_RE.sub("• ", value)
+    value = _normalize_table_lines(value)
+    value = value.replace("`", "")
     if keep_breaks:
         # 逐行压空白，但保留 \n —— 少了这一步，标题和内容会被折行拼到一起。
         # U+2060 WORD JOINER 不是空白，折行时必须留下，否则金额短语的防拆标记会丢。
         lines = [re.sub(r"[^\S\n]+", " ", line).strip() for line in value.split("\n")]
-        return "\n".join(line for line in lines if line)
-    return re.sub(r"\s+", " ", value).strip()
+        value = "\n".join(line for line in lines if line)
+    else:
+        value = re.sub(r"\s+", " ", value).strip()
+    if stored:
+        value = _PLACEHOLDER_RE.sub(lambda m: stored[int(m.group(1))], value)
+    if keep_breaks:
+        return "\n".join(line for line in value.split("\n") if line.strip())
+    return value
 
 
 # 余额气泡用来把「余额/充值/赠送 + 金额」粘成一段的零宽标记。
@@ -553,6 +645,58 @@ def page_dots(index: int, total: int) -> str:
         return ""
     index = max(0, min(int(index), total - 1))
     return " ".join("●" if i == index else "○" for i in range(total))
+
+
+# 自动翻页预算：长文案不再无上限循环（曾出现 1100 字 7 页、2200 字 14 页
+# 挂屏 56~112 秒）。最多自动播放 4 页、累计停留不超过 24 秒；超出预算时
+# 在最后展示的一页末尾补可见的续页省略号与「共 N 页」提示，不静默丢字。
+PAGE_AUTO_MAX_PAGES = 4
+PAGE_AUTO_MAX_TOTAL_MS = 24000
+
+
+def bounded_bubble_pages(
+    pages: list[str],
+    *,
+    max_pages: int = PAGE_AUTO_MAX_PAGES,
+    max_total_ms: int = PAGE_AUTO_MAX_TOTAL_MS,
+) -> tuple[list[str], int]:
+    """Return ``(shown_pages, total_pages)`` within the automatic paging budget.
+
+    单页/空页原样返回；多页时取前若干页，同时受页数上限与逐页停留累计上限
+    约束（至少保留 1 页）。``len(shown_pages) < total_pages`` 即表示发生了
+    预算截断，调用方必须在末页与页码处给出可见提示。
+    """
+    items = list(pages or [])
+    total = len(items)
+    if total <= 1:
+        return items, total
+    limit = max(1, int(max_pages))
+    shown_count = 0
+    elapsed = 0
+    for index in range(min(total, limit)):
+        dwell = page_dwell_ms(items[index])
+        if shown_count and elapsed + dwell > max_total_ms:
+            break
+        elapsed += dwell
+        shown_count += 1
+    return items[: max(1, shown_count)], total
+
+
+def append_continuation_marker(
+    metrics: QFontMetrics, page: str, width: int
+) -> str:
+    """在被截断的末页末尾追加可见的 ``…`` 续页标记，且保证不超出行宽。"""
+    lines = page.split("\n") if page else [""]
+    marker = " …"
+    line = lines[-1]
+    if metrics.horizontalAdvance(line + marker) <= width:
+        lines[-1] = line + marker
+    else:
+        trimmed = line
+        while trimmed and metrics.horizontalAdvance(trimmed + marker) > width:
+            trimmed = trimmed[:-1]
+        lines[-1] = (trimmed + marker) if trimmed else "…"
+    return "\n".join(lines)
 
 
 def bubble_rect_for_anchor(

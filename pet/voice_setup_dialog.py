@@ -20,7 +20,7 @@ import logging
 import os
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
@@ -567,7 +567,7 @@ QPushButton#voiceSetupOpenSettings {
 QPushButton#voiceSetupOpenSettings:hover {
     background: #1d4ed8;
 }
-QPushButton#voiceSetupLater {
+QPushButton#voiceSetupLater, QPushButton#voiceSetupRecheck {
     background: #eef1f6;
     color: #374151;
     border: none;
@@ -584,6 +584,9 @@ QLabel#voiceSetupStatus {
 class VoiceSetupDialog(QDialog):
     """语音对话缺项主动提示（modeless，不阻塞桌宠交互）。"""
 
+    #: 用户点了底部「重新检查」：宿主据此重算缺项并调 ``update_issues``（异步也支持）。
+    recheckRequested = Signal()
+
     def __init__(
         self,
         issues,
@@ -593,6 +596,7 @@ class VoiceSetupDialog(QDialog):
         open_guide=None,
         open_url=None,
         recheck=None,
+        on_recheck=None,
         repo_root=None,
     ):
         super().__init__(parent)
@@ -607,6 +611,7 @@ class VoiceSetupDialog(QDialog):
         self._open_guide_cb = open_guide
         self._open_url_cb = open_url
         self._recheck_cb = recheck
+        self._on_recheck_cb = on_recheck
         self._repo_root = repo_root
         self.issues: list[dict] = []
         self._cards: list[QWidget] = []
@@ -651,12 +656,22 @@ class VoiceSetupDialog(QDialog):
 
         footer = QHBoxLayout()
         footer.addStretch(1)
+        self.recheck_button = QPushButton("重新检查", self)
+        self.recheck_button.setObjectName("voiceSetupRecheck")
+        self.recheck_button.setAutoDefault(False)
+        self.recheck_button.setDefault(False)
+        self.recheck_button.clicked.connect(self._on_recheck_clicked)
+        footer.addWidget(self.recheck_button)
         self.later_button = QPushButton("稍后再说", self)
         self.later_button.setObjectName("voiceSetupLater")
+        self.later_button.setAutoDefault(False)
+        self.later_button.setDefault(False)
         self.later_button.clicked.connect(self.reject)
         footer.addWidget(self.later_button)
         self.open_settings_button = QPushButton("打开设置", self)
         self.open_settings_button.setObjectName("voiceSetupOpenSettings")
+        self.open_settings_button.setAutoDefault(False)
+        self.open_settings_button.setDefault(False)
         self.open_settings_button.clicked.connect(self._on_open_settings_clicked)
         footer.addWidget(self.open_settings_button)
         root.addLayout(footer)
@@ -684,6 +699,8 @@ class VoiceSetupDialog(QDialog):
             self._cards.append(empty)
             self._cards_layout.insertWidget(
                 max(0, self._cards_layout.count() - 1), empty)
+        if self.status_label.text() == "正在重新检查…":
+            self._set_status("")
         self.adjustSize()
 
     def _build_card(self, issue: dict) -> QWidget:
@@ -723,6 +740,8 @@ class VoiceSetupDialog(QDialog):
                     label, callback = str(action), None
                 button = QPushButton(str(label), card)
                 button.setObjectName(f"voiceSetupAction_{issue_id}_{index}")
+                button.setAutoDefault(False)
+                button.setDefault(False)
                 button.setCursor(Qt.CursorShape.PointingHandCursor)
                 button.clicked.connect(
                     lambda _checked=False, cb=callback, iid=issue_id, lbl=str(label):
@@ -785,20 +804,28 @@ class VoiceSetupDialog(QDialog):
         if not open_url(url):
             self._set_status(f"无法打开链接：{url}")
 
+    def _on_recheck_clicked(self):
+        """底部「重新检查」：给宿主信号，同时兼容传入的同步重新检查回调。"""
+        self._set_status("正在重新检查…")
+        callback = self._on_recheck_cb if callable(self._on_recheck_cb) else self._recheck_cb
+        if callable(callback):
+            try:
+                result = callback()
+            except Exception as exc:
+                log.exception("重新检查语音配置失败")
+                self._set_status(f"重新检查失败：{exc}")
+                return
+            if isinstance(result, list):
+                self.update_issues(result)
+                if not result:
+                    self.close()
+        self.recheckRequested.emit()
+
     def _run_recheck(self):
-        if not callable(self._recheck_cb):
+        if not callable(self._recheck_cb) and not callable(self._on_recheck_cb):
             log.warning("未提供重新检查回调")
             return
-        try:
-            result = self._recheck_cb()
-        except Exception as exc:
-            log.exception("重新检查语音配置失败")
-            self._set_status(f"重新检查失败：{exc}")
-            return
-        if isinstance(result, list):
-            self.update_issues(result)
-            if not result:
-                self.close()
+        self._on_recheck_clicked()
 
     def _invoke_action(self, callback, issue_id: str, label: str):
         if callable(callback):

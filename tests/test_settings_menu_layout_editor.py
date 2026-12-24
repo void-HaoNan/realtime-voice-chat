@@ -183,14 +183,31 @@ def test_menu_editor_hides_unregistered_retired_actions(qapp):
 
 
 def test_menu_editor_empty_available_actions_is_not_treated_as_all(qapp):
+    """显式传入空可用集 = 平台/功能当前没有可用菜单项：全部清掉（不残留灰项）。"""
     editor = MenuLayoutEditor(None, available_actions=[])
     try:
         assert editor.available_actions == frozenset()
         assert editor.enabled_actions == frozenset()
-        chat = editor.item_for_action("chat")
-        assert chat is not None
-        assert chat.data(0, Qt.ItemDataRole.UserRole + 1) is False
-        assert chat.text(1) == "此平台不可用"
+        assert editor.tree.topLevelItemCount() == 0
+        assert editor.item_for_action("chat") is None
+        assert editor.value()["nodes"] == []
+    finally:
+        editor.close()
+        qapp.processEvents()
+
+
+def test_menu_editor_default_availability_filters_unavailable_actions(qapp):
+    """不传 available_actions 时默认用运行时可用集（平台/功能模块投影）。"""
+    from pet.context_menus.registry import MENU_ACTIONS
+
+    editor = MenuLayoutEditor(None)
+    try:
+        assert editor.available_actions == MENU_ACTIONS.settings_available_ids(
+            chat_capable=True
+        )
+        for node in editor.value()["nodes"]:
+            if node.get("type") == "action":
+                assert node["id"] in editor.available_actions
     finally:
         editor.close()
         qapp.processEvents()

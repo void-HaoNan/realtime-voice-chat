@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -50,11 +51,37 @@ from ..settings_widgets import (
 )
 from ..ui_tokens import palette as ui_palette, system_dark as ui_system_dark
 from ..memory.models import LAYERS, normalize_layer
-from ..memory.text import LAYER_LABELS, entry_status, is_archived, layer_of
+from ..memory.text import (
+    LAYER_LABELS,
+    entry_status,
+    is_archived,
+    is_expired,
+    layer_of,
+)
 from .memory import ChatMemory, memory_path
 from .themes import CHAT_UI_STYLE_LABELS, CHAT_UI_VIEW_ASPECT, theme_names
 from .utils import _safe_emit
 from .model_list_dialog import ModelListDialog
+
+log = logging.getLogger(__name__)
+
+_PROVIDER_TEST_SENSITIVE_FIELDS = frozenset({
+    "base_url", "model", "key", "timeout", "temperature", "max_tokens",
+    "verify_ssl", "thinking", "reasoning_effort",
+})
+_CHAT_MEMORY_SEARCH_DEBOUNCE_MS = 200
+
+
+def _disable_auto_default(*buttons) -> None:
+    """非提交按钮不允许回车触发（避免输入框回车误点「获取模型列表」等）。"""
+    for button in buttons:
+        if button is None:
+            continue
+        try:
+            button.setAutoDefault(False)
+            button.setDefault(False)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _key_input_box(edit, button, parent, reveal=None) -> QWidget:
@@ -127,6 +154,7 @@ class _AiSettingsPage(QWidget):
         self.fetch_models_btn = QPushButton("获取模型列表", self)
         self.fetch_models_btn.setObjectName("aiFetchModels")
         self.fetch_models_btn.setAccessibleName("获取对话模型列表")
+        _disable_auto_default(self.fetch_models_btn)
         self.fetch_models_btn.clicked.connect(lambda: self._open_model_list("chat"))
         self.model_box = _model_input_box(
             self.model, self.fetch_models_btn, self)
@@ -446,7 +474,8 @@ class _AiSettingsPage(QWidget):
             SettingRow(
                 "chat_memory_auto_extract", "自动整理记忆",
                 "回复后自动整理记忆（会多用一点模型调用）：每轮对话后在后台静默提炼"
-                "值得长期记住的事，不打断对话、失败不打扰；关闭后只保留手动钉的记忆。默认开启。",
+                "值得长期记住的事，不打断对话、失败不打扰；关闭后自动整理和语音自动写入停止，"
+                "只保留手动钉与明确「记住：……」的记忆。默认开启。",
                 self.chat_memory_auto_extract,
             ),
             SettingRow(
@@ -469,15 +498,16 @@ class _AiSettingsPage(QWidget):
             ),
             SettingRow(
                 "voice_chat_memory_enabled", "语音对话记忆",
-                "开启后，语音对话里你说出口的话会写入记忆，并在后续对话中按需带入；"
-                "只记录说完并实际产生回复的用户文本，弹幕与未播出的投机文本不写入。"
+                "开启后，语音对话里你说出口的有意义陈述会作为自动推断记住，并在后续对话中"
+                "按需带入；「记住：……」「记住偏好：……」等明确指令始终按手动记忆写入。"
+                "问句、命令、寒暄和未播出的投机文本不写入，自动推断无法写入用户偏好层。"
                 "受上方总开关约束。默认开启。",
                 self.voice_chat_memory_enabled,
             ),
             SettingRow(
                 "chat_memory_manage", "记忆管理",
-                "按角色保存在本地（最多 100 条 / 4000 字），按四层分组；可搜索、"
-                "导出或导入文件、查看归档并恢复，单条改层、删除或一键清空全部四层。",
+                "按角色保存在本地（最多 100 条 / 4000 字，手动记忆不会被自动淘汰），按四层分组；"
+                "可新增、搜索、导出或导入文件、查看归档并恢复，单条改层、删除或一键清空全部四层。",
                 self.chat_memory_manage_btn,
             ),
         ], self))
@@ -531,6 +561,8 @@ class _AiSettingsPage(QWidget):
         self.thinking_mode.currentIndexChanged.connect(lambda *_: self._mark_provider_dirty("thinking"))
         self.reasoning_effort.currentIndexChanged.connect(lambda *_: self._mark_provider_dirty("reasoning_effort"))
         self._update_provider_buttons()
+        for button in self.findChildren(QPushButton):
+            _disable_auto_default(button)
         root.addStretch(1)
 
     def appearance_rows(self) -> list[SettingRow]:
@@ -754,8 +786,11 @@ class _AiSettingsPage(QWidget):
             self.add_provider_btn.rect().bottomLeft()))
 
     def _mark_provider_dirty(self, field: str) -> None:
-        if not self._loading_provider:
-            self._provider_dirty_fields.add(field)
+        if self._loading_provider:
+            return
+        self._provider_dirty_fields.add(field)
+        if field in _PROVIDER_TEST_SENSITIVE_FIELDS:
+            self._reset_test_result()
 
     def _mark_web_dirty(self, field: str) -> None:
         self._web_dirty_fields.add(field)
@@ -933,34 +968,46 @@ class _AiSettingsPage(QWidget):
         base = self.settings.active_config
         new_id = self._new_provider_id()
         template = template_by_id(template_id) if template_id else None
+        # 模板/副本一律从干净的 ProviderConfig 默认值构造：模板新建不继承当前
+        # 服务商的生成参数（thinking / temperature / verify_ssl 等），避免把
+        # DeepSeek 的思考参数带进 OpenAI 兼容模板导致 400；复制当前服务才继承。
         if template is not None:
-            name = str(template.get("name") or base.name)
+            name = str(template.get("name") or "自定义服务")
             base_url = str(template.get("base_url") or "")
             model = str(template.get("model") or "")
-            chat_path = str(template.get("chat_path") or base.chat_path)
+            chat_path = str(template.get("chat_path") or "/v1/chat/completions")
+            new = self._provider_config_type(
+                new_id,
+                name=name,
+                base_url=base_url,
+                chat_path=chat_path,
+                model=model,
+                api_key_ref=f"provider/{new_id}",
+                vision_api_key_ref=f"provider/{new_id}/vision",
+            )
+            vision_model = str(template.get("vision_model") or "")
+            if vision_model:
+                new.vision_model = vision_model
         else:
             name = f"{base.name} 副本"
-            base_url = base.base_url
-            model = base.model
-            chat_path = base.chat_path
-        new = self._provider_config_type(
-            new_id,
-            name=name,
-            base_url=base_url,
-            chat_path=chat_path,
-            model=model,
-            api_key_ref=f"provider/{new_id}",
-            timeout=base.timeout,
-            temperature=base.temperature,
-            max_tokens=base.max_tokens,
-            vision_model=base.vision_model,
-            vision_same_as_chat=base.vision_same_as_chat,
-            vision_base_url=base.vision_base_url,
-            vision_api_key_ref=f"provider/{new_id}/vision",
-            verify_ssl=base.verify_ssl,
-            thinking=base.thinking,
-            reasoning_effort=base.reasoning_effort,
-        )
+            new = self._provider_config_type(
+                new_id,
+                name=name,
+                base_url=base.base_url,
+                chat_path=base.chat_path,
+                model=base.model,
+                api_key_ref=f"provider/{new_id}",
+                timeout=base.timeout,
+                temperature=base.temperature,
+                max_tokens=base.max_tokens,
+                vision_model=base.vision_model,
+                vision_same_as_chat=base.vision_same_as_chat,
+                vision_base_url=base.vision_base_url,
+                vision_api_key_ref=f"provider/{new_id}/vision",
+                verify_ssl=base.verify_ssl,
+                thinking=base.thinking,
+                reasoning_effort=base.reasoning_effort,
+            )
         # 副本与源 Provider 共用同一套 API 凭据：复制到新 Provider 自己的钥匙串
         # 条目（草稿随保存落盘），否则复制出空 Key 的副本并切为 active 后，聊天窗 /
         # 快速对话/识屏全部 401，只有回退遗留 Key 的语音对话还能用。
@@ -1642,12 +1689,77 @@ class RoleplaySceneDialog(QDialog):
         return scene, cast
 
 
+class _AddMemoryDialog(QDialog):
+    """「新增记忆」小弹窗：正文 + 层选择（偏好/事实/教训/话题）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("新增记忆")
+        self.setMinimumWidth(380)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
+        tip = QLabel("新增一条手动记忆（不会被自动整理或上限淘汰删除）。", self)
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+        self.text_edit = QPlainTextEdit(self)
+        self.text_edit.setObjectName("chat-memory-add-text")
+        self.text_edit.setPlaceholderText("例如：我不吃辣 / 喜欢晚上安静一点")
+        self.text_edit.setMinimumHeight(90)
+        root.addWidget(self.text_edit)
+        self.layer_combo = QComboBox(self)
+        self.layer_combo.setObjectName("chat-memory-add-layer")
+        for name in LAYERS:
+            self.layer_combo.addItem(LAYER_LABELS[name], name)
+        root.addWidget(self.layer_combo)
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.addStretch(1)
+        cancel_btn = QPushButton("取消", self)
+        cancel_btn.clicked.connect(self.reject)
+        ok_btn = QPushButton("添加", self)
+        ok_btn.setObjectName("chat-memory-add-confirm")
+        ok_btn.clicked.connect(self._on_confirm)
+        _disable_auto_default(cancel_btn, ok_btn)
+        buttons.addWidget(cancel_btn)
+        buttons.addWidget(ok_btn)
+        root.addLayout(buttons)
+        self._accepted_values: tuple[str, str] | None = None
+
+    def _on_confirm(self) -> None:
+        if not self._read_values():
+            self.text_edit.setFocus()
+            return
+        self.accept()
+
+    def _read_values(self) -> tuple[str, str] | None:
+        text = self.text_edit.toPlainText().strip()
+        if not text:
+            return None
+        layer = str(self.layer_combo.currentData() or "fact")
+        return text, normalize_layer(layer)
+
+    def values(self) -> tuple[str, str] | None:
+        if self._accepted_values is not None:
+            return self._accepted_values
+        return self._read_values()
+
+    def accept(self) -> None:
+        values = self._read_values()
+        if values is None:
+            return
+        self._accepted_values = values
+        super().accept()
+
+
 class ChatMemoryDialog(QDialog):
     """「记忆管理」对话框：四层分组 / 搜索 / 导出导入 / 归档恢复 / 改层 / 删除 / 清空。
 
     数据来自当前角色独立的 SQLite 记忆库（``ChatMemory`` 的 SQLite 外观或直接传入
     ``MemoryService``）；每次操作后重新读取，展示以库内为准。
     """
+
+    import_finished = Signal(object)
 
     def __init__(
         self,
@@ -1671,6 +1783,8 @@ class ChatMemoryDialog(QDialog):
         )
         self._owned_service = None
         self._rows: list[QWidget] = []  # 只数条目行（组标题不计）
+        self._load_error = ""
+        self._import_thread: threading.Thread | None = None
         self.setObjectName("chat-memory-dialog")
         self.setWindowTitle("记忆管理")
         self.setMinimumWidth(520)
@@ -1685,15 +1799,34 @@ class ChatMemoryDialog(QDialog):
         self.search_edit.setObjectName("chat-memory-search")
         self.search_edit.setPlaceholderText("搜索记忆（关键词或意思相近）…")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.textChanged.connect(self._reload)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(_CHAT_MEMORY_SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self._reload)
+        self.search_edit.textChanged.connect(self._on_search_changed)
         toolbar.addWidget(self.search_edit, 1)
+        self.add_btn = QPushButton("新增记忆", self)
+        self.add_btn.setObjectName("chat-memory-add")
+        self.add_btn.setProperty("variant", "ghost")
+        self.add_btn.clicked.connect(self._open_add_memory_dialog)
+        _disable_auto_default(self.add_btn)
+        toolbar.addWidget(self.add_btn)
         self.archive_toggle = QPushButton("归档视图", self)
         self.archive_toggle.setObjectName("chat-memory-archive-toggle")
         self.archive_toggle.setCheckable(True)
         self.archive_toggle.setProperty("variant", "ghost")
         self.archive_toggle.toggled.connect(self._reload)
+        _disable_auto_default(self.archive_toggle)
         toolbar.addWidget(self.archive_toggle)
         root.addLayout(toolbar)
+
+        self.error_banner = QLabel(self)
+        self.error_banner.setObjectName("chat-memory-error-banner")
+        self.error_banner.setWordWrap(True)
+        self.error_banner.setStyleSheet(
+            "color: rgba(220,120,80,0.95); font-size: 12px;")
+        self.error_banner.hide()
+        root.addWidget(self.error_banner)
 
         self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
@@ -1725,7 +1858,7 @@ class ChatMemoryDialog(QDialog):
         self.import_btn = QPushButton("导入…", self)
         self.import_btn.setObjectName("chat-memory-import")
         self.import_btn.setProperty("variant", "ghost")
-        self.import_btn.clicked.connect(lambda _checked=False: self._import_memory())
+        self.import_btn.clicked.connect(lambda _checked=False: self._start_import())
         footer.addWidget(self.import_btn)
         self.clear_btn = QPushButton("全部清空…", self)
         self.clear_btn.setProperty("variant", "ghost")
@@ -1734,8 +1867,38 @@ class ChatMemoryDialog(QDialog):
         close_btn = QPushButton("关闭", self)
         close_btn.clicked.connect(self.accept)
         footer.addWidget(close_btn)
+        for button in (self.export_btn, self.import_btn, self.clear_btn, close_btn):
+            _disable_auto_default(button)
         root.addLayout(footer)
+        self.import_finished.connect(self._on_import_finished)
         self._reload()
+        self._prewarm_encoder()
+
+    def _on_search_changed(self, _text: str = "") -> None:
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+        self._search_timer.start()
+
+    def _flush_search(self) -> None:
+        """立即应用当前搜索词（测试/需要同步刷新时调用）。"""
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+        self._reload()
+
+    def _prewarm_encoder(self) -> None:
+        """语义检索可用时后台预热编码器，避免首次搜索卡 GUI 线程。"""
+        if not self._semantic_enabled:
+            return
+        try:
+            service = self._ensure_service()
+            encoder = getattr(service, "_encoder", None)
+            if encoder is None:
+                return
+            from ..memory.embedding import schedule_warmup
+
+            schedule_warmup(encoder)
+        except Exception:  # noqa: BLE001 - 预热失败静默
+            pass
 
     # ------------------------------------------------------------ 服务 / 生命周期
     def _ensure_service(self):
@@ -1769,10 +1932,14 @@ class ChatMemoryDialog(QDialog):
             pass
 
     def done(self, result: int) -> None:
+        if self._search_timer.isActive():
+            self._search_timer.stop()
         self._close_service()
         super().done(result)
 
     def closeEvent(self, event) -> None:
+        if self._search_timer.isActive():
+            self._search_timer.stop()
         self._close_service()
         super().closeEvent(event)
 
@@ -1808,16 +1975,25 @@ class ChatMemoryDialog(QDialog):
         return labels.get(raw, "自动" if raw else "手动")
 
     def _all_entries(self) -> list[dict]:
+        self._load_error = ""
         service = self._ensure_service()
+        errors: list[Exception] = []
         if service is not None:
             try:
-                return [self._display_entry(item) for item in service.load()]
-            except Exception:  # noqa: BLE001 - 读库失败退化为 ChatMemory 读取
-                pass
+                entries = [self._display_entry(item) for item in service.load()]
+                self._load_error = ""
+                return entries
+            except Exception as exc:  # noqa: BLE001 - 读库失败退化为 ChatMemory 读取
+                errors.append(exc)
         try:
-            return [self._display_entry(item) for item in self.memory.load()]
-        except Exception:  # noqa: BLE001
-            return []
+            entries = [self._display_entry(item) for item in self.memory.load()]
+            self._load_error = ""
+            return entries
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        if errors:
+            self._load_error = str(errors[-1])[:160] or type(errors[-1]).__name__
+        return []
 
     @staticmethod
     def _entry_matches(entry: dict, lowered: str) -> bool:
@@ -1843,13 +2019,19 @@ class ChatMemoryDialog(QDialog):
         if target is not None:
             try:
                 hits = target.search(query, mode="hybrid", top_k=50)
-                return [self._display_entry(item) for _score, item in hits]
+                results = [self._display_entry(item) for _score, item in hits]
+                return [
+                    entry for entry in results
+                    if not self._archive_bucket(entry, now)
+                    and not is_expired(entry, now)
+                ]
             except Exception:  # noqa: BLE001 - 检索失败退化本地词法过滤
                 pass
         lowered = query.lower()
         return [
             entry for entry in self._all_entries()
             if not self._archive_bucket(entry, now)
+            and not is_expired(entry, now)
             and self._entry_matches(entry, lowered)
         ]
 
@@ -1869,18 +2051,31 @@ class ChatMemoryDialog(QDialog):
         query = self.search_edit.text().strip()
         archive_view = self.archive_toggle.isChecked()
         entries = self._all_entries()
+        if self._load_error:
+            self.error_banner.setText(
+                f"记忆库读取失败：{self._load_error}，请检查磁盘或稍后重试。")
+            self.error_banner.show()
+        else:
+            self.error_banner.setText("")
+            self.error_banner.hide()
         total = len(entries)
         shown = 0
 
         if archive_view:
             archived = [e for e in entries if self._archive_bucket(e, now) == "archived"]
             superseded = [e for e in entries if self._archive_bucket(e, now) == "superseded"]
+            expired = [
+                e for e in entries
+                if not self._archive_bucket(e, now) and is_expired(e, now)
+            ]
             if query:
                 archived = self._filter_local(archived, query)
                 superseded = self._filter_local(superseded, query)
+                expired = self._filter_local(expired, query)
             for title, items, key in (
                 ("已归档", archived, "archived"),
                 ("已被替换", superseded, "superseded"),
+                ("已过期", expired, "expired"),
             ):
                 if not items:
                     continue
@@ -1922,8 +2117,12 @@ class ChatMemoryDialog(QDialog):
                 self.host_layout.addWidget(empty)
                 self._rows.append(empty)
         else:
+            active_entries = [
+                e for e in entries
+                if not self._archive_bucket(e, now) and not is_expired(e, now)
+            ]
             groups = {layer: [] for layer in LAYERS}
-            for entry in entries:
+            for entry in active_entries:
                 groups[layer_of(entry)].append(entry)
             for layer in LAYERS:
                 items = groups[layer]
@@ -1948,6 +2147,14 @@ class ChatMemoryDialog(QDialog):
                 empty.setWordWrap(True)
                 self.host_layout.addWidget(empty)
                 self._rows.append(empty)
+            elif not active_entries:
+                empty = QLabel(
+                    "当前没有生效中的记忆；可切到「归档视图」查看已归档、已过期或已被替换的记忆。",
+                    self.host,
+                )
+                empty.setWordWrap(True)
+                self.host_layout.addWidget(empty)
+                self._rows.append(empty)
         self.host_layout.addStretch(1)
         if archive_view:
             self.count_label.setText(
@@ -1957,8 +2164,20 @@ class ChatMemoryDialog(QDialog):
                 f"找到 {shown} 条（全部 {total} 条）" if total else "")
         else:
             self.count_label.setText(
-                f"共 {total} 条（上限 100 条 / 4000 字）" if total else "")
+                f"共 {shown} 条（全部 {total} 条；上限 100 条 / 4000 字，手动记忆不会被自动淘汰）"
+                if total else "")
         self.clear_btn.setEnabled(total > 0)
+
+    @staticmethod
+    def _format_entry_time(entry: dict) -> str:
+        raw = str(entry.get("created_at") or entry.get("updated_at") or "").strip()
+        if not raw:
+            return ""
+        try:
+            moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return raw[:16]
+        return moment.astimezone().strftime("%Y-%m-%d %H:%M")
 
     def _entry_row(self, entry: dict, layer: str, now: datetime) -> QWidget:
         row = QWidget(self.host)
@@ -1970,15 +2189,42 @@ class ChatMemoryDialog(QDialog):
         source_badge.setStyleSheet(
             "color: rgba(128,128,128,0.9); font-size: 11px;"
             "border: 1px solid rgba(128,128,128,0.35); border-radius: 4px; padding: 0 4px;")
+        source_badge.setToolTip(
+            f"来源：{self._source_label(entry)}；信任：{entry.get('trust') or 'derived'}")
         layout.addWidget(source_badge, 0, Qt.AlignmentFlag.AlignTop)
-        archived = bool(self._archive_bucket(entry, now))
-        text = QLabel(str(entry.get("text", "")), row)
+        archived = bool(self._archive_bucket(entry, now)) or is_expired(entry, now)
+        entry_id = str(entry.get("id", ""))
+        text_box = QWidget(row)
+        text_layout = QVBoxLayout(text_box)
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(2)
+        text = QLabel(str(entry.get("text", "")), text_box)
         text.setWordWrap(True)
         text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         if archived:
             text.setStyleSheet("color: rgba(128,128,128,0.6);")
-        layout.addWidget(text, 1)
-        entry_id = str(entry.get("id", ""))
+        text_layout.addWidget(text)
+        if entry_status(entry) == "superseded":
+            badge = QLabel("已被新记忆替换", text_box)
+            badge.setObjectName(f"chat-memory-superseded-{entry_id}")
+            badge.setWordWrap(True)
+            badge.setStyleSheet(
+                "color: rgba(180,130,80,0.95); font-size: 11px;")
+            text_layout.addWidget(badge)
+        when = self._format_entry_time(entry)
+        meta_parts = [part for part in (when, self._source_label(entry)) if part]
+        if meta_parts:
+            meta_label = QLabel(" · ".join(meta_parts), text_box)
+            meta_label.setObjectName(f"chat-memory-meta-{entry_id}")
+            meta_label.setStyleSheet(
+                "color: rgba(128,128,128,0.85); font-size: 11px;")
+            meta_label.setToolTip(
+                f"创建：{entry.get('created_at') or '未知'}\n"
+                f"更新：{entry.get('updated_at') or '未知'}\n"
+                f"来源：{self._source_label(entry)}\n"
+                f"信任：{entry.get('trust') or 'derived'}")
+            text_layout.addWidget(meta_label)
+        layout.addWidget(text_box, 1)
         if not archived:
             layer_combo = QComboBox(row)
             layer_combo.setObjectName(f"chat-memory-layer-{entry_id}")
@@ -1994,18 +2240,58 @@ class ChatMemoryDialog(QDialog):
             restore_btn = QPushButton("恢复", row)
             restore_btn.setObjectName(f"chat-memory-restore-{entry_id}")
             restore_btn.setProperty("variant", "ghost")
+            _disable_auto_default(restore_btn)
             restore_btn.clicked.connect(
                 lambda _checked=False, eid=entry_id: self._restore_entry(eid))
             layout.addWidget(restore_btn, 0, Qt.AlignmentFlag.AlignTop)
         delete_btn = QPushButton("删除", row)
         delete_btn.setObjectName(f"chat-memory-delete-{entry_id}")
         delete_btn.setProperty("variant", "ghost")
+        _disable_auto_default(delete_btn)
         delete_btn.clicked.connect(
             lambda _checked=False, eid=entry_id: self._confirm_delete_entry(eid))
-        layout.addWidget(delete_btn)
+        layout.addWidget(delete_btn, 0, Qt.AlignmentFlag.AlignTop)
         return row
 
     # ------------------------------------------------------------ 条目操作
+    def _open_add_memory_dialog(self) -> None:
+        dialog = _AddMemoryDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        if not values:
+            return
+        self._add_memory(*values)
+
+    def _add_memory(self, text: str, layer: str = "fact") -> bool:
+        """手动新增一条记忆（source_type=manual / trust=user），刷新列表并反馈。"""
+        body = str(text or "").strip()
+        target_layer = normalize_layer(layer)
+        if not body:
+            self.status_label.setText("新增失败：记忆内容不能为空。")
+            return False
+        ok = False
+        try:
+            if self._is_service:
+                entry = self.memory.add(
+                    body,
+                    layer=target_layer,
+                    source_type="manual",
+                    trust="user",
+                    actor="user",
+                )
+                ok = entry is not None
+            else:
+                added = self.memory.add(body, source="manual", layer=target_layer)
+                ok = added is not None
+        except Exception:  # noqa: BLE001 - 不向 UI 泄漏 traceback
+            ok = False
+        self.status_label.setText(
+            f"已新增记忆（{LAYER_LABELS.get(target_layer, target_layer)}）"
+            if ok else "新增失败：记忆库正被占用或内容未通过校验，请稍后再试。")
+        self._reload()
+        return ok
+
     def _change_layer(self, entry_id: str, layer: str) -> None:
         target = normalize_layer(layer)
         if self._is_service:
@@ -2045,6 +2331,7 @@ class ChatMemoryDialog(QDialog):
                         ok = True
                     else:
                         now = datetime.now().astimezone().isoformat()
+                        conflict_id = str(entry.superseded_by or "").strip()
                         fields = {
                             "status": "active",
                             "archived_at": None,
@@ -2055,6 +2342,28 @@ class ChatMemoryDialog(QDialog):
                         if entry.status == "superseded" or entry.superseded_by:
                             fields["superseded_by"] = None
                             fields["valid_to"] = None
+                        elif is_expired(entry.as_dict(), datetime.now().astimezone()):
+                            fields["valid_to"] = None
+                        meta = entry.meta if isinstance(entry.meta, dict) else {}
+                        if meta.get("evicted"):
+                            fields["meta"] = {
+                                key: value for key, value in meta.items()
+                                if key != "evicted"
+                            }
+                        if conflict_id and conflict_id != entry.id:
+                            replacement = self.memory.store.get_entry(conflict_id)
+                            if (
+                                replacement is not None
+                                and replacement.character_id == self.memory.character_id
+                                and replacement.status == "active"
+                            ):
+                                self.memory.store.update_entry(
+                                    replacement.id,
+                                    actor="user",
+                                    status="archived",
+                                    archived_at=now,
+                                    updated_at=replacement.updated_at,
+                                )
                         ok = self.memory.store.update_entry(
                             entry.id, actor="user", **fields) is not None
             except Exception:  # noqa: BLE001
@@ -2282,25 +2591,20 @@ class ChatMemoryDialog(QDialog):
                 pass
         return {"status": "added", "archived": archived, "entry": entry}
 
-    def _import_memory(self, path=None) -> dict | None:
-        if path is None:
-            chosen = self._ask_path(
-                save=False, default_path=self._default_export_path())
-            if not chosen:
-                return None
-            path = chosen
+    @staticmethod
+    def _read_import_payload(path) -> dict:
         source = Path(path)
         try:
             payload = json.loads(source.read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "导入失败", f"无法读取记忆文件：{exc}")
-            return None
+            raise ValueError(f"无法读取记忆文件：{exc}") from exc
         if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
-            QMessageBox.warning(
-                self, "导入失败",
+            raise ValueError(
                 "记忆文件格式无效：需要包含 entries 列表的 JSON 对象。")
-            return None
+        return payload
 
+    def _import_payload(self, payload: dict) -> dict:
+        """把已解析的导出内容写入当前记忆库；返回统计摘要（可后台线程调用）。"""
         existing = self._all_entries()
         existing_texts = {
             str(entry.get("text", "")).strip()
@@ -2362,8 +2666,75 @@ class ChatMemoryDialog(QDialog):
                 if str(item.get("status") or "").lower() == "archived" or item.get("archived"):
                     self.memory.set_archived(entry["id"], True)
                     summary["archived"] += 1
-        self.status_label.setText(
+        return summary
+
+    @staticmethod
+    def _import_summary_text(summary: dict) -> str:
+        return (
             f"导入完成：新增 {summary['added']} 条，跳过重复 {summary['duplicates']} 条，"
             f"忽略无效 {summary['invalid']} 条，未通过校验 {summary['rejected']} 条")
+
+    def _import_memory(self, path=None) -> dict | None:
+        if path is None:
+            chosen = self._ask_path(
+                save=False, default_path=self._default_export_path())
+            if not chosen:
+                return None
+            path = chosen
+        try:
+            payload = self._read_import_payload(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导入失败", str(exc))
+            return None
+        summary = self._import_payload(payload)
+        self.status_label.setText(self._import_summary_text(summary))
         self._reload()
         return summary
+
+    def _start_import(self) -> None:
+        """工具栏「导入…」：选文件后后台线程导入，完成经 Qt 信号回 GUI 线程刷新。"""
+        if self._import_thread is not None and self._import_thread.is_alive():
+            return
+        chosen = self._ask_path(
+            save=False, default_path=self._default_export_path())
+        if not chosen:
+            return
+        self.import_btn.setEnabled(False)
+        self.status_label.setText("正在导入…")
+        self._import_thread = threading.Thread(
+            target=self._import_worker,
+            args=(chosen,),
+            daemon=True,
+            name="chat-memory-import",
+        )
+        self._import_thread.start()
+
+    def _import_worker(self, path: str) -> None:
+        try:
+            payload = self._read_import_payload(path)
+            summary = self._import_payload(payload)
+            result: dict = {"summary": summary}
+        except Exception as exc:  # noqa: BLE001 - 后台失败只回传友好文案
+            message = str(exc)
+            if not message.startswith(("无法读取", "记忆文件格式无效")):
+                message = f"导入失败：{type(exc).__name__}"
+            result = {"error": message}
+        try:
+            self.import_finished.emit(result)
+        except Exception:  # noqa: BLE001 - 对话框已销毁
+            pass
+
+    def _on_import_finished(self, result: object) -> None:
+        self._import_thread = None
+        self.import_btn.setEnabled(True)
+        if not isinstance(result, dict):
+            self.status_label.setText("导入失败，请稍后再试。")
+            return
+        if result.get("error"):
+            message = str(result["error"])
+            self.status_label.setText(message)
+            QMessageBox.warning(self, "导入失败", message)
+            return
+        summary = result.get("summary") or {}
+        self.status_label.setText(self._import_summary_text(summary))
+        self._reload()

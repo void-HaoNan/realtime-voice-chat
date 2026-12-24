@@ -650,3 +650,59 @@ def test_call_run_action_compat_and_error_handling():
             return {"ok": "false", "message": "x"}
 
     assert call_run_action(_StringOk(), "probe")["ok"] is False
+
+
+def test_dialog_runtime_summary_polling_and_disabled_hint():
+    app = _qapp()
+    diagnostics = [
+        {"code": "invalid_event", "message": "事件源 emit 需要带文本的事件"},
+        {"code": "keyring_error", "message": "读取插件凭据失败：钥匙串不可用"},
+    ]
+    host = _FakeHost(
+        status=_status(diagnostics=diagnostics),
+        runtime={"license": _license("trial"),
+                 "source": {"state": "running", "connected": True,
+                            "platform": "bili", "room": "888"}},
+        domains=[_Domain(statuses={"probe": "未登录"})],
+    )
+    dlg = PluginSettingsDialog(None, None, host, "dsh-pet-live")
+    try:
+        source_label = dlg.findChild(QLabel, "pluginSourceStatusSummary")
+        diag_label = dlg.findChild(QLabel, "pluginLatestDiagnostic")
+        assert source_label is not None and "已连接" in source_label.text()
+        assert source_label.property("tone") == "ok"
+        assert diag_label is not None and "keyring_error" in diag_label.text()
+        assert dlg._poll_timer.isActive() is False
+
+        dlg.show()
+        app.processEvents()
+        assert dlg._poll_timer.isActive() is True
+
+        host.runtime = {"license": _license("trial"),
+                        "source": {"state": "error", "connected": False,
+                                   "error": "Cookie 已过期"}}
+        host.domains[0].statuses["probe"] = "已登录"
+        dlg._refresh_action_status()
+        assert "Cookie 已过期" in dlg.findChild(
+            QLabel, "pluginSourceStatusSummary").text()
+        assert dlg.findChild(
+            QLabel, "pluginActionStatus_dsh-pet-live_probe").text() == "已登录"
+
+        dlg._dispose if hasattr(dlg, "_dispose") else None
+        dlg.close()
+        app.processEvents()
+        assert dlg._poll_timer.isActive() is False
+        assert dlg._timer.isActive() is False
+    finally:
+        _dispose(dlg)
+
+    host_disabled = _FakeHost(
+        status=_status(enabled=False, state="disabled"),
+        runtime=None, domains=[])
+    dlg_disabled = PluginSettingsDialog(None, None, host_disabled, "dsh-pet-live")
+    try:
+        texts = [lbl.text() for lbl in dlg_disabled.findChildren(QLabel)]
+        assert any("请先启用插件后再配置直播参数" in text for text in texts)
+        assert not any("此插件没有可配置的设置项" in text for text in texts)
+    finally:
+        _dispose(dlg_disabled)

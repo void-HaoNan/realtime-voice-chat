@@ -170,7 +170,8 @@ def test_mic_final_cancels_external_and_isolates_stale_rid(qapp):
 
     assert len(chat.sent) == 2
     mic_rid, mic_msgs = chat.sent[-1]
-    assert mic_msgs[-1] == {"role": "user", "content": "我在"}
+    assert mic_msgs[-1]["role"] == "user"
+    assert mic_msgs[-1]["content"].startswith("我在")
     assert EXTERNAL_UNTRUSTED_RULE not in mic_msgs[0]["content"]
     assert chat.stops >= 1  # 麦打断外部链路
     assert svc._turn_source == MIC
@@ -203,7 +204,9 @@ def test_mic_prompt_unchanged_and_mixed_reply_keeps_summary(qapp):
     svc._on_final("主播在干嘛")
     assert len(chat.sent) == 1
     messages = chat.sent[0][1]
-    assert messages[0] == {"role": "system", "content": DEFAULT_SYSTEM_PROMPT}
+    assert messages[0]["role"] == "system"
+    assert messages[0]["content"].startswith(DEFAULT_SYSTEM_PROMPT)
+    assert EXTERNAL_UNTRUSTED_RULE in messages[0]["content"]
     assert messages[-1]["role"] == "user"
     assert messages[-1]["content"].startswith("主播在干嘛")
     assert "顺带回应外部消息" in messages[-1]["content"]
@@ -259,10 +262,17 @@ def test_commit_persists_context_atomically_in_background(
 
     assert svc.flush_history(3.0) is True
     payload = json.loads(path.read_text(encoding="utf-8"))
-    assert payload["history"] == [
+    assert [
+        {"role": m["role"], "content": m["content"]}
+        for m in payload["history"]
+    ] == [
         {"role": "user", "content": "问一句"},
         {"role": "assistant", "content": "答一句。"},
     ]
+    for entry in payload["history"]:
+        assert entry["source"] == "mic"
+        assert entry["trust"] == "user"
+        assert isinstance(entry["created_at"], float)
     assert isinstance(payload.get("updated_at"), str) and payload["updated_at"]
     assert sorted(p.name for p in tmp_path.iterdir()) == [context.CONTEXT_FILE_NAME]
 
@@ -330,8 +340,13 @@ def test_restart_continues_from_persisted_history(qapp, tmp_path):
         ]
         svc2._on_final("继续聊")
         messages = chat2.sent[-1][1]
-        assert messages[1:3] == svc2._history
-        assert messages[-1] == {"role": "user", "content": "继续聊"}
+        assert [m["role"] for m in messages[1:3]] == ["user", "assistant"]
+        assert messages[1]["content"].startswith("[")
+        assert messages[1]["content"].endswith("昨天聊的")
+        assert messages[2]["content"].endswith("记得呀。")
+        assert messages[-1]["role"] == "user"
+        assert messages[-1]["content"].startswith("继续聊")
+        assert "<time_context>" in messages[-1]["content"]
     finally:
         _stub_start(svc2)
         svc2.stop()

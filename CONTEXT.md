@@ -51,17 +51,26 @@ menu needs scrolling across a whole screen.
 _Avoid_: Sticky menu, per-item dismissal flag
 
 **Capability Unavailable**:
-An action cannot exist on the current platform or build. The Menu Layout Tree
-retains its position for cross-platform editing, while the current runtime may
-omit it and the editor explains the capability reason.
-_Avoid_: Disabled feature, hidden action
+An action cannot exist on the current platform or build (or its owning feature
+module is not active in `feature_activation`). The runtime menu omits it via
+`MENU_ACTIONS.available_ids` (layout resolution prunes empty submenus and stray
+separators without rewriting saved config), and the Settings System menu editor
+also excludes it (`settings_available_ids` + `include_ai`) from display and
+saved layout, pruning resulting empty submenus and separators. If a layout is
+saved from the editor while an item is unavailable, that unavailable node is
+not written back to custom layout (an unchanged default stays `None`).
+_Avoid_: Grey unavailable ghost row, disabled feature, hidden action
 
 **Runtime Disabled**:
-An action exists on the current platform but its owning feature is currently
-off or has no configured content. It keeps its Menu Layout Tree position and is
-rendered with a disabled style and explanation; changing the feature toggle
-never rewrites or filters the tree.
-_Avoid_: Capability unavailable, user-hidden
+An action whose capability and feature module are available on this platform
+(`available_ids` / `settings_available_ids` true) but whose runtime state is
+off (`enabled(pet)` false, e.g. a sub-feature switch inside an active module).
+The runtime menu renders it disabled with its reason and the settings menu
+editor keeps its tree position with a short `停用` status (explanation in
+tooltip). Only runtime-toggle changes never delete the node from a saved
+custom tree; switching the whole feature module off does exclude it under
+Capability Unavailable.
+_Avoid_: Capability unavailable, deleted node on runtime toggle
 
 **Dock Recovery Menu**:
 The native macOS Dock context menu that keeps core recovery actions, especially

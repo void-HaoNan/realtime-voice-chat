@@ -20,7 +20,7 @@ Agent 侧（写方）                          桌宠侧（读方）
 
 DSH 通道只有**一个读方**：`DshMonitor`（一个 `DirGlobTailer` + 一个轮询线程）。
 每条桥接记录解析一次后分发给两个消费者：信号分派（气泡/动画/音效管线）与
-`pet/dsh_state.py` 的纯收敛器（8 态收敛 + 审批/问题锁存），DSH 端口探活
+`pet/agent_link/dsh_state.py` 的纯收敛器（8 态收敛 + 审批/问题锁存），DSH 端口探活
 （offline 判定的唯一来源）也并入同一线程（3s 一节拍，候选端口 3080/38080/
 19387 与 `$DSH_PORT`）。
 ```
@@ -160,8 +160,8 @@ printf '{"ts": %s, "state": "idle"}\n' "$(date +%s)" >> ~/.gemini/pet-events.jso
 |---|---|---|
 | 1 | `pet/config.py` `_default_agent_link_data()` | 新增默认开关键 |
 | 2 | `pet/config.py` `_clean_agent_link_data()` | 键列表加入新键 |
-| 3 | `pet/agent_link.py` `AgentLinkManager.__init__` | `monitors` 字典注册监视器实例 |
-| 4 | `pet/agent_link.py` `AgentLinkManager.AGENT_NAMES` | 显示名 |
+| 3 | `pet/agent_link/__init__.py` `AgentLinkManager.__init__` | `monitors` 字典注册监视器实例 |
+| 4 | `pet/agent_link/__init__.py` `AgentLinkManager.AGENT_NAMES` | 显示名 |
 | 5 | `pet/context_menus/shared.py` `add_agent_link_menu()` | 菜单条目 |
 
 监视器实现上，走统一协议的只需继承 `BaseAgentMonitor`（参考 `CustomAgentMonitor`）；已有本地事件源的覆写 `_poll()`（参考 `CursorMonitor`/`OpenCodeMonitor`），把解析结果经 `state_changed`/`activity` 信号发出即可。

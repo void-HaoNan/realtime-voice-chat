@@ -85,6 +85,27 @@ class MicUnavailable(RuntimeError):
     """麦克风不可用（设备不存在/被占用/打开失败），code 附在消息里。"""
 
 
+_WAVEIN_OPEN_HINTS = {
+    2: "没有可用的音频设备",
+    3: "没有可用的麦克风设备",
+    4: "麦克风被其他程序占用或无法打开",
+    5: "麦克风设备不存在或已拔出",
+    11: "没有可用的麦克风设备",
+}
+
+
+def mic_open_error_message(rc: int, device_id: int | None) -> str:
+    """waveInOpen 返回码 → 可行动的中文错误提示（保留 rc 技术细节）。"""
+    base = _WAVEIN_OPEN_HINTS.get(int(rc))
+    if base is None:
+        return f"无法打开麦克风（waveInOpen rc={rc}，device={device_id}）"
+    if int(rc) == 4:
+        action = "请关闭占用麦克风的程序后重试"
+    else:
+        action = "请检查麦克风连接与系统录音权限后重试"
+    return f"{base}（waveInOpen rc={rc}，device={device_id}）：{action}"
+
+
 class PreRollRing:
     """最近 N 帧的预录环（纯逻辑）。"""
 
@@ -153,7 +174,7 @@ class MicSource:
                 self._callback, None, _CALLBACK_FUNCTION)
             if rc != 0:
                 self._callback = None
-                raise MicUnavailable(f"waveInOpen 失败 rc={rc} device={device_id}")
+                raise MicUnavailable(mic_open_error_message(rc, device_id))
             try:
                 for _ in range(_BUFFER_COUNT):
                     buf = ctypes.create_string_buffer(FRAME_BYTES)

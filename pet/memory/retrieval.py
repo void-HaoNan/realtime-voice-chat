@@ -676,6 +676,36 @@ def _render_external_group(label: str, lines: Sequence[str]) -> str:
     )
 
 
+def rank_external_entries(
+    entries: Sequence[dict[str, Any]],
+    query: str,
+    *,
+    now: datetime | None = None,
+    top_k: int = EXTERNAL_TOP_K,
+    channel: str = DEFAULT_CHANNEL,
+    temporal: bool | None = None,
+) -> list[dict[str, Any]]:
+    """按查询相关性筛出最相关的少量外部条目（无命中返回空，不整批注入）。"""
+    query_text = str(query or "").strip()
+    if not query_text:
+        return []
+    external = [
+        entry for entry in entries
+        if isinstance(entry, dict) and is_external(entry)
+    ]
+    if not external:
+        return []
+    ranked = bm25_search(
+        external,
+        query_text,
+        now=now,
+        channel=channel,
+        include_superseded=temporal,
+        top_k=max(1, int(top_k)),
+    )
+    return [entry for _score, entry in ranked[:max(0, int(top_k))]]
+
+
 def render_external_blocks(
     entries: Sequence[dict[str, Any]],
     *,

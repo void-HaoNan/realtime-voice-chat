@@ -87,7 +87,8 @@ class MenuLayoutEditor(QWidget):
     ):
         super().__init__(parent)
         self.available_actions = frozenset(
-            MENU_ACTIONS.ids if available_actions is None else available_actions
+            MENU_ACTIONS.settings_available_ids()
+            if available_actions is None else available_actions
         )
         self.enabled_actions = frozenset(
             enabled_actions if enabled_actions is not None else self.available_actions
@@ -99,10 +100,10 @@ class MenuLayoutEditor(QWidget):
         header.setStretchLastSection(False)
         header.setSectionsMovable(False)
         header.setMinimumSectionSize(72)
-        for column in range(3):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         self.tree.setColumnWidth(0, 280)
-        self.tree.setColumnWidth(1, 92)
         self.tree.setColumnWidth(2, 92)
         self.tree.setUniformRowHeights(True)
         self.tree.setIndentation(18)
@@ -202,7 +203,7 @@ class MenuLayoutEditor(QWidget):
         self.reset_action = self.more_menu.addAction("恢复默认布局")
         self.delete_submenu_action.triggered.connect(self._delete_selected_submenu)
         self.delete_separator_action.triggered.connect(self._delete_selected_separator)
-        self.reset_action.triggered.connect(self.reset_default)
+        self.reset_action.triggered.connect(self._confirm_reset_default)
         self.delete_submenu_action.setEnabled(False)
         self.delete_separator_action.setEnabled(False)
         self.more_button.setPopupMenu(self.more_menu)
@@ -351,14 +352,20 @@ class MenuLayoutEditor(QWidget):
 
     def set_layout(self, layout: dict) -> None:
         layout = _sanitize_layout(layout)
+        allowed_actions = MENU_ACTIONS.ids & self.available_actions
         if isinstance(layout.get("nodes"), list):
+            # 平台/构建/功能模块当前不可用的动作在载入时就清干净（不保留灰项、不写回），
+            # 顺带收整空子菜单与孤立分隔线；用户未显式提供的可用项仍按默认补回。
             layout["nodes"] = prune_menu_nodes(
-                layout["nodes"], registered_actions=MENU_ACTIONS.ids
+                layout["nodes"], registered_actions=allowed_actions
             )
         layout, _diagnostics = merge_default_menu_actions(
-            layout, registered_actions=MENU_ACTIONS.ids
+            layout, registered_actions=allowed_actions
         )
         layout = materialize_implicit_separators(layout)
+        layout["nodes"] = prune_menu_nodes(
+            layout.get("nodes", []), registered_actions=allowed_actions
+        )
         self._pending_empty_submenus.clear()
         self.tree.blockSignals(True)
         self.tree.clear()
@@ -500,7 +507,19 @@ class MenuLayoutEditor(QWidget):
         self._on_changed()
 
     def reset_default(self) -> None:
+        """恢复默认布局（程序化入口，直接生效；菜单动作走带确认的 ``_confirm_reset_default``）。"""
         self.set_layout(load_default_menu_layout())
+
+    def _confirm_reset_default(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "恢复默认布局",
+            "恢复默认布局会覆盖当前自定义排序与显隐，确定继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.reset_default()
 
     def set_item_alias(self, action_id: str, alias: str) -> None:
         item = self.item_for_action(action_id)
@@ -802,20 +821,23 @@ class MenuLayoutEditor(QWidget):
                 item = source.child(index)
                 data = item.data(0, Qt.ItemDataRole.UserRole) or {}
                 if data.get("type") == "separator":
-                    item.setText(1, "布局")
-                    item.setText(2, "根菜单" if item.parent() is None else item.parent().text(0))
+                    item.setText(1, "分隔线")
+                    item.setToolTip(1, "菜单里的分隔线（不可勾选显隐，可删除或移动）")
                 elif item.data(0, Qt.ItemDataRole.UserRole + 1) is False:
-                    item.setText(1, "此平台不可用")
-                    item.setText(2, "根菜单" if item.parent() is None else item.parent().text(0))
+                    item.setText(1, "不可用")
+                    item.setToolTip(1, "当前平台或构建不支持这个菜单项")
                 elif item.checkState(0) != Qt.CheckState.Checked:
-                    item.setText(1, "已隐藏")
-                    item.setText(2, "根菜单" if item.parent() is None else item.parent().text(0))
+                    item.setText(1, "隐藏")
+                    item.setToolTip(1, "已从右键菜单隐藏")
                 elif item.data(0, Qt.ItemDataRole.UserRole + 2) is False:
-                    item.setText(1, "已停用")
-                    item.setText(2, "根菜单" if item.parent() is None else item.parent().text(0))
+                    action_id = str(data.get("id") or "")
+                    reason = MENU_ACTIONS.disabled_reason(action_id)
+                    item.setText(1, "停用")
+                    item.setToolTip(1, reason or "当前功能未启用")
                 else:
-                    item.setText(1, "已启用")
-                    item.setText(2, "根菜单" if item.parent() is None else item.parent().text(0))
+                    item.setText(1, "启用")
+                    item.setToolTip(1, "在右键菜单中显示并可用")
+                item.setText(2, "根菜单" if item.parent() is None else item.parent().text(0))
                 item.setToolTip(2, item.text(2))
                 refresh_positions(item)
         refresh_positions(self.tree.invisibleRootItem())

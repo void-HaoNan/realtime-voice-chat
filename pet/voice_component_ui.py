@@ -10,6 +10,7 @@ worker 线程不碰 Qt。安装完成发 ``installed(dict)``（配置更新）�
 """
 from __future__ import annotations
 
+import shiboken6
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QDialog,
@@ -305,10 +306,23 @@ class VoiceComponentStatus(QFrame):
             self.refresh()
 
     def cleanup(self) -> None:
-        self.poll_timer.stop()
-        job = self._job
+        """停止轮询并取消进行中的安装（幂等：重复调用不会报错）。"""
+        try:
+            timer = getattr(self, "poll_timer", None)
+            if timer is not None and shiboken6.isValid(timer):
+                timer.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        job = getattr(self, "_job", None)
         if job is not None:
-            job.cancel()
+            try:
+                job.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        if not shiboken6.isValid(self):
+            self._job = None
+            self._busy = False
+            return
         self._finish_job()
 
 
@@ -379,7 +393,7 @@ class VoiceComponentSummary(QWidget):
                 })
             text, hint = format_component_summary(statuses)
         except Exception as exc:  # noqa: BLE001 - 只读汇总失败降级为可读文案
-            text = f"本地语音组件：检查失败（{type(exc).__name__}: {exc}）"
+            text = f"本地语音组件：检查失败（{exc}）"
             hint = "可在「模型与 API」重新查看语音组件状态。"
         self.status_label.setText(text)
         self.hint_label.setText(hint)

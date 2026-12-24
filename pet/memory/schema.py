@@ -289,6 +289,9 @@ def init_schema(
     if version > SCHEMA_VERSION:
         raise RuntimeError(
             f"记忆库 schema 版本过新: {version} > {SCHEMA_VERSION}")
+    fast_path = _fast_path_fts(conn, version=version, enable_fts=enable_fts)
+    if fast_path is not None:
+        return fast_path
     conn.execute("BEGIN IMMEDIATE")
     try:
         for statement in _TABLES_SQL:
@@ -304,6 +307,41 @@ def init_schema(
             pass
         raise
     return fts_enabled
+
+
+_REQUIRED_TABLES = frozenset({
+    "entries", "embeddings", "memory_events", "legacy_keys",
+    "proactive_events", "memory_meta",
+})
+
+
+def _fast_path_fts(
+    conn: sqlite3.Connection,
+    *,
+    version: int,
+    enable_fts: bool | None,
+) -> bool | None:
+    """已是最新 schema 且表齐全时跳过建表写事务，仅返回 FTS 可用状态。"""
+    if version != SCHEMA_VERSION:
+        return None
+    existing = table_names(conn)
+    if not _REQUIRED_TABLES <= existing:
+        return None
+    mode = get_meta(conn, "fts_mode")
+    has_fts = "entries_fts" in existing
+    if enable_fts is False:
+        if mode == FTS_MODE_BM25:
+            return False
+        return None
+    if enable_fts is True:
+        if has_fts and mode != FTS_MODE_BM25:
+            return True
+        return None
+    if mode == FTS_MODE_BM25:
+        return False
+    if mode == FTS_MODE_FTS5 and has_fts:
+        return True
+    return None
 
 
 __all__ = [

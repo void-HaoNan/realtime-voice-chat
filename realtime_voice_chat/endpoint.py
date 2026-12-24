@@ -55,13 +55,16 @@ class EndpointDetector:
                  short_ms: int = 300, long_ms: int = 700,
                  start_rms_threshold: float | None = None,
                  min_speech_ms: int = 0):
-        self._threshold = float(rms_threshold)
-        self._short_ms = int(short_ms)
-        self._long_ms = int(long_ms)
+        # 0/负阈值会让 rms >= 阈值 恒真、静音也锁死说话态：下界钳到 20
+        self._threshold = max(20.0, float(rms_threshold))
+        self._short_ms = max(0, int(short_ms))
+        self._long_ms = max(0, int(long_ms))
+        if self._long_ms < self._short_ms:
+            self._long_ms = self._short_ms
         self._start_threshold = (
-            float(start_rms_threshold)
+            max(self._threshold, float(start_rms_threshold))
             if start_rms_threshold is not None
-            else max(0.0, self._threshold * self.START_RMS_RATIO)
+            else max(self._threshold, self._threshold * self.START_RMS_RATIO)
         )
         self._min_speech_ms = max(0, int(min_speech_ms))
         self._speaking = False
@@ -78,6 +81,17 @@ class EndpointDetector:
         self._voiced_ms = 0.0
         self._probable_fired = False
         self._definite_fired = False
+
+    def force_end(self) -> bool:
+        """强制结束当前说话态（超长语音看门狗用）；返回是否确实打断了说话态。"""
+        if not self._speaking:
+            return False
+        self._speaking = False
+        self._silence_ms = 0.0
+        self._voiced_ms = 0.0
+        self._probable_fired = False
+        self._definite_fired = False
+        return True
 
     def feed(self, pcm16: bytes) -> list[str]:
         events: list[str] = []

@@ -78,7 +78,14 @@ def _bool_value(value: Any, default: bool) -> bool:
 
 
 def scheduler_enabled(config: Any) -> bool:
-    """总开关与自动提取开关同时开启才允许整理（默认均为开）。"""
+    """总开关、自动提取开关与 chat 模块激活同时开启才允许整理（默认开）。"""
+    try:
+        from ..feature_activation import is_active
+
+        if not is_active("chat"):
+            return False
+    except Exception:  # noqa: BLE001 - 无功能快照（测试/独立脚本）按激活处理
+        pass
     if not _bool_value(_config_value(config, "chat_memory_enabled", True), True):
         return False
     if not _bool_value(_config_value(config, "chat_memory_auto_extract", True), True):

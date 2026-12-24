@@ -5,8 +5,9 @@
 - 单飞：同一 store 同时只允许一次整理，重入调用立即返回 ``skipped=True``；
 - 调用预算：每次整理最多 1 次 LLM 调用，且送入 LLM 的条目最多 20 条；
 - 去重合并：本地先做精确/关键词 Jaccard 去重（同层），再由 LLM 合并同义条目；
-- 手动保护：``source_type/source == manual``、``layer == user``、``trust == user``
-  的条目绝不删除、绝不修改，LLM 返回针对它们的操作一律丢弃；
+- 手动保护：``source_type/source == manual``、``layer == user``、显式 pin 标记
+  的条目绝不删除、绝不修改，LLM 返回针对它们的操作一律丢弃；自动/语音派生的
+  derived 条目可正常合并去重；
 - 不按条数上限自动归档：本模块不产生任何归档操作，也不因为条目多就删条目。
 
 存储通过可注入回调/对象访问：
@@ -93,14 +94,21 @@ def _is_active(entry: Mapping[str, Any]) -> bool:
 
 
 def _is_protected(entry: Mapping[str, Any]) -> bool:
-    """manual/user 条目受保护：绝不删除、绝不修改。"""
+    """manual / 用户层（user）条目受保护：绝不删除、绝不修改。
+
+    自动/语音派生条目的 trust 可能被标记为 user 但并非用户手动钉入；
+    这里只按来源与层保护，避免派生事实永久挡在整理之外。
+    """
     if str(entry.get("source_type") or "").strip().lower() == "manual":
         return True
     if str(entry.get("source") or "").strip().lower() == "manual":
         return True
     if _layer_of(entry) == "user":
         return True
-    return str(entry.get("trust") or "").strip().lower() == "user"
+    meta = entry.get("meta")
+    if isinstance(meta, Mapping) and bool(meta.get("pinned")):
+        return True
+    return False
 
 
 def _entry_keywords(entry: Mapping[str, Any]) -> set[str]:

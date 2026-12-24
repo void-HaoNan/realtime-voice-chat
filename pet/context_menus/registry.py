@@ -72,6 +72,9 @@ ACTION_LABELS = {
     "quiet_mode": "免打扰",
     "weather": "查看天气", "weather_cities": "天气城市",
     "voice_chat_toggle": "语音对话",
+    "voice_chime_now": "立即报时", "voice_chime_toggle": "语音报时开关",
+    "festival_now": "今日节日", "festival_toggle": "节日提醒开关",
+    "divination_draw": "抽支签",
     # 主音量档位（右键「音量」子菜单；子菜单标题在布局模板里）
     "pet_volume_0": "静音", "pet_volume_25": "25%", "pet_volume_50": "50%",
     "pet_volume_75": "75%", "pet_volume_100": "100%",
@@ -429,6 +432,29 @@ class MenuActionRegistry:
             for action_id, spec in self._specs.items()
             if spec.available(pet) and spec.enabled(pet)
         )
+
+    def settings_available_ids(self, *, chat_capable: bool = True) -> frozenset[str]:
+        """设置页菜单编辑器里的「当前可用动作」：平台/构建/功能模块门控。
+
+        与运行时 :meth:`available_ids` 同一套平台与功能投影口径，但不看宿主回调
+        （设置页打开时不会也不该因为某个宿主钩子缺省就把菜单项从编排里删掉）。
+        """
+        from .. import feature_activation
+
+        available: set[str] = set()
+        for action_id in self._specs:
+            if action_id in {"quark_download", "proactive_screen"} and sys.platform != "win32":
+                continue
+            if action_id == "memory_trim" and not _memory_trim_available(None):
+                continue
+            if action_id == "harness" and not chat_capable:
+                continue
+            if not feature_activation.is_active(
+                features_mod.feature_for_action(action_id) or ""
+            ):
+                continue
+            available.add(action_id)
+        return frozenset(available)
 
     def disabled_reason(self, action_id: str) -> str:
         spec = self._specs.get(action_id)

@@ -163,6 +163,57 @@ def test_form_control_column_is_fixed_width_left_aligned():
         app.processEvents()
 
 
+def test_setting_row_toggles_align_to_far_right_like_feature_page():
+    """所有 SettingRow 开关与功能页一致：文字在左、开关贴行最右，窄行也不掉到左边。"""
+    from PySide6.QtWidgets import QLineEdit, QPushButton
+
+    from pet.settings_widgets import ResponsiveToggleActionRow, ToggleSwitch
+
+    app = _app()
+    host = QWidget()
+    host.resize(640, 260)
+    layout = QVBoxLayout(host)
+    inline = SettingRow("switch_inline", "启用功能", "说明", ToggleSwitch(host), parent=host)
+    narrow = SettingRow("switch_narrow", "启用另一个开关", "说明", ToggleSwitch(host), parent=host)
+    stacked_switch = SettingRow(
+        "switch_stacked", "纵向行开关", "说明", ToggleSwitch(host), parent=host, stacked=True)
+    form_switch = SettingRow(
+        "switch_form", "表单开关", "说明", ToggleSwitch(host), parent=host, form=True)
+    layout.addWidget(inline)
+    layout.addWidget(narrow)
+    layout.addWidget(stacked_switch)
+    layout.addWidget(form_switch)
+    host.show()
+    app.processEvents()
+    try:
+        for row in (inline, narrow, stacked_switch, form_switch):
+            pos = row.control.mapTo(row, QPoint(0, 0))
+            distance = row.width() - (pos.x() + row.control.width())
+            assert 0 <= distance <= 20, (row.objectName(), distance)
+            assert row.property("responsiveStacked") is False or isinstance(row.control, ToggleSwitch)
+        # 极窄宽度下即使触发纵向堆叠，开关仍贴行最右（不贴左）。
+        narrow.setGeometry(0, 0, 320, narrow.height())
+        app.processEvents()
+        pos = narrow.control.mapTo(narrow, QPoint(0, 0))
+        assert narrow.width() - (pos.x() + narrow.control.width()) <= 20
+
+        combo = ResponsiveToggleActionRow(
+            ToggleSwitch(host), QLineEdit(host), QPushButton("试听", host), host)
+        layout.addWidget(combo)
+        combo.resize(500, 40)
+        app.processEvents()
+        pos = combo.toggle.mapTo(combo, QPoint(0, 0))
+        assert combo.width() - (pos.x() + combo.toggle.width()) <= 10
+        combo.resize(240, 60)
+        app.processEvents()
+        pos = combo.toggle.mapTo(combo, QPoint(0, 0))
+        assert combo.width() - (pos.x() + combo.toggle.width()) <= 10
+    finally:
+        host.close()
+        host.deleteLater()
+        app.processEvents()
+
+
 def test_page_header_stays_visible_when_content_scrolls(tmp_path, monkeypatch):
     dialog = _dialog(tmp_path, monkeypatch, width=720, height=500)
     try:

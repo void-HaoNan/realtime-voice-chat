@@ -124,11 +124,11 @@ def test_add_rejects_empty_text(tmp_path):
 
 def test_entry_count_cap_evicts_low_hits_then_oldest(tmp_path):
     mem = ChatMemory(tmp_path / "memory.json", clock=_clock())
-    mem.add("常用偏好")  # 最老，但 hits 高
-    mem.add("常用偏好")
-    mem.add("常用偏好")
+    mem.add("常用偏好", source="auto")  # 最老，但 hits 高
+    mem.add("常用偏好", source="auto")
+    mem.add("常用偏好", source="auto")
     for index in range(MAX_ENTRIES):
-        mem.add(f"事实-{index}")
+        mem.add(f"事实-{index}", source="auto")
     entries = mem.load()
     assert len(entries) == MAX_ENTRIES  # 101 → 100
     texts = {e["text"] for e in entries}
@@ -140,7 +140,7 @@ def test_entry_count_cap_evicts_low_hits_then_oldest(tmp_path):
 def test_total_char_cap_evicts_until_budget(tmp_path):
     mem = ChatMemory(tmp_path / "memory.json", clock=_clock())
     for index in range(MAX_ENTRIES):
-        mem.add(f"{index:03d}-" + "x" * 400)
+        mem.add(f"{index:03d}-" + "x" * 400, source="auto")
     entries = mem.load()
     total = sum(len(e["text"]) for e in entries)
     assert total <= MAX_TOTAL_CHARS
@@ -296,8 +296,8 @@ def test_add_dedup_refresh_enforces_budget(tmp_path):
                 character_id="default",
                 layer="fact",
                 text=text,
-                source_type="manual",
-                trust="user",
+                source_type="chat",
+                trust="derived",
                 created_at=stamp,
                 updated_at=stamp,
                 hits=1,
@@ -440,10 +440,10 @@ def test_auto_apply_ops_does_not_refresh_implicit_stale_topic(tmp_path):
 
 
 def test_auto_apply_ops_can_still_forget_archived_topic(tmp_path):
-    """M1：FORGET（删除）是允许的——用户/模型要求忘掉归档条目。"""
+    """M1：FORGET（软删除）是允许的——自动来源可忘掉自动派生的归档条目。"""
     path = tmp_path / "memory.json"
     mem = ChatMemory(path, clock=_clock())
-    topic, _ = mem.add("那个鉴权 bug 用 token", layer="topic")
+    topic, _ = mem.add("那个鉴权 bug 用 token", layer="topic", source="auto")
     assert mem.set_archived(topic["id"], True) is True
     assert mem.apply_ops(
         [{"op": "FORGET", "text": "那个鉴权 bug 用 token"}], source="auto") is True
@@ -975,16 +975,18 @@ def test_memory_manager_groups_layers_changes_layer_and_restores_topic(tmp_path,
         mem.add("别再把配置删了", layer="lesson")
         dialog = page._open_memory_manager()
         try:
-            assert dialog._row_count() == 4
+            # 隐式超期的 topic 不进主视图（主视图只显示生效中的记忆）
+            assert dialog._row_count() == 3
             labels = [label.text() for label in dialog.findChildren(QLabel)]
-            for text in ("用户偏好", "事实", "教训", "话题"):
+            for text in ("用户偏好", "事实", "教训"):
                 assert any(text in label for label in labels), text
             # 单条下拉改层：fact → lesson
             combo = dialog.findChild(QComboBox, f"chat-memory-layer-{fact['id']}")
             assert combo is not None
             combo.setCurrentIndex(LAYERS.index("lesson"))
             assert next(e for e in mem.load() if e["id"] == fact["id"])["layer"] == "lesson"
-            # 归档 topic：灰显 + 恢复按钮，点恢复后不再归档
+            # 归档 topic 在归档视图灰显 + 恢复按钮，点恢复后不再归档
+            dialog.archive_toggle.setChecked(True)
             archived_combo = dialog.findChild(QComboBox, f"chat-memory-layer-{stale['id']}")
             assert archived_combo is None or not archived_combo.isEnabled()  # E：归档行不可改层
             restore = dialog.findChild(QPushButton, f"chat-memory-restore-{stale['id']}")
@@ -993,6 +995,10 @@ def test_memory_manager_groups_layers_changes_layer_and_restores_topic(tmp_path,
             restored = next(e for e in mem.load() if e["id"] == stale["id"])
             assert restored["archived"] is False
             assert is_archived(restored, datetime.now().astimezone()) is False
+            # 恢复后切回主视图可见话题分组
+            dialog.archive_toggle.setChecked(False)
+            labels = [label.text() for label in dialog.findChildren(QLabel)]
+            assert any("话题" in label for label in labels)
         finally:
             dialog.close()
             dialog.deleteLater()

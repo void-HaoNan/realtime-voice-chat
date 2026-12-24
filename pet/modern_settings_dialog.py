@@ -9,6 +9,7 @@ settings_widgets / settings_menu_layout_editor / chat/ai_settings_page / setting
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import sys
@@ -96,6 +97,7 @@ from .menu_layout import (
     load_default_menu_layout,
     materialize_implicit_separators,
     merge_default_menu_actions,
+    prune_menu_nodes,
     resolve_menu_layout,
 )
 from . import settings_close_flow
@@ -148,6 +150,7 @@ from .settings_widgets import (
     BrowserDoubleSpinBox,
     CONTENT_READING_MAX_WIDTH,
     CollapsibleGroup,
+    HintPopover,
     SettingRow,
     ResponsiveActionRow,
     ResponsiveToggleActionRow,
@@ -251,11 +254,6 @@ DIALOGUE_PARAMS = {
 # 与 persona_template.PARAMETERS 保持同一真相源：调用点注入什么，这里就宣称什么。
 DIALOGUE_KEY_PARAMS = dict(PARAMETERS)
 
-# 搜索命中「被前置开关藏起来」的行时，指向必须先去打开的那一项（依赖不满足绝不
-# 自动改配置）。只登记会成为搜索目标的隐藏行；新加依赖时按需补一行
-# （灵动岛/网络信息两行随退役模块删除后，当前没有登记项）。
-_SEARCH_HIDDEN_PREREQUISITES: dict[str, str] = {}
-
 #: ``select_page`` 的深链别名（小写）→ 侧栏标题；精确标题永远优先匹配。
 _PAGE_ALIASES: dict[str, str] = {
     "voice_chat": "语音对话",
@@ -299,6 +297,15 @@ class ModernSettingsDialog(QDialog):
         # 复用运行期那份会让"旧表单钉住的代次"跨窗存活，重开设置永远存不进去。
         opener = getattr(config, "new_form_view", None)
         self.config = config = opener() if callable(opener) else config
+        # 打开时的配置快照（diff 写回基线）与上次同步基线：只把与上次同步值不同的
+        # 控件值写回，避免覆盖外部写者；每次成功写回后更新基线，保证同一窗口内
+        # 「改开→保存→改回默认值→再保存」不会被误判为未改动而跳过。
+        try:
+            self._open_config_values = copy.deepcopy(dict(config.data))
+        except Exception:  # noqa: BLE001 - 测试替身无 data 时降级为全量写回
+            self._open_config_values = {}
+        self._sync_config_values = copy.deepcopy(self._open_config_values)
+        self._cleanup_done = False
         self.include_ai = bool(include_ai)
         # 构建变体真值（no-chat 包）：只供更新器选安装包——不能随 chat 功能
         # 模块启停变化（astra 盲审 P1：关掉 chat 模块的用户更新时会被发成
@@ -340,9 +347,8 @@ class ModernSettingsDialog(QDialog):
 
         sidebar_pane = SettingsSidebarPane(self)
         sidebar_layout = QVBoxLayout(sidebar_pane)
-        sidebar_layout.setContentsMargins(12, 16, 12, 12)
-        # 侧栏间距 3px：slot 页有两个重置按钮时，默认窗口 800×560 下能力域要全落在
-        # 视口里；3px 把本机余量 4 → 19px（CI 280：Ubuntu 上 6px 不够）。
+        sidebar_layout.setContentsMargins(12, 4, 12, 4)
+        # 侧栏布局间距保持原值 3px（呼吸空间不压）；用上下外边距 4px 让 14 个域在最小窗口可见。
         sidebar_layout.setSpacing(3)
         # 「保存并退出」的图标 / 保存时机 tooltip / 焦点旗标都在控件库里（本文件有行数预算）。
         self.save_exit_button = settings_save_exit_button(sidebar_pane, self._save)
@@ -364,7 +370,8 @@ class ModernSettingsDialog(QDialog):
         self.sidebar = QListWidget(sidebar_pane)
         self.sidebar.setObjectName("settingsSidebar")
         self.sidebar.setIconSize(QSize(18, 18))
-        # 导航行距 1px：与上面的侧栏间距一起把能力域收进默认窗口高度。
+        self.sidebar.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        # 导航行距 1px：与上面的侧栏间距一起把能力域收进最小窗口高度。
         self.sidebar.setSpacing(1)
         sidebar_layout.addWidget(self.sidebar, 1)
         # 侧栏底部：唯一主按钮「保存并退出」→「更多」菜单（重置动作）→ 版本号。
@@ -768,11 +775,17 @@ class ModernSettingsDialog(QDialog):
         menu_page_layout = QVBoxLayout(menu_content)
         menu_page_layout.setContentsMargins(0, 0, 0, 0)
         menu_page_layout.setSpacing(18)
-        menu_available_actions = set(MENU_ACTIONS.ids)
+        menu_available_actions = set(
+            MENU_ACTIONS.settings_available_ids(
+                chat_capable=self.chat_build_capable
+            )
+        )
         if sys.platform != "win32":
             menu_available_actions.discard("proactive_screen")
         if not self.include_ai:
-            menu_available_actions.difference_update({"chat", "look_screen", "proactive_screen"})
+            menu_available_actions.difference_update(
+                {"chat", "look_screen", "proactive_screen"}
+            )
         self.menu_available_actions = frozenset(menu_available_actions)
         menu_enabled_actions = set(menu_available_actions)
         if not self.config.get("quick_launch_apps", DEFAULT_QUICK_LAUNCH_APPS):
@@ -930,6 +943,21 @@ class ModernSettingsDialog(QDialog):
         settings_default_marks.install(self)
         # 草稿基线 + 侧栏「有未保存修改」指示（逻辑在 settings_draft，本文件只接线）
         settings_draft.install(self)
+        self._install_enter_guard()
+
+    def _install_enter_guard(self) -> None:
+        """单行输入框里按 Enter 不得触发设置窗里任意非提交按钮。
+
+        QDialog 默认会把未消费的 Return 派给 autoDefault 按钮（例如「获取模型列表」）。
+        给所有单行输入框挂过滤器：补全弹层打开时让它自己处理，否则吞掉裸回车。
+        """
+        for edit in self.findChildren(QLineEdit):
+            if edit is self.search_edit:
+                continue
+            edit.installEventFilter(self)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+            button.setDefault(False)
 
     def _quick_launch_has_apps(self) -> bool:
         editor = getattr(self, "quick_launch_editor", None)
@@ -2122,22 +2150,77 @@ class ModernSettingsDialog(QDialog):
         # 只判祖先会漏掉 ②：搜索命中「豆包音色」这类行时它仍藏在折叠后端里。
         reveal_settings_row(row, page)
         scroll = page.findChild(QScrollArea, "settingsScroll")
-        if scroll is not None:
-            scroll.ensureWidgetVisible(row, 0, 24)
-        # 依赖不满足的行：只给可见说明，绝不替用户改配置（R2 §一-3）。
-        note = "" if row.isVisibleTo(page) else f"（{self._hidden_prerequisite_note(row)}）"
+        if row.isVisibleTo(page):
+            if scroll is not None:
+                settings_page_guide.scroll_widget_to_top(scroll, row.label)
+            note = ""
+        else:
+            prerequisite = self._hidden_prerequisite_row(row)
+            if prerequisite is not None:
+                # 被前置开关藏住：滚到前置行并高亮它，绝不替用户改配置。
+                self._navigate_to_prerequisite(prerequisite)
+                note = f"（{self._prerequisite_note_text(prerequisite)}）"
+            else:
+                if scroll is not None:
+                    settings_page_guide.scroll_widget_to_top(scroll, row.label)
+                note = f"（{self._hidden_prerequisite_note(row)}）"
         self.search_status.setText(
             f"{self._search_index + 1}/{len(matches)} · {row.label.text()}{note}")
         self.search_status.show()
 
+    def _hidden_prerequisite_row(self, row: SettingRow) -> SettingRow | None:
+        return settings_search.find_hidden_prerequisite_row(self, row)
+
+    def _prerequisite_note_text(self, source: SettingRow) -> str:
+        return settings_search.prerequisite_note_text(source)
+
+    def _navigate_to_prerequisite(self, source: SettingRow) -> None:
+        page_index = 0
+        for index in range(self.pages.count()):
+            if self.pages.widget(index).isAncestorOf(source):
+                page_index = index
+                break
+        self.sidebar.setCurrentRow(page_index)
+        page = self.pages.widget(page_index)
+        reveal_settings_row(source, page)
+        scroll = page.findChild(QScrollArea, "settingsScroll")
+        if scroll is not None:
+            settings_page_guide.scroll_widget_to_top(scroll, source.label)
+        self._flash_prerequisite_row(source)
+
+    def _flash_prerequisite_row(self, row: SettingRow) -> None:
+        self._clear_prerequisite_flash()
+        if not shiboken6.isValid(row):
+            return
+        self._prereq_flash_row = row
+        row.setProperty("needsAttention", True)
+        style = row.style()
+        if style is not None:
+            style.unpolish(row)
+            style.polish(row)
+        row.update()
+        QTimer.singleShot(1800, self, lambda: self._clear_prerequisite_flash(row))
+
+    def _clear_prerequisite_flash(self, row=None) -> None:
+        target = row if row is not None else getattr(self, "_prereq_flash_row", None)
+        self._prereq_flash_row = None
+        if target is None or not shiboken6.isValid(target):
+            return
+        if target.property("needsAttention") is not True:
+            return
+        target.setProperty("needsAttention", False)
+        style = target.style()
+        if style is not None:
+            style.unpolish(target)
+            style.polish(target)
+        target.update()
+
     def _hidden_prerequisite_note(self, row: SettingRow) -> str:
         """命中行被前置开关隐藏时，指名要先去打开的那一项。"""
-        key = row.objectName()[len("settingRow_"):]
-        source_id = _SEARCH_HIDDEN_PREREQUISITES.get(key)
-        source = self.findChild(SettingRow, f"settingRow_{source_id}") if source_id else None
+        source = self._hidden_prerequisite_row(row)
         if source is None:
             return "当前被前置开关隐藏"
-        return f"需先开启「{source.label.text()}」"
+        return self._prerequisite_note_text(source)
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is self.search_edit and event.type() == QEvent.Type.KeyPress:
@@ -2155,7 +2238,60 @@ class ModernSettingsDialog(QDialog):
                 if step is not None:
                     self._search_settings(self.search_edit.text(), advance=step)
                     return True
+        if (
+            isinstance(watched, QLineEdit)
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        ):
+            # 补全弹层打开时把回车交给 QCompleter 选中候选；否则单行输入框里的
+            # Enter 不应激活对话框里的任意按钮（也不应关窗）。
+            completer = watched.completer() if hasattr(watched, "completer") else None
+            popup = completer.popup() if completer is not None else None
+            if popup is not None and popup.isVisible():
+                return False
+            return True
         return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if event.key() == Qt.Key.Key_Escape and self._dismiss_popover_or_text_focus():
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            focus = self.focusWidget()
+            if isinstance(focus, QLineEdit):
+                completer = focus.completer()
+                popup = completer.popup() if completer is not None else None
+                if popup is not None and popup.isVisible():
+                    super().keyPressEvent(event)
+                    return
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def _dismiss_popover_or_text_focus(self) -> bool:
+        """Esc 第一拍只关说明浮层 / 补全弹层 / 结束文字编辑，不直接关掉整个设置窗。"""
+        for popover in self.findChildren(HintPopover):
+            try:
+                if shiboken6.isValid(popover) and popover.isVisible():
+                    popover.hide()
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        focus = self.focusWidget()
+        if isinstance(focus, QLineEdit):
+            completer = focus.completer()
+            popup = completer.popup() if completer is not None else None
+            if popup is not None and popup.isVisible():
+                popup.hide()
+                return True
+            focus.clearFocus()
+            self.sidebar.setFocus(Qt.FocusReason.OtherFocusReason)
+            return True
+        if isinstance(focus, QPlainTextEdit):
+            focus.clearFocus()
+            self.sidebar.setFocus(Qt.FocusReason.OtherFocusReason)
+            return True
+        return False
 
     def _apply_selected_theme(self, *_args) -> None:
         theme = str(self.menu_theme_select.currentData() or "system")
@@ -2204,7 +2340,7 @@ class ModernSettingsDialog(QDialog):
         保存前从磁盘重读：吸收外部对本对话框未暴露字段的改动。
         standalone 下这条尤其关键——主进程在设置开着期间会自己写 config
         （托盘菜单开关等），不 reload 就把别人的改动回滚了。
-        已知限制：已暴露字段仍是 last-writer-wins（对话框获胜）。
+        暴露字段按上次同步基线 diff 写回：控件自上次同步后未再改动的键不覆盖外部改动。
         返回是否成功落盘；失败**不在这里弹**——把类别记进 ``self._write_failure``，
         由关闭闸门（``pet/settings_close_flow``）统一给文案与「放弃未保存的改动并关闭」
         出口（自己再弹一次就是同一件事弹两遍，且那两个出口只有闸门知道）。
@@ -2214,13 +2350,48 @@ class ModernSettingsDialog(QDialog):
         menu_validation = resolve_menu_layout(
             menu_layout_value,
             registered_actions=MENU_ACTIONS.ids,
-            available_actions=MENU_ACTIONS.ids,
+            available_actions=self.menu_available_actions,
         )
         if menu_validation.source == "fallback":
             self._write_failure = settings_close_flow.layout_failure(
                 menu_validation.diagnostics)
             return False
         self.config.reload()
+        external_values = copy.deepcopy(dict(self.config.data))
+        open_values = getattr(self, "_open_config_values", None) or {}
+        sync_values = getattr(self, "_sync_config_values", None)
+        if sync_values is None:
+            sync_values = self._sync_config_values = copy.deepcopy(open_values)
+        restore_set = None
+        had_instance_set = False
+        if "set" in getattr(self.config, "__dict__", {}):
+            had_instance_set = True
+            restore_set = self.config.__dict__.get("set")
+
+        def _guarded_set(key, value):
+            if settings_draft.skip_unchanged_external_write(
+                key, value, sync_values=sync_values, external_values=external_values
+            ):
+                return
+            self._original_config_set(key, value)
+            sync_values[key] = copy.deepcopy(value)
+
+        self._original_config_set = self.config.set
+        try:
+            self.config.set = _guarded_set
+        except Exception:  # noqa: BLE001 - 不可写属性的替身配置：退回整表写回
+            pass
+        try:
+            return self._write_config_body(menu_layout_value)
+        finally:
+            if getattr(self, "_original_config_set", None) is not None:
+                if had_instance_set:
+                    self.config.set = restore_set
+                else:
+                    self.config.__dict__.pop("set", None)
+            self._original_config_set = None
+
+    def _write_config_body(self, menu_layout_value) -> bool:
         minimum = min(self.min_spin.value(), self.max_spin.value())
         maximum = max(self.min_spin.value(), self.max_spin.value())
         texts = [line.strip()[:120] for line in self.texts_edit.toPlainText().splitlines() if line.strip()]
@@ -2373,10 +2544,15 @@ class ModernSettingsDialog(QDialog):
                 "dark_hover": self.dark_hover_picker.text(),
             },
         )
-        default_menu_nodes = load_default_menu_layout().get("nodes", [])
+        # 与「当前可用动作过滤后的默认布局」比较：不可用项已被编辑器清掉，用户没动过
+        # 时保存仍应保持 override 为 null（而不是把过滤后的默认固化成用户布局）。
+        default_nodes = prune_menu_nodes(
+            copy.deepcopy(load_default_menu_layout().get("nodes", [])),
+            registered_actions=MENU_ACTIONS.ids & self.menu_available_actions,
+        )
         self.config.set(
             "context_menu_layout",
-            None if menu_layout_value.get("nodes") == default_menu_nodes else menu_layout_value,
+            None if menu_layout_value.get("nodes") == default_nodes else menu_layout_value,
         )
         self.config.set(
             "menu_easter_egg",
@@ -2498,6 +2674,29 @@ class ModernSettingsDialog(QDialog):
         outcome = settings_close_flow.save_before_close(self)
         return outcome != settings_close_flow.CLOSE_KEEP_EDITING
 
+    def _cleanup_owned_widgets(self) -> None:
+        """关闭/退出时收尾后台安装任务：幂等，失败只记日志。"""
+        if getattr(self, "_cleanup_done", False):
+            return
+        self._cleanup_done = True
+        try:
+            from .voice_component_ui import VoiceComponentStatus
+        except Exception:  # noqa: BLE001
+            return
+        for widget in self.findChildren(VoiceComponentStatus):
+            cleanup = getattr(widget, "cleanup", None)
+            if not callable(cleanup):
+                continue
+            try:
+                cleanup()
+            except Exception:  # noqa: BLE001 - 关闭路径绝不能因收尾抛错
+                logging.exception("关闭设置窗时清理语音组件安装任务失败")
+
+    def done(self, result: int) -> None:  # noqa: D401 - Qt API
+        self._cleanup_owned_widgets()
+        settings_draft.stop_monitor(self)
+        super().done(result)
+
     def reject(self) -> None:  # noqa: N802 - Qt API
         """Esc / 关闭按钮与 X 同契约：保存失败不关窗，除非用户明确选择放弃改动。"""
         if self._save_before_close():
@@ -2517,4 +2716,5 @@ class ModernSettingsDialog(QDialog):
             except Exception:
                 pass
         settings_draft.stop_monitor(self)
+        self._cleanup_owned_widgets()
         super().closeEvent(event)

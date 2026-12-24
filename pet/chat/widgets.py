@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import base64
+import copy
 import logging
 import mimetypes
 import re
 import tempfile
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal, QTimer
@@ -40,7 +41,7 @@ from .lifecycle import release_window_when_idle
 from .markdown_view import markdown_to_html
 from .memory import ChatMemory, MemoryPayload, memory_payload, parse_remember_command
 from .memory_extract import schedule_extraction
-from .models import ChatMessage
+from .models import ChatMessage, utc_now
 from .pet_link import PetChatLink
 from .prompt import PromptBuilder, load_character_manifest
 from . import themes as chat_themes
@@ -159,21 +160,56 @@ def _initial(character_id: str) -> str:
 
 
 def _session_group(session, now: datetime | None = None) -> str:
+    """会话分组：统一换算到本地时区再比较日期（UTC 存储不能直接和本地今天比）。
+
+    无时区 ISO（旧文件）按 UTC 解释后转本地；``now`` 为 None 时取本地当前时间。
+    """
     try:
-        updated = datetime.fromisoformat(session.updated_at)
+        updated = datetime.fromisoformat(str(getattr(session, "updated_at", "")))
     except (TypeError, ValueError):
         return "更早"
-    now = now or datetime.now(updated.tzinfo)
-    age = now - updated
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=timezone.utc)
+    try:
+        updated = updated.astimezone()
+    except (TypeError, ValueError, OverflowError):
+        return "更早"
+    current = now if now is not None else datetime.now().astimezone()
+    if current.tzinfo is None:
+        current = current.astimezone()
+    else:
+        current = current.astimezone()
+    age = current - updated
     if bool(getattr(session, "pinned", False)):
         return "置顶"
-    if updated.date() == now.date():
+    if updated.date() == current.date():
         return "今天"
     if age < timedelta(days=7):
         return "7 天内"
     if age < timedelta(days=30):
         return "30 天内"
     return "更早"
+
+
+def _format_time_label(created_at, now: datetime | None = None) -> str:
+    """消息气泡时间标签：当天显示 HH:MM，跨天显示 MM-DD HH:MM。"""
+    raw = str(created_at or "").strip()
+    if not raw:
+        return ""
+    try:
+        moment = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return ""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone()
+    current = now.astimezone() if now is not None else datetime.now().astimezone()
+    if moment.date() == current.date():
+        return moment.strftime("%H:%M")
+    return moment.strftime("%m-%d %H:%M")
+
+
+class _ChatSetupError(RuntimeError):
+    """发送前准备阶段的可直接展示错误（文案已是面向用户的完整中文提示）。"""
 
 
 def _chat_tool_button(parent, object_name: str, icon_name: str, tooltip: str, dark: bool = False) -> QToolButton:
@@ -377,10 +413,14 @@ class MessageBubble(QFrame):
     retry_requested = Signal()
     pin_requested = Signal()  # 「钉为记忆」：把气泡原文写进对话全局记忆（pet/chat/memory）
 
-    def __init__(self, role: str, content: str = "", character_id: str = "", parent=None):
+    def __init__(self, role: str, content: str = "", character_id: str = "", parent=None, created_at: str = ""):
         super().__init__(parent)
         self.role = role
         self.character_id = character_id
+        self._created_at = str(created_at or "")
+        self._timestamp_text = ""
+        self.retry_action_button: QToolButton | None = None
+        self._retry_callback = None
         self.state = "normal"
         self.setObjectName("message-bubble")
         self.setProperty("role", role)
@@ -493,6 +533,16 @@ class MessageBubble(QFrame):
             lambda: QApplication.clipboard().setText(self._raw_text)
         )
         tools.addWidget(self.copy_button)
+        self.time_label = QLabel("", self.tools)
+        self.time_label.setObjectName("message-time")
+        self.time_label.setStyleSheet(
+            "QLabel#message-time { color: rgba(128,136,150,0.62); font-size: 11px;"
+            " padding: 0 4px; background: transparent; }"
+        )
+        self.time_label.setToolTip("消息时间")
+        tools.addWidget(self.time_label)
+        if self._created_at:
+            self.set_timestamp(self._created_at)
         if role == "user":
             tools.insertStretch(0, 1)
         else:
@@ -523,6 +573,47 @@ class MessageBubble(QFrame):
     def content(self) -> str:
         """原始文本（Markdown 源码）；复制按钮与外部读取都用它，而不是渲染后的 HTML。"""
         return self._raw_text
+
+    def set_timestamp(self, created_at) -> None:
+        """设置消息时间标签（本地时区；当天 HH:MM，跨天 MM-DD HH:MM）。"""
+        self._created_at = str(created_at or "")
+        text = _format_time_label(self._created_at)
+        self._timestamp_text = text
+        self.time_label.setText(text)
+        self.time_label.setVisible(bool(text))
+        self.setToolTip(f"发送时间：{text}" if text else "")
+        self.surface.setToolTip(f"发送时间：{text}" if text else "")
+
+    def set_retry_action(self, callback) -> None:
+        """在助手气泡工具条追加「重新生成」按钮（只由聊天窗对最后一条回复挂载）。"""
+        if self.role != "assistant":
+            return
+        if self.retry_action_button is None:
+            button = _chat_tool_button(self.tools, "message-retry-button", "retry", "重新生成")
+            button.clicked.connect(self._emit_retry_action)
+            layout = self.tools.layout()
+            if layout is not None:
+                layout.insertWidget(2, button)
+            self.retry_action_button = button
+        self._retry_callback = callback
+        self.retry_action_button.show()
+
+    def _emit_retry_action(self, *_args) -> None:
+        callback = self._retry_callback
+        if callable(callback):
+            callback()
+
+    def clear_retry_action(self) -> None:
+        self._retry_callback = None
+        button = self.retry_action_button
+        if button is None:
+            return
+        self.retry_action_button = None
+        try:
+            button.setParent(None)
+            button.deleteLater()
+        except RuntimeError:
+            pass
 
     def set_content(self, text: str, *, markdown: bool | None = None) -> None:
         self._raw_text = str(text)
@@ -1124,6 +1215,9 @@ class ChatWindow(QDialog):
         self._prepend_anchor: tuple | None = None
         self._text = ""
         self._active_request_id: str | None = None
+        self._persisted_request_id: str | None = None
+        self._active_provider_config = None
+        self._session_drafts: dict[str, str] = {}
         self._last_user_text = ""
         self._last_user_payload: list[dict] | None = None
         self._pending_output = ""
@@ -1262,6 +1356,27 @@ class ChatWindow(QDialog):
         )
         self.store.save(session)
         return session
+
+    def _save_current_draft(self) -> None:
+        """切走/新建会话前保存当前未发送输入，避免草稿串到别的会话或丢失。"""
+        sid = str(getattr(self.session, "session_id", "") or "")
+        if not sid:
+            return
+        text = self.input.toPlainText()
+        if text and text.strip():
+            self._session_drafts[sid] = text
+        else:
+            self._session_drafts.pop(sid, None)
+
+    def _restore_session_draft(self) -> None:
+        """恢复目标会话自己的草稿；无草稿时清空输入框（A 的草稿绝不带到 B）。"""
+        sid = str(getattr(self.session, "session_id", "") or "")
+        self.input.setPlainText(self._session_drafts.get(sid, ""))
+
+    def _clear_current_draft(self) -> None:
+        sid = str(getattr(self.session, "session_id", "") or "")
+        if sid:
+            self._session_drafts.pop(sid, None)
 
     def _build(self) -> None:
         outer = QVBoxLayout(self)
@@ -1737,12 +1852,13 @@ class ChatWindow(QDialog):
             if self._hidden_count:
                 self._insert_load_earlier_row()
             for message in messages[-_PAGE_SIZE:]:
-                bubble = self._add(message.role, message.content)
+                bubble = self._add(message.role, message.content, created_at=message.created_at)
                 if message.reasoning or message.activity:
                     bubble.restore_thinking(message.reasoning, message.activity)
         finally:
             self._bulk_loading -= 1
         self._set_empty_state(not messages)
+        self._refresh_retry_action()
         # 批量结束统一一次全量宽度刷新（批量期间每条只设自己的宽度，消 O(n²)）
         self._update_bubble_widths()
         self._bottom()
@@ -1784,6 +1900,7 @@ class ChatWindow(QDialog):
                 self._prepend(
                     message.role, message.content,
                     reasoning=message.reasoning, activity=message.activity,
+                    created_at=message.created_at,
                 )
             self._hidden_count = start
             if self._hidden_count:
@@ -1800,10 +1917,11 @@ class ChatWindow(QDialog):
             self._prepend_anchor = (anchor, anchor_y - old_value)
             QTimer.singleShot(0, self, self._apply_prepend_anchor)
 
-    def _prepend(self, role: str, text: str, *, reasoning: str = "", activity: list[str] | None = None) -> MessageBubble:
+    def _prepend(self, role: str, text: str, *, reasoning: str = "", activity: list[str] | None = None,
+                 created_at: str | None = None) -> MessageBubble:
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        bubble = MessageBubble(role, text, self.character_id)
+        bubble = MessageBubble(role, text, self.character_id, created_at=created_at or "")
         bubble.pin_requested.connect(lambda bubble=bubble: self._pin_bubble(bubble))
         if reasoning or activity:
             bubble.restore_thinking(reasoning, activity)
@@ -1852,10 +1970,10 @@ class ChatWindow(QDialog):
         if not self._bulk_loading:
             QTimer.singleShot(0, self, self._update_conversation_height)
 
-    def _add(self, role: str, text: str) -> MessageBubble:
+    def _add(self, role: str, text: str, created_at: str | None = None) -> MessageBubble:
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        bubble = MessageBubble(role, text, self.character_id)
+        bubble = MessageBubble(role, text, self.character_id, created_at=created_at or utc_now())
         bubble.pin_requested.connect(lambda bubble=bubble: self._pin_bubble(bubble))
         if role == "user":
             row.addStretch(1)
@@ -1873,6 +1991,7 @@ class ChatWindow(QDialog):
             return bubble
         self._update_bubble_widths()
         QTimer.singleShot(0, self, self._update_conversation_height)
+        self._refresh_retry_action()
         # 新内容必须入视：旧实现只挂 _update_conversation_height，从不贴底，
         # 于是「用户自己发的那条消息」整条落在视口下方（实测 gap 2773px，
         # 单条超长用户消息即可复现），后续流式回复也就跟着停在半路。
@@ -1945,6 +2064,7 @@ class ChatWindow(QDialog):
             # 悬挂引用防护：删掉的流式气泡不能再被下一轮 _started/_activity 碰到
             self._bubble = None
         self._set_empty_state(not self._bubbles)
+        self._refresh_retry_action()
 
     def _refresh_sessions(self) -> None:
         sessions = self.store.list(self.character_id)
@@ -2095,12 +2215,14 @@ class ChatWindow(QDialog):
         if self.service.busy:
             self._active_request_id = None
             self.service.stop()
+        self._save_current_draft()
         self.session = self._new_session()
         self._clear_message_rows()
         self._set_empty_state(True)
         self._refresh_sessions()
         self._clear_last_user_turn()
         self._reset()
+        self._restore_session_draft()
 
     def select_session(self, session_id: str) -> None:
         if not session_id or session_id == self.session.session_id:
@@ -2113,11 +2235,13 @@ class ChatWindow(QDialog):
         if session is None:
             self._refresh_sessions()
             return
+        self._save_current_draft()
         self.session = session
         self._load()
         self._refresh_sessions()
         self._clear_last_user_turn()
         self._reset()
+        self._restore_session_draft()
 
     def delete_current_session(self) -> None:
         self._delete_sessions((self.session.session_id,))
@@ -2144,6 +2268,7 @@ class ChatWindow(QDialog):
             self.service.stop()
         for session in sessions:
             self.store.delete(session)
+            self._session_drafts.pop(session.session_id, None)
         if current_deleted:
             # 幻影消息防护（审查 DS-M6）：删除当前会话前先停打字机并丢弃
             # 未排空的输出——否则残活的逐字排空会把上轮回复写进新加载的会话
@@ -2152,6 +2277,7 @@ class ChatWindow(QDialog):
             remaining = self.store.list(self.character_id)
             self.session = remaining[0] if remaining else self._new_session()
             self._load()
+            self._restore_session_draft()
         self._multi_select_mode = False
         self._selected_session_ids.clear()
         self.batch_action_bar.hide()
@@ -2174,6 +2300,7 @@ class ChatWindow(QDialog):
     def append_look_sync(self, user_text: str, reply: str) -> None:
         """「看看屏幕」的问答同步进当前会话，之后可在聊天历史里回看。
         正在生成回答时不插入，避免与在飞请求的流式输出交错。"""
+        self._flush_pending_reply()
         if self.service.busy:
             return
         synced, absorbed = self.store.append_messages(
@@ -2210,6 +2337,7 @@ class ChatWindow(QDialog):
         if self.service.busy:
             self._active_request_id = None
             self.service.stop()
+        self._save_current_draft()
         self.character_id = str(character_id)
         self._apply_character_theme()
         self.session = self._get_session()
@@ -2218,11 +2346,15 @@ class ChatWindow(QDialog):
         self._style()
         self._clear_last_user_turn()
         self._reset()
+        self._restore_session_draft()
 
     def send_message(self) -> None:
         if self.service.busy:
             self.service.stop()
             return
+        # 打字机仍在排空上一条已完成回复时，先把回复落库再开始新消息：
+        # 否则后面 _begin_generation 清掉 _pending_finish_text，回复就丢了。
+        self._flush_pending_reply()
         text = self.input.toPlainText().strip()
         if not text and not self.composer.attachment_paths:
             return
@@ -2231,6 +2363,7 @@ class ChatWindow(QDialog):
             # 「记住：……」指令（中英文冒号都认）：不发给模型，写全局记忆并给一条
             # 确认气泡（零网络）；指令与确认都入会话记录，落盘后随历史参与后续对话。
             self.input.clear()
+            self._clear_current_draft()
             self.composer.clear_attachments()
             self._handle_remember_command(text, remember)
             return
@@ -2244,6 +2377,7 @@ class ChatWindow(QDialog):
         if attachment_context:
             request_text += "\n\n" + attachment_context
         self.input.clear()
+        self._clear_current_draft()
         self.composer.clear_attachments()
         # 陈旧快照防护（DS-M7 → R3 P1 硬修）：原子「读-追加-提交」，
         # 另一前端在本窗打开期间的写入不会被覆盖
@@ -2259,12 +2393,14 @@ class ChatWindow(QDialog):
             if absorbed:
                 self._load()
                 self._refresh_sessions()
-        self._add("user", display_text)
+        self._add("user", display_text, created_at=user_message.created_at)
+        self._refresh_sessions()
         self._last_user_text = request_text
         self._begin_generation(
             request_text,
             image_payloads=image_payloads,
             user_message_id=user_message.message_id,
+            restore_text=text,
         )
 
     def _chat_memory(self) -> ChatMemory:
@@ -2279,19 +2415,26 @@ class ChatWindow(QDialog):
             user_text=user_text, reply_text=reply_text,
             provider=provider, provider_config=provider_config)
 
-    def _memory_injection(self) -> MemoryPayload:
+    def _memory_injection(self, query: str | None = None) -> MemoryPayload:
         """本轮注入快照；chat_memory_enabled 关 / 无记忆 → 空 payload。
 
         v2b：改用显式 payload（user 快照 + 全量条目 + note_hits），不再依赖
         线程暂存；记忆文件的读仍在 GUI 线程（既有行为），命中回写只入队。
+        ``query`` 传入最后一条用户请求文本，便于外部记忆按相关性过滤；旧版
+        memory_payload 签名没有 query 时自动退回无 query 调用。
         """
-        return memory_payload(
-            self._chat_memory(),
-            bool(self.config.get("chat_memory_enabled", True)),
-        )
+        memory = self._chat_memory()
+        enabled = bool(self.config.get("chat_memory_enabled", True))
+        if query:
+            try:
+                return memory_payload(memory, enabled, query=query)
+            except TypeError:
+                pass
+        return memory_payload(memory, enabled)
 
     def _handle_remember_command(self, display_text: str, command: str) -> None:
         """「记住：……」指令落记忆 + 确认气泡；存储/读回失败如实告知，不静默。"""
+        self._flush_pending_reply()
         if command:
             result = self._chat_memory().add(command)
             if result is None:
@@ -2312,9 +2455,9 @@ class ChatWindow(QDialog):
             self.session = synced
             if absorbed:
                 self._load()
-                self._refresh_sessions()
         self._add("user", display_text)
         self._add("assistant", reply)
+        self._refresh_sessions()
 
     def _pin_bubble(self, bubble: MessageBubble) -> None:
         """气泡工具条「钉为记忆」：原文写入当前角色的全局记忆（source=manual），
@@ -2330,6 +2473,7 @@ class ChatWindow(QDialog):
             self.composer._flash_notice("已钉为记忆" if created else "这条已在记忆里")
 
     def retry_last(self) -> None:
+        self._flush_pending_reply()
         if self.service.busy:
             return
         bubble = self._bubble
@@ -2337,20 +2481,37 @@ class ChatWindow(QDialog):
                 and getattr(bubble, "_retry_text", "")):
             self._retry_bubble(bubble)
             return
-        text = self._last_user_text or next((m.content for m in reversed(self.session.messages) if m.role == "user"), "")
+        messages = self.session.messages
+        if messages and messages[-1].role == "assistant":
+            # 只保留最新的助手轮次：重新生成前删掉上一条回复（会话与界面），
+            # 新回复由 _begin_generation 重新产生并落库，不产生重复 assistant。
+            messages.pop()
+            self.store.save(self.session)
+            if self._bubbles and self._bubbles[-1].role == "assistant":
+                self._remove_bubble(self._bubbles[-1])
+            self._refresh_sessions()
+        last_user = next((m for m in reversed(messages) if m.role == "user"), None)
+        if last_user is None:
+            text = self._last_user_text
+            user_message_id = None
+        else:
+            text = self._last_user_text or last_user.content
+            user_message_id = last_user.message_id
         if not text:
             return
-        self._remove_bubble(self._bubble)
         image_payloads = None
         if isinstance(self._last_user_payload, list):
             image_payloads = [
                 item for item in self._last_user_payload
                 if isinstance(item, dict) and item.get("type") == "image_url"
             ]
-        self._begin_generation(text, image_payloads=image_payloads)
+        self._begin_generation(text, image_payloads=image_payloads, user_message_id=user_message_id)
 
     def _retry_bubble(self, bubble: MessageBubble) -> None:
-        if self.service.busy or bubble is None:
+        if bubble is None:
+            return
+        self._flush_pending_reply()
+        if self.service.busy:
             return
         text = str(getattr(bubble, "_retry_text", "") or "")
         if not text:
@@ -2377,13 +2538,123 @@ class ChatWindow(QDialog):
         self._pending_finish_text = None
         self._complete_finished(final_text)
 
+    @staticmethod
+    def _copy_provider(provider, **changes):
+        clone = copy.copy(provider)
+        for key, value in changes.items():
+            setattr(clone, key, value)
+        return clone
+
+    def _vision_request_config(self, provider):
+        """带图片的请求交给视觉模型：复用 pet/vision.py 的模型推导与独立端点/Key 规则。"""
+        try:
+            from ..vision import resolve_vision_model
+        except Exception:
+            resolve_vision_model = None
+        same = bool(getattr(provider, "vision_same_as_chat", True))
+        chat_model = str(getattr(provider, "model", "") or "").strip()
+        if same:
+            candidate = ""
+            if resolve_vision_model is not None:
+                try:
+                    candidate = str(resolve_vision_model(provider) or "").strip()
+                except Exception:
+                    candidate = ""
+            if not candidate:
+                candidate = chat_model
+            if not candidate:
+                raise _ChatSetupError(
+                    "当前对话模型不支持图片输入：请先在「模型与 API」配置可用模型后再发送图片。")
+            if candidate == chat_model:
+                return provider
+            return self._copy_provider(provider, model=candidate)
+        vision_model = str(getattr(provider, "vision_model", "") or "").strip()
+        if not vision_model:
+            raise _ChatSetupError(
+                "当前未配置独立的视觉模型：图片消息需要视觉模型，"
+                "请在「模型与 API → 视觉模型」填写视觉模型，或改为与对话模型相同。")
+        base_url = (str(getattr(provider, "vision_base_url", "") or "").strip()
+                    or str(getattr(provider, "base_url", "") or "").strip())
+        vision_key = str(getattr(provider, "vision_api_key", "") or "").strip()
+        if not vision_key:
+            ref = str(getattr(provider, "vision_api_key_ref", "") or "").strip()
+            if ref:
+                resolver = getattr(self.config, "resolve_api_key", None)
+                if callable(resolver):
+                    try:
+                        probe = type("_VisionKeyProbe", (), {"api_key_ref": ref, "api_key": ""})()
+                        vision_key = str(resolver(probe) or "").strip()
+                    except Exception:
+                        vision_key = ""
+                if not vision_key:
+                    try:
+                        from .models import SecretStore
+                        vision_key = str(SecretStore().get(ref) or "").strip()
+                    except Exception:
+                        vision_key = ""
+        if not vision_key:
+            raise _ChatSetupError(
+                "独立视觉服务未配置 API Key：请在「模型与 API → 视觉模型」补充密钥后再发送图片。")
+        return self._copy_provider(
+            provider, model=vision_model, base_url=base_url, api_key=vision_key)
+
+    def _redact_error_text(self, text, config=None) -> str:
+        try:
+            from .providers import redact_config_secrets
+            cfg = config if config is not None else getattr(self, "_active_provider_config", None)
+            if cfg is None:
+                try:
+                    cfg = self.settings.active_config
+                except Exception:
+                    cfg = None
+            return redact_config_secrets(str(text or ""), cfg)
+        except Exception:
+            return str(text or "")
+
+    def _handle_generation_setup_error(self, bubble, exc, config, restore_text) -> None:
+        detail = self._redact_error_text(str(exc) or type(exc).__name__, config)
+        if isinstance(exc, _ChatSetupError):
+            display = detail
+        else:
+            display = f"AI 服务未就绪：{detail}，请检查「模型与 API」设置"
+        if bubble is not None:
+            bubble.finish_thinking()
+            bubble.set_content("请求失败：" + display, markdown=False)
+            bubble.set_state("error")
+        if restore_text and not self.input.toPlainText().strip():
+            self.input.setPlainText(restore_text)
+        self._reset()
+        self._refresh_retry_action()
+        self.pet_link.error(display)
+        self._bottom()
+
+    def _persist_assistant_reply(self, text: str, *, reasoning: str = "",
+                                 activity: list[str] | None = None,
+                                 request_id: str | None = None) -> bool:
+        """把助手回复写入会话（幂等：同一 request_id 绝不重复追加）。"""
+        rid = request_id if request_id is not None else getattr(self, "_active_request_id", None)
+        if rid and rid == self._persisted_request_id:
+            return False
+        reply = ChatMessage("assistant", text, reasoning=reasoning, activity=list(activity or []))
+        synced, _absorbed = self.store.append_message(self.session, reply)
+        if synced is None:
+            self.session.messages.append(reply)
+            self.store.save(self.session)
+        else:
+            self.session = synced
+        if rid:
+            self._persisted_request_id = rid
+        return True
+
     def _begin_generation(
         self,
         text: str,
         *,
         image_payloads: list[dict] | None = None,
         user_message_id: str | None = None,
+        restore_text: str | None = None,
     ) -> None:
+        self._flush_pending_reply()
         self._typewriter_timer.stop()
         self._pending_output = ""
         self._pending_finish_text = None
@@ -2401,39 +2672,67 @@ class ChatWindow(QDialog):
         # （append_message 返回 None 时消息只在内存）。与并发 append 的
         # 覆盖窗口是同调用栈内的微秒级，可接受（R3 复审结论：保留）。
         self.store.save(self.session)
-        from .ai_context import resolve_provider
+        config = None
+        try:
+            from .ai_context import resolve_provider
 
-        self.settings, provider = resolve_provider(self.config, self.settings)
-        config = provider
-        history = self.session.messages[:-1]
-        if user_message_id:
-            for index, message in enumerate(self.session.messages):
-                if message.role == "user" and message.message_id == user_message_id:
-                    history = self.session.messages[:index]
-                    break
-        messages = self.prompt_builder.build_messages(
-            self.settings,
-            self.character_id,
-            history,
-            text,
-            memory_payload=self._memory_injection(),
-            # 每宠键：config 可能是 slot 路由视图，必须从 get 逐键读（chat_settings()
-            # 转发主配置，读不到这只宠的场景卡）。
-            roleplay_enabled=bool(self.config.get("roleplay_enabled", False)),
-            roleplay_scene=str(self.config.get("roleplay_scene", "") or ""),
-            roleplay_cast=str(self.config.get("roleplay_cast", "") or ""),
-        )
-        if image_payloads:
-            messages[-1]["content"] = [{"type": "text", "text": text}, *image_payloads]
-        self._last_user_payload = messages[-1].get("content") if image_payloads else None
-        # request id 必须先落到本窗在途状态再 send：`started` 是在 send() 内
-        # **同步**发出的，若沿用 `_active_request_id = send(...)` 的写法，
-        # `_started` 拿到的 id 与此刻的 _active_request_id 必然不等，首行过滤
-        # 恒命中 → 不进忙态、按钮不变停止、桌宠不切思考态。
-        request_id = uuid.uuid4().hex
-        self._active_request_id = request_id
-        self.service.send(messages, config, request_id=request_id)
+            self.settings, provider = resolve_provider(self.config, self.settings)
+            config = provider
+            self._active_provider_config = config
+            if image_payloads:
+                config = self._vision_request_config(config)
+            history = self.session.messages[:-1]
+            if user_message_id:
+                for index, message in enumerate(self.session.messages):
+                    if message.role == "user" and message.message_id == user_message_id:
+                        history = self.session.messages[:index]
+                        break
+            messages = self.prompt_builder.build_messages(
+                self.settings,
+                self.character_id,
+                history,
+                text,
+                memory_payload=self._memory_injection(text),
+                # 每宠键：config 可能是 slot 路由视图，必须从 get 逐键读（chat_settings()
+                # 转发主配置，读不到这只宠的场景卡）。
+                roleplay_enabled=bool(self.config.get("roleplay_enabled", False)),
+                roleplay_scene=str(self.config.get("roleplay_scene", "") or ""),
+                roleplay_cast=str(self.config.get("roleplay_cast", "") or ""),
+            )
+            if image_payloads:
+                built_text = messages[-1].get("content")
+                if not isinstance(built_text, str):
+                    built_text = text
+                messages[-1]["content"] = [{"type": "text", "text": built_text}, *image_payloads]
+            self._last_user_payload = messages[-1].get("content") if image_payloads else None
+            # request id 必须先落到本窗在途状态再 send：`started` 是在 send() 内
+            # **同步**发出的，若沿用 `_active_request_id = send(...)` 的写法，
+            # `_started` 拿到的 id 与此刻的 _active_request_id 必然不等，首行过滤
+            # 恒命中 → 不进忙态、按钮不变停止、桌宠不切思考态。
+            request_id = uuid.uuid4().hex
+            self._active_request_id = request_id
+            self.service.send(messages, config, request_id=request_id)
+        except Exception as exc:
+            self._handle_generation_setup_error(bubble, exc, config, restore_text)
+            return
         self._bottom()
+
+    def _refresh_retry_action(self) -> None:
+        """只在最后一条助手回复气泡工具条挂「重新生成」。"""
+        target = None
+        for bubble in reversed(self._bubbles):
+            if getattr(bubble, "role", "") == "assistant":
+                target = bubble
+                break
+        for bubble in self._bubbles:
+            if bubble is target and getattr(bubble, "state", "normal") in ("normal", "stopped"):
+                setter = getattr(bubble, "set_retry_action", None)
+                if callable(setter):
+                    setter(self.retry_last)
+            else:
+                clearer = getattr(bubble, "clear_retry_action", None)
+                if callable(clearer):
+                    clearer()
 
     def _focus_chat(self) -> None:
         """把聊天窗口带回前台，供系统通知点击后跳回页面处理。"""
@@ -2567,15 +2866,10 @@ class ChatWindow(QDialog):
             self._bubble.set_content(text)
             self._bubble.set_state("normal")
             reasoning, activity = self._bubble.thinking_record
-        reply = ChatMessage("assistant", text, reasoning=reasoning, activity=activity)
-        synced, _absorbed = self.store.append_message(self.session, reply)
-        if synced is None:
-            self.session.messages.append(reply)
-            self.store.save(self.session)
-        else:
-            self.session = synced
+        self._persist_assistant_reply(text, reasoning=reasoning, activity=activity)
         self._refresh_sessions()
         self._reset()
+        self._refresh_retry_action()
         self.pet_link.success()
         self._show_system_notice("对话完成", "AI 已回复完成，点击查看。")
         if self._stream_follow_output:
@@ -2584,23 +2878,25 @@ class ChatWindow(QDialog):
     def _error(self, request_id: str, text: str) -> None:
         if request_id != self._active_request_id:
             return
+        safe_text = self._redact_error_text(text)
         self._typewriter_timer.stop()
         self._pending_output = ""
         self._pending_finish_text = None
         if self._bubble:
             self._bubble.finish_thinking()
-            self._bubble.set_content("请求失败：" + str(text), markdown=False)
+            self._bubble.set_content("请求失败：" + str(safe_text), markdown=False)
             self._bubble.set_state("error")
         self._reset()
-        self.pet_link.error(text)
-        if self._looks_like_authorization_error(text):
+        self._refresh_retry_action()
+        self.pet_link.error(safe_text)
+        if self._looks_like_authorization_error(safe_text):
             self._show_system_notice(
                 "需要授权",
                 "模型服务返回认证失败，点击打开 AI 设置检查 API Key。",
                 on_click=self._focus_auth_settings,
             )
         else:
-            self._show_system_notice("生成失败", f"对话生成失败：{str(text)[:100]}")
+            self._show_system_notice("生成失败", f"对话生成失败：{str(safe_text)[:100]}")
         self._bottom()
 
     def _stopped(self, request_id: str) -> None:
@@ -2609,14 +2905,22 @@ class ChatWindow(QDialog):
         self._typewriter_timer.stop()
         self._pending_output = ""
         self._pending_finish_text = None
+        partial = self._text
         if self._bubble:
-            if self._text or self._bubble.has_thinking:
+            if partial or self._bubble.has_thinking:
                 self._bubble.finish_thinking()
-                self._bubble.set_content(self._text)
+                self._bubble.set_content(partial)
                 self._bubble.set_state("stopped")
+                if partial.strip():
+                    reasoning, activity = self._bubble.thinking_record
+                    self._persist_assistant_reply(
+                        partial, reasoning=reasoning, activity=activity,
+                        request_id=request_id)
+                    self._refresh_sessions()
             else:
                 self._remove_bubble(self._bubble)
         self._reset()
+        self._refresh_retry_action()
 
     def _reset(self) -> None:
         # 停止打字机并丢弃未排空的输出：模型完成后若仍有 ~1 秒的逐字

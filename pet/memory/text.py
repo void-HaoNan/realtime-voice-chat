@@ -141,13 +141,25 @@ def clean_keyword_list(value: Any, limit: int = MAX_KEYWORDS) -> list[str]:
 
 
 def entry_keywords(entry: dict[str, Any]) -> list[str]:
-    """条目关键词：优先持久化 ``keywords``，缺失/空则现场 bigram 兜底（含 context）。"""
-    cleaned = clean_keyword_list(entry.get("keywords"))
-    if cleaned:
-        return cleaned
+    """条目关键词：持久化 ``keywords`` 与正文/上下文 bigram 的并集（保序）。
+
+    只看持久化 keywords 会漏掉 LLM 没列出的中文词，导致 FTS/BM25 漏召回；
+    与 ``models.keywords_for`` 同口径（上限 96）。
+    """
+    limit = MAX_KEYWORDS * 2
+    cleaned = clean_keyword_list(entry.get("keywords"), limit=limit)
+    tokens = list(cleaned)
+    seen = set(tokens)
     text = str(entry.get("text") or "")
     context = str(entry.get("context") or "")
-    return extract_keywords(f"{text} {context}".strip() if context else text)
+    source = f"{text} {context}".strip() if context else text
+    for token in extract_keywords(source, limit=limit):
+        if len(tokens) >= limit:
+            break
+        if token not in seen:
+            seen.add(token)
+            tokens.append(token)
+    return tokens
 
 
 def entry_key(entry: dict[str, Any]) -> str:
@@ -336,6 +348,61 @@ def archive_stale_topics(entries: list[dict[str, Any]], now: datetime | None = N
     return changed
 
 
+_SOURCE_TAGS = {
+    "voice": "语音",
+    "danmaku": "弹幕",
+    "live_danmaku": "弹幕",
+    "file": "文件",
+    "screen": "屏幕",
+    "proactive": "主动",
+    "chat": "自动",
+    "auto": "自动",
+    "extract": "自动",
+    "web": "网页",
+}
+
+
+def _speaker_of(entry: dict[str, Any]) -> str:
+    meta = entry.get("meta")
+    if isinstance(meta, dict):
+        for key in ("speaker", "who", "user", "nickname", "nick"):
+            value = str(meta.get(key) or "").strip()
+            if value:
+                return value[:32]
+    for key in ("speaker", "who"):
+        value = str(entry.get(key) or "").strip()
+        if value:
+            return value[:32]
+    return ""
+
+
+def _entry_meta_suffix(entry: dict[str, Any], moment: datetime, stamp: float) -> str:
+    """紧凑元信息：日期/来源/弹幕说话人，附加在正文后括号内。"""
+    parts: list[str] = []
+    if stamp > 0:
+        age_days = (moment.timestamp() - stamp) / _SECONDS_PER_DAY
+        if age_days >= 1.0:
+            if age_days > STALE_FACT_DAYS:
+                date_text = format_date(stamp, tz=moment)
+            else:
+                try:
+                    date_text = datetime.fromtimestamp(
+                        stamp, moment.tzinfo).strftime("%m-%d")
+                except (OverflowError, OSError, ValueError):
+                    date_text = ""
+            if date_text:
+                parts.append(date_text)
+    source = str(
+        entry.get("source_type") or entry.get("source") or "").strip().lower()
+    tag = _SOURCE_TAGS.get(source)
+    if tag:
+        parts.append(tag)
+    speaker = _speaker_of(entry)
+    if speaker:
+        parts.append(f"说话人：{speaker}")
+    return "·".join(parts)
+
+
 def render_entry_text(
     entry: dict[str, Any],
     *,
@@ -346,7 +413,9 @@ def render_entry_text(
     """渲染单条记忆正文（供注入段使用）。
 
     - superseded：按 valid_from/valid_to 渲染「旧值：…（起 至 止）→ 新值：…」；
-    - active 且超过 7 天：正文后附日期（``（YYYY-MM-DD）``）。
+    - active：正文后附紧凑元信息（超过 7 天带 ``YYYY-MM-DD``，1-7 天带
+      ``MM-DD``；非手动来源带来源标签；弹幕带 ``说话人：…``），仅当日手动记忆
+      保持纯正文。
     """
     text = str(entry.get("text", "")).strip()
     if not text:
@@ -371,10 +440,7 @@ def render_entry_text(
         return f"{old_part}（已更新）"
     stamp = _first_time(
         entry, ("event_time", "valid_from", "created_at", "updated_at"))
-    if stamp > 0:
-        age_days = (moment.timestamp() - stamp) / _SECONDS_PER_DAY
-        if age_days > STALE_FACT_DAYS:
-            date_text = format_date(stamp, tz=moment)
-            if date_text:
-                return f"{text}（{date_text}）"
+    suffix = _entry_meta_suffix(entry, moment, stamp)
+    if suffix:
+        return f"{text}（{suffix}）"
     return text

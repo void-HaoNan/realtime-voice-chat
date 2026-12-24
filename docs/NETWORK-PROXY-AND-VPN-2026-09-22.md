@@ -1,101 +1,81 @@
-# 代理 / VPN 对桌宠联网功能的影响（2026-09-22）
+# 代理 / VPN 对桌宠联网功能的影响
 
-> **基线**：`0983706`（Merge PR #180）＋ `fix/music-lyric-system-proxy`（PR #181）
-> **实测环境**：Windows，系统代理 `http://127.0.0.1:12450`（全局模式 VPN 客户端进程 `core`），
-> CPython 3.11.1，全部数字为 2026-09-22 本机单次实测（每项 1 次，含冷连接）
-> **缘由**：用户反馈「合并后识别不到网易云的歌词、快进进度也不行了」，真因是**系统代理把歌词取词拖到超时**。
+> **现行口径核对（2026-12-24）**：§一～§四已按当前仓库代码模块与行为重写，表中出口路径均真实存在；已退役的歌词取词、CosyVoice 预缓存等旧模块已从现行表中移除，不再作为配置参考。
+> **历史归档说明**：下方 **§五、§六 为 2026-09-22 / 2026-10-16 的历史实测原始数据与当时排障记录**，原样保留作基线与排障方法参考；其中提到的歌词端点与模块在当前版本已不再存在，不要按 §五/§六 的端点去配置现行分流规则。
 
 ## 一句话结论
 
-桌宠的联网功能**都吃 Windows 的"系统代理"设置**（`urllib.request` 会自动读注册表 / 环境变量，
-`getproxies()` 就是它看到的代理）。开着 VPN 时**不能一概而论**：有的功能会**变慢甚至彻底失效**
-（歌词取词实测 20~41 秒 → 超时），有的反而**只有代理才能用**（更新清单走 jsdelivr）。
-所以正确姿势是**分流 / 规则模式**，并且**保留 localhost 绕过**——不是"全局开"也不是"全局关"。
+桌宠的联网功能默认**跟随 Windows 系统代理 / 环境变量代理**（`urllib.request.getproxies()` 与标准 `ProxyHandler`），同时遵循系统代理的绕过名单（`proxy_bypass` / `NO_PROXY`）。
+开着 VPN 时要**按目标域名分流**，并**务必保留 `localhost;127.*` 绕过**——本地 GPT-SoVITS、本地 ASR 服务和本机联动端口一旦被代理接管，就会连不上本机服务。桌宠**从不修改系统代理设置**，也不提供全局绕过代理开关。
 
-## 一、受影响功能清单（逐条实测）
+## 一、受影响功能清单（现行出口代码）
 
-| 功能 | 出口代码 | 端点 | 开着系统代理时的表现 | 结论 / 应对 |
+| 功能 | 出口代码 | 端点 | 代理 / 连接行为（现行） | 分流与排障建议 |
 |---|---|---|---|---|
-| **歌词取词** | `pet/music_lyric.py` | `c.y.qq.com`、`lrclib.net`、`music.163.com` | 三源单次 **41.28 / 22.14 / 20.39 秒**，全部超过 `HTTP_TIMEOUT`（8s）→ 每首未缓存曲目都是 `0行, 耗时 9.00s`；直连 **0.58 / 0.83 / 0.25 秒** | **首选直连**（PR #181，`ProxyHandler({})`）；直连坏掉时**回退一次**系统代理（2026-10-16，见 §六），用户无需自己配 |
-| **TTS 语音合成**（语音报时 / 点击台词朗读 / 节日语音 / 设置页试听；当前为豆包云 / 本地 GPT-SoVITS） | `pet/voice/chime_service.py` + `pet/tts/doubao.py`（豆包云 HTTPS）、`pet/tts/gpt_sovits.py`（本地 `127.0.0.1:9880`）、`pet/settings_standalone.py`（独立设置进程试听） | 豆包云端点（按用户网络分流）；本地 GPT-SoVITS 为 localhost | 本地链路需保留 `localhost;127.*` 代理绕过；豆包云端点按所在网络决定直连/代理 | 旧 edge-tts 后端已于 2026-12-19 彻底退役；下方 2026-09 的 `speech.platform.bing.com` 实测仅作历史记录 |
-| **本机 CosyVoice 语音预缓存**（可选，需自建服务） | `pet/self_talk_voice.py`（`DEFAULT_SERVER = "http://127.0.0.1:9880"`） | **本地** `127.0.0.1:9880` | 若代理把 localhost 也吃了 → `/health` 连不上、预缓存整批失败 | 代理设置里**必须保留** `localhost;127.*` 绕过（Windows 默认的 `ProxyOverride` 就含它，别删） |
-| **DSH / Harness 联动与本地探活** | `pet/dsh_responder.py`（`http://127.0.0.1:<port>`）、`pet/harness_launcher.py`（`socket.create_connection(("127.0.0.1", port))`） | **本地** | 同上：localhost 被代理 → 联动请求发不出去、Harness 端口探活误判 | 同上 |
-| **更新检查** | `pet/updater.py` | `api.github.com`、`cdn/fastly/gcore.jsdelivr.net`、`pan.quark.cn` | **jsdelivr 直连失败**（`WinError 10054 远程主机强迫关闭了一个现有的连接`），**走代理 1.45s 成功**；GitHub API 直连 0.69s / 走代理 1.41s 都可用 | 这一类**需要代理**（或把 jsdelivr 域名在分流里指向代理） |
-| **余额 / 峰谷提示** | `pet/balance.py` | 用户自配 `base_url`（常见 `api.deepseek.com`） | 取决于端点在国内还是海外 | 按端点分流；国内端点直连即可 |
-| **主动识屏（视觉）** | `pet/vision.py` | 用户自配视觉端点（超时下限 60s） | 慢代理下会一直等到超时（用户观感：点了没反应） | 按端点分流；排查时看日志里的请求耗时 |
-| **AI 对话** | `pet/chat/providers.py` | 用户自配对话端点 | 同上（海外端点通常需要代理，国内端点直连更快） | 按端点分流 |
-| **点击音效** | `pet/click_sound.py` | **不联网**：本地素材 + 本地转码缓存 `sounds_cache/` | 无影响 | 与代理无关。（先前报告里误写成"音效下载"，此处更正） |
+| **AI 对话**（文字聊天窗 / 快速对话 / 语音对话 LLM） | `pet/chat/providers.py`（语音侧 `pet/voice_factory.py::resolve_llm_provider` 复用同一 provider） | 用户配置的 OpenAI 兼容 `base_url`（默认 DeepSeek 等） | 检测到该协议配置了代理且不命中 `proxy_bypass` 时跳过 keep-alive 连接池、改走 urllib 系统代理（`_proxy_applies_to` / `_pool_eligible`）；无代理时走有界连接池直连。首 token 输出前对 429/502/503/504/网络错误最多退避重试 2 次，重试间隔可被「停止」取消 | 海外端点通常需代理、国内端点直连更快；用分流模式按域名指定 |
+| **联网搜索与网页抓取**（开启联网后） | `pet/chat/web_search.py`（复用 `providers._urlopen`） | 百度 `www.baidu.com`、DuckDuckGo `html.duckduckgo.com`、博查 / Tavily API，以及被读取网页的 URL | 与对话同套代理判定，跟随系统代理与绕过名单；DuckDuckGo 国内通常需要代理，百度国内一般直连可用。重定向只放行同协议、同主机、同端口（`_SameOriginRedirectHandler`） | 国内优先用百度或博查减少代理依赖；海外搜索配合分流；联网规划器单次 12s、总预算 25s |
+| **TTS 语音合成**（语音报时 / 语音对话 / 试听） | `pet/tts/doubao.py`、`pet/tts/gpt_sovits.py`、`realtime_voice_chat/tts.py` | 豆包云端点（按网络分流）；本地 GPT-SoVITS `http://127.0.0.1:9880`（或手填地址） | 本地回环地址若被代理吃掉会连不上；豆包云按端点决定直连/代理 | 代理绕过名单必须含 `localhost;127.*`；GPT-SoVITS 权重切换接口 `/set_gpt_weights` 同为本地回环请求 |
+| **本地 ASR 服务**（faster-whisper / Qwen3） | `realtime_voice_chat/asr.py` / `asr_service.py` | `http://127.0.0.1:8001` / `8002`（或自定义本机端口） | 本机回环 HTTP 请求，需绕过代理 | 保留 `localhost;127.*` 绕过 |
+| **应用更新检查与下载 / 插件更新下载** | `pet/updater.py` | GitHub Releases API、`cdn/fastly/gcore.jsdelivr.net`、可信清单中的镜像 | 各端点按自身直连/代理可达性决定；部分网络 jsdelivr 直连会被重置（历史实测 `WinError 10054`）而走代理成功 | 更新失败先检查镜像可达性或把对应 CDN 加进代理规则；不使用歌词那套直连回退逻辑 |
+| **语音组件 / 模型下载**（faster-whisper、Qwen3、GPT-SoVITS 整合包） | `pet/voice_components.py` | 首选 `hf-mirror.com`，失败回退 `huggingface.co` | 按系统代理规则访问下载源；下载只在用户确认后进行 | hf-mirror 国内直连通常可用；HF 官方源视网络加代理规则；也可手动下载后填本地目录 |
+| **主动识屏 / 视觉问答** | `pet/vision.py` | 用户自配视觉模型端点 | 按端点决定直连/代理；慢代理下容易拖到超时（下限 60s） | 海外视觉端点走规则代理，避免全局慢代理 |
+| **余额查询** | `pet/agent_link/balance.py` | 用户配置的模型 `base_url`（常见 `api.deepseek.com`） | `urllib.request.urlopen` 默认跟随系统代理 | 国内端点直连即可 |
+| **DSH / Harness 本地联动与探活** | `pet/harness_launcher.py`、`integrations/dsh-pet-bridge/` | 本机回环端口 / 本地子进程通信 | 本地回环探活不能被 HTTP 代理劫持 | 保留 `localhost;127.*` 绕过 |
 
-> **测量口径**：歌词/更新/GitHub 的数字是**直连与走代理各打一次真实请求**；
-> 2026-09-22 原始测量中 TTS 那一行测的是旧 edge-tts 的**音色列表端点**（HTTPS，与合成同主机）；
-> 该后端已于 2026-12-19 彻底退役，此条仅作历史参考。
-> 音效"不联网"这一条是读代码确认的（`pet/click_sound.py` 只做本地转码，素材在
-> `assets/sounds/`），不是靠观察推断。
-
-## 二、30 秒判断"是不是代理干的"
+## 二、30 秒判断「是不是代理干的」
 
 ```bash
-# 1. 当前系统代理（ProxyEnable=0x0 或 getproxies 返回 {} 就是没在用）
+# 1. 查看当前系统代理与 urllib 实际看到的代理字典（PowerShell / bash 均可）
 reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" | findstr /i "proxy"
-python -c "import urllib.request; print(urllib.request.getproxies())"
+python -c "import urllib.request; print(urllib.request.getproxies()); print(urllib.request.proxy_bypass('127.0.0.1'))"
 
-# 2. 关掉系统代理，重做同一个操作
-#    ——立刻恢复基本就实锤（2026-09-22 实测：关掉后歌词马上回来）
+# 2. 关掉系统代理后重做一次同一操作：立刻恢复基本实锤是代理路径问题
 
-# 3. 想量化某个端点该不该走代理：直连 / 走代理各打一次同样的 GET
+# 3. 对具体端点测直连与走代理各一次（把 URL 换成你的对话/搜索/下载端点）
 python - <<'PY'
 import time, urllib.request
 def probe(url, proxy):
     op = urllib.request.build_opener(urllib.request.ProxyHandler(
-        {} if proxy is None else {"https": proxy}))
+        {} if proxy is None else {"https": proxy, "http": proxy}))
     req = urllib.request.Request(url, headers={"User-Agent": "probe"})
     t0 = time.monotonic()
     try:
         with op.open(req, timeout=8) as r:
-            return "%.2fs (%d bytes)" % (time.monotonic() - t0, len(r.read()))
+            return "%.2fs (%d)" % (time.monotonic() - t0, r.status)
     except Exception as e:
         return "%.2fs %s: %s" % (time.monotonic() - t0, type(e).__name__, str(e)[:70])
-for url in ["https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=test&format=json",
-            "https://cdn.jsdelivr.net/gh/MerZlin/dsh-pet-indesktop@main/update.json"]:
-    print(url[:60], "| 直连:", probe(url, None), "| 走代理:", probe(url, "http://127.0.0.1:12450"))
+url = "https://api.deepseek.com/"
+print("直连:", probe(url, None))
 PY
 ```
 
-日志关键字（`%APPDATA%\dsh-pet-standalone\pet-<pid>.log`）：
+排查时看哪里：
 
-| 想定位的功能 | 日志信号 |
+| 现象位置 | 现行信号 |
 |---|---|
-| 歌词取词 | `歌词取词完成: <歌手> - <歌名> -> 0行, 耗时 9.00s`（三源全超时）；PR #181 起还有 `歌词请求失败 <主机>（x.xxs）: <路线> <异常类型> [HTTP <状态>] [（服务端 Retry-After: <值>，按该响应不换路、不重试）]`（2026-10-16 起带路线名，如 `直连 TimeoutError`；两条路都试过时一条里同时含 `直连 …；系统代理 …`。2026-10-17 起**只记类型/状态/Retry-After，不写异常文本**——异常文本可能夹带内部代理地址或凭据）；另有 `歌词请求跳过 <主机>：剩余预算不足 …`（预算已耗尽，没发请求）与 `歌词请求回退系统代理成功 <主机>（x.xxs）`（只在真走了代理时出现） |
-| 歌词是否绕了代理 | PR #181 起每进程一行 INFO（2026-10-16 起**不回显代理地址/凭据**）：`歌词请求：检测到系统代理，首选直连；仅在直连传输失败或 HTTP 500/502/504 时回退系统代理一次`。**"有代理"只认 http/https 条目**：`no`（绕过名单）与其它协议不算；命中系统代理绕过表、或响应带了 `Retry-After`（含 HTTP 日期与无效值）时都不换路（没这行 = 本机没有可用的系统代理配置） |
-| TTS 音色 | 音色下架/回退相关文案（`voice_chime`），以及合成耗时 |
-| 更新检查 | 更新清单请求失败的 URL（jsdelivr 三个镜像依次尝试） |
+| 设置窗系统通知（语音错误） | 语音 `on_error` 通知标题区分「语音识别 / 语音回复 / 语音合成 / 外部输入」；点击 ASR/TTS/Key/模型类问题直接跳「模型与 API」页，端点配置问题跳「语音对话」页 |
+| 聊天窗 / 快速对话气泡 | 直接显示 HTTP 状态对应中文原因（401/403 密钥无效、429 频率或额度、5xx 服务暂不可用）及脱敏后的详情，不会显示完整 API Key |
+| 联网搜索报错 | `网络连接失败：…`（超时/代理不可达）、`目标地址要求重定向到其他主机或降级协议，已拒绝跟随`（跨域或降级重定向被守卫拒绝）、`搜索服务地址必须使用 HTTPS（已拒绝明文发送 API Key）` |
+| 应用/插件更新 | 日志前缀 `自动更新：` 或设置「更新」页的结果条，含具体失败原因与镜像地址 |
+| 本地日志文件 | `%APPDATA%\dsh-pet-standalone\pet-<pid>.log`（含 `app.py` 的异常栈与语音服务 `[voice]` 前缀日志；只在本机，不会自动上传） |
 
 ## 三、推荐配置（按推荐度）
 
-1. **分流 / 规则模式（首选）**：VPN 客户端按域名决定直连还是走代理（国内直连、海外走代理），
-   并保留 `localhost;127.*` 绕过。这样每类功能都走它该走的路。
-2. **全局模式 + 绕过名单**：必须直连的加进绕过：
-   `*.qq.com`、`music.163.com`、`lrclib.net`（歌词已由代码直连，这里是双保险）、
-   `*.deepseek.com`（若余额/对话端点是它）、`localhost`、`127.*`。
-   **不要**把 `speech.platform.bing.com`、`*.jsdelivr.net`、`api.github.com` 加进绕过名单——
-   它们多数情况反而需要代理（jsdelivr 本次实测直连直接失败）。
-3. **临时完全关掉系统代理**：只建议用来排障（能立刻验证"是不是代理干的"）。
-   代价：更新检查会走不通（jsdelivr 直连失败），TTS 能否直连取决于你的网络。
+1. **分流 / 规则模式（首选）**：按域名决定直连还是代理（国内模型/搜索/下载源直连、海外端点走代理），并保留 `localhost;127.*` 绕过。
+2. **全局模式 + 绕过名单**：至少把国内直连端点（如 `*.deepseek.com`，按你实际配置的对话 `base_url` 域名调整）加进直连绕过，并且**绝不能删 `localhost`、`127.*`**。
+3. **临时关闭系统代理排障**：适合快速二分定位是不是代理引起；代价是依赖代理才能访问的海外端点与镜像会暂时失败。
 
-## 四、代码侧的口径（为什么不做"全局绕过代理"）
+## 四、代码侧的口径（为什么不全局绕过代理）
 
-- **逐功能决定，不做全局**。歌词源已实测「代理有害」→ 代码里以**直连为首选**
-  （`pet/music_lyric.py` 的 `_build_opener()` = `ProxyHandler({})`，见 PR #181）；
-  直连**传输失败或 500/502/504** 时回退一次系统代理（见 §六）。
-  其余功能保持"跟随系统代理"，因为更新（jsdelivr）实测**只有代理能用**，
-  而 TTS 端点直连/代理都可用但海外网络需要代理。
-- 桌宠**不会**改用户的代理设置，也不主动关代理；歌词请求只影响它自己。
-- 已知未做（2026-10-16 后更新）：歌词侧的"直连失败走代理兜底"**已落地为有界回退**
-  （只回退一次、两路共享同一份预算，故失败路径不再从 9s 翻到 ~18s）。
-  仍然没做的是：跟随系统的**代理绕过表**——若用户把歌词源域名放进绕过名单，
-  回退会退化成第二次直连（不报错，只是没效果），这是刻意尊重用户配置的结果。
+- **默认跟随系统代理，不改系统设置**：对话、搜索、更新、模型下载统一走 `urllib` 的代理体系与 `proxy_bypass` 绕过表；代码不修改用户的 Windows 代理注册表或环境变量。
+- **代理环境下不走自建直连连接池**：`pet/chat/providers.py` 的 `_proxy_applies_to(url)` 用 `getproxies()` 与 `proxy_bypass(host)` 判定当前 URL 是否会走代理；会走代理时 `_pool_eligible` 返回 False，请求回退 urllib 标准代理通道，避免自建 `http.client` 连接池直连绕过系统代理。
+- **重定向与凭据保护独立于代理**：`_urlopen` 即使走系统代理也只允许同协议/同主机/同端口重定向；联网搜索复用这一通道，且带 API Key 时拒绝非回环明文 HTTP。代理地址本身或异常详情中的凭据不在用户可见提示中原样外发。
 
-## 五、本次实测原始输出（2026-09-22）
+---
+
+## 附：历史实测与历史排障记录归档（仅作方法参考，不代表当前产品端点）
+
+### 五、历史实测原始输出（2026-09-22 原始记录，含已退役模块）
 
 ```
 # 单源对照（代理开启时）
@@ -115,7 +95,7 @@ GitHub API               直连 0.69s (52124 bytes)    走代理 1.41s (52124 by
 
 > 说明：数字为单次取样，代表"量级与成败"，不是基准测试；复核请用 §二的探针命令重跑。
 
-## 六、追补：代理也可能**只有它才通**（2026-10-16）
+### 六、历史追补：代理也可能**只有它才通**（2026-10-16 原始记录，歌词模块现已退役）
 
 上面整份文档的取向是"代理有害"，但 2026-10-16 汽水音乐那次实测**方向反过来**：
 同一个 URL、同一分钟，QQ 歌词源**直连恒 HTTP 500**，**走系统代理 200**（并真的取回
@@ -130,7 +110,7 @@ GitHub API               直连 0.69s (52124 bytes)    走代理 1.41s (52124 by
 > 上面那份调查报告的当次实测，2026-10-16 之后的代码改动**没有再打真实端点复测**
 > （当时该端点已进限流窗口，继续探测只会加重它）。
 
-### 六之一、回退的三个边界（2026-10-17 补）
+#### 六之一、回退的三个边界（2026-10-17 补）
 
 "有系统代理"不等于"有第二条路"，回退能不能发生还看三件事——都按标准库语义判断，
 不自建规则：

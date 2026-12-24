@@ -54,6 +54,8 @@ from .speech_bubble_text import (
     BUBBLE_TEXT_SCALE_MIN,
     BUBBLE_TEXT_SLACK,
     BUBBLE_TITLE_FONT_PX,
+    PAGE_AUTO_MAX_PAGES,
+    PAGE_AUTO_MAX_TOTAL_MS,
     PAGE_DWELL_MAX_MS,
     PAGE_DWELL_MIN_MS,
     PAGE_FADE_IN_MS,
@@ -61,6 +63,8 @@ from .speech_bubble_text import (
     PAGE_RETURN_PAUSE_MS,
     SELF_TALK_IMAGE_SUFFIXES,
     _budget_length,
+    append_continuation_marker,
+    bounded_bubble_pages,
     breath_bubble_size_for_anchor,
     breath_bubble_size_for_scale,
     bubble_column_for_text,
@@ -88,6 +92,8 @@ __all__ = [
     "BUBBLE_TEXT_SCALE_MAX",
     "BUBBLE_TEXT_SCALE_MIN",
     "BUBBLE_TEXT_SLACK",
+    "PAGE_AUTO_MAX_PAGES",
+    "PAGE_AUTO_MAX_TOTAL_MS",
     "PAGE_DWELL_MAX_MS",
     "PAGE_DWELL_MIN_MS",
     "PAGE_RETURN_PAUSE_MS",
@@ -99,6 +105,8 @@ __all__ = [
     "BUBBLE_EXIT_MS",
     "BubbleThinkingDots",
     "bubble_surface_ring",
+    "append_continuation_marker",
+    "bounded_bubble_pages",
     "breath_bubble_size_for_anchor",
     "breath_bubble_size_for_scale",
     "bubble_column_for_text",
@@ -452,6 +460,9 @@ class PetSpeechBubble(QFrame):
         # area has a deterministic three-line limit. Letting QLabel wrap again
         # can turn those three lines into four after stylesheet font polishing.
         self.label.setWordWrap(False)
+        # 模型输出里常带 <br>/<b> 一类标签：AutoText 会把它们当富文本排版，
+        # 实测高度与按纯文本量出的 label 高度不一致、行尾被裁。气泡正文一律纯文本。
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.label.setStyleSheet("background: transparent; border: none; padding: 0;")
         self._layout = QVBoxLayout(self)
@@ -470,6 +481,7 @@ class PetSpeechBubble(QFrame):
         # 见 _sync_subtitle_max_width（issue #216：写死 248px 会让 Qt 的
         # 定高口径与绘制口径分叉，副标题多出一行被裁）。
         self._subtitle_label.setWordWrap(True)
+        self._subtitle_label.setTextFormat(Qt.TextFormat.PlainText)
         self._subtitle_label.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
@@ -480,6 +492,7 @@ class PetSpeechBubble(QFrame):
         self._layout.addWidget(self._subtitle_label)
         self._page_indicator = QLabel(self)
         self._page_indicator.setObjectName("pet-page-indicator")
+        self._page_indicator.setTextFormat(Qt.TextFormat.PlainText)
         self._page_indicator.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
@@ -503,6 +516,9 @@ class PetSpeechBubble(QFrame):
         self._pages: list[str] = []
         self._page_index = 0
         self._page_dwells: list[int] = []
+        # 分页预算截断时的原始总页数（0 = 未截断）；sticky 常驻分页标记。
+        self._truncated_total_pages = 0
+        self._sticky_paging = False
         self._page_timer = QTimer(self)
         self._page_timer.setSingleShot(True)
         self._page_timer.timeout.connect(self._on_page_timeout)
@@ -1099,6 +1115,18 @@ class PetSpeechBubble(QFrame):
             self.clicked.emit()
             event.accept()
             return
+        if (
+            self._interactive_active
+            and self._pages
+            and event.button() == Qt.MouseButton.LeftButton
+            and self._page_index < len(self._pages) - 1
+        ):
+            # 交互气泡（审批/提问按钮）：点击气泡主体翻到下一页；末页不再消费
+            # 点击，保持既有交互行为。
+            self._page_index += 1
+            self._flip_to_page(self._page_index)
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
     def show_text(
@@ -1125,7 +1153,7 @@ class PetSpeechBubble(QFrame):
 
         ``sticky=True`` 时不启动自动隐藏定时器，气泡一直停留直到上层调用
         :meth:`dismiss`（用于「审批一直挂着直到审批结束」这类需要主动关闭的气泡）。
-        审批文案短、无需分页，sticky 时强制单页展示。
+        长文案在 sticky 下仍会按页自动播放完（播完停在末页），不再只显示首页。
 
         ``buttons`` 为 ``[(label, callback), ...]`` 时进入「交互气泡」模式：气泡内
         排一行可点按钮（审批同意/拒绝、问题 A/B/C），点击即回调并把决策交还上层
@@ -1244,6 +1272,7 @@ class PetSpeechBubble(QFrame):
         # 供副标题宽度上限取「不与正文列宽打架」的口径。
         column: int | None = None
         if self._preset.get("shape") == "breath_bubble":
+            self._reset_paging()
             self._configure_breath_content(anchor_rect, pet_scale)
             self._page_indicator.hide()
         else:
@@ -1270,35 +1299,76 @@ class PetSpeechBubble(QFrame):
                     # 重锁宽（新歌）时锁高一起作废，从新首句重新累计。
                     self._locked_lines = None
                 column = self._locked_column
-            # 长文本分页：每页不超过 bubble_max_lines 行，自动翻页直到全文展示完，
-            # 底部显示圆点页码（● ○ ○）。每页停留按该页字数自适应，
-            # 末页多压一拍回首页停顿，总时长相应扩展。
+            # 长文本分页：每页不超过 bubble_max_lines 行，底部显示圆点页码（● ○ ○）。
+            # 每页停留按该页字数自适应，末页多压一拍回首页停顿。普通气泡受
+            # PAGE_AUTO_MAX_PAGES / PAGE_AUTO_MAX_TOTAL_MS 预算约束，超预算时
+            # 末页补「…」并在页码处标「共 N 页」；sticky 常驻气泡自动播完，
+            # 交互气泡点击主体翻页。
             # 换行预算必须与下面 bubble_label_size 用**同一个**列宽/余量：
             # 两者一旦分叉（如放大后一处用旧列宽），label 会比真实行窄、行尾
             # 那个字被切在边界上——看起来就像被气泡挡掉了。
+            self._sticky_paging = False
+            self._truncated_total_pages = 0
+            wrap_width = bubble_wrap_width(column, text_slack)
             pages = paginate_bubble_text(
                 metrics,
                 text,
-                bubble_wrap_width(column, text_slack),
+                wrap_width,
                 bubble_max_lines(text, keep_breaks=self._multi_line),
                 keep_breaks=self._multi_line,
             )
-            page_index = min(self._page_index, len(pages) - 1) if preserve_paging and pages else 0
-            display_text = pages[page_index] if pages else ""
-            if len(pages) > 1 and not sticky and not interactive:
-                dwells = page_dwells_ms(pages)
-                total_ms = max(duration_ms, sum(dwells))
+            total_pages = len(pages)
+            shown_pages = pages
+            page_index = min(self._page_index, total_pages - 1) if preserve_paging and pages else 0
+            if total_pages > 1:
                 remaining = self._page_timer.remainingTime() if preserve_paging else -1
                 self._stop_page_fade()
-                self._pages = pages
-                self._page_index = page_index
-                self._page_dwells = dwells
-                self._page_indicator.setText(page_dots(page_index, len(pages)))
+                if interactive:
+                    # 交互气泡：不自动翻页，保留全部页；点击气泡主体翻页。
+                    self._pages = list(pages)
+                    self._page_index = page_index
+                    self._page_dwells = []
+                elif sticky:
+                    # 常驻气泡：不启动自动隐藏，但自动翻页把全文播完并停在末页，
+                    # 不再只显示第一页、静默丢掉后面的内容。
+                    dwells = page_dwells_ms(pages)
+                    self._sticky_paging = True
+                    self._pages = list(pages)
+                    self._page_index = page_index
+                    self._page_dwells = dwells
+                    self._page_timer.start(
+                        max(1, remaining) if remaining >= 0 else dwells[page_index]
+                    )
+                else:
+                    shown_pages, total_pages = bounded_bubble_pages(pages)
+                    truncated = len(shown_pages) < total_pages
+                    if truncated and shown_pages:
+                        shown_pages = list(shown_pages)
+                        # 超出自动播放预算：末页补可见的「…」续页标记，页码处提示总页数。
+                        shown_pages[-1] = append_continuation_marker(
+                            metrics, shown_pages[-1], wrap_width
+                        )
+                        self._truncated_total_pages = total_pages
+                    total_pages = len(shown_pages)
+                    page_index = min(page_index, total_pages - 1)
+                    dwells = page_dwells_ms(shown_pages)
+                    total_ms = max(duration_ms, sum(dwells))
+                    self._pages = list(shown_pages)
+                    self._page_index = page_index
+                    self._page_dwells = dwells
+                    self._page_timer.start(
+                        max(1, remaining) if remaining >= 0 else dwells[page_index]
+                    )
+                    duration_ms = total_ms
+                self._page_indicator.setText(self._page_indicator_text(page_index))
                 self._page_indicator.show()
-                self._page_timer.start(max(1, remaining) if remaining >= 0 else dwells[page_index])
-                duration_ms = total_ms
             else:
                 self._reset_paging()
+            display_text = (
+                self._pages[self._page_index]
+                if self._pages
+                else (shown_pages[page_index] if shown_pages else "")
+            )
             self.label.setPixmap(QPixmap())
             self.label.setText(display_text)
             # 固定尺寸按真正会绘制的行计算（所有页里最长的一行 + 行数最多的一页），
@@ -1310,20 +1380,20 @@ class PetSpeechBubble(QFrame):
                 # 行数只单向往大涨（_locked_lines），涨到本首歌最胖的一句后
                 # 彻底稳定；短句不再把气泡顶边拉回来。
                 line_count = max(
-                    (len(page.split("\n")) for page in pages), default=1
+                    (len(page.split("\n")) for page in shown_pages), default=1
                 )
                 if self._locked_lines is None or line_count > self._locked_lines:
                     self._locked_lines = line_count
                 self.label.setFixedSize(
                     bubble_label_size(
-                        metrics, pages, column, text_slack,
+                        metrics, shown_pages, column, text_slack,
                         min_width=int(round(TITLE_FIRST_COLUMN * self._text_scale)),
                         min_height=self._locked_lines * metrics.lineSpacing() + 2,
                     )
                 )
             else:
                 self.label.setFixedSize(
-                    bubble_label_size(metrics, pages, column, text_slack)
+                    bubble_label_size(metrics, shown_pages, column, text_slack)
                 )
         if interactive:
             self._apply_button_row_width(self.label.width())
@@ -1393,6 +1463,7 @@ class PetSpeechBubble(QFrame):
             if label == SECTION_HEADER_LABEL:
                 header = QLabel(str(callback), self._button_row)
                 header.setObjectName("pet-speech-branch-header")
+                header.setTextFormat(Qt.TextFormat.PlainText)
                 header.setWordWrap(True)
                 header.setFixedWidth(220)
                 header.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1407,6 +1478,7 @@ class PetSpeechBubble(QFrame):
             if label == SECTION_HINT_LABEL:
                 hint = QLabel(str(callback), self._button_row)
                 hint.setObjectName("pet-speech-branch-hint")
+                hint.setTextFormat(Qt.TextFormat.PlainText)
                 hint.setWordWrap(True)
                 hint.setFixedWidth(220)
                 hint.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1654,8 +1726,24 @@ class PetSpeechBubble(QFrame):
         self._pages = []
         self._page_index = 0
         self._page_dwells = []
+        self._truncated_total_pages = 0
+        self._sticky_paging = False
         self._page_indicator.setText("")
         self._page_indicator.hide()
+
+    def _page_indicator_text(self, index: int) -> str:
+        """页码提示：常规多页只显示圆点；截断/常驻/交互多页附带文字提示。"""
+        total = len(self._pages)
+        dots = page_dots(index, total)
+        if not dots:
+            return ""
+        if self._truncated_total_pages > total:
+            return f"{dots} · 共 {self._truncated_total_pages} 页"
+        if self._interactive_active:
+            return f"{dots} · 点击翻页 {index + 1}/{total}"
+        if self._sticky_paging:
+            return f"{dots} · {index + 1}/{total}"
+        return dots
 
     def _label_opacity_effect(self) -> QGraphicsOpacityEffect:
         """懒创建 label 透明度效果（仅分页翻页时用到，单页气泡零开销）。"""
@@ -1691,7 +1779,7 @@ class PetSpeechBubble(QFrame):
                                         bubble_max_lines(text, keep_breaks=self._multi_line),
                                         keep_breaks=self._multi_line)
             self.label.setText(text)
-            self._page_indicator.setText(page_dots(index, len(self._pages)))
+            self._page_indicator.setText(self._page_indicator_text(index))
             fade_in = QPropertyAnimation(effect, b"opacity", self)
             fade_in.setDuration(PAGE_FADE_IN_MS)
             fade_in.setStartValue(0.0)

@@ -116,17 +116,17 @@ def test_empty_and_filled_search_shows_four_layer_groups(tmp_path):
                 assert any(LAYER_LABELS[layer] in label for label in labels), layer
 
             dialog.search_edit.setText("不吃辣")
-            app.processEvents()
+            dialog._flush_search()
             assert dialog._row_count() == 1
             assert any("我不吃辣" in label for label in _labels(dialog))
 
             dialog.search_edit.setText("不存在的词")
-            app.processEvents()
+            dialog._flush_search()
             assert dialog._row_count() == 1
             assert any("没有找到" in label for label in _labels(dialog))
 
             dialog.search_edit.setText("")
-            app.processEvents()
+            dialog._flush_search()
             assert dialog._row_count() == 4
             assert dialog.clear_btn.isEnabled() is True
         finally:
@@ -151,7 +151,7 @@ def test_semantic_search_falls_back_to_bm25_without_encoder(tmp_path):
         try:
             assert dialog._row_count() == 2
             dialog.search_edit.setText("alpha")
-            app.processEvents()
+            dialog._flush_search()
             assert dialog._row_count() == 1
             assert any("alpha cat" in label for label in _labels(dialog))
         finally:
@@ -175,7 +175,7 @@ def test_semantic_search_uses_vectors_when_encoder_available(tmp_path):
         dialog = ChatMemoryDialog(svc)
         try:
             dialog.search_edit.setText("feline")
-            app.processEvents()
+            dialog._flush_search()
             assert dialog._row_count() == 1
             assert any("alpha cat" in label for label in _labels(dialog))
             assert encoder.query_calls >= 1
@@ -334,7 +334,8 @@ def test_archive_view_shows_archived_and_superseded_and_restores(tmp_path):
 
         dialog = ChatMemoryDialog(svc)
         try:
-            assert dialog._row_count() == 4
+            # 主视图只显示生效中的记忆（归档/已被替换不进主列表）
+            assert dialog._row_count() == 2
             dialog.archive_toggle.setChecked(True)
             app.processEvents()
             assert dialog._row_count() == 2
@@ -361,7 +362,10 @@ def test_archive_view_shows_archived_and_superseded_and_restores(tmp_path):
             restored_old = next(entry for entry in svc.load() if entry["id"] == old.id)
             assert restored_old["status"] == "active"
             assert restored_old["superseded_by"] is None
-            assert dialog._row_count() == 1  # 归档空态提示行
+            # 恢复旧事实会把冲突的新事实归档，避免两条互相矛盾的 active 记忆并存
+            restored_new = next(entry for entry in svc.load() if entry["id"] == new.id)
+            assert restored_new["status"] == "archived"
+            assert dialog._row_count() == 1  # 归档视图只剩被归档的新事实
         finally:
             dialog.close()
     finally:

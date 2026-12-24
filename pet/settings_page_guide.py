@@ -426,6 +426,8 @@ class _SettingsAnchorBar(QWidget):
         for title, block in self._blocks:
             chip = QPushButton(title, self)
             chip.setObjectName("settingsPageAnchor")
+            chip.setAutoDefault(False)
+            chip.setDefault(False)
             chip.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             chip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             chip.setAccessibleName(f"跳到「{title}」分区")
@@ -713,6 +715,51 @@ class _PastEndPadding(QObject):
         # 不需要迭代收敛。基准取最小高（随留白 1:1 增长的那个），见类说明。
         return max(0, min(last_top - minimum_height + viewport.height(),
                            int(viewport.height() * PAST_END_MAX_SCREENS)))
+
+
+def scroll_widget_to_top(scroll: QScrollArea, widget: QWidget, *, offset: int = 8) -> None:
+    """把 ``widget`` 顶对齐滚进 ``scroll`` 的视口（先推平布局再量坐标）。
+
+    搜索跳转命中很高的设置行时不能整行 ``ensureWidgetVisible``：行高超过视口，
+    Qt 只能保证「某一截可见」，标题会被顶出视口。这里量的是目标控件（通常传
+    ``row.label``）的坐标，滚动后标题行落在视口上沿附近。
+    """
+    if scroll is None or widget is None:
+        return
+    content = scroll.widget()
+    if content is None:
+        return
+    target = widget
+    content.adjustSize()
+    node = target.parentWidget()
+    while node is not None:
+        layout = node.layout()
+        if layout is not None:
+            layout.activate()
+        if node is content:
+            break
+        node = node.parentWidget()
+    descendants = content.findChildren(QWidget)
+    for _pass in range(2):
+        for child in reversed(descendants):
+            layout = child.layout()
+            if layout is not None:
+                layout.activate()
+        layout = content.layout()
+        if layout is not None:
+            layout.activate()
+    content.adjustSize()
+    node = target.parentWidget()
+    while node is not None:
+        layout = node.layout()
+        if layout is not None:
+            layout.activate()
+        if node is content:
+            break
+        node = node.parentWidget()
+    bar = scroll.verticalScrollBar()
+    y = target.mapTo(content, QPoint(0, 0)).y() - int(offset)
+    bar.setValue(max(bar.minimum(), min(bar.maximum(), y)))
 
 
 def install(dialog) -> None:

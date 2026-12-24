@@ -1067,7 +1067,7 @@ class ChatWindow(QDialog):
                 self._refresh_sessions()
         self._add("user", text)
         self._last_user_text = text
-        self._begin_generation(text, user_message_id=user_message.message_id)
+        self._begin_generation(text, user_message_id=user_message.message_id, restore_text=text)
 
     def _chat_memory(self) -> ChatMemory:
         """当前角色的对话全局记忆（与会话文件同目录；按需构造——实例很轻，锁按路径共享）。"""
@@ -1158,7 +1158,8 @@ class ChatWindow(QDialog):
     def _clear_last_user_turn(self) -> None:
         self._last_user_text = ""
 
-    def _begin_generation(self, text: str, *, user_message_id: str | None = None) -> None:
+    def _begin_generation(self, text: str, *, user_message_id: str | None = None,
+                          restore_text: str | None = None) -> None:
         bubble = self._add("assistant", "")
         self._bubble = bubble
         bubble.set_state("streaming")
@@ -1169,30 +1170,49 @@ class ChatWindow(QDialog):
         # 整会话冗余 save：与 widgets.py 同款——append_message 已原子落盘，
         # 此处仅作「会话被并发删除后本地兜底」的复活机制（R3 复审：保留）。
         self.store.save(self.session)
-        from .ai_context import resolve_provider
+        config = None
+        try:
+            from .ai_context import resolve_provider
 
-        self.settings, provider = resolve_provider(self.config, self.settings)
-        config = provider
-        history = self.session.messages[:-1]
-        if user_message_id:
-            for index, message in enumerate(self.session.messages):
-                if message.role == "user" and message.message_id == user_message_id:
-                    history = self.session.messages[:index]
-                    break
-        messages = self.prompt_builder.build_messages(
-            self.settings, self.character_id, history, text,
-            memory_payload=self._memory_injection(),
-            # 每宠键：config 可能是 slot 路由视图，必须从 get 逐键读（chat_settings()
-            # 转发主配置，读不到这只宠的场景卡）。与 widgets.py / quick_chat.py 同口径。
-            roleplay_enabled=bool(self.config.get("roleplay_enabled", False)),
-            roleplay_scene=str(self.config.get("roleplay_scene", "") or ""),
-            roleplay_cast=str(self.config.get("roleplay_cast", "") or ""),
-        )
-        # 与 widgets.py 同款：id 必须先落本窗在途状态再 send（`started` 在
-        # send() 内同步发出，晚赋值会让 `_started` 的 id 过滤恒命中）。
-        request_id = uuid.uuid4().hex
-        self._active_request_id = request_id
-        self.service.send(messages, config, request_id=request_id)
+            self.settings, provider = resolve_provider(self.config, self.settings)
+            config = provider
+            history = self.session.messages[:-1]
+            if user_message_id:
+                for index, message in enumerate(self.session.messages):
+                    if message.role == "user" and message.message_id == user_message_id:
+                        history = self.session.messages[:index]
+                        break
+            messages = self.prompt_builder.build_messages(
+                self.settings, self.character_id, history, text,
+                memory_payload=self._memory_injection(),
+                # 每宠键：config 可能是 slot 路由视图，必须从 get 逐键读（chat_settings()
+                # 转发主配置，读不到这只宠的场景卡）。与 widgets.py / quick_chat.py 同口径。
+                roleplay_enabled=bool(self.config.get("roleplay_enabled", False)),
+                roleplay_scene=str(self.config.get("roleplay_scene", "") or ""),
+                roleplay_cast=str(self.config.get("roleplay_cast", "") or ""),
+            )
+            # 与 widgets.py 同款：id 必须先落本窗在途状态再 send（`started` 在
+            # send() 内同步发出，晚赋值会让 `_started` 的 id 过滤恒命中）。
+            request_id = uuid.uuid4().hex
+            self._active_request_id = request_id
+            self.service.send(messages, config, request_id=request_id)
+        except Exception as exc:
+            try:
+                from .providers import redact_config_secrets
+                detail = redact_config_secrets(str(exc) or type(exc).__name__, config)
+            except Exception:
+                detail = str(exc) or type(exc).__name__
+            display = f"AI 服务未就绪：{detail}，请检查「模型与 API」设置"
+            if bubble is not None:
+                bubble.set_content("请求失败：" + display, markdown=False)
+                bubble.set_state("error")
+                bubble.setVisible(True)
+            if restore_text and not self.input.toPlainText().strip():
+                self.input.setPlainText(restore_text)
+            self._reset()
+            self.pet_link.error(display)
+            self._bottom()
+            return
         self._bottom()
 
     def _focus_chat(self) -> None:

@@ -320,7 +320,10 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chat_endpoint_short_ms",
             "voice_chat_endpoint_long_ms",
             "voice_chat_endpoint_rms",
+            "voice_chat_context_turns",
+            "voice_chat_context_chars",
             "voice_chat_memory_enabled",
+            "voice_chat_tts_backend_explicit",
             "hotkey_voice_chat",
         ),
         needs_network=True,  # 云 ASR/TTS + chat provider 都是网络请求
@@ -363,6 +366,8 @@ FEATURES: dict[str, FeatureSpec] = {
             "chat_memory_enabled",
             "chat_memory_auto_extract",
             "chat_memory_extract_interval",
+            "memory_semantic_enabled",
+            "chat_memory_external_write",
         ),
         needs_network=True,
         needs_paid=True,  # 主路径必须自备模型服务凭据

@@ -22,7 +22,12 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-from .providers import _make_ssl_context as make_ssl_context, build_browser_headers
+from .providers import (
+    _make_ssl_context as make_ssl_context,
+    _redact_secret,
+    _urlopen as _safe_urlopen,
+    build_browser_headers,
+)
 
 ENGINE_LABELS = {
     'baidu': '百度（免 Key）',
@@ -52,19 +57,46 @@ def _clean_text(fragment: str) -> str:
     return ' '.join(_html.unescape(fragment).split())
 
 
+def _is_redirect_error(code, reason) -> bool:
+    try:
+        status = int(code or 0)
+    except (TypeError, ValueError):
+        status = 0
+    return status in (301, 302, 303, 307, 308) or '拒绝重定向' in str(reason or '')
+
+
+def _is_local_host(host: str) -> bool:
+    return str(host or '').strip().lower() in ('127.0.0.1', 'localhost', '::1')
+
+
+def _ensure_secure_auth_url(url: str, secret: str) -> None:
+    """带 API Key 的请求拒绝非回环 HTTP（避免明文发送凭据）。"""
+    if not secret:
+        return
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise WebSearchError(f'搜索服务地址无效：{exc}') from exc
+    if (parts.scheme or '').lower() == 'http' and not _is_local_host(parts.hostname):
+        raise WebSearchError('搜索服务地址必须使用 HTTPS（已拒绝明文发送 API Key）')
+
+
 def _http_get(url: str, *, timeout: float, verify_ssl: bool, accept: str = _HTML_ACCEPT, max_bytes: int = _MAX_PAGE_BYTES):
     try:
         req = urllib.request.Request(url, headers=build_browser_headers({'Accept': accept}), method='GET')
-        with urllib.request.urlopen(req, timeout=timeout, context=make_ssl_context(verify_ssl)) as resp:
+        with _safe_urlopen(req, timeout=timeout, context=make_ssl_context(verify_ssl)) as resp:
             raw = resp.read(max_bytes)
             charset = resp.headers.get_content_charset() or ''
             ctype = resp.headers.get('Content-Type', '')
     except urllib.error.HTTPError as exc:
+        reason = str(getattr(exc, 'reason', '') or '')
+        if _is_redirect_error(exc.code, reason):
+            raise WebSearchError('目标地址要求重定向到其他主机或降级协议，已拒绝跟随') from exc
         raise WebSearchError(f'HTTP {exc.code}') from exc
     except urllib.error.URLError as exc:
-        raise WebSearchError(f'网络连接失败：{getattr(exc, "reason", exc)}') from exc
+        raise WebSearchError(f'网络连接失败：{_redact_secret(getattr(exc, "reason", exc), "")}') from exc
     except (OSError, http.client.HTTPException, ValueError, UnicodeError) as exc:
-        raise WebSearchError(f'网络请求失败：{exc}') from exc
+        raise WebSearchError(f'网络请求失败：{_redact_secret(exc, "")}') from exc
     if not charset:
         m = re.search(rb'<meta[^>]+charset=["\']?([\w-]+)', raw[:4096], re.I)
         charset = m.group(1).decode('ascii', 'ignore') if m else 'utf-8'
@@ -81,23 +113,33 @@ def _http_get(url: str, *, timeout: float, verify_ssl: bool, accept: str = _HTML
 def _http_post_json(url: str, payload: dict, headers: dict, *, timeout: float, verify_ssl: bool) -> dict:
     hdrs = build_browser_headers({'Content-Type': 'application/json', 'Accept': 'application/json'})
     hdrs.update(headers)
+    auth = str(hdrs.get('Authorization', '') or '')
+    secret = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+    _ensure_secure_auth_url(url, secret)
     try:
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         req = urllib.request.Request(url, data=body, headers=hdrs, method='POST')
-        with urllib.request.urlopen(req, timeout=timeout, context=make_ssl_context(verify_ssl)) as resp:
+        with _safe_urlopen(req, timeout=timeout, context=make_ssl_context(verify_ssl)) as resp:
             raw = resp.read(_MAX_PAGE_BYTES)
     except urllib.error.HTTPError as exc:
+        reason = str(getattr(exc, 'reason', '') or '')
+        if _is_redirect_error(exc.code, reason):
+            raise WebSearchError('搜索服务要求重定向到其他主机或降级协议，已拒绝发送 API Key') from exc
         try:
             detail = exc.read(1024).decode('utf-8', 'replace')
         except Exception:
             detail = ''
+        detail = _redact_secret(' '.join(detail.split())[:200], secret)
+        reason = _redact_secret(reason, secret)
         if exc.code in (401, 403):
             raise WebSearchError(f'搜索 API Key 无效或无权限（HTTP {exc.code}）') from exc
-        raise WebSearchError(f'HTTP {exc.code}：{" ".join(detail.split())[:200]}') from exc
+        suffix = detail or reason
+        raise WebSearchError(f'HTTP {exc.code}：{suffix}' if suffix else f'HTTP {exc.code}') from exc
     except urllib.error.URLError as exc:
-        raise WebSearchError(f'网络连接失败：{getattr(exc, "reason", exc)}') from exc
+        raise WebSearchError(
+            f'网络连接失败：{_redact_secret(getattr(exc, "reason", exc), secret)}') from exc
     except (OSError, http.client.HTTPException, ValueError, UnicodeError) as exc:
-        raise WebSearchError(f'网络请求失败：{exc}') from exc
+        raise WebSearchError(f'网络请求失败：{_redact_secret(exc, secret)}') from exc
     try:
         parsed = json.loads(raw.decode('utf-8', 'replace'))
     except (ValueError, UnicodeError) as exc:

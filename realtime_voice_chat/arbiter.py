@@ -45,6 +45,9 @@ EXTERNAL_UNTRUSTED_RULE = (
 
 #: 外部内容默认最大长度（清洗后截断，防超长注入撑爆上下文）
 DEFAULT_EXTERNAL_MAX_CHARS = 600
+#: 合并外部回合的总预算与单条上限：按条目公平分配，保留尾部说话人
+MERGED_EXTERNAL_MAX_CHARS = 800
+MERGED_EXTERNAL_ITEM_MAX_CHARS = 160
 
 _ZERO_WIDTH_CHARS = frozenset(
     "\u200b\u200c\u200d\u200e\u200f\u2060\u2061\u2062\u2063\u2064"
@@ -142,9 +145,13 @@ class Turn:
     deadline_ms: float | None = None
 
 
+_SPEAKER_KEYS = ("who", "nickname", "user", "label", "name", "source")
+_TOP_LEVEL_META_KEYS = ("who", "kind", "user_id", "source", "label", "name", "nickname", "user")
+
+
 def _item_label(item: ExternalItem) -> str:
     meta = item.meta or {}
-    for key in ("who", "label", "name", "source"):
+    for key in _SPEAKER_KEYS:
         value = str(meta.get(key) or "").strip()
         if value:
             return sanitize_external_text(value, max_chars=32)
@@ -152,10 +159,14 @@ def _item_label(item: ExternalItem) -> str:
 
 
 def proposal_items(proposal: TurnProposal) -> tuple[ExternalItem, ...]:
-    """提案里的外部条目；只有 text/prompt 时补成一条。"""
-    items = tuple(proposal.items or ())
+    """提案里的外部条目；dict/属性条目统一归一为 ExternalItem，只有 text/prompt 时补一条。"""
+    items = []
+    for raw in proposal.items or ():
+        item = _coerce_item(raw, ts_ms=float(proposal.created_ms or 0.0))
+        if item is not None:
+            items.append(item)
     if items:
-        return items
+        return tuple(items)
     body = str(proposal.text or proposal.prompt or "").strip()
     if not body:
         return ()
@@ -189,63 +200,130 @@ def render_proposal_prompt(proposal: TurnProposal) -> str:
     )
 
 
+def _as_mapping(raw: Any) -> Mapping | None:
+    """Mapping 直接返回；暴露 ``to_dict()`` 的对象调用后校验 Mapping。"""
+    if isinstance(raw, Mapping):
+        return raw
+    to_dict = getattr(raw, "to_dict", None)
+    if callable(to_dict):
+        try:
+            data = to_dict()
+        except Exception:  # noqa: BLE001 - 第三方提案对象异常隔离
+            return None
+        if isinstance(data, Mapping):
+            return data
+    return None
+
+
+def _coerce_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return bool(value.strip())
+    return bool(value)
+
+
 def _coerce_item(raw: Any, *, ts_ms: float = 0.0) -> ExternalItem | None:
     if isinstance(raw, ExternalItem):
         return raw
-    if isinstance(raw, Mapping):
-        text = str(raw.get("text") or "").strip()
+    mapping = _as_mapping(raw)
+    if mapping is not None:
+        text = str(mapping.get("text") or "").strip()
         if not text:
             return None
-        meta = raw.get("meta")
-        if not isinstance(meta, Mapping):
-            meta = {k: v for k, v in raw.items() if k not in ("text", "ts_ms")}
+        raw_meta = mapping.get("meta")
+        meta: dict[str, Any] = {}
+        if isinstance(raw_meta, Mapping):
+            meta.update(raw_meta)
+        for key, value in mapping.items():
+            if key in ("text", "ts_ms", "meta") or value is None or value == "":
+                continue
+            if key in _TOP_LEVEL_META_KEYS or key not in meta:
+                meta.setdefault(key, value)
+        for key in _TOP_LEVEL_META_KEYS:
+            if not meta.get(key) and mapping.get(key) not in (None, ""):
+                meta[key] = mapping.get(key)
         try:
-            item_ts = float(raw.get("ts_ms", ts_ms))
+            item_ts = float(mapping.get("ts_ms", ts_ms))
         except (TypeError, ValueError):
             item_ts = ts_ms
-        return ExternalItem(text=text, meta=dict(meta), ts_ms=item_ts)
-    text = str(raw or "").strip()
-    return ExternalItem(text=text, ts_ms=ts_ms) if text else None
+        return ExternalItem(text=text, meta=meta, ts_ms=item_ts)
+    text = str(getattr(raw, "text", None) or "").strip()
+    if not text:
+        if isinstance(raw, (str, int, float)) and str(raw).strip():
+            return ExternalItem(text=str(raw).strip(), ts_ms=ts_ms)
+        return None
+    raw_meta = getattr(raw, "meta", None)
+    meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    for key in _TOP_LEVEL_META_KEYS:
+        value = getattr(raw, key, None)
+        if value not in (None, "") and not meta.get(key):
+            meta[key] = value
+    try:
+        item_ts = float(getattr(raw, "ts_ms", ts_ms))
+    except (TypeError, ValueError):
+        item_ts = ts_ms
+    return ExternalItem(text=text, meta=meta, ts_ms=item_ts)
+
+
+def _proposal_mapping(raw: Any) -> Mapping | None:
+    mapping = _as_mapping(raw)
+    if mapping is not None:
+        return mapping
+    attrs = {}
+    for key in ("source", "tier", "text", "items", "prompt", "speak", "bubble",
+                "display_prefix", "untrusted", "meta", "created_ms", "deadline_ms"):
+        if hasattr(raw, key):
+            attrs[key] = getattr(raw, key)
+    return attrs if attrs else None
 
 
 def coerce_proposal(raw: Any, *, now: float = 0.0) -> TurnProposal | None:
-    """把 ``TurnProposal`` 或等价 mapping 归一为提案；空/非法返回 None。"""
+    """把 ``TurnProposal`` / mapping / ``to_dict()`` / 属性对象归一为提案；空/非法返回 None。"""
     if isinstance(raw, TurnProposal):
         return raw
-    if not isinstance(raw, Mapping):
+    if raw is None or isinstance(raw, (str, bytes, bytearray, list, tuple, int, float)):
+        return None
+    data = _proposal_mapping(raw)
+    if data is None:
         return None
     items = []
-    raw_items = raw.get("items")
+    raw_items = data.get("items")
     if isinstance(raw_items, (list, tuple)):
         for entry in raw_items:
             item = _coerce_item(entry, ts_ms=now)
             if item is not None:
                 items.append(item)
-    meta = raw.get("meta")
+    meta = data.get("meta")
     meta = dict(meta) if isinstance(meta, Mapping) else {}
     try:
-        tier = int(raw.get("tier", 2))
+        tier = int(data.get("tier", 2))
     except (TypeError, ValueError):
         tier = 2
     try:
-        created_ms = float(raw.get("created_ms") or now)
+        created_ms = float(data.get("created_ms") or now)
     except (TypeError, ValueError):
         created_ms = now
-    deadline = raw.get("deadline_ms")
+    deadline = data.get("deadline_ms")
     try:
         deadline_ms = float(deadline) if deadline is not None else None
     except (TypeError, ValueError):
         deadline_ms = None
+    if deadline_ms is not None and deadline_ms <= 0:
+        # 插件契约默认 0/负值表示「不设截止」，不能当成已过期丢弃新提案
+        deadline_ms = None
     return TurnProposal(
-        source=str(raw.get("source") or EXTERNAL),
+        source=str(data.get("source") or EXTERNAL),
         tier=tier,
-        text=str(raw.get("text") or ""),
+        text=str(data.get("text") or ""),
         items=tuple(items),
-        prompt=str(raw.get("prompt") or ""),
-        speak=bool(raw.get("speak", True)),
-        bubble=bool(raw.get("bubble", True)),
-        display_prefix=str(raw.get("display_prefix") or ""),
-        untrusted=bool(raw.get("untrusted", True)),
+        prompt=str(data.get("prompt") or ""),
+        speak=_coerce_bool(data.get("speak"), True),
+        bubble=_coerce_bool(data.get("bubble"), True),
+        display_prefix=str(data.get("display_prefix") or ""),
+        untrusted=_coerce_bool(data.get("untrusted"), True),
         meta=meta,
         created_ms=created_ms,
         deadline_ms=deadline_ms,
@@ -280,6 +358,11 @@ class TurnArbiter:
     def external_active(self) -> bool:
         """外部回合进行中（同时只允许一条）。"""
         return self._external_turn is not None
+
+    @property
+    def active_external_turn(self) -> Turn | None:
+        """当前在跑的外部回合（只读；无则 None）。"""
+        return self._external_turn
 
     @property
     def pending_proposals(self) -> tuple[TurnProposal, ...]:
@@ -370,6 +453,32 @@ class TurnArbiter:
         self._pending.clear()
         return items
 
+    def drop_pending_external(self, source: str | None = None) -> int:
+        """丢弃 pending 外部提案（按来源过滤；None=全部）；返回丢弃数量。"""
+        if source is None:
+            dropped = len(self._pending)
+            self._pending.clear()
+            return dropped
+        target = str(source)
+        keep = [p for p in self._pending if str(p.source or EXTERNAL) != target]
+        dropped = len(self._pending) - len(keep)
+        self._pending = keep
+        return dropped
+
+    def cancel_external(self, source: str | None = None) -> int:
+        """取消在跑/排队的外部回合（按来源过滤；None=全部；不碰麦）。
+
+        在跑外部回合标记 cancelled 并经注入 cancel 回调通知编排层。
+        """
+        dropped = self.drop_pending_external(source)
+        active = self._external_turn
+        if active is not None and (source is None or str(active.source) == str(source)):
+            active.cancelled = True
+            self._external_turn = None
+            dropped += 1
+            self._notify_cancel(active)
+        return dropped
+
     def finish(self, turn: Turn | None) -> bool:
         """编排层报告回合结束；只认当前麦/外部回合。"""
         if turn is None:
@@ -439,19 +548,36 @@ class TurnArbiter:
                                    now: float) -> Turn:
         primary = min(proposals, key=lambda p: (int(p.tier), float(p.created_ms or now)))
         items: list[ExternalItem] = []
-        bodies: list[str] = []
+        entries: list[tuple[str, str]] = []
         for proposal in proposals:
-            items.extend(proposal_items(proposal))
-            body = proposal_body(proposal)
-            if body:
-                bodies.append(body)
-        body_text = BATCH_SEPARATOR.join(bodies)
+            proposal_item_list = proposal_items(proposal)
+            items.extend(proposal_item_list)
+            if proposal_item_list:
+                for item in proposal_item_list:
+                    entries.append((_item_label(item), str(item.text or "")))
+            else:
+                body = proposal_body(proposal)
+                if body:
+                    entries.append(("", body))
+        # 公平分配预算：每条先留出标签开销，避免尾部说话人被整体截断
+        count = max(1, len(entries))
+        reserve = sum(len(label) + 3 for label, _ in entries)
+        share = max(16, (MERGED_EXTERNAL_MAX_CHARS - reserve) // count)
+        share = min(share, MERGED_EXTERNAL_ITEM_MAX_CHARS)
+        parts = []
+        for label, body in entries:
+            cleaned = sanitize_external_text(body, max_chars=share)
+            if not cleaned:
+                continue
+            parts.append(f"【{label}】{cleaned}" if label else cleaned)
+        body_text = BATCH_SEPARATOR.join(parts)
         prompt = body_text
         if any(bool(p.untrusted) for p in proposals):
             prompt = wrap_untrusted_content(
                 body_text,
                 source=primary.source,
                 label=primary.display_prefix or str((primary.meta or {}).get("label") or ""),
+                max_chars=MERGED_EXTERNAL_MAX_CHARS,
             )
         return Turn(
             id=next(self._ids),

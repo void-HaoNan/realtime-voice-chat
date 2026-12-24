@@ -30,6 +30,7 @@ from .plugin_card import (
     plugin_state_badge,
     plugin_state_tooltip,
     row_key,
+    source_status_view,
 )
 from .settings_widgets import (
     BrowserSpinBox,
@@ -49,6 +50,12 @@ __all__ = [
 ]
 
 UNSUPPORTED_ACTION_MESSAGE = "当前插件版本不支持该操作，请更新插件"
+
+
+def _friendly_error(exc: BaseException) -> str:
+    """把异常转成不含异常类名的可读中文提示。"""
+    detail = str(exc or "").strip()
+    return f"操作失败：{detail}" if detail else "操作失败，请重试"
 
 
 def _invoke_runner(runner, key: str, parent, value, with_value: bool):
@@ -88,7 +95,7 @@ def call_run_action(domain, key: str, *, parent=None, value=None,
         result = _invoke_runner(runner, key, parent, value, with_value)
     except Exception as exc:  # noqa: BLE001 - 动作异常转可读文案
         log.exception("执行插件动作失败：%s", key)
-        return {"ok": False, "message": f"操作失败：{exc}"}
+        return {"ok": False, "message": _friendly_error(exc)}
     if result is None:
         return {"ok": True, "message": ""}
     if isinstance(result, Mapping):
@@ -127,8 +134,15 @@ class PluginSettingsDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.setInterval(500)
         self._timer.timeout.connect(self._on_tick)
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(1500)
+        self._poll_timer.timeout.connect(self._poll_status)
         self._license_t0 = time.monotonic()
         self._last_activation_result: dict[str, Any] = {"ok": False, "message": ""}
+        self.runtime_summary = None
+        self.source_summary_label = None
+        self.diagnostic_summary_label = None
+        self._last_diagnostic_key = ""
         self.title_label = None
         self.signature_badge = None
         self.state_badge = None
@@ -146,6 +160,7 @@ class PluginSettingsDialog(QDialog):
         self._build_ui()
         self._populate_license_card()
         self._build_fields()
+        self._refresh_runtime_summary()
 
     def _apply_theme(self, owner) -> None:
         self.setObjectName("pluginSettingsDialog")
@@ -313,6 +328,23 @@ class PluginSettingsDialog(QDialog):
         header.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header)
 
+        self.runtime_summary = QFrame(self)
+        self.runtime_summary.setObjectName("pluginRuntimeSummary")
+        summary_layout = QVBoxLayout(self.runtime_summary)
+        summary_layout.setContentsMargins(12, 8, 12, 8)
+        summary_layout.setSpacing(4)
+        self.source_summary_label = QLabel("", self.runtime_summary)
+        self.source_summary_label.setObjectName("pluginSourceStatusSummary")
+        self.source_summary_label.setWordWrap(True)
+        self.diagnostic_summary_label = QLabel("", self.runtime_summary)
+        self.diagnostic_summary_label.setObjectName("pluginLatestDiagnostic")
+        self.diagnostic_summary_label.setProperty("hintStyle", True)
+        self.diagnostic_summary_label.setWordWrap(True)
+        summary_layout.addWidget(self.source_summary_label)
+        summary_layout.addWidget(self.diagnostic_summary_label)
+        self.runtime_summary.hide()
+        layout.addWidget(self.runtime_summary)
+
         self.license_card = QFrame(self)
         self.license_card.setObjectName("pluginLicenseCard")
         self._license_layout = QVBoxLayout(self.license_card)
@@ -452,7 +484,12 @@ class PluginSettingsDialog(QDialog):
                 self._body_layout.addWidget(holder)
                 self._build_custom_page(domain, holder)
         if not rendered_any:
-            if self.license is None:
+            enabled = bool(self.status.get("enabled"))
+            state = str(self.status.get("state") or "").strip().lower()
+            if not enabled or state == "disabled":
+                self._add_body_hint(
+                    "请先启用插件后再配置直播参数（或在插件卡片上启用插件）")
+            elif self.license is None:
                 self._add_body_hint("此插件没有可配置的设置项。")
             elif self._action_domain() is None:
                 self._add_body_hint("启用插件功能后可开始试用并配置设置。")
@@ -626,7 +663,7 @@ class PluginSettingsDialog(QDialog):
             except Exception as exc:  # noqa: BLE001
                 log.exception("写入插件设置失败：%s/%s", self.plugin_id, field_key)
                 ok = False
-                message = f"{type(exc).__name__}: {exc}"
+                message = _friendly_error(exc)
         if ok:
             state["value"] = new_value
             self._show_message("")
@@ -706,6 +743,85 @@ class PluginSettingsDialog(QDialog):
         self.message_label.setText(clean)
         self.message_label.setVisible(bool(clean))
 
+    def _refresh_runtime_summary(self) -> None:
+        """顶部运行摘要：直播连接状态 + 最新一条不重复诊断。"""
+        if self.runtime_summary is None:
+            return
+        view = source_status_view(self.status, self.runtime)
+        if view is not None:
+            self.source_summary_label.setText(view["text"])
+            self.source_summary_label.setProperty("tone", view["tone"])
+            self.source_summary_label.setToolTip(
+                "\n".join(part for part in (view["text"], view.get("hint", "")) if part))
+            self.source_summary_label.show()
+            self.source_summary_label.style().unpolish(self.source_summary_label)
+            self.source_summary_label.style().polish(self.source_summary_label)
+        else:
+            self.source_summary_label.setText("")
+            self.source_summary_label.hide()
+        diag_text = ""
+        diagnostics = self.status.get("diagnostics")
+        if isinstance(diagnostics, list):
+            for item in reversed(diagnostics):
+                if isinstance(item, Mapping):
+                    code = str(item.get("code") or "").strip()
+                    message = str(item.get("message") or "").strip()
+                    candidate = f"{code}：{message}" if code and message else (message or code)
+                elif item:
+                    candidate = str(item)
+                else:
+                    continue
+                if candidate:
+                    diag_text = f"最新诊断：{candidate}"
+                    break
+        if diag_text:
+            self.diagnostic_summary_label.setText(diag_text)
+            self.diagnostic_summary_label.show()
+        else:
+            self.diagnostic_summary_label.setText("")
+            self.diagnostic_summary_label.hide()
+        self._last_diagnostic_key = diag_text
+        self.runtime_summary.setVisible(
+            (view is not None) or bool(diag_text))
+
+    def _reload_action_statuses(self) -> None:
+        statuses_cache: dict[int, dict[str, str]] = {}
+        for entry in self._field_entries:
+            if entry["field"].get("type") != "action":
+                continue
+            label = entry.get("status_label")
+            if label is None:
+                continue
+            domain = entry["domain"]
+            cache_key = id(domain)
+            if cache_key not in statuses_cache:
+                statuses_cache[cache_key] = self._read_action_status(domain)
+            text = str(statuses_cache[cache_key].get(entry["field"]["key"], ""))
+            if label.text() != text:
+                label.setText(text)
+
+    def _poll_status(self) -> None:
+        """可见期间周期刷新动作状态与运行摘要（不重建控件，避免打断输入）。"""
+        self._refresh_action_status()
+
+    def _refresh_action_status(self) -> None:
+        latest_status = self._read_status()
+        if latest_status:
+            self.status = latest_status
+        previous_runtime = self.runtime
+        self.runtime = self._read_runtime()
+        self._update_header_badges()
+        self._refresh_runtime_summary()
+        self._reload_action_statuses()
+        def _license_state(runtime) -> Any:
+            if not isinstance(runtime, Mapping):
+                return None
+            lic = runtime.get("license")
+            return lic.get("state") if isinstance(lic, Mapping) else None
+
+        if _license_state(previous_runtime) != _license_state(self.runtime):
+            self.refresh_state()
+
     def refresh_state(self) -> None:
         latest_status = self._read_status()
         if latest_status:
@@ -714,6 +830,7 @@ class PluginSettingsDialog(QDialog):
         self.license = license_view(self._manifest_license(), self.runtime)
         self._update_header_badges()
         self._populate_license_card()
+        self._refresh_runtime_summary()
 
     def _update_header_badges(self) -> None:
         signed = bool(self.status.get("signature_verified"))
@@ -808,13 +925,22 @@ class PluginSettingsDialog(QDialog):
     def showEvent(self, event):  # noqa: N802 - Qt API
         super().showEvent(event)
         self.refresh_state()
+        if not self._poll_timer.isActive():
+            self._poll_timer.start()
 
     def hideEvent(self, event):  # noqa: N802 - Qt API
         self._timer.stop()
+        self._poll_timer.stop()
         super().hideEvent(event)
+
+    def closeEvent(self, event):  # noqa: N802 - Qt API
+        self._timer.stop()
+        self._poll_timer.stop()
+        super().closeEvent(event)
 
     def done(self, result):  # noqa: N802 - Qt API
         self._timer.stop()
+        self._poll_timer.stop()
         super().done(result)
 
 
@@ -913,7 +1039,7 @@ class PluginActivationDialog(QDialog):
         try:
             result = self._submit(code)
         except Exception as exc:  # noqa: BLE001
-            result = {"ok": False, "message": f"操作失败：{exc}"}
+            result = {"ok": False, "message": _friendly_error(exc)}
         ok = False
         message = ""
         if isinstance(result, Mapping):

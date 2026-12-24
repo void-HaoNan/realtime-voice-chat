@@ -57,7 +57,7 @@ from .session_store import SessionStore
 
 log = logging.getLogger(__name__)
 
-#: 条目数 / 总字符 / 单条字符上限（超限按 hits 少 + 最老淘汰）。
+#: 条目数 / 总字符 / 单条字符上限（超限按 hits 少 + 最老淘汰；手动记忆受保护）。
 MAX_ENTRIES = 100
 MAX_TOTAL_CHARS = 4000
 MAX_ENTRY_CHARS = 500
@@ -388,6 +388,7 @@ class MemoryPayload:
     session_key: str = ""
     note_hits: Callable[[list[str]], Any] | None = None
     external_text: str = ""
+    vector_search: Any = None
 
 
 def memory_payload(
@@ -396,8 +397,13 @@ def memory_payload(
     *,
     char_limit: int = USER_CHAR_LIMIT,
     now: datetime | None = None,
+    query: str | None = None,
 ) -> MemoryPayload:
-    """纯读地生成一轮注入快照：不暂存、不写盘。"""
+    """纯读地生成一轮注入快照：不暂存、不写盘。
+
+    外部资料按 ``query`` 相关性只取少量最相关条目（无查询不整批注入）；
+    语义可用时附带 ``vector_search`` 回调供 prompt 注入做混合召回。
+    """
     if not enabled:
         return MemoryPayload()
     entries = memory.load()
@@ -406,16 +412,29 @@ def memory_payload(
     external_entries = [entry for entry in entries if _is_external_entry(entry)]
     internal_entries = [entry for entry in entries if not _is_external_entry(entry)]
     external_text = ""
-    if external_entries:
-        from ..memory.retrieval import render_external_blocks
+    query_text = str(query or "").strip()
+    if external_entries and query_text:
+        from ..memory.retrieval import rank_external_entries, render_external_blocks
 
-        external_text, _included = render_external_blocks(external_entries, now=now)
+        ranked_external = rank_external_entries(
+            external_entries, query_text, now=now, top_k=3)
+        if ranked_external:
+            external_text, _included = render_external_blocks(
+                ranked_external, now=now)
+    vector_search = None
+    builder = getattr(memory, "_payload_vector_search", None)
+    if callable(builder):
+        try:
+            vector_search = builder(internal_entries)
+        except Exception:  # noqa: BLE001 - 语义回调构建失败退化纯词法
+            vector_search = None
     return MemoryPayload(
         text=render_user_snapshot(internal_entries, char_limit=char_limit, now=now),
         entries=internal_entries,
         session_key=str(memory.path),
         note_hits=memory.note_recalled,
         external_text=external_text,
+        vector_search=vector_search,
     )
 
 
@@ -617,8 +636,6 @@ def flush_pending_hits(timeout: float = 2.0) -> int:
 # ---------------------------------------------------------------- 配置 / 编码器
 _CONFIG_SEMANTIC_CACHE: dict[tuple[str, int, int], bool | None] = {}
 _CONFIG_SEMANTIC_LOCK = threading.Lock()
-_ENCODERS: dict[str, Any] = {}
-_ENCODERS_LOCK = threading.Lock()
 
 
 def _read_config_semantic_enabled(config_dir: Path | None, instance_id: str) -> bool | None:
@@ -656,16 +673,10 @@ def _read_config_semantic_enabled(config_dir: Path | None, instance_id: str) -> 
 
 
 def _shared_encoder():
-    """按模型目录缓存共享编码器（不随短生命周期 service 关闭）。"""
-    from ..memory.embedding import EmbeddingEncoder, default_model_dir
+    """按模型目录共享的进程级编码器（委托 ``pet.memory.embedding.shared_encoder``）。"""
+    from ..memory.embedding import shared_encoder
 
-    key = str(default_model_dir())
-    with _ENCODERS_LOCK:
-        encoder = _ENCODERS.get(key)
-        if encoder is None:
-            encoder = EmbeddingEncoder()
-            _ENCODERS[key] = encoder
-        return encoder
+    return shared_encoder()
 
 
 def _clock_iso(clock: Callable[[], Any]) -> str:
@@ -711,6 +722,16 @@ class ChatMemory:
             self._semantic_enabled = bool(semantic_enabled)
         self.db_path = self._db_path
         self.character_id = self._character_id
+        if self._semantic_enabled:
+            try:
+                from ..memory.embedding import schedule_warmup
+
+                encoder = self._embedding_encoder
+                if encoder is None:
+                    encoder = _shared_encoder()
+                schedule_warmup(encoder)
+            except Exception:  # noqa: BLE001 - 预热失败降级懒加载
+                pass
         self._migration_report = self._run_initial_migration()
         self.migration_report = self._migration_report
 
@@ -802,6 +823,8 @@ class ChatMemory:
             instance_id=self._instance_id,
             embedding_encoder=encoder,
             clock=self._clock,
+            max_entries=self.max_entries,
+            max_total_chars=self.max_total_chars,
         )
         try:
             yield service
@@ -841,11 +864,94 @@ class ChatMemory:
         loaded: list[dict[str, Any]] = []
         for data in raw_entries:
             item = _public_entry(data)
+            meta = item.get("meta")
+            if isinstance(meta, dict) and meta.get("evicted"):
+                continue
             hit = cached.get(entry_key(item))
             if hit is not None and layer_of(item) == "topic":
                 item["last_hit_at"] = hit.isoformat()
             loaded.append(_normalized_entry(item, now=moment))
         return loaded
+
+    def _payload_vector_search(self, entries: list[dict[str, Any]]):
+        """为 ``memory_payload`` 构建共享编码器的向量检索回调（不可用返回 None）。"""
+        if not self._semantic_enabled:
+            return None
+        encoder = self._embedding_encoder
+        if encoder is None:
+            try:
+                encoder = _shared_encoder()
+            except Exception:  # noqa: BLE001
+                return None
+        available_fn = getattr(encoder, "available", None)
+        try:
+            if callable(available_fn) and not available_fn():
+                return None
+            if not callable(available_fn) and not callable(getattr(encoder, "encode_query", None)):
+                return None
+            loaded = getattr(encoder, "loaded", None)
+            if isinstance(loaded, bool) and not loaded:
+                # 真实编码器尚未预热完成：本轮先用词法，避免 GUI 线程卡冷加载。
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        model_name = str(getattr(encoder, "model_name", "") or "")
+        entry_ids = {
+            str(entry.get("id") or "")
+            for entry in entries
+            if entry.get("id")
+        }
+
+        def _encode_query(text_value: str) -> list[float] | None:
+            fn = getattr(encoder, "encode_query", None)
+            if callable(fn):
+                vec = fn(text_value)
+            else:
+                fn = getattr(encoder, "encode_document", None)
+                if not callable(fn):
+                    fn = getattr(encoder, "encode", None)
+                    if not callable(fn):
+                        return None
+                    vec = fn(text_value)
+                else:
+                    vec = fn(text_value)
+            if vec is None:
+                return None
+            try:
+                result = [float(item) for item in vec]
+            except (TypeError, ValueError):
+                return None
+            return result or None
+
+        def _vector_search(query_text: str, top_k: int):
+            query_vec = _encode_query(str(query_text or ""))
+            if not query_vec or not entry_ids:
+                return []
+            try:
+                with self._memory_service() as service:
+                    records = service.store.get_embeddings(
+                        sorted(entry_ids), model=model_name or "")
+            except Exception:  # noqa: BLE001 - 读向量失败退化纯词法
+                return []
+            from ..memory import embedding as embedding_mod
+
+            hits: list[tuple[str, float]] = []
+            for record in records:
+                if record.dim != len(query_vec):
+                    continue
+                if model_name and record.model and record.model != model_name:
+                    continue
+                try:
+                    vec = embedding_mod.decode_vector(record.vec)
+                except (TypeError, ValueError):
+                    continue
+                score = embedding_mod.cosine_similarity(query_vec, vec)
+                if score > 0.0:
+                    hits.append((record.entry_id, score))
+            hits.sort(key=lambda item: (-item[1], item[0]))
+            return hits[:max(1, int(top_k))]
+
+        return _vector_search
 
     def load_grouped(self) -> dict[str, list[dict[str, Any]]]:
         """按四层分组读取；组内按 updated_at 倒序，四个键恒存在。"""
@@ -864,28 +970,23 @@ class ChatMemory:
 
     # ------------------------------------------------------------ 写
     def _enforce_db_limits(self, store, entries: list[Any], protected_ids: set[str]) -> None:
-        protected = set(protected_ids)
+        from ..memory.service import enforce_entry_limits
 
-        def over() -> bool:
-            return (
-                len(entries) > self.max_entries
-                or sum(len(str(getattr(entry, "text", "") or "")) for entry in entries)
-                > self.max_total_chars
-            )
+        enforce_entry_limits(
+            store,
+            entries,
+            set(protected_ids),
+            max_entries=self.max_entries,
+            max_total_chars=self.max_total_chars,
+            actor="system",
+            now_iso=self._clock().isoformat(),
+        )
 
-        while over():
-            candidates = [entry for entry in entries if entry.id not in protected]
-            if not candidates:
-                break
-            victim = min(
-                candidates,
-                key=lambda entry: (
-                    int(getattr(entry, "hits", 0) or 0),
-                    _iso_sort_key(getattr(entry, "created_at", "")),
-                ),
-            )
-            store.delete_entry(victim.id, actor="system", hard=True)
-            entries.remove(victim)
+    @staticmethod
+    def _is_protected_entry(entry: Any) -> bool:
+        from ..memory.service import is_protected_from_eviction
+
+        return is_protected_from_eviction(entry)
 
     def add(
         self,
@@ -902,13 +1003,17 @@ class ChatMemory:
             if parsed is not None:
                 layer_hint = getattr(parsed, "layer", None)
                 raw = str(parsed).strip()
-        raw = raw[:MAX_ENTRY_CHARS]
+        from ..memory.policy import contains_injection, sanitize_text
+
+        raw = sanitize_text(raw, max_chars=MAX_ENTRY_CHARS)
         if not raw:
             return None
         explicit_layer = normalize_layer(layer_hint) if layer_hint else None
         keywords = extract_keywords(raw)
         source_label = str(source or "manual").strip() or "manual"
         manual = source_label.lower() == "manual"
+        if not manual and contains_injection(raw):
+            return None
         source_type, trust = _resolve_source_label(source_label)
         try:
             from ..memory.models import Entry as MemoryEntry
@@ -918,6 +1023,9 @@ class ChatMemory:
         try:
             with self._memory_service() as service:
                 store = service.store
+                embed_target = None
+                embed_force = False
+                outcome: tuple[dict[str, Any], bool] | None = None
                 with store.transaction():
                     entries = store.list_entries(self._character_id)
                     found = next((entry for entry in entries if entry.text == raw), None)
@@ -939,73 +1047,127 @@ class ChatMemory:
                             fields["archived_at"] = None
                         if target_layer == "topic":
                             fields["last_hit_at"] = now
+                        meta = dict(found.meta or {})
+                        meta_dirty = False
+                        if meta.get("evicted"):
+                            meta.pop("evicted", None)
+                            meta_dirty = True
                         if manual and (
                             found.source_type != "manual" or found.trust != "user"
                         ):
                             fields["source_type"] = "manual"
                             fields["trust"] = "user"
                             fields["importance"] = max(float(found.importance or 1.0), 1.2)
-                            meta = dict(found.meta or {})
                             meta["legacy_source"] = "manual"
+                            meta_dirty = True
+                        if meta_dirty:
                             fields["meta"] = meta
                         updated = store.update_entry(found.id, actor="manual", **fields)
-                        if updated is None:
-                            return None
-                        entries = [
-                            updated if entry.id == found.id else entry for entry in entries
-                        ]
-                        self._enforce_db_limits(store, entries, {updated.id})
-                        self._embed_entry(service, updated, force=False)
-                        return _public_entry(updated), False
-                    entry_layer = explicit_layer or DEFAULT_LAYER
-                    if trust == "external" and entry_layer == "user":
-                        entry_layer = "fact"
-                    entry = MemoryEntry(
-                        id=uuid.uuid4().hex,
-                        character_id=self._character_id,
-                        layer=entry_layer,
-                        text=raw,
-                        keywords=keywords,
-                        source_type=source_type,
-                        trust=trust,
-                        importance=1.2 if manual else 1.0,
-                        status="active",
-                        valid_from=now,
-                        created_at=now,
-                        updated_at=now,
-                        last_hit_at=now if entry_layer == "topic" else None,
-                        hits=1,
-                        meta={"legacy_source": source_label},
-                    )
-                    added = store.add_entry(entry, actor=source_label)
-                    entries.insert(0, added)
-                    self._enforce_db_limits(store, entries, {added.id})
-                    self._embed_entry(service, added, force=True)
-                    return _public_entry(added), True
+                        if updated is not None:
+                            entries = [
+                                updated if entry.id == found.id else entry for entry in entries
+                            ]
+                            self._enforce_db_limits(store, entries, {updated.id})
+                            embed_target = updated
+                            embed_force = False
+                            outcome = (_public_entry(updated), False)
+                    else:
+                        entry_layer = explicit_layer or DEFAULT_LAYER
+                        if trust != "user" and entry_layer == "user":
+                            entry_layer = "fact"
+                        entry = MemoryEntry(
+                            id=uuid.uuid4().hex,
+                            character_id=self._character_id,
+                            layer=entry_layer,
+                            text=raw,
+                            keywords=keywords,
+                            source_type=source_type,
+                            trust=trust,
+                            importance=1.2 if manual else 1.0,
+                            status="active",
+                            valid_from=now,
+                            created_at=now,
+                            updated_at=now,
+                            last_hit_at=now if entry_layer == "topic" else None,
+                            hits=1,
+                            meta={"legacy_source": source_label},
+                        )
+                        added = store.add_entry(entry, actor=source_label)
+                        entries.insert(0, added)
+                        self._enforce_db_limits(store, entries, {added.id})
+                        embed_target = added
+                        embed_force = True
+                        outcome = (_public_entry(added), True)
+                # 向量编码在写事务提交之后，失败不回滚记忆写入。
+                if embed_target is not None:
+                    self._embed_entry(service, embed_target, force=embed_force)
+                return outcome
         except Exception:  # noqa: BLE001 - 写失败如实返回 None
             log.warning("对话记忆 SQLite 写入失败: %s", self._db_path, exc_info=True)
             return None
 
     def apply_ops(self, ops: list[dict[str, Any]], source: str = "auto") -> bool:
-        """合并一批记忆操作（ADD/UPDATE/FORGET），返回是否真的落盘。"""
-        normalized = []
+        """合并一批记忆操作（ADD/UPDATE/FORGET/SUPERSEDE），返回是否真的落盘。
+
+        - 文本经 ``policy.sanitize_text`` 净化；自动来源命中 prompt 注入规则的
+          操作直接丢弃；
+        - FORGET 软删除（``status=deleted``），自动来源绝不删除 manual/user 层；
+        - UPDATE/SUPERSEDE 变更文本时旧条标 ``superseded`` + ``superseded_by``，
+          新条 active，使冲突事实可追溯且不产生并列 active 重复。
+        """
+        from ..memory.policy import FORBIDDEN_OP_FIELDS, contains_injection, sanitize_text
+
+        normalized: list[dict[str, Any]] = []
         for item in ops or []:
             if not isinstance(item, dict):
                 continue
+            if any(
+                str(key).strip().lower() in FORBIDDEN_OP_FIELDS
+                and value not in (None, False, "", [], {})
+                for key, value in item.items()
+            ):
+                continue
             op = str(item.get("op", "")).strip().upper()
-            text = str(item.get("text", "")).strip()[:MAX_ENTRY_CHARS]
-            if op not in ("ADD", "UPDATE", "FORGET") or not text:
+            if op not in ("ADD", "UPDATE", "FORGET", "SUPERSEDE"):
+                continue
+            text = sanitize_text(item.get("text", ""), max_chars=MAX_ENTRY_CHARS)
+            if not text:
                 continue
             explicit_layer = (
                 normalize_layer(item.get("layer")) if item.get("layer") else None
             )
             keywords = _clean_keyword_list(item.get("keywords"))
             evidence = _evidence_text(item.get("evidence"))
-            normalized.append((op, text, explicit_layer, keywords, evidence))
+            target_id = str(
+                item.get("target_id") or item.get("id") or "").strip()[:128]
+            target_text = sanitize_text(
+                item.get("target_text") or item.get("target") or "",
+                max_chars=MAX_ENTRY_CHARS,
+            )
+            normalized.append({
+                "op": op,
+                "text": text,
+                "layer": explicit_layer,
+                "keywords": keywords,
+                "evidence": evidence,
+                "target_id": target_id,
+                "target_text": target_text,
+            })
         if not normalized:
             return False
         source_label = str(source or "auto").strip() or "auto"
         manual = source_label.lower() == "manual"
+        if not manual:
+            normalized = [
+                item for item in normalized
+                if not contains_injection(item["text"])
+                and not (
+                    item["target_text"]
+                    and contains_injection(item["target_text"])
+                )
+            ]
+            if not normalized:
+                return False
         source_type, trust = _resolve_source_label(source_label)
         try:
             from ..memory.models import Entry as MemoryEntry
@@ -1015,26 +1177,129 @@ class ChatMemory:
         try:
             with self._memory_service() as service:
                 store = service.store
+                moment = self._clock()
+                now = moment.isoformat()
+                pending_embeds: list[tuple[Any, bool]] = []
+                result = False
                 with store.transaction():
                     entries = store.list_entries(self._character_id)
-                    moment = self._clock()
-                    now = moment.isoformat()
                     changed = False
                     added_ids: list[str] = []
-                    for op, text, explicit_layer, keywords, evidence in normalized:
-                        found = next((entry for entry in entries if entry.text == text), None)
+
+                    def _build_entry(layer: str, text: str) -> Any:
+                        entry_layer = layer
+                        if trust != "user" and entry_layer == "user":
+                            entry_layer = "fact"
+                        return MemoryEntry(
+                            id=uuid.uuid4().hex,
+                            character_id=self._character_id,
+                            layer=entry_layer,
+                            text=text,
+                            keywords=keywords or extract_keywords(text),
+                            source_type=source_type,
+                            trust=trust,
+                            importance=1.2 if manual else 1.0,
+                            status="active",
+                            valid_from=now,
+                            created_at=now,
+                            updated_at=now,
+                            last_hit_at=now if entry_layer == "topic" else None,
+                            hits=1,
+                            evidence=evidence,
+                            meta={"legacy_source": source_label},
+                        )
+
+                    for item in normalized:
+                        op = item["op"]
+                        text = item["text"]
+                        explicit_layer = item["layer"]
+                        keywords = item["keywords"]
+                        evidence = item["evidence"]
+                        target_id = item["target_id"]
+                        target_text = item["target_text"]
+                        found = None
+                        if target_id:
+                            found = next(
+                                (entry for entry in entries if entry.id == target_id),
+                                None,
+                            )
+                        elif target_text:
+                            found = next(
+                                (entry for entry in entries if entry.text == target_text),
+                                None,
+                            )
+                            if found is None:
+                                found = next(
+                                    (entry for entry in entries if entry.id == target_text),
+                                    None,
+                                )
+                        else:
+                            found = next(
+                                (entry for entry in entries if entry.text == text),
+                                None,
+                            )
                         if op == "FORGET":
-                            if found is not None:
-                                store.delete_entry(
-                                    found.id, actor=source_label, hard=True)
+                            if found is None:
+                                continue
+                            if not manual and self._is_protected_entry(found):
+                                continue
+                            updated = store.update_entry(
+                                found.id,
+                                actor=source_label,
+                                status="deleted",
+                                valid_to=now,
+                                updated_at=now,
+                            )
+                            if updated is not None:
                                 entries.remove(found)
                                 if found.id in added_ids:
                                     added_ids.remove(found.id)
                                 changed = True
                             continue
                         if found is not None:
+                            same_text = found.text == text
                             archived_now = is_archived(_public_entry(found), moment)
-                            fields: dict[str, Any] = {
+                            if not manual and self._is_protected_entry(found) and not same_text:
+                                continue
+                            if op == "SUPERSEDE" or (
+                                op == "UPDATE"
+                                and not same_text
+                                and (target_id or target_text)
+                            ):
+                                if not same_text and not manual and archived_now:
+                                    continue
+                                if same_text:
+                                    fields = {
+                                        "hits": int(found.hits or 0) + 1,
+                                        "updated_at": (
+                                            now if manual else found.updated_at
+                                        ),
+                                    }
+                                    updated = store.update_entry(
+                                        found.id, actor=source_label, **fields)
+                                    if updated is not None:
+                                        entries[entries.index(found)] = updated
+                                        changed = True
+                                    continue
+                                new_layer = explicit_layer or found.layer
+                                new_entry = _build_entry(new_layer, text)
+                                added = store.add_entry(new_entry, actor=source_label)
+                                entries.append(added)
+                                old_fields: dict[str, Any] = {
+                                    "status": "superseded",
+                                    "valid_to": now,
+                                    "superseded_by": added.id,
+                                    "updated_at": now,
+                                }
+                                replaced = store.update_entry(
+                                    found.id, actor=source_label, **old_fields)
+                                if replaced is not None:
+                                    entries[entries.index(found)] = replaced
+                                added_ids.append(added.id)
+                                pending_embeds.append((added, True))
+                                changed = True
+                                continue
+                            fields = {
                                 "hits": int(found.hits or 0) + 1,
                                 "updated_at": now if manual else found.updated_at,
                             }
@@ -1043,7 +1308,7 @@ class ChatMemory:
                                     found.id, actor=source_label, **fields)
                                 if updated is not None:
                                     entries[entries.index(found)] = updated
-                                    self._embed_entry(service, updated, force=False)
+                                    pending_embeds.append((updated, False))
                                     changed = True
                                 continue
                             restored = manual and explicit_layer is not None
@@ -1074,14 +1339,20 @@ class ChatMemory:
                                 meta = dict(found.meta or {})
                                 meta["legacy_source"] = "manual"
                                 fields["meta"] = meta
+                            elif (found.meta or {}).get("evicted"):
+                                meta = dict(found.meta or {})
+                                meta.pop("evicted", None)
+                                fields["meta"] = meta
                             if evidence:
                                 fields["evidence"] = evidence
                             updated = store.update_entry(
                                 found.id, actor=source_label, **fields)
                             if updated is not None:
                                 entries[entries.index(found)] = updated
-                                self._embed_entry(service, updated, force=False)
+                                pending_embeds.append((updated, False))
                                 changed = True
+                            continue
+                        if op == "SUPERSEDE":
                             continue
                         legacy_entries = [_public_entry(entry) for entry in entries]
                         if not manual and _duplicates_archived(
@@ -1089,36 +1360,21 @@ class ChatMemory:
                         ):
                             continue
                         entry_layer = explicit_layer or DEFAULT_LAYER
-                        entry_trust = trust
-                        if entry_trust == "external" and entry_layer == "user":
-                            entry_layer = "fact"
-                        entry = MemoryEntry(
-                            id=uuid.uuid4().hex,
-                            character_id=self._character_id,
-                            layer=entry_layer,
-                            text=text,
-                            keywords=keywords or extract_keywords(text),
-                            source_type=source_type,
-                            trust=entry_trust,
-                            importance=1.2 if manual else 1.0,
-                            status="active",
-                            valid_from=now,
-                            created_at=now,
-                            updated_at=now,
-                            last_hit_at=now if entry_layer == "topic" else None,
-                            hits=1,
-                            evidence=evidence,
-                            meta={"legacy_source": source_label},
-                        )
-                        added = store.add_entry(entry, actor=source_label)
+                        added = store.add_entry(
+                            _build_entry(entry_layer, text), actor=source_label)
                         entries.insert(0, added)
                         added_ids.append(added.id)
-                        self._embed_entry(service, added, force=True)
+                        pending_embeds.append((added, True))
                         changed = True
                     if not changed:
-                        return False
-                    self._enforce_db_limits(store, entries, set(added_ids))
-                    return True
+                        result = False
+                    else:
+                        self._enforce_db_limits(store, entries, set(added_ids))
+                        result = True
+                # 向量写入在事务提交之后：失败不影响已落盘记忆。
+                for entry, force in pending_embeds:
+                    self._embed_entry(service, entry, force=force)
+                return result
         except Exception:  # noqa: BLE001 - 合并失败如实返回 False
             log.warning("对话记忆 SQLite 合并失败: %s", self._db_path, exc_info=True)
             return False
@@ -1149,7 +1405,7 @@ class ChatMemory:
             return False
 
     def set_archived(self, entry_id: str, archived: bool) -> bool:
-        """归档 / 恢复一条 topic；恢复时刷新 last_hit_at。"""
+        """归档 / 恢复一条记忆；恢复 superseded 时清冲突并归档替换它的新条目。"""
         archived = bool(archived)
         try:
             with self._memory_service() as service:
@@ -1166,12 +1422,40 @@ class ChatMemory:
                             "updated_at": entry.updated_at,
                         }
                     else:
+                        conflict_id = str(entry.superseded_by or "").strip()
                         fields = {
                             "status": "active",
                             "archived_at": None,
                             "last_hit_at": now,
                             "updated_at": now,
                         }
+                        if entry.status == "superseded" or entry.superseded_by:
+                            fields["superseded_by"] = None
+                            fields["valid_to"] = None
+                        elif entry.valid_to:
+                            deadline = parse_timestamp(entry.valid_to)
+                            if deadline > 0 and deadline <= self._clock().timestamp():
+                                fields["valid_to"] = None
+                        meta = entry.meta if isinstance(entry.meta, dict) else {}
+                        if meta.get("evicted"):
+                            fields["meta"] = {
+                                key: value for key, value in meta.items()
+                                if key != "evicted"
+                            }
+                        if conflict_id and conflict_id != entry.id:
+                            replacement = store.get_entry(conflict_id)
+                            if (
+                                replacement is not None
+                                and replacement.character_id == self._character_id
+                                and replacement.status == "active"
+                            ):
+                                store.update_entry(
+                                    replacement.id,
+                                    actor="user",
+                                    status="archived",
+                                    archived_at=now,
+                                    updated_at=replacement.updated_at,
+                                )
                     updated = store.update_entry(entry.id, actor="user", **fields)
                     return updated is not None
         except Exception:  # noqa: BLE001

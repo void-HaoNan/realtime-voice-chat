@@ -145,15 +145,28 @@ def resolve_tts_language(config, backend: str = DEFAULT_TTS_BACKEND) -> str:
     return canonical_tts_language(raw)
 
 
-def _chat_active_provider(config):
+def _chat_settings(config):
     try:
         getter = getattr(config, "chat_settings", None)
         if not callable(getter):
             return None
-        settings = getter()
+        return getter()
     except Exception:
         return None
-    return getattr(settings, "active_config", None)
+
+
+def _resolve_chat_web_search(config, provider=None):
+    """与聊天面同一份联网搜索设置（ChatSettings.web_search），含引擎/Key 引用。"""
+    settings = _chat_settings(config)
+    web = getattr(settings, "web_search", None) if settings is not None else None
+    if web is None and provider is not None:
+        web = getattr(provider, "web_search", None)
+    return web
+
+
+def _chat_active_provider(config):
+    settings = _chat_settings(config)
+    return getattr(settings, "active_config", None) if settings is not None else None
 
 
 def _provider_api_key(config, provider, secrets=None) -> str:
@@ -221,7 +234,7 @@ def resolve_llm_provider(config, *, secrets=None, log=print):
     if provider is not None:
         key = _provider_api_key(config, provider, secrets)
         if key:
-            return ProviderConfig(
+            resolved = ProviderConfig(
                 str(getattr(provider, "provider_id", "") or "deepseek"),
                 name=str(getattr(provider, "name", "") or "DeepSeek"),
                 base_url=(str(getattr(provider, "base_url", "") or "").strip()
@@ -242,6 +255,8 @@ def resolve_llm_provider(config, *, secrets=None, log=print):
                     getattr(provider, "reasoning_effort", "high"),
                     REASONING_EFFORTS, "high"),
             )
+            resolved.web_search = _resolve_chat_web_search(config, provider)
+            return resolved
     raise VoiceChatUnavailable(
         "缺少模型 API Key：请在设置页「模型与 API → 对话模型」配置")
 
@@ -442,14 +457,17 @@ def start_hw_probe_background(config, *, log=print) -> threading.Thread | None:
 def resolve_tts_backend(config, *, log=print) -> str:
     """解析本次构建实际使用的合成后端。
 
-    用户显式选 gpt_sovits 走本地；其余视为未显式选过（出厂默认豆包云）——
-    若缓存推荐本地且已配参考音频，本次构建切 gpt_sovits；缺参考音频仍走云并记日志。
+    用户显式选 gpt_sovits 走本地；显式选过豆包云（voice_chat_tts_backend_explicit）
+    时不再被显卡推荐覆盖。只有从没动过后端选择（出厂默认豆包云）且缓存推荐本地、
+    已配参考音频时，本次构建才自动切 gpt_sovits；缺参考音频仍走云并记日志。
     """
     raw = config.get("voice_chat_tts_backend", DEFAULT_TTS_BACKEND)
     backend = str(raw or "").strip() or DEFAULT_TTS_BACKEND
     if backend == "gpt_sovits":
         return backend
     if backend != DEFAULT_TTS_BACKEND:
+        return DEFAULT_TTS_BACKEND
+    if _bool_setting(config, "voice_chat_tts_backend_explicit", False):
         return DEFAULT_TTS_BACKEND
     if _bool_setting(config, "voice_chat_hw_local_recommended", False):
         ref_audio = str(config.get("voice_chat_tts_ref_audio", "") or "").strip()
@@ -587,12 +605,21 @@ def build_voice_chat_service(config, *, log=print, memory_service=None,
         if not ref_audio:
             raise VoiceChatUnavailable(
                 "本地 GPT-SoVITS 需要参考音频：请在设置页「语音对话」填写参考音频与参考文本")
+        tts_url = config.get("voice_chat_tts_url") or "http://127.0.0.1:9880"
         tts = GptSovitsLocalTts(
-            url=config.get("voice_chat_tts_url") or "http://127.0.0.1:9880",
+            url=tts_url,
             ref_audio=ref_audio,
             prompt_text=config.get("voice_chat_tts_ref_text") or "",
             text_lang=tts_language,
         )
+        gpt_weights = str(config.get("voice_chat_tts_model_gpt") or "").strip()
+        sovits_weights = str(config.get("voice_chat_tts_model_sovits") or "").strip()
+        if gpt_weights or sovits_weights:
+            from pet.tts.weights_sync import WeightSyncedTts
+
+            tts = WeightSyncedTts(
+                tts, url=tts_url, gpt_path=gpt_weights,
+                sovits_path=sovits_weights, log_fn=log)
     else:
         tts = DoubaoCloudTts(
             asr_key, voice_id=config.get("voice_chat_tts_voice") or _DEFAULT_CLOUD_VOICE,
@@ -635,17 +662,28 @@ def build_voice_chat_service(config, *, log=print, memory_service=None,
     voice_memory_provider = _resolve_voice_memory_provider(
         config, log=log, memory_service=memory_service,
         memory_provider=memory_provider)
+    short_ms = int(_number_setting(
+        config, "voice_chat_endpoint_short_ms", 160.0, minimum=0.0, maximum=10000.0))
+    long_ms = int(_number_setting(
+        config, "voice_chat_endpoint_long_ms", 450.0, minimum=0.0, maximum=10000.0))
+    if long_ms < short_ms:
+        long_ms = short_ms
+    context_turns = int(_number_setting(
+        config, "voice_chat_context_turns", 12.0, minimum=1.0, maximum=60.0))
+    context_chars = int(_number_setting(
+        config, "voice_chat_context_chars", 4000.0, minimum=1000.0, maximum=50000.0))
     svc = VoiceChatService(
         chat_service=chat,
         provider_config=provider, tts=tts, player=player,
         asr_key=asr_key, mic_device=mic_device, system_prompt=system_prompt,
         asr_backend=asr_backend, asr_url=asr_url, asr_language=asr_language,
         rms_threshold=_number_setting(
-            config, "voice_chat_endpoint_rms", 300.0, minimum=0.0, maximum=32768.0),
-        short_ms=int(_number_setting(
-            config, "voice_chat_endpoint_short_ms", 160.0, minimum=0.0, maximum=10000.0)),
-        long_ms=int(_number_setting(
-            config, "voice_chat_endpoint_long_ms", 450.0, minimum=0.0, maximum=10000.0)),
+            config, "voice_chat_endpoint_rms", 300.0, minimum=20.0, maximum=32768.0),
+        short_ms=short_ms,
+        long_ms=long_ms,
+        context_turns=context_turns,
+        context_chars=context_chars,
+        language=tts_language,
         barge_in_enabled=_bool_setting(config, "voice_chat_interrupt_enabled", True),
         arbiter=arbiter,
         history_path=history_path,

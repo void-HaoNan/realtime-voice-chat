@@ -11,6 +11,10 @@ import re
 _CODE_BLOCK = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
 _IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_BARE_URL = re.compile(
+    r"(?:https?://|www\.)[^\s\u3000，。！？；、（）【】]+", re.IGNORECASE)
+_EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0E\uFE0F\u200D\u20E3]")
 _INLINE_CODE = re.compile(r"`([^`]*)`")
 _HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]*", re.M)
 _QUOTE = re.compile(r"^[ \t]{0,3}>[ \t]?", re.M)
@@ -29,6 +33,8 @@ def clean_for_speech(text: str) -> str:
     result = _CODE_BLOCK.sub(" 代码略 ", text)
     result = _IMAGE.sub(" ", result)
     result = _LINK.sub(r"\1", result)
+    result = _BARE_URL.sub(" ", result)
+    result = _EMOJI.sub("", result)
     result = _INLINE_CODE.sub(r"\1", result)
     result = _TABLE_RULE.sub("", result)
     result = _HEADING.sub("", result)

@@ -4,7 +4,7 @@ from typing import Any
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import QApplication
 from .models import ProviderConfig
-from .providers import OpenAICompatibleProvider, StreamEvent
+from .providers import OpenAICompatibleProvider, StreamEvent, redact_config_secrets
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +68,10 @@ class _Worker(QThread):
                 else:
                     self.failed.emit('模型未返回任何内容，请稍后重试或检查模型配置。')
         except Exception as exc:
-            self.stopped_by_user.emit() if self.cancel.is_set() else self.failed.emit(str(exc))
+            if self.cancel.is_set():
+                self.stopped_by_user.emit()
+            else:
+                self.failed.emit(redact_config_secrets(str(exc), self.config))
 class ChatService(QObject):
     started=Signal(str); delta=Signal(str,str); finished=Signal(str,str); error=Signal(str,str); stopped=Signal(str)
     # (request_id, kind, text)：kind='reasoning' 思考过程增量 / 'status' 联网检索进度

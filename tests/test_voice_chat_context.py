@@ -86,7 +86,9 @@ def test_messages_system_first_history_then_user(qapp):
     msgs = svc._chat.sent[0][1]
     assert msgs[0]["role"] == "system"
     assert msgs[1:3] == svc._history
-    assert msgs[-1] == {"role": "user", "content": "今天干嘛"}
+    assert msgs[-1]["role"] == "user"
+    assert msgs[-1]["content"].startswith("今天干嘛")
+    assert "<time_context>" in msgs[-1]["content"]
 
 
 def test_window_trims_oldest_pairs_by_turns(qapp):

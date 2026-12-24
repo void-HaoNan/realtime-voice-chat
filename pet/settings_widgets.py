@@ -495,6 +495,8 @@ class ImagePreviewDrawer(QFrame):
         self.count_label = QLabel("0 张图片", self)
         self.count_label.setObjectName("imagePreviewCount")
         self.close_button = QPushButton(self)
+        self.close_button.setAutoDefault(False)
+        self.close_button.setDefault(False)
         self.close_button.setObjectName("imagePreviewClose")
         self.close_button.setFixedSize(28, 28)
         self.close_button.setIcon(vector_widget_icon(self.close_button, "exit", 14))
@@ -610,6 +612,8 @@ class ResourcePathPicker(QWidget):
         self.edit.setMinimumWidth(250)
         self.edit.setText(str(value))
         self.button = QPushButton("选择…", self)
+        self.button.setAutoDefault(False)
+        self.button.setDefault(False)
         self.button.setFixedWidth(66)
         self.button.clicked.connect(self.choose)
         path_row = QHBoxLayout()
@@ -620,6 +624,8 @@ class ResourcePathPicker(QWidget):
             QPushButton("预览", self) if self.directory and image_preview else None
         )
         if self.preview_button is not None:
+            self.preview_button.setAutoDefault(False)
+            self.preview_button.setDefault(False)
             self.preview_button.setIcon(vector_widget_icon(self.preview_button, "screen", 14))
             self.preview_button.clicked.connect(self._open_preview)
             path_row.addWidget(self.preview_button)
@@ -822,6 +828,8 @@ class SettingsMenuButton(QPushButton):
         self._popup_menu: QMenu | None = None
         self.setProperty("settingsMenuButton", True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAutoDefault(False)
+        self.setDefault(False)
         self.clicked.connect(self.showPopup)
 
     def setPopupMenu(self, menu: QMenu) -> None:  # noqa: N802
@@ -1276,7 +1284,12 @@ class SettingRow(QFrame):
             host_layout = QHBoxLayout(self._form_control_host)
             host_layout.setContentsMargins(0, 0, 0, 0)
             host_layout.setSpacing(0)
-            host_layout.addWidget(control, 1)
+            if isinstance(control, ToggleSwitch):
+                host_layout.addStretch(1)
+                host_layout.addWidget(
+                    control, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            else:
+                host_layout.addWidget(control, 1)
             row.addWidget(self._form_control_host, 1)
             self.setProperty("responsiveStacked", False)
         elif stacked:
@@ -1286,7 +1299,10 @@ class SettingRow(QFrame):
             row.addWidget(self._title_row)
             row.addWidget(hint_label)
             row.addSpacing(7)
-            row.addWidget(control)
+            row.addWidget(
+                control, 0,
+                Qt.AlignmentFlag.AlignRight
+                if isinstance(control, ToggleSwitch) else Qt.AlignmentFlag(0))
             self._responsive_layout = None
             self.setProperty("responsiveStacked", True)
         else:
@@ -1312,7 +1328,9 @@ class SettingRow(QFrame):
             self._control_slot_layout.setContentsMargins(0, 0, 0, 0)
             self._control_slot_layout.setSpacing(0)
             self._control_slot_layout.addWidget(
-                control, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+                control, 0,
+                (Qt.AlignmentFlag.AlignRight if isinstance(control, ToggleSwitch)
+                 else Qt.AlignmentFlag.AlignLeft) | Qt.AlignmentFlag.AlignTop)
             self._control_slot_layout.addStretch(1)
             row.addWidget(self._control_slot, 0)
             self._responsive_layout = row
@@ -1344,12 +1362,14 @@ class SettingRow(QFrame):
         try:
             if popover is not None and shiboken6.isValid(popover) and popover.isVisible():
                 popover.hide()
+                self._set_hint_popover_open(False)
                 return
         except Exception:  # noqa: BLE001
             popover = None
         text = self.hint_label.text()
         if popover is None or not shiboken6.isValid(popover):
             popover = HintPopover(text, self)
+            popover.installEventFilter(self)
             self._hint_popover = popover
         else:
             popover.label.setText(text)
@@ -1368,6 +1388,18 @@ class SettingRow(QFrame):
                         - popover.height() - 4)
         popover.move(x, y)
         popover.show()
+        self._set_hint_popover_open(True)
+
+    def _set_hint_popover_open(self, opened: bool) -> None:
+        opened = bool(opened)
+        if bool(self.help_button.property("popoverOpen")) == opened:
+            return
+        self.help_button.setProperty("popoverOpen", opened)
+        style = self.help_button.style()
+        if style is not None:
+            style.unpolish(self.help_button)
+            style.polish(self.help_button)
+        self.help_button.update()
 
     def set_scope_note(self, note: str) -> None:
         """给本行挂上/摘掉作用域标注（「（影响所有桌宠）」这类）。
@@ -1499,13 +1531,13 @@ class SettingRow(QFrame):
 
     def _control_width(self) -> int:
         control = self.control
-        if self._form:
-            return max(0, int(control.sizeHint().width()))
+        if self._form or isinstance(control, ToggleSwitch):
+            return max(0, int(max(control.minimumWidth(), control.sizeHint().width())))
         width = max(control.minimumWidth(), control.sizeHint().width())
         preferred_inline_width = getattr(control, "preferred_inline_width", None)
         if callable(preferred_inline_width):
             width = max(width, preferred_inline_width())
-        # 表单控件列定宽（设计稿）：窄控件也占满固定列，列内左对齐，跨行对齐。
+        # 非开关控件列定宽（设计稿）：下拉框/输入框占满固定列左对齐；开关按实际宽度贴行最右。
         return max(FORM_CONTROL_COLUMN_WIDTH, max(0, int(width)))
 
     def _control_height(self) -> int:
@@ -1549,6 +1581,13 @@ class SettingRow(QFrame):
             if width > 0 and width != getattr(self, "_title_measured_width", -1):
                 self._title_measured_width = width
                 self._update_title_row_height()
+        popover = getattr(self, "_hint_popover", None)
+        if (
+            popover is not None
+            and obj is popover
+            and event.type() in (QEvent.Type.Hide, QEvent.Type.Close)
+        ):
+            self._set_hint_popover_open(False)
         if (
             getattr(self, "_control_slot", None) is not None
             and obj is getattr(self, "control", None)
@@ -1586,7 +1625,8 @@ class SettingRow(QFrame):
             self._copy_layout.setContentsMargins(0, 10, 0, 0 if stacked else 10)
         layout.setAlignment(
             self._control_slot,
-            Qt.AlignmentFlag.AlignLeft
+            (Qt.AlignmentFlag.AlignRight if isinstance(self.control, ToggleSwitch)
+             else Qt.AlignmentFlag.AlignLeft)
             if stacked
             else Qt.AlignmentFlag(0),
         )
@@ -1718,17 +1758,17 @@ class ResponsiveToggleActionRow(QWidget):
         while self.grid.count():
             self.grid.takeAt(0)
         if stacked:
-            self.grid.addWidget(self.toggle, 0, 0)
-            self.grid.addWidget(self.action, 0, 1, Qt.AlignmentFlag.AlignRight)
+            self.grid.addWidget(self.action, 0, 0, Qt.AlignmentFlag.AlignLeft)
+            self.grid.addWidget(self.toggle, 0, 1, Qt.AlignmentFlag.AlignRight)
             self.grid.addWidget(self.detail, 1, 0, 1, 2)
             self.grid.setColumnStretch(0, 1)
             self.grid.setColumnStretch(1, 0)
         else:
-            self.grid.addWidget(self.toggle, 0, 0)
-            self.grid.addWidget(self.detail, 0, 1)
-            self.grid.addWidget(self.action, 0, 2)
-            self.grid.setColumnStretch(0, 0)
-            self.grid.setColumnStretch(1, 1)
+            self.grid.addWidget(self.detail, 0, 0)
+            self.grid.addWidget(self.action, 0, 1)
+            self.grid.addWidget(self.toggle, 0, 2, Qt.AlignmentFlag.AlignVCenter)
+            self.grid.setColumnStretch(0, 1)
+            self.grid.setColumnStretch(1, 0)
             self.grid.setColumnStretch(2, 0)
         self.updateGeometry()
 
@@ -1768,6 +1808,8 @@ class SettingsDisclosureHeader(QPushButton):
         self.setText(title)
         self.setCheckable(True)
         self.setChecked(False)
+        self.setAutoDefault(False)
+        self.setDefault(False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(f"展开{title}")
@@ -2044,6 +2086,8 @@ class SettingsTabContainer(QWidget):
         key = str(key)
         button = QPushButton(str(label), self.tab_bar)
         button.setObjectName("settingsTaskTab")
+        button.setAutoDefault(False)
+        button.setDefault(False)
         button.setProperty("navigationStyle", "plugin")
         button.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         button.setCheckable(True)
@@ -2441,6 +2485,8 @@ class QuickLaunchEditor(QWidget):
         self.add_default_action.triggered.connect(self._add_default_browser)
         self.add_button.setPopupMenu(self.add_menu)
         self.remove_button = QPushButton("移除所选", self)
+        self.remove_button.setAutoDefault(False)
+        self.remove_button.setDefault(False)
         self.remove_button.setIcon(vector_widget_icon(self.remove_button, "remove", 15))
         self.remove_button.clicked.connect(self._remove_checked)
 

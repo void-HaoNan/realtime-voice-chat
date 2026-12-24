@@ -54,7 +54,7 @@ The pet keeps at most `ALERT_QUEUE_LIMIT` pending alert bubbles plus one current
 **not exempt**: a burst of answerable requests must never grow the queue without bound.
 
 The manager-side truth table is bounded too: `AgentLinkManager._PENDING_INTERACTION_MAX` = 256
-(`pet/agent_link.py`), i.e. four times the display queue. When it is full the pet applies the same
+(`pet/agent_link/__init__.py`), i.e. four times the display queue. When it is full the pet applies the same
 policy as the display queue: reject an incoming lower-priority item, otherwise evict the oldest item
 among the lowest-priority ones (`pending 交互表已满(...)` warning plus
 `AgentLinkManager._pending_interaction_overflow_count`). Eviction resolves that alert id on the

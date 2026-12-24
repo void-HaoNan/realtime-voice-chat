@@ -83,6 +83,124 @@ _POLICY_TO_MODEL_SOURCE = {
 
 _DB_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
 
+#: 内部记忆（非外部来源）条目数 / 总字符上限；手动记忆不会被自动淘汰。
+MAX_ENTRIES = 100
+MAX_TOTAL_CHARS = 4000
+MAX_ENTRY_CHARS = 500
+_EXTERNAL_SOURCE_TYPES = frozenset({"file", "danmaku", "screen", "proactive", "web", "external"})
+
+
+def is_protected_from_eviction(entry: Any) -> bool:
+    """手动/用户层条目受保护：自动上限淘汰绝不删除。"""
+    if hasattr(entry, "source_type"):
+        source_type = str(getattr(entry, "source_type", "") or "").strip().lower()
+        layer = str(getattr(entry, "layer", "") or "").strip().lower()
+        meta = getattr(entry, "meta", None)
+    else:
+        source_type = str(entry.get("source_type") or entry.get("source") or "").strip().lower()
+        layer = str(entry.get("layer") or "").strip().lower()
+        meta = entry.get("meta")
+    if source_type in ("manual", "user", "user_statement"):
+        return True
+    if layer == "user":
+        return True
+    if isinstance(meta, Mapping) and bool(meta.get("pinned")):
+        return True
+    return False
+
+
+def _entry_is_external(entry: Any) -> bool:
+    if hasattr(entry, "source_type"):
+        trust = str(getattr(entry, "trust", "") or "").strip().lower()
+        source = str(getattr(entry, "source_type", "") or "").strip().lower()
+        status = str(getattr(entry, "status", "active") or "active").strip().lower()
+    else:
+        trust = str(entry.get("trust") or "").strip().lower()
+        source = str(entry.get("source_type") or entry.get("source") or "").strip().lower()
+        status = str(entry.get("status", "active") or "active").strip().lower()
+    return trust == "external" or source in _EXTERNAL_SOURCE_TYPES or status == "deleted"
+
+
+def _entry_field(entry: Any, name: str, default: Any = None) -> Any:
+    if hasattr(entry, name):
+        return getattr(entry, name)
+    if isinstance(entry, Mapping):
+        return entry.get(name, default)
+    return default
+
+
+def enforce_entry_limits(
+    store: Any,
+    entries: list[Any],
+    protected_ids: set[str] | None = None,
+    *,
+    max_entries: int = MAX_ENTRIES,
+    max_total_chars: int = MAX_TOTAL_CHARS,
+    actor: str = "system",
+    now_iso: str | None = None,
+) -> list[Any]:
+    """按内部记忆预算淘汰低命中/最老条目（软归档，保护手动与用户层）。
+
+    只统计 active 的内部条目；外部资料/已归档条目不计入。被淘汰条目置为
+    ``archived`` 并带 ``meta.evicted=True``，可在归档视图找回。
+    返回淘汰后的 entries 列表（原地同步调用方列表）。
+    """
+    protected = {str(item) for item in (protected_ids or set())}
+    moment = now_iso or utc_now_iso()
+
+    def _eligible(item: Any) -> bool:
+        if _entry_is_external(item):
+            return False
+        status = str(_entry_field(item, "status", "active") or "active").strip().lower()
+        return status == "active"
+
+    active = [entry for entry in entries if _eligible(entry)]
+
+    def _key(entry: Any) -> tuple:
+        return (
+            int(_entry_field(entry, "hits", 0) or 0),
+            text.parse_timestamp(_entry_field(entry, "created_at", "")),
+        )
+
+    def _over() -> bool:
+        return (
+            len(active) > max(1, int(max_entries))
+            or sum(len(str(_entry_field(entry, "text", "") or "")) for entry in active)
+            > int(max_total_chars)
+        )
+
+    while _over():
+        candidates = [
+            entry for entry in active
+            if str(_entry_field(entry, "id", "")) not in protected
+            and not is_protected_from_eviction(entry)
+        ]
+        if not candidates:
+            break
+        victim = min(candidates, key=_key)
+        victim_id = str(_entry_field(victim, "id", ""))
+        try:
+            meta = _entry_field(victim, "meta", None)
+            meta = dict(meta) if isinstance(meta, Mapping) else {}
+            meta["evicted"] = True
+            store.update_entry(
+                victim_id,
+                actor=actor,
+                status="archived",
+                archived_at=moment,
+                updated_at=str(_entry_field(victim, "updated_at", moment) or moment),
+                meta=meta,
+            )
+        except Exception:  # noqa: BLE001 - 淘汰失败不让写入回滚
+            log.warning("记忆上限淘汰失败: %s", victim_id)
+            break
+        active.remove(victim)
+        try:
+            entries.remove(victim)
+        except ValueError:
+            pass
+    return entries
+
 
 @dataclass
 class ApplyResult:
@@ -220,11 +338,15 @@ class MemoryService:
         semantic_enabled: bool | None = None,
         enable_fts: bool | None = None,
         network_check: Callable[[str | Path], bool] | None = None,
+        max_entries: int = MAX_ENTRIES,
+        max_total_chars: int = MAX_TOTAL_CHARS,
     ) -> None:
         self.character_id = str(character_id or "default")
         self.channel = _validate_channel(channel)
         self._clock = clock
         self._lock = threading.RLock()
+        self.max_entries = max(1, int(max_entries))
+        self.max_total_chars = max(MAX_ENTRY_CHARS, int(max_total_chars))
         target = _resolve_target(db_path_or_config, instance_id)
         self.db_path = target.db_path
         self.config_dir = target.config_dir
@@ -236,8 +358,9 @@ class MemoryService:
         self._owns_encoder = False
         self._encoder = embedding_encoder
         if self._encoder is None and self.semantic_enabled:
-            self._encoder = embedding.EmbeddingEncoder()
-            self._owns_encoder = True
+            self._encoder = embedding.shared_encoder()
+            self._owns_encoder = False
+            embedding.schedule_warmup(self._encoder)
         self._store = MemoryStore(
             self.db_path,
             network_check=network_check,
@@ -272,6 +395,8 @@ class MemoryService:
         semantic_enabled: bool | None = None,
         enable_fts: bool | None = None,
         network_check: Callable[[str | Path], bool] | None = None,
+        max_entries: int = MAX_ENTRIES,
+        max_total_chars: int = MAX_TOTAL_CHARS,
     ) -> "MemoryService":
         return cls(
             config,
@@ -283,6 +408,8 @@ class MemoryService:
             semantic_enabled=semantic_enabled,
             enable_fts=enable_fts,
             network_check=network_check,
+            max_entries=max_entries,
+            max_total_chars=max_total_chars,
         )
 
     # ------------------------------------------------------------ 属性 / 生命周期
@@ -371,9 +498,20 @@ class MemoryService:
         except Exception:  # noqa: BLE001
             return "embedding"
 
+    def _encoder_known_unloaded(self) -> bool:
+        """真实懒加载编码器尚未预热完成（fake 编码器无 ``loaded`` 属性）。"""
+        try:
+            loaded = getattr(self._encoder, "loaded", None)
+        except Exception:  # noqa: BLE001
+            return False
+        return isinstance(loaded, bool) and not loaded
+
     def _encode(self, value: str, *, is_query: bool) -> list[float] | None:
         enc = self._encoder
         if enc is None or not isinstance(value, str) or not value.strip():
+            return None
+        if self._encoder_known_unloaded():
+            # 不在写入/检索热路径阻塞 ONNX 冷加载；预热完成后自动恢复语义能力。
             return None
         try:
             if is_query:
@@ -414,11 +552,20 @@ class MemoryService:
             return None
         return result or None
 
-    def _embed_entry(self, entry: Entry, *, clear_on_failure: bool = False) -> None:
+    def _embed_entry(
+        self,
+        entry: Entry,
+        *,
+        clear_on_failure: bool = False,
+        vec: list[float] | None = None,
+    ) -> None:
         if not self._encoder_available():
             return
+        if vec is None and self._encoder_known_unloaded():
+            return
         source = f"{entry.text} {entry.context}".strip()
-        vec = self._encode(source, is_query=False) if source else None
+        if vec is None:
+            vec = self._encode(source, is_query=False) if source else None
         try:
             if vec is None:
                 if clear_on_failure:
@@ -494,23 +641,62 @@ class MemoryService:
 
         return _search
 
-    def _similarity_fn(self) -> Callable[[str, str], float] | None:
+    def _similarity_fn(
+        self,
+        entries: list[dict[str, Any]] | None = None,
+    ) -> Callable[[str, str], float] | None:
+        """向量相似去重回调：复用已存向量，仅编码新文本（不再逐候选推理）。
+
+        候选缺少已存向量时按词法 Jaccard 兜底，避免每次 add 都做 N 次 ONNX 推理。
+        """
         if not self._encoder_available():
             return None
+        model_name = self._model_name()
+        vectors: dict[str, list[float]] = {}
+        id_by_text: dict[str, str] = {}
+        if entries:
+            try:
+                ids = [str(item.get("id") or "") for item in entries if item.get("id")]
+                records = self._store.get_embeddings(ids, model=model_name or "")
+                for record in records:
+                    if model_name and record.model and record.model != model_name:
+                        continue
+                    try:
+                        vectors[record.entry_id] = embedding.decode_vector(record.vec)
+                    except (TypeError, ValueError):
+                        continue
+            except Exception:  # noqa: BLE001 - 读不到向量时退化为词法兜底
+                records = []
+            for item in entries:
+                entry_id = str(item.get("id") or "")
+                text_value = policy.sanitize_text(
+                    item.get("text"), max_chars=10**9)
+                if entry_id and text_value:
+                    id_by_text.setdefault(text_value, entry_id)
         cache: dict[str, list[float]] = {}
 
-        def _vec(value: str) -> list[float]:
+        def _right_vec(value: str) -> list[float]:
             if value not in cache:
                 cache[value] = self._encode(value, is_query=False) or []
             return cache[value]
 
         def _similarity(left: str, right: str) -> float:
-            left_vec = _vec(str(left or ""))
-            right_vec = _vec(str(right or ""))
-            if not left_vec or not right_vec:
+            left_text = str(left or "")
+            right_text = str(right or "")
+            right_vec = _right_vec(right_text)
+            entry_id = id_by_text.get(left_text)
+            left_vec = vectors.get(entry_id, []) if entry_id else []
+            if left_vec and right_vec:
+                return embedding.cosine_similarity(left_vec, right_vec)
+            # 缺已存向量：词法兜底（不触发候选侧 ONNX 编码）。
+            left_words = set(text.extract_keywords(left_text))
+            right_words = set(text.extract_keywords(right_text))
+            if not left_words or not right_words:
                 return 0.0
-            return embedding.cosine_similarity(left_vec, right_vec)
+            return len(left_words & right_words) / len(left_words | right_words)
 
+        # 供 apply_ops 复用本轮已编码的新文本向量（避免新条目二次推理）。
+        setattr(_similarity, "_vector_cache", cache)
         return _similarity
 
     # ------------------------------------------------------------ 读 / 导出
@@ -702,7 +888,10 @@ class MemoryService:
             effective_actor = str(actor or resolved_source or "system")
             existing = self._load_dicts()
             old_by_id = {str(item["id"]): item for item in existing}
-            sim_fn = similarity if similarity is not None else self._similarity_fn()
+            sim_fn = (
+                similarity if similarity is not None
+                else self._similarity_fn(existing)
+            )
             result = policy.apply_policy(
                 existing,
                 normalized_ops,
@@ -716,6 +905,7 @@ class MemoryService:
             )
             effective_trust = policy.resolve_trust(resolved_source, resolved_trust)
             persisted: list[Entry] = []
+            pending_embeds: list[tuple[Entry, bool]] = []
             with self._store.transaction():
                 for item in result.entries:
                     entry_id = str(item.get("id") or "")
@@ -725,7 +915,7 @@ class MemoryService:
                         data = self._normalize_policy_entry(item, now_iso, is_new=True)
                         entry = Entry(id=entry_id, **data)
                         added = self._store.add_entry(entry, actor=effective_actor)
-                        self._embed_entry(added)
+                        pending_embeds.append((added, False))
                         persisted.append(added)
                         continue
                     old = old_by_id[entry_id]
@@ -741,7 +931,7 @@ class MemoryService:
                         entry_id, actor=effective_actor, **changed)
                     if updated is not None:
                         if "text" in changed or "context" in changed:
-                            self._embed_entry(updated, clear_on_failure=True)
+                            pending_embeds.append((updated, True))
                         persisted.append(updated)
                 for event in result.events:
                     action = str(event.get("action") or "event")
@@ -765,11 +955,40 @@ class MemoryService:
                         trust=effective_trust,
                         meta=dict(rejected),
                     )
+            # 向量编码在写事务提交之后：编码失败/超时绝不回滚记忆写入。
+            sim_cache = getattr(sim_fn, "_vector_cache", None)
+            for entry, clear_on_failure in pending_embeds:
+                vec = None
+                if isinstance(sim_cache, dict):
+                    source = f"{entry.text} {entry.context}".strip()
+                    cached = sim_cache.get(entry.text)
+                    if source == entry.text and cached:
+                        vec = cached
+                self._embed_entry(
+                    entry, clear_on_failure=clear_on_failure, vec=vec)
+            if persisted:
+                self._enforce_limits_after_ops(
+                    {entry.id for entry in persisted}, now_iso)
             return ApplyResult(
                 entries=persisted,
                 events=list(result.events),
                 rejected=list(result.rejected),
             )
+
+    def _enforce_limits_after_ops(self, protected_ids: set[str], now_iso: str) -> None:
+        try:
+            entries = self._store.list_entries(self.character_id)
+            enforce_entry_limits(
+                self._store,
+                entries,
+                protected_ids,
+                max_entries=self.max_entries,
+                max_total_chars=self.max_total_chars,
+                actor="system",
+                now_iso=now_iso,
+            )
+        except Exception:  # noqa: BLE001 - 上限淘汰失败不影响已提交写入
+            log.warning("记忆上限检查失败: %s", self.character_id)
 
     def _result_entry(
         self,
@@ -886,12 +1105,21 @@ class MemoryService:
         *,
         actor: str = "user",
     ) -> Entry | None:
-        """归档/取消归档当前角色的一条记忆。"""
+        """归档/取消归档当前角色的一条记忆；恢复时清除自动淘汰标记。"""
         with self._lock:
             self._ensure_open()
             entry = self._store.get_entry(str(entry_id))
             if entry is None or entry.character_id != self.character_id:
                 return None
+            if not archived and isinstance(entry.meta, dict) and entry.meta.get("evicted"):
+                meta = {k: v for k, v in entry.meta.items() if k != "evicted"}
+                return self._store.update_entry(
+                    str(entry_id),
+                    actor=actor,
+                    status="active",
+                    archived_at=None,
+                    meta=meta,
+                )
             return self._store.archive_entry(str(entry_id), archived, actor=actor)
 
     def restore(self, entry_id: str, *, actor: str = "user") -> Entry | None:
@@ -1228,4 +1456,12 @@ class MemoryService:
         )
 
 
-__all__ = ["ApplyResult", "MemoryService"]
+__all__ = [
+    "ApplyResult",
+    "MAX_ENTRIES",
+    "MAX_ENTRY_CHARS",
+    "MAX_TOTAL_CHARS",
+    "MemoryService",
+    "enforce_entry_limits",
+    "is_protected_from_eviction",
+]

@@ -219,7 +219,7 @@ def test_zero_endpoint_settings_are_preserved(qapp, keys, fake_player):
         "voice_chat_endpoint_short_ms": 0,
         "voice_chat_endpoint_long_ms": 0,
     }))
-    assert svc._det._threshold == 0.0
+    assert svc._det._threshold == 20.0  # 音量阈值下限 20（0 会让静音也锁死说话态）
     assert svc._det._short_ms == 0
     assert svc._det._long_ms == 0
 

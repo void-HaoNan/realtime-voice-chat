@@ -1098,6 +1098,10 @@ class Config:
             "voice_chat_asr_model_dir": "",  # 本地模型目录（空 = 自动查找缓存/应用数据目录）
             "voice_chat_asr_device": "auto",  # auto / cpu / cuda
             "voice_chat_tts_backend": "doubao_cloud",  # gpt_sovits / doubao_cloud
+            # 用户是否显式选择过合成后端（设置页写回 / Config.set 置 True）：
+            # False 时显卡推荐本地且配了参考音频才允许自动切 gpt_sovits；
+            # 显式选豆包云后不再被自动覆盖。
+            "voice_chat_tts_backend_explicit": False,
             # GPT-SoVITS api_v2.py 的默认端口（蓝图 §3.5）
             "voice_chat_tts_url": "http://127.0.0.1:9880",
             "voice_chat_tts_model_gpt": "",  # GPT 权重路径（空 = 未配置）
@@ -1131,6 +1135,9 @@ class Config:
             "voice_chat_endpoint_short_ms": 160,
             "voice_chat_endpoint_long_ms": 450,
             "voice_chat_endpoint_rms": 300,
+            # 语音对话上下文窗口：保留最近多少轮问答 / 多少字符（超出从最早丢弃）。
+            "voice_chat_context_turns": 12,
+            "voice_chat_context_chars": 4000,
             "voice_chat_memory_enabled": True,  # 语音对话记忆开关（默认开；受 chat_memory_enabled 总开关约束，只记录说出口的用户文本）
             # 节日提醒（农历/24 节气/西方节日；命中当日用气泡告知并附氛围匹配文案）。
             # 总开关默认关闭：属"主动打扰"型功能，升级后不应突然冒出来，由用户显式开启。
@@ -1472,6 +1479,9 @@ class Config:
             "voice_chat_endpoint_short_ms",
             "voice_chat_endpoint_long_ms",
             "voice_chat_endpoint_rms",
+            "voice_chat_context_turns",
+            "voice_chat_context_chars",
+            "voice_chat_tts_backend_explicit",
             "festival_reminder_enabled",
             "festival_reminder_cn",
             "festival_reminder_solar_terms",
@@ -1971,8 +1981,19 @@ class Config:
             self.data.get("voice_chat_endpoint_long_ms"), 450.0, 0.0,
             VOICE_CHAT_ENDPOINT_MAX_MS))
         self.data["voice_chat_endpoint_rms"] = int(_float_or_default(
-            self.data.get("voice_chat_endpoint_rms"), 300.0, 0.0,
+            self.data.get("voice_chat_endpoint_rms"), 300.0, 20.0,
             VOICE_CHAT_ENDPOINT_MAX_RMS))
+        # 长停顿必须不短于短停顿：脏配置（长 < 短）会把断句模型反过来；向上补齐。
+        if (self.data["voice_chat_endpoint_long_ms"]
+                < self.data["voice_chat_endpoint_short_ms"]):
+            self.data["voice_chat_endpoint_long_ms"] = self.data[
+                "voice_chat_endpoint_short_ms"]
+        self.data["voice_chat_context_turns"] = int(_float_or_default(
+            self.data.get("voice_chat_context_turns"), 12.0, 1.0, 60.0))
+        self.data["voice_chat_context_chars"] = int(_float_or_default(
+            self.data.get("voice_chat_context_chars"), 4000.0, 1000.0, 50000.0))
+        self.data["voice_chat_tts_backend_explicit"] = _bool_or_default(
+            self.data.get("voice_chat_tts_backend_explicit"), False)
         # 免打扰（issue #208）：默认时长归一到一个合法档位（手改成 7 分钟不该让
         # 菜单里一个勾选项都对不上）；布尔键同族同规，防手改字符串布尔误开。
         self.data["quiet_minutes_default"] = normalize_quiet_minutes(
@@ -2138,6 +2159,9 @@ class Config:
 
     def set(self, key, value):
         self.data[key] = value
+        if key == "voice_chat_tts_backend":
+            # 用户（或设置页写回）显式动过合成后端：记下选择，避免被显卡推荐自动覆盖。
+            self.data["voice_chat_tts_backend_explicit"] = True
         before_normalize = copy.deepcopy(self.data)
         if key in {
             "playback_speed",
@@ -2210,6 +2234,9 @@ class Config:
             "voice_chat_endpoint_short_ms",
             "voice_chat_endpoint_long_ms",
             "voice_chat_endpoint_rms",
+            "voice_chat_context_turns",
+            "voice_chat_context_chars",
+            "voice_chat_tts_backend_explicit",
             "hotkey_voice_chat",
             "proactive_screen",
             "hotkey_open_chat",

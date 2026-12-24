@@ -3773,7 +3773,7 @@ def test_quick_chat_send_shows_generating_hint(tmp_path, monkeypatch):
         bubble.input.setText("你好")
         bubble._send()
         assert provider.entered.wait(timeout=10.0), "请求未进入 provider"
-        assert _pump_until(app, lambda: bubble.hint_label.text() == "生成中…"), (
+        assert _pump_until(app, lambda: bubble.hint_label.text() == "正在生成…（点「停止」中止）"), (
             f"提示未切到生成中：{bubble.hint_label.text()!r}"
         )
     finally:
