@@ -78,26 +78,28 @@ BROWSER_CONTROL_SPEC = {
     "scrollbar_width": 8,
 }
 
+#: 侧栏 14 域（标签, 图标名）：2026-12-25 统一语义图标——每个域一枚唯一画法，
+#: 同一 16 单位单色描边语言；不再让多个域共用 ``chat`` / ``template``。
 SETTINGS_DOMAIN_NAV = (
-    ("常规", "settings"),
-    ("桌宠", "pet"),
-    ("互动", "interaction"),
-    ("菜单", "application"),
-    ("功能", "template"),
-    ("AI 与对话", "chat"),
-    # 2026-12-18 信息架构改版：模型 / API / 本地服务配置集中到独立侧栏域（紧随 AI 与对话）。
-    ("模型与 API", "chat"),
+    ("常规", "settings"),        # 齿轮：系统级偏好
+    ("桌宠", "pet"),             # 爪印：桌宠本体
+    ("互动", "interaction"),     # 点击光标：互动反馈
+    ("菜单", "application"),     # 四圆点应用板：右键菜单与快捷启动
+    ("功能", "modules"),         # 四宫格模块：功能模块开关
+    ("AI 与对话", "chat"),        # 对话气泡：人设与对话体验
+    # 2026-12-18 信息架构改版：模型 / API 配置集中到独立侧栏域（紧随 AI 与对话）；
+    # 2026-12-25 语音识别/合成迁入「语音对话」，本域只剩对话模型相关。
+    ("模型与 API", "chip"),       # 芯片：模型与接口
     # 2026-12-19 信息架构改版（Q6 A）：记忆从「AI 与对话」域末尾迁出成独立侧栏域。
-    ("记忆", "chat"),
-    ("自动化与联动", "automation"),
-    ("语音", "sound"),
-    # 2026-12-17 用户指令改版：语音对话从「语音」域迁出成独立域（一步直达），
-    # 兼作未来新模块的范式（新模块 = 独立侧栏域）。图标沿用 chat：它是「对话」面，
-    # 图标库里还没有专门的麦克风画法。
-    ("语音对话", "chat"),
-    ("文件识别", "file"),
-    ("插件", "template"),
-    ("更新", "update"),
+    ("记忆", "memory"),          # 笔记本：记忆条目
+    ("自动化与联动", "automation"),  # 节点连线：自动化流转
+    ("语音", "sound"),           # 扬声器：语音报时与节日播报
+    # 2026-12-17 用户指令改版：语音对话从「语音」域迁出成独立域（一步直达）；
+    # 2026-12-25 起改用麦克风图标，与「语音」（扬声器）区分开。
+    ("语音对话", "mic"),          # 麦克风：对着麦说话
+    ("文件识别", "file"),         # 文档：拖文件解读
+    ("插件", "plugin"),          # 插头：插件扩展
+    ("更新", "update"),          # 循环箭头：更新
 )
 
 BROWSER_CONTROL_STYLESHEET = """
@@ -1029,8 +1031,7 @@ class BrowserDoubleSpinBox(QDoubleSpinBox):
         _draw_chevron(self, self.height() * 0.29, down=False)
         _draw_chevron(self, self.height() * 0.71, down=True)
 
-#: 设置行右侧表单控件列的固定宽度（设计稿 .frow：控件列定宽、左对齐）。
-#: 窄控件（下拉、开关、数字框等）统一落在这个列里，标签列宽度因此不会随控件宽度抖动。
+#: 设置行右侧非开关控件槽的基准宽度：槽内所有内联控件统一右对齐，使各行控件右缘齐平。
 FORM_CONTROL_COLUMN_WIDTH = 220
 #: 向导式表单行（SettingRow(form=True)）左侧标签列固定宽度（对齐首次向导表单）。
 FORM_LABEL_COLUMN_WIDTH = 104
@@ -1231,8 +1232,7 @@ class SettingRow(QFrame):
         # 标题 + 作用域标注 + 修改标记/重置按钮全部放在固定高度的标题行里：
         # 修改选项时标记出现/消失不会改变行高（实机反馈：UI 随文字伸缩膨胀）。
         self.default_reset_button.setFixedHeight(20)
-        # 不保留隐藏占位：控件列定宽 220 后副本列变窄，「改回默认」默认态还占 50px
-        # 会把「允许桌宠跨屏（影响所有桌宠）」这类标题挤成两行；显隐只在改过的行出现。
+        # 不保留隐藏占位：不保留隐藏占位时改回默认只在改动行出现，默认态不占横向空间。
         self.default_reset_button.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         mark_policy = QSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1245,12 +1245,16 @@ class SettingRow(QFrame):
         # 标题标签吃满标题行可用宽度（不用单独 stretch）：wordWrap 标签的 sizeHint
         # 宽度只有实际文本的一半左右，只 addWidget 会让标题莫名换行并被固定标题行裁切
         # （实机截图：语音报时页「自定义台词/歌词（中文）」断成两行压到说明上）。
-        title_line.addWidget(label, 1)
+        # 「?」紧随标题（及作用域标注）文字，与 DESIGN-SPEC `.t` 内联 help 徽标一致；
+        # 修改圆点/「改回默认」排在「?」之后、弹性留白之前：它们的显隐只吃掉留白，
+        # 绝不推动标题或「?」，也完全不依赖右侧控件槽宽度（修复截图里 ? 四种横坐标乱飘）。
+        title_line.addWidget(label, 0)
         title_line.addWidget(self.scope_separator)
         title_line.addWidget(self.scope_note)
-        title_line.addWidget(self.help_button)
-        title_line.addWidget(self.modified_mark)
-        title_line.addWidget(self.default_reset_button)
+        title_line.addWidget(self.help_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_line.addWidget(self.modified_mark, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_line.addWidget(self.default_reset_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_line.addStretch(1)
         self._title_row.setFixedHeight(24)
         self._title_row.installEventFilter(self)
         self._title_measured_width = -1
@@ -1316,10 +1320,9 @@ class SettingRow(QFrame):
             copy.addWidget(hint_label)
             copy.addStretch(1)
             row.addLayout(copy, 1)
-            # 控件放进占满整行高度的槽，由 _sync_control_slot 按标题行中心定位：
-            # 槽不参与标题行的宽度分配，说明文字宽度/行高与改动前一致；同时控件
-            # 与标题行里的「已修改 / 改回默认」共享同一垂直中心线（开关/下拉框/
-            # 输入框高度不同也能对齐）。
+            # 控件放进占满整行高度的槽，由 _sync_control_slot 按标题行中心定位；
+            # 所有内联控件（开关/下拉框/数字框/按钮组）在槽内统一右对齐，而槽本身
+            # 是行尾最右控件，因此各行的控件右缘都落在同一竖线（row 右内边距）上。
             self._copy_layout = copy
             self._control_slot = QWidget(self)
             self._control_slot.setSizePolicy(
@@ -1329,8 +1332,7 @@ class SettingRow(QFrame):
             self._control_slot_layout.setSpacing(0)
             self._control_slot_layout.addWidget(
                 control, 0,
-                (Qt.AlignmentFlag.AlignRight if isinstance(control, ToggleSwitch)
-                 else Qt.AlignmentFlag.AlignLeft) | Qt.AlignmentFlag.AlignTop)
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
             self._control_slot_layout.addStretch(1)
             row.addWidget(self._control_slot, 0)
             self._responsive_layout = row
@@ -1503,7 +1505,8 @@ class SettingRow(QFrame):
                 except Exception:  # noqa: BLE001
                     pass
         if count:
-            accessories += 6 * count
+            # +1 计入尾部 stretch 与末个附件之间的间隔，保守略多算，避免低估换行高度。
+            accessories += 6 * (count + 1)
         label_width = max(24, width - accessories)
         need = 24
         try:
@@ -1533,11 +1536,16 @@ class SettingRow(QFrame):
         control = self.control
         if self._form or isinstance(control, ToggleSwitch):
             return max(0, int(max(control.minimumWidth(), control.sizeHint().width())))
-        width = max(control.minimumWidth(), control.sizeHint().width())
+        # 非开关控件槽以 220 为基准宽（统一右缘对齐，所以槽内控件一律右对齐）。
+        # 槽宽只按「硬最小宽度」（minimumWidth / minimumSizeHint / 复合行偏好宽）放宽，
+        # 不用 QLineEdit 默认 sizeHint（210–243px 随字体漂）去顶宽控件列。
+        width = max(control.minimumWidth(), int(control.minimumSizeHint().width()))
         preferred_inline_width = getattr(control, "preferred_inline_width", None)
         if callable(preferred_inline_width):
-            width = max(width, preferred_inline_width())
-        # 非开关控件列定宽（设计稿）：下拉框/输入框占满固定列左对齐；开关按实际宽度贴行最右。
+            try:
+                width = max(width, int(preferred_inline_width()))
+            except Exception:  # noqa: BLE001 - 测试替身/自定义控件容错
+                pass
         return max(FORM_CONTROL_COLUMN_WIDTH, max(0, int(width)))
 
     def _control_height(self) -> int:

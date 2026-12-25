@@ -67,4 +67,14 @@ def build_domain(dialog, claim) -> QWidget | None:
     rows = claim(*ROW_KEYS)
     if not rows:
         return None
+    # 「语音对话记忆」只在语音对话模块激活时生效（ai_page.save 也按同一闸写回）：
+    # 未激活时行照常 claim（防掉「待分类」），但不挂进记忆域，避免出现拨了不落盘的
+    # 死开关。
+    from . import feature_activation as _fa
+
+    if not _fa.is_active("voice_chat"):
+        rows = [row for row in rows
+                if row.objectName() != "settingRow_voice_chat_memory_enabled"]
+        if not rows:
+            return None
     return MemoryDomain(dialog, rows)

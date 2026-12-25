@@ -3396,6 +3396,9 @@ class AppShell:
                     previous.stop()
                 except Exception:
                     logging.exception("停止旧启动服务编排器失败")
+            # 重启编排器（如重试本地语音服务）时必须先收起上一只启动进度气泡，
+            # 否则旧气泡留在右下角、新气泡另起一只，收尾只关新气泡，旧气泡永不消失。
+            self._dismiss_startup_toast()
             orch = StartupOrchestrator(
                 self.config,
                 tts_manager=getattr(self, "_tts_service_manager", None),
@@ -3408,7 +3411,6 @@ class AppShell:
                 secrets=tts_secrets,
             )
             self._startup_orchestrator = orch
-            self._startup_toast = None
             self._startup_t0 = time.monotonic()
             orch.start()
             snapshot = orch.snapshot()
@@ -3489,6 +3491,29 @@ class AppShell:
         position_stack(self._toast_windows)
         return toast
 
+    def _dismiss_startup_toast(self) -> None:
+        """收起当前启动进度气泡并从通知栈移除（重启编排器/退出时调用）。"""
+        toast = getattr(self, "_startup_toast", None)
+        self._startup_toast = None
+        if toast is not None:
+            try:
+                toast.dismiss()
+            except Exception:
+                logging.debug("关闭启动进度通知失败", exc_info=True)
+            windows = getattr(self, "_toast_windows", None)
+            if isinstance(windows, list):
+                try:
+                    if toast in windows:
+                        windows.remove(toast)
+                except ValueError:
+                    pass
+        prune = getattr(self, "_prune_toasts", None)
+        if callable(prune) and hasattr(self, "_toast_windows"):
+            try:
+                prune()
+            except Exception:
+                logging.debug("清理启动进度通知列表失败", exc_info=True)
+
     def _startup_dismiss(self) -> None:
         """编排器收尾：全就绪时短暂显示「全部服务已就绪」后收起气泡；全 skip 直接收口。"""
         from PySide6.QtCore import QTimer
@@ -3508,17 +3533,27 @@ class AppShell:
             toast.set_progress("✓ 全部服务已就绪")
         except Exception:
             pass
-        # 全部就绪后短暂停留让用户看到勾选清单，再收起（不再长时间滞留）
-        QTimer.singleShot(1500, self._startup_dismiss_now)
+        # 全部就绪后短暂停留让用户看到勾选清单，再收起（不再长时间滞留）。
+        # 绑定当前气泡：若期间编排器已重启并换了新气泡，旧定时器不得误关新气泡。
+        QTimer.singleShot(1500, lambda: self._startup_dismiss_now(expected_toast=toast))
 
-    def _startup_dismiss_now(self) -> None:
+    def _startup_dismiss_now(self, expected_toast=None) -> None:
         toast = getattr(self, "_startup_toast", None)
+        if expected_toast is not None and toast is not expected_toast:
+            return
         self._startup_toast = None
         if toast is not None:
             try:
                 toast.dismiss()
             except Exception:
                 pass
+            windows = getattr(self, "_toast_windows", None)
+            if isinstance(windows, list):
+                try:
+                    if toast in windows:
+                        windows.remove(toast)
+                except ValueError:
+                    pass
         orch = getattr(self, "_startup_orchestrator", None)
         is_finished = getattr(orch, "is_finished", None)
         if callable(is_finished):
@@ -3541,19 +3576,7 @@ class AppShell:
                     stop()
                 except Exception:
                     logging.exception("退出时停止启动服务编排器失败")
-        toast = getattr(self, "_startup_toast", None)
-        self._startup_toast = None
-        if toast is not None:
-            try:
-                toast.dismiss()
-            except Exception:
-                logging.debug("清理启动进度通知失败", exc_info=True)
-        prune = getattr(self, "_prune_toasts", None)
-        if callable(prune) and hasattr(self, "_toast_windows"):
-            try:
-                prune()
-            except Exception:
-                logging.debug("清理启动进度通知列表失败", exc_info=True)
+        self._dismiss_startup_toast()
 
     def _voice_chat_bubble_targets(self):
         """气泡落点（overlay 壳优先，其次主窗；与 slot0 降级提示同口径）。"""
@@ -3755,9 +3778,20 @@ class AppShell:
             _int("voice_chat_input_device", -1),
             _int("voice_chat_output_device", -1),
             _int("voice_chat_context_turns", 12),
-            _int("voice_chat_context_chars", 2000),
+            _int("voice_chat_context_chars", 4000),
             bool(self.config.get("voice_chat_memory_enabled", True)),
             bool(self.config.get("memory_semantic_enabled", True)),
+            # 语音场景理解 3 键：保存后重建服务，唤醒词开关/唤醒词/旁听提醒即时生效
+            bool(self.config.get("voice_chat_wake_word_enabled", False)),
+            str(self.config.get("voice_chat_wake_word") or "").strip(),
+            bool(self.config.get("voice_chat_scene_assist_enabled", True)),
+            # 统一场景卡（每宠键，AI 与对话 → 场景）：聊天与语音共用，改动后即时重建；
+            # 旧版「语音场景提示词」仅作兼容回退，保留在签名里防旧配置改动不生效。
+            bool(self.config.get("roleplay_enabled", False)),
+            str(self.config.get("roleplay_scene") or "").strip(),
+            str(self.config.get("roleplay_cast") or "").strip(),
+            str(self.config.get("voice_chat_scene_prompt") or "").strip(),
+            str(self.config.get("voice_chat_style_prompt") or "").strip(),
             persona,
             provider_sig,
             persona_sig,

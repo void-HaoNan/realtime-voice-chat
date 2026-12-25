@@ -201,6 +201,17 @@ def test_trim_leading_silence_odd_chunks_voiced_passthrough():
     assert out == raw, "有声起点直通也必须逐字节保留"
 
 
+def test_trim_leading_silence_drops_trailing_half_sample():
+    """整条流总字节为奇数时尾部半个样本不输出（否则会污染下一句首样本相位）。"""
+    rate = 32000
+    tone = [8000] * (rate // 5)
+    raw = _pcm(tone) + b"\x2a"  # 尾部多半个样本
+    chunks = [raw[i:i + 7] for i in range(0, len(raw), 7)]
+    out = b"".join(trim_leading_silence(chunks, rate))
+    assert len(out) % 2 == 0
+    assert out == raw[:-1]
+
+
 class PauseApi(FakeApi):
     def __init__(self):
         super().__init__()

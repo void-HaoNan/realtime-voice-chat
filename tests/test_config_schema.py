@@ -196,6 +196,11 @@ RELOAD_WHITELIST_SNAPSHOT = frozenset(
         "voice_chat_context_turns",
         "voice_chat_context_chars",
         "voice_chat_tts_backend_explicit",
+        "voice_chat_wake_word_enabled",
+        "voice_chat_wake_word",
+        "voice_chat_scene_assist_enabled",
+        "voice_chat_scene_prompt",
+        "voice_chat_style_prompt",
         "voice_chime_custom_quotes_en",
         "voice_chime_custom_quotes_zh",
         "voice_chime_custom_times",
@@ -363,6 +368,11 @@ VOICE_CHAT_KEYS = frozenset({
     "voice_chat_endpoint_short_ms",
     "voice_chat_endpoint_long_ms",
     "voice_chat_endpoint_rms",
+    "voice_chat_wake_word_enabled",
+    "voice_chat_wake_word",
+    "voice_chat_scene_assist_enabled",
+    "voice_chat_scene_prompt",
+    "voice_chat_style_prompt",
     "hotkey_voice_chat",
 })
 
@@ -404,6 +414,13 @@ def test_voice_chat_keys_default_to_inert_values(tmp_path):
     assert cfg.data["voice_chat_endpoint_short_ms"] == 160
     assert cfg.data["voice_chat_endpoint_long_ms"] == 450
     assert cfg.data["voice_chat_endpoint_rms"] == 300
+    # 语音场景理解：唤醒词默认关（旧行为：说什么都回应）；唤醒词留空用桌宠名字；旁听提醒默认开
+    assert cfg.data["voice_chat_wake_word_enabled"] is False
+    assert cfg.data["voice_chat_wake_word"] == ""
+    assert cfg.data["voice_chat_scene_assist_enabled"] is True
+    # 语音提示词默认空 = 使用内置默认；用户编辑后落盘
+    assert cfg.data["voice_chat_scene_prompt"] == ""
+    assert cfg.data["voice_chat_style_prompt"] == ""
     # 空串 = 未绑定（不注册任何系统级热键）
     assert cfg.data["hotkey_voice_chat"] == ""
 

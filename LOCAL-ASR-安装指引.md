@@ -1,8 +1,8 @@
 # 本地语音识别安装指引（faster-whisper / Qwen3-ASR）
 
-实时语音对话支持三种语音识别引擎（**设置 → 模型与 API → 语音识别 → 识别引擎**）：
+实时语音对话支持三种语音识别引擎（**设置 → 语音对话 → 语音识别 → 识别引擎**）：
 
-- **豆包云识别**：免安装，在「设置 → 模型与 API → 语音识别 / 语音合成」填写豆包语音 Key（两项共用一把 Key，需在豆包控制台同时开通对应服务）。
+- **豆包云识别**：免安装，在「设置 → 语音对话 → 语音识别 / 语音合成」填写豆包语音 Key（两项共用一把 Key，需在豆包控制台同时开通对应服务）。
 - **本地 faster-whisper**：离线、免云密钥，使用本地 `faster-whisper` 工作进程（默认端口 `8001`，状态文件 `voice-asr-service.json`），需要模型文件与运行 faster-whisper 的 Python 环境。
 - **本地 Qwen3-ASR**：离线、免云密钥，使用本地 Qwen3-ASR 工作进程（默认端口 `8002`，状态文件 `voice-qwen3-asr-service.json`），需要 Qwen3-ASR-0.6B 模型与 `torch` / `transformers` / `qwen-asr` 运行环境。
 
@@ -13,12 +13,12 @@
 
 ## 模型与运行环境
 
-- **模型下载**：首次向导或 **设置 → 模型与 API → 语音识别** 的组件状态卡可一键从 `hf-mirror.com`（失败回退 `huggingface.co`）下载：
+- **模型下载**：首次向导或 **设置 → 语音对话 → 语音识别** 的组件状态卡可一键从 `hf-mirror.com`（失败回退 `huggingface.co`）下载：
   - faster-whisper：`mobiuslabsgmbh/faster-whisper-large-v3-turbo`，落盘到 `<数据目录>/models/faster-whisper-large-v3-turbo`。
   - Qwen3-ASR：`Qwen/Qwen3-ASR-0.6B`，落盘到 `<数据目录>/models/qwen3-asr-0.6b`。
 - **运行库不随核心安装包分发**：核心安装包不携带语音 ML 运行时（`faster-whisper` / `ctranslate2` / `torch` / `transformers` / `qwen-asr`）。
   - 源码 / 开发环境：执行 `pip install -r requirements-voice-packs.txt`（或至少 `pip install faster-whisper`）。
-  - 核心安装包：可在 **设置 → 模型与 API → 语音识别 → 本地识别服务（高级）→ 本地服务目录** 指向一个已带运行时的本地识别服务目录（含 `runtime/python(.exe)`、`server.py`、`start_asr.bat` 等入口之一），或改用豆包云识别。
+  - 核心安装包：可在 **设置 → 语音对话 → 语音识别 → 本地识别服务（高级）→ 本地服务目录** 指向一个已带运行时的本地识别服务目录（含 `runtime/python(.exe)`、`server.py`、`start_asr.bat` 等入口之一），或改用豆包云识别。
 - **自动查找模型目录**（设置页「本地识别服务（高级）→ 模型目录」手填优先）：
   - faster-whisper：
     1. 设置页「模型目录」手填路径；

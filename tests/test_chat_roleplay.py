@@ -762,9 +762,10 @@ def test_settings_group_is_mounted_with_its_guide(tmp_path, monkeypatch, qapp):
             assert row is not None, key
             assert any(page.isAncestorOf(row) for page in pages), key
         assert dialog.ai_page.roleplay_scene_btn.text() == "场景卡…"
-        assert "场景扮演" in SECTION_GUIDE
-        assert "人设" in SECTION_GUIDE["场景扮演"]
-        assert "场景卡" in SECTION_GUIDE["场景扮演"]
+        assert "场景" in SECTION_GUIDE
+        assert "人设" in SECTION_GUIDE["场景"]
+        assert "场景卡" in SECTION_GUIDE["场景"]
+        assert "语音" in SECTION_GUIDE["场景"]
         assert "留空则只开启扮演格式，不约束设定" in dialog.findChild(
             SettingRow, "settingRow_roleplay_scene"
         ).hint_label.text()

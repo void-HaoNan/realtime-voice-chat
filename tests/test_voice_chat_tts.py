@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """TTS provider：WAV 头解析 + 本地/云流式（mock 网络边界，无真实服务）。"""
 import base64
+import http.client
 import json
 import struct
 import urllib.request
@@ -255,6 +256,119 @@ def test_cloud_tts_normalizes_legacy_language_code(monkeypatch):
     prov = DoubaoCloudTts("k", language="zh-cn-x-beijing")
     list(prov.open_stream("你好"))
     assert captured["body"]["language_code"] == "zh"
+
+
+class _ChunkFailResp:
+    """流式响应替身：先返回 header + 若干正常块，随后模拟 chunked 连接被截断。"""
+
+    def __init__(self, header: bytes, chunks, error: Exception):
+        self._header = header
+        self._chunks = list(chunks)
+        self._error = error
+        self.closed = False
+
+    def read(self, n=-1):
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        if self._header:
+            out, self._header = self._header[:n], self._header[n:]
+            return out
+        if self._chunks:
+            return self._chunks.pop(0)
+        if self._error is not None:
+            err, self._error = self._error, None
+            raise err
+        return b""
+
+    def read1(self, n=-1):
+        return self.read(n)
+
+    def close(self):
+        self.closed = True
+
+
+def test_local_header_read_incomplete_wrapped_as_tts_unavailable(monkeypatch):
+    class HeaderBoom:
+        closed = False
+
+        def read(self, n=-1):
+            raise http.client.IncompleteRead(b"")
+
+        def close(self):
+            self.closed = True
+
+    resp = HeaderBoom()
+    monkeypatch.setattr(tts_mod, "_open_url", lambda *a, **k: resp)
+    with pytest.raises(TtsUnavailable):
+        GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
+    assert resp.closed
+
+
+def test_local_stream_drops_server_fallback_silence_and_wraps_incomplete_read(monkeypatch):
+    """服务端推理异常会先吐 1 秒全零静音（16000Hz × 2B）再断开 chunked 流：
+
+    客户端不得把这段静音先播出去/上屏，也不能把原始 IncompleteRead 抛给播放线程。
+    """
+    header = wav_header(rate=16000)
+    resp = _ChunkFailResp(
+        header, [b"\x00" * 32000], http.client.IncompleteRead(b"")
+    )
+    monkeypatch.setattr(tts_mod, "_open_url", lambda *a, **k: resp)
+    stream = GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
+    got = []
+    with pytest.raises(TtsUnavailable) as exc:
+        for chunk in stream:
+            got.append(chunk)
+    assert got == [], f"失败前的全零回退音频不应交付播放：{[len(c) for c in got]}"
+    assert "中断" in str(exc.value) or "失败" in str(exc.value)
+    assert "IncompleteRead" not in str(exc.value)
+    assert resp.closed
+
+
+def test_local_stream_mid_pcm_disconnect_wrapped_after_real_audio(monkeypatch):
+    pcm = b"\x11\x22" * 2000
+    resp = _ChunkFailResp(
+        wav_header(rate=32000), [pcm], http.client.IncompleteRead(b"")
+    )
+    monkeypatch.setattr(tts_mod, "_open_url", lambda *a, **k: resp)
+    stream = GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
+    it = iter(stream)
+    assert next(it) == pcm
+    with pytest.raises(TtsUnavailable):
+        list(it)
+    assert resp.closed
+
+
+def test_local_stream_intentional_close_stops_iteration_without_error(monkeypatch):
+    resp = _ChunkFailResp(
+        wav_header(rate=32000), [b"\x01\x00" * 1000],
+        http.client.IncompleteRead(b""),
+    )
+    monkeypatch.setattr(tts_mod, "_open_url", lambda *a, **k: resp)
+    stream = GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试")
+    it = iter(stream)
+    assert next(it) == b"\x01\x00" * 1000
+    stream.close()
+    # 插话/取消主动关流后，后续读结束或抛连接关闭都视为正常收尾
+    assert list(it) == []
+    assert resp.closed
+
+
+def test_local_stream_requests_token_streaming_mode(monkeypatch):
+    captured = {}
+
+    def fake_open(req, timeout=None):
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return FakeResp(header=wav_header(), chunks=[b"\x01\x02" * 10])
+
+    monkeypatch.setattr(tts_mod, "_open_url", fake_open)
+    list(GptSovitsLocalTts(ref_audio="x.wav").open_stream("测试"))
+    # api_v2 把 bool True 当 mode 1（等整句合成完才回首包）；默认应发 int 2 块级流式
+    assert captured["body"]["streaming_mode"] == 2
+    assert isinstance(captured["body"]["streaming_mode"], int)
+
+    list(GptSovitsLocalTts(ref_audio="x.wav", streaming_mode=3).open_stream("测试"))
+    assert captured["body"]["streaming_mode"] == 3
 
 
 # 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）

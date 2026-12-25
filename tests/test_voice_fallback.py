@@ -567,6 +567,39 @@ def test_gate_candidate_uses_per_backend_block_reason():
     assert "已保留你显式选择" not in prompt.user_message
 
 
+def test_vram_shortage_prompt_uses_friendly_copy_and_actions():
+    cfg = _cloud_config(voice_chat_tts_backend="gpt_sovits")
+    decision = evaluate_gpu_gate(
+        {"gpu_name": "NVIDIA GeForce RTX 5060 Laptop GPU", "vram_mb": 8151,
+         "free_mb": 2048},
+        asr_backend="doubao_cloud", tts_backend="gpt_sovits",
+        explicit_asr=True, explicit_tts=True)
+    prompt = vf.collect_local_fallback_candidates(cfg, gate_decision=decision)
+    assert prompt is not None and prompt.kinds == ("tts",)
+    message = prompt.user_message
+    assert "空闲显存不足 3GB" in message
+    assert "当前可用约 2.0GB" in message
+    assert "MiB" not in message
+    assert "重试本地" in message and "豆包云" in message
+    assert "关闭" in message and "占用显卡" in message
+    assert "是否切换到豆包云" not in message
+
+
+def test_gpu_gate_reason_without_fallback_code_still_gets_vram_copy():
+    """3–5GB 空闲档只挡本地 TTS 时 fallback_reason 为空（reason_code=gpu_gate），仍按显存不足提示。"""
+    cfg = _cloud_config(voice_chat_tts_backend="gpt_sovits")
+    decision = evaluate_gpu_gate(
+        {"gpu_name": "NVIDIA GeForce RTX 5060 Laptop GPU", "vram_mb": 8151,
+         "free_mb": 4096},
+        asr_backend="doubao_cloud", tts_backend="gpt_sovits",
+        explicit_asr=True, explicit_tts=True)
+    assert decision.fallback_reason == ""
+    prompt = vf.collect_local_fallback_candidates(cfg, gate_decision=decision)
+    assert prompt is not None and prompt.reason_code == "gpu_gate"
+    assert "当前可用约 4.0GB" in prompt.user_message
+    assert "关闭" in prompt.user_message and "重试本地" in prompt.user_message
+
+
 def test_app_prestart_gate_probes_running_local_services(monkeypatch):
     from pet import voice_factory
 

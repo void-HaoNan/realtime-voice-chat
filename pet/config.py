@@ -1139,6 +1139,16 @@ class Config:
             "voice_chat_context_turns": 12,
             "voice_chat_context_chars": 4000,
             "voice_chat_memory_enabled": True,  # 语音对话记忆开关（默认开；受 chat_memory_enabled 总开关约束，只记录说出口的用户文本）
+            # 语音场景理解（2026-12-25）：唤醒词开关默认关（关闭 = 说什么都回应，保持旧行为）；
+            # 自定义唤醒词空 = 用桌宠当前名字（character_display_name）；旁听提醒默认开
+            # （指挥其他助手时只简短提醒术语/提示词，不执行、不抢活）。
+            "voice_chat_wake_word_enabled": False,
+            "voice_chat_wake_word": "",
+            "voice_chat_scene_assist_enabled": True,
+            # 语音提示词（2026-12-25 用户指令：凡是写入人设/系统提示词的内容都要可编辑）：
+            # 空 = 用内置默认；非空 = 用户编辑后的正文（动态名字/唤醒词说明仍由程序追加）。
+            "voice_chat_scene_prompt": "",  # 旧版语音场景提示词（兼容保留；场景统一走 roleplay_* 场景卡）
+            "voice_chat_style_prompt": "",  # 语音口语风格（语气、句式、长度）
             # 节日提醒（农历/24 节气/西方节日；命中当日用气泡告知并附氛围匹配文案）。
             # 总开关默认关闭：属"主动打扰"型功能，升级后不应突然冒出来，由用户显式开启。
             "festival_reminder_enabled": False,  # 节日提醒总开关
@@ -1482,6 +1492,11 @@ class Config:
             "voice_chat_context_turns",
             "voice_chat_context_chars",
             "voice_chat_tts_backend_explicit",
+            "voice_chat_wake_word_enabled",
+            "voice_chat_wake_word",
+            "voice_chat_scene_assist_enabled",
+            "voice_chat_scene_prompt",
+            "voice_chat_style_prompt",
             "festival_reminder_enabled",
             "festival_reminder_cn",
             "festival_reminder_solar_terms",
@@ -1994,6 +2009,18 @@ class Config:
             self.data.get("voice_chat_context_chars"), 4000.0, 1000.0, 50000.0))
         self.data["voice_chat_tts_backend_explicit"] = _bool_or_default(
             self.data.get("voice_chat_tts_backend_explicit"), False)
+        # 语音场景理解 3 键：布尔走标准闸；唤醒词是短文本（非字符串回 "" = 用桌宠名字）。
+        self.data["voice_chat_wake_word_enabled"] = _bool_or_default(
+            self.data.get("voice_chat_wake_word_enabled"), False)
+        self.data["voice_chat_wake_word"] = _clean_voice_chat_text(
+            self.data.get("voice_chat_wake_word"), 40)
+        self.data["voice_chat_scene_assist_enabled"] = _bool_or_default(
+            self.data.get("voice_chat_scene_assist_enabled"), True)
+        # 语音提示词（长文本；空 = 内置默认）。上限防手改成超长文本拖慢每次请求。
+        self.data["voice_chat_scene_prompt"] = _clean_voice_chat_text(
+            self.data.get("voice_chat_scene_prompt"), 4000)
+        self.data["voice_chat_style_prompt"] = _clean_voice_chat_text(
+            self.data.get("voice_chat_style_prompt"), 2000)
         # 免打扰（issue #208）：默认时长归一到一个合法档位（手改成 7 分钟不该让
         # 菜单里一个勾选项都对不上）；布尔键同族同规，防手改字符串布尔误开。
         self.data["quiet_minutes_default"] = normalize_quiet_minutes(
@@ -2237,6 +2264,11 @@ class Config:
             "voice_chat_context_turns",
             "voice_chat_context_chars",
             "voice_chat_tts_backend_explicit",
+            "voice_chat_wake_word_enabled",
+            "voice_chat_wake_word",
+            "voice_chat_scene_assist_enabled",
+            "voice_chat_scene_prompt",
+            "voice_chat_style_prompt",
             "hotkey_voice_chat",
             "proactive_screen",
             "hotkey_open_chat",

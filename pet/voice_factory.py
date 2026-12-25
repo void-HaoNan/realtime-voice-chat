@@ -164,6 +164,37 @@ def _resolve_chat_web_search(config, provider=None):
     return web
 
 
+def _apply_voice_latency_defaults(provider, *, log=print):
+    """语音回合延迟兜底：不联网规划、不深度思考（实测各占 0.8–1.0s 首 token）。
+
+    - 联网：聊天窗口的「联网搜索」不进入语音回合。语音链路带 web_search 时，
+      ``stream()`` 会在回答前先跑一轮非流式规划请求（实测 0.8–1.0s；真要检索
+      更久），而语音短句绝大多数是闲聊，不值得每轮付这笔固定开销。需要查资料
+      时用聊天窗口（聊天面的联网设置完全不受影响）。
+    - 思考：thinking=auto 且端点/模型属 DeepSeek 兼容时强制 disabled。auto 模式
+      对非 deepseek.com 地址不发 thinking 参数，代理端 deepseek 模型会按默认
+      先思考再回答（实测回答前多 0.3–1.0s，复杂问题更久），而语音只朗读正文，
+      思考内容不出声，纯延迟。用户显式 enabled/disabled 时尊重原设置。
+    """
+    if getattr(provider, "web_search", None) is not None:
+        provider.web_search = None
+        try:
+            log("[voice] 语音回合不联网检索（聊天窗口不受影响）")
+        except Exception:
+            pass
+    mode = str(getattr(provider, "thinking", "auto") or "auto").strip().lower()
+    if mode == "auto":
+        base = str(getattr(provider, "base_url", "") or "").lower()
+        model = str(getattr(provider, "model", "") or "").lower()
+        if "deepseek" in base or "deepseek" in model:
+            provider.thinking = "disabled"
+            try:
+                log("[voice] 语音回合关闭深度思考（auto → disabled），避免首句等待推理")
+            except Exception:
+                pass
+    return provider
+
+
 def _chat_active_provider(config):
     settings = _chat_settings(config)
     return getattr(settings, "active_config", None) if settings is not None else None
@@ -575,6 +606,54 @@ def _resolve_voice_memory_provider(config, *, log=print,
         return None
 
 
+def resolve_wake_names(config) -> tuple[str, ...]:
+    """唤醒词候选清单（句首匹配）：自定义唤醒词 + 当前桌宠名字 + 当前角色别名。
+
+    自定义唤醒词（``voice_chat_wake_word``）非空时优先加入；桌宠名字走
+    ``Config.character_display_name``（用户别名优先 → 目录显示名 → 角色 id）；
+    只收录当前角色的别名，避免多只桌宠并行开启唤醒词时彼此串呼。
+    """
+    names: list[str] = []
+
+    def _add(value) -> None:
+        text = str(value or "").strip()
+        if text and text not in names:
+            names.append(text)
+
+    _add(config.get("voice_chat_wake_word", ""))
+    char_id = str(config.get("character", "") or "").strip()
+    display = ""
+    if char_id:
+        resolver = getattr(config, "character_display_name", None)
+        if callable(resolver):
+            try:
+                display = str(resolver(char_id) or "").strip()
+            except Exception:  # noqa: BLE001 - 取名字失败按角色 id 兜底
+                display = ""
+        _add(display or char_id)
+        aliases = config.get("character_aliases", {})
+        if isinstance(aliases, dict):
+            _add(aliases.get(char_id, ""))
+    return tuple(names)
+
+
+def resolve_pet_name(config) -> str:
+    """场景契约里"你的名字"：桌宠显示名优先，取不到回退自定义唤醒词。"""
+    char_id = str(config.get("character", "") or "").strip()
+    if char_id:
+        resolver = getattr(config, "character_display_name", None)
+        if callable(resolver):
+            try:
+                display = str(resolver(char_id) or "").strip()
+                if display:
+                    return display
+            except Exception:  # noqa: BLE001
+                pass
+        if char_id:
+            return char_id
+    return str(config.get("voice_chat_wake_word", "") or "").strip()
+
+
 def build_voice_chat_service(config, *, log=print, memory_service=None,
                              memory_provider=None) -> VoiceChatService:
     from pet.chat.providers import OpenAICompatibleProvider
@@ -594,6 +673,7 @@ def build_voice_chat_service(config, *, log=print, memory_service=None,
     if needs_doubao_key and not doubao_key:
         raise VoiceChatUnavailable("缺少豆包云密钥：请在设置页「语音对话」里配置")
     provider = resolve_llm_provider(config, log=log)
+    _apply_voice_latency_defaults(provider, log=log)
     asr_key = "" if is_local_asr else str(doubao_key or "")
     chat = ChatService(provider=OpenAICompatibleProvider())
     # C2 二次出声抑制：语音回复已由语音 TTS 念过，关闭进程级完成广播。
@@ -628,13 +708,25 @@ def build_voice_chat_service(config, *, log=print, memory_service=None,
     # 人设入口：与聊天窗/快速对话/看看屏幕共用同一个有效人设（角色 manifest
     # 人设优先，其次「AI 与对话 → 人设」全局提示词）。自定义人设 + 恒定语音
     # 风格约束；空/出厂通用时用通用默认包。
-    from .chat.ai_context import effective_persona
+    from .chat.ai_context import effective_persona, scene_card_text
 
     persona = str(effective_persona(config) or "").strip()
+    # 语音口语风格也可由用户编辑（设置页「语音对话 → 语音风格」）；留空用内置默认。
+    style = str(config.get("voice_chat_style_prompt") or "").strip() or VOICE_STYLE_SUFFIX
     if persona and persona != GENERIC_DEFAULT_PERSONA:
-        system_prompt = persona + "\n" + VOICE_STYLE_SUFFIX
-    else:
+        system_prompt = persona + "\n" + style
+    elif style == VOICE_STYLE_SUFFIX:
         system_prompt = DEFAULT_SYSTEM_PROMPT
+    else:
+        system_prompt = DEFAULT_SYSTEM_PROMPT.replace(VOICE_STYLE_SUFFIX, style)
+
+    # 统一场景卡（「AI 与对话 → 场景」唯一入口）：开启场景扮演时，聊天与语音共用
+    # 同一张场景卡；未开启或留空时不注入。旧版独立的「语音场景提示词」已下线，
+    # 仅在没有场景卡时作为旧配置兼容回退读取。
+    scene_card = scene_card_text(config)
+    legacy_scene_prompt = ""
+    if not scene_card:
+        legacy_scene_prompt = str(config.get("voice_chat_scene_prompt") or "").strip()
 
     mic_device = _device_setting(config, "voice_chat_input_device")
     if mic_device < 0:
@@ -672,6 +764,8 @@ def build_voice_chat_service(config, *, log=print, memory_service=None,
         config, "voice_chat_context_turns", 12.0, minimum=1.0, maximum=60.0))
     context_chars = int(_number_setting(
         config, "voice_chat_context_chars", 4000.0, minimum=1000.0, maximum=50000.0))
+    # 语音场景理解：唤醒词开关 / 唤醒词清单 / 旁听提醒开关 / 桌宠名字
+    wake_names = resolve_wake_names(config)
     svc = VoiceChatService(
         chat_service=chat,
         provider_config=provider, tts=tts, player=player,
@@ -691,5 +785,13 @@ def build_voice_chat_service(config, *, log=print, memory_service=None,
         scheduler=QtScheduler(),
         connect_chat=qt_connect_chat,
         memory_provider=voice_memory_provider,
+        wake_word_enabled=_bool_setting(config, "voice_chat_wake_word_enabled", False),
+        wake_names=wake_names,
+        scene_understanding=True,
+        scene_assist_enabled=_bool_setting(
+            config, "voice_chat_scene_assist_enabled", True),
+        pet_name=resolve_pet_name(config),
+        scene_prompt=legacy_scene_prompt,
+        scene_card=scene_card,
     )
     return svc

@@ -98,6 +98,20 @@ def roleplay_kwargs(config) -> dict:
     }
 
 
+def scene_card_text(config) -> str:
+    """统一场景卡（聊天与语音对话共用同一份设定）。
+
+    场景扮演开启且场景/人物非空时返回 ``【场景卡】…`` 块（与聊天侧
+    ``roleplay_context`` 逐字同格式）；未开启或留空返回 ``""``。
+    """
+    data = roleplay_kwargs(config)
+    if not data["roleplay_enabled"]:
+        return ""
+    from realtime_voice_chat.scene import scene_card_block
+
+    return scene_card_block(data["roleplay_scene"], data["roleplay_cast"])
+
+
 def _secret_store(secrets=None):
     if secrets is not None:
         return secrets
@@ -261,4 +275,5 @@ __all__ = [
     "resolve_character_id",
     "resolve_provider",
     "roleplay_kwargs",
+    "scene_card_text",
 ]

@@ -107,7 +107,7 @@ MENU_LESS_FEATURES = frozenset({"file_interpret", "stream_capture", "cross_scree
 
 
 #: 合成配置与显卡探测缓存：语音报时（voice）与语音对话（voice_chat）**共享**——
-#: 任一激活即显示与写回（见 pet/settings_model_api.py 与 modern_settings_dialog._write_config）。
+#: 任一激活即显示与写回（见 pet/settings_voice_chat_domain.py 与 modern_settings_dialog._write_config）。
 #: 识别配置（voice_chat_asr_*）不在此列：它只归 voice_chat。
 SHARED_SPEECH_CONFIG_KEYS: tuple[str, ...] = (
     "voice_chat_tts_backend",
@@ -323,6 +323,11 @@ FEATURES: dict[str, FeatureSpec] = {
             "voice_chat_context_turns",
             "voice_chat_context_chars",
             "voice_chat_memory_enabled",
+            "voice_chat_wake_word_enabled",
+            "voice_chat_wake_word",
+            "voice_chat_scene_assist_enabled",
+            "voice_chat_scene_prompt",
+            "voice_chat_style_prompt",
             "voice_chat_tts_backend_explicit",
             "hotkey_voice_chat",
         ),

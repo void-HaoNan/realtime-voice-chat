@@ -100,8 +100,10 @@ def build_file_interpret_page(dialog) -> QWidget | None:
 def save_file_interpret_settings(dialog) -> None:
     """_write_config 委托：把本域控件写回 config（在既有 dict 上合并，保未来键）。
 
-    模块未激活时控件整批没创建，这里连同 ``config.save()`` 一起跳过——不写回
-    未挂出的域（写回就是拿默认值盖掉用户原值）。
+    模块未激活时控件整批没创建，这里跳过——不写回未挂出的域（写回就是拿默认值
+    盖掉用户原值）。落盘由 ``_write_config`` 末尾统一 ``config.save()`` 完成，
+    这里不再自己 save（否则同一张表在一轮保存里被写盘两次，且中途落盘会把其它
+    域尚未写回的键留在半截状态）。
     """
     if getattr(dialog, "file_interpret_enabled_check", None) is None:
         return
@@ -110,4 +112,3 @@ def save_file_interpret_settings(dialog) -> None:
     data["enabled"] = bool(dialog.file_interpret_enabled_check.isChecked())
     data["progress_interval_seconds"] = float(dialog.file_interpret_interval_spin.value())
     dialog.config.set("file_interpret", data)
-    dialog.config.save()

@@ -509,6 +509,8 @@ def test_settings_controls_roundtrip(tmp_path):
     host.file_interpret_enabled_check.setChecked(False)
     host.file_interpret_interval_spin.setValue(42)
     save_file_interpret_settings(host)
+    # 本域只写回内存，落盘由设置对话框统一 _write_config 末尾的 config.save() 完成
+    assert host.config.save()
 
     cfg2 = Config(base=tmp_path)
     fi = cfg2.get("file_interpret")

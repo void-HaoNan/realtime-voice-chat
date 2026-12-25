@@ -245,6 +245,48 @@ def test_playback_writes_and_generation_drops_stale(qapp):
     assert not t.is_alive()
 
 
+def test_playback_marks_each_sentence_stream_boundary(qapp):
+    """每句 TTS 开始写入前都要通知播放器 ``begin_stream()``（句间残字节隔离）。
+
+    回归：上一句总字节为奇数时残留的半样本若带进下一句，下一句整句字节相位错开
+    一字节，音量 <100% 时缩放成噪声（2026-12-24 第二次爆音）。
+    """
+    svc, _, tts, _ = make_service()
+    events: list[tuple[str, object]] = []
+
+    class BoundaryPlayer(RecPlayer):
+        def write(self, pcm):
+            events.append(("write", len(pcm)))
+            super().write(pcm)
+
+        def begin_stream(self):
+            events.append(("begin", None))
+
+    player = BoundaryPlayer()
+    svc._player = player
+    svc._play_stop.clear()
+    gen = svc.generation
+    svc._sentences.put((gen, "第一句"))
+    svc._sentences.put((gen, "第二句"))
+    t = threading.Thread(target=svc._play_loop, daemon=True)
+    t.start()
+    t0 = time.perf_counter()
+    while len(tts.asked) < 2 and time.perf_counter() - t0 < 3.0:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    svc._play_stop.set()
+    svc._sentences.put(None)
+    t.join(3.0)
+    assert not t.is_alive()
+    begins = [i for i, (kind, _) in enumerate(events) if kind == "begin"]
+    writes = [i for i, (kind, _) in enumerate(events) if kind == "write"]
+    assert len(begins) >= 2, events[:20]
+    assert len(writes) >= 2
+    assert begins[0] < writes[0], "第一句写入前就要标记流边界"
+    assert any(writes[0] < index < writes[-1] for index in begins[1:]), (
+        "第二句写入前必须再标记一次流边界")
+
+
 def test_speech_start_connect_is_async_and_feeds_cached_frames_in_order(qapp, monkeypatch):
     created = []
     gate = threading.Event()

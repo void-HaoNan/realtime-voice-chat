@@ -57,21 +57,38 @@ classDiagram
     `pet.tts_secrets` (keyring).
 - Keep top-level imports light: heavy dependencies load at use points. Pure logic
   (endpoint, barge-in, arbiter/relevance, speech splitting, context window, language
-  options, speech text) must stay unit-testable without audio hardware or network.
+  options, speech text, voice scene) must stay unit-testable without audio hardware or
+  network.
 - Module map: audio chain `mic / endpoint / asr / tts / tts_service / player / winmm /
   barge_in`; orchestration `service / context / arbiter / hwprobe / gpu_gate /
-  trace`; local engines `asr_worker / qwen3_asr_worker / asr_service / asr_filter`;
+  trace / scene`; local engines `asr_worker / qwen3_asr_worker / asr_service / asr_filter`;
   utilities `scheduler / speech_text / secrets / language_options`.
+- Voice scene understanding (`realtime_voice_chat/scene.py`, pure stdlib): wake-word hard
+  gate (only drops when wake is enabled and the name was not called) + local scene hints
+  (direct / other_agent / ambient / unclear, hints only — never hard-drops otherwise) +
+  minimal scene contract prompt (judge whether the utterance is addressed to the pet;
+  don't grab others' tasks; general-audience, all-age, any-scenario) + streaming
+  `SceneReplyFilter` parsing `【回应】/【提醒】/【沉默】`. Anything written into the
+  persona/system prompt is user-editable: `default_system_prompt` (persona),
+  `voice_chat_scene_prompt` (contract body, empty = built-in) and
+  `voice_chat_style_prompt` (spoken style, empty = built-in).
 
 ### Desktop pet adapter (`pet/`)
 
 - `pet/voice_factory.py` builds `VoiceChatService` from pet config + keyring + current
   chat provider and injects Qt seams. `pet/voice_chat/` holds the voice behavior settings
-  page; `pet/settings_model_api.py` assembles the 「模型与 API」 domain.
+  page; `pet/settings_model_api.py` assembles the 「模型与 API」 domain (chat model,
+  thinking/web, vision, generation); `pet/settings_voice_chat_domain.py` mounts the
+  「语音对话」 domain's behavior rows plus the 语音识别/语音合成 sections (moved there
+  2026-12-25).
   - `VoiceChatService` also takes `context_turns` / `context_chars` (config keys
     `voice_chat_context_turns` default 12, `voice_chat_context_chars` default 4000),
     `language` (`zh` default; `en`/`ja` add a spoken-language rule so replies match
-    `tts_language`), and injectable `clock`. It exposes thread-safe
+    `tts_language`), `wake_word_enabled` / `wake_names` (config keys
+    `voice_chat_wake_word_enabled`, `voice_chat_wake_word`, default empty = pet display
+    name), `scene_understanding` (default on), `scene_assist_enabled` (config key
+    `voice_chat_scene_assist_enabled`, default on; off only disables 【提醒】),
+    `scene_prompt` (config key `voice_chat_scene_prompt`) and injectable `clock`. It exposes thread-safe
     `cancel_external(source=None)` and callback attributes `on_turn_finished_cb`
     (once per finished/cancelled/errored turn, with source) and `on_mic_activity_cb`
     (bool on speech start/end); `AppShell` wires these to running plugins.
@@ -83,7 +100,16 @@ classDiagram
     `pet/tts/weights_sync.py::WeightSyncedTts` (voice-chat TTS helper, not a chime
     provider — do not register it in `pet/tts/__init__.py`). `GptSovitsLocalTts` uses
     `read1` so streaming chunks play as they arrive, and active TTS streams are closed
-    on barge-in / cancel / stop.
+    on barge-in / cancel / stop. Owned GPT-SoVITS processes spawned by
+    `GptSovitsServiceManager` run with `CUDAGraph=0` (CUDA graph capture failures on
+    Blackwell poison `CUDACachingAllocator` via `captures_underway` and turn into silent
+    chunks + `IncompleteRead`) and write server stdout/stderr to `voice-tts-server.log`
+    next to the state file (never `DEVNULL` for the default spawn). GPT-SoVITS's error
+    branch yields a 1-second all-zero PCM block before dropping chunked connections:
+    non-stream `pet/tts/gpt_sovits.py::synth` rejects all-zero WAVs (one retry, never
+    writes/caches them), and `GptSovitsLocalTts` holds back leading all-zero PCM (≤1s)
+    and raises Chinese `TtsUnavailable` (never raw `IncompleteRead`) if the stream
+    aborts before real audio; intentional `TtsStream.close()` ends iteration silently.
   - `resolve_llm_provider` passes the chat `web_search` settings onto the voice
     `ProviderConfig`. Mic turns inject `<time_context>` (current local time/weekday/
     timezone and elapsed since last `created_at`) into the latest rendered user

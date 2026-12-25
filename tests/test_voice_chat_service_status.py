@@ -406,18 +406,19 @@ def _section_titled(domain, title):
     return None
 
 
-def test_model_api_tts_section_mounts_status_banner_at_top(tmp_path, monkeypatch):
+def test_voice_chat_domain_tts_section_mounts_status_banner_at_top(tmp_path, monkeypatch):
+    """语音合成已迁到「语音对话」域：合成小节顶部挂本地合成服务状态条与识别状态条。"""
     monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
     dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="gpt_sovits"))
     page_widget = _patched_page(monkeypatch, dialog.config)
     dialog.voice_chat_page = page_widget
     try:
-        domain = settings_model_api.build_domain(dialog, _claim_for(dialog))
+        domain = domain_mod.build_domain(dialog, _claim_for(dialog))
         assert domain is not None
         tts_section = _section_titled(domain, "语音合成")
         assert tts_section is not None
         banner = tts_section.findChild(domain_mod.ServiceStatusBanner)
-        assert banner is not None, "模型与 API 语音合成小节顶部必须有本地合成服务状态条"
+        assert banner is not None, "语音对话 · 语音合成小节顶部必须有本地合成服务状态条"
         assert not banner.isHidden()
         assert tts_section.layout().indexOf(banner) < tts_section.layout().indexOf(tts_section.card)
         assert tts_section.isAncestorOf(banner)
@@ -437,7 +438,7 @@ def test_cloud_backend_tts_section_keeps_status_banner_hidden(tmp_path, monkeypa
     page_widget = _patched_page(monkeypatch, dialog.config)
     dialog.voice_chat_page = page_widget
     try:
-        domain = settings_model_api.build_domain(dialog, _claim_for(dialog))
+        domain = domain_mod.build_domain(dialog, _claim_for(dialog))
         tts_section = _section_titled(domain, "语音合成")
         banner = tts_section.findChild(domain_mod.ServiceStatusBanner)
         assert banner is not None
@@ -462,7 +463,7 @@ def test_status_banner_follows_backend_switch_without_rebuild(tmp_path, monkeypa
     page_widget = _patched_page(monkeypatch, dialog.config)
     dialog.voice_chat_page = page_widget
     try:
-        domain = settings_model_api.build_domain(dialog, _claim_for(dialog))
+        domain = domain_mod.build_domain(dialog, _claim_for(dialog))
         banner = domain.findChild(domain_mod.ServiceStatusBanner)
         assert banner is not None and banner.isHidden()
         page_widget.tts_backend_select.setCurrentData("gpt_sovits")
@@ -477,26 +478,39 @@ def test_status_banner_follows_backend_switch_without_rebuild(tmp_path, monkeypa
         dialog.close()
 
 
-def test_voice_chat_domain_no_longer_mounts_status_banner(tmp_path, monkeypatch):
+def test_voice_chat_domain_mounts_sections_and_keeps_compat_attr(tmp_path, monkeypatch):
+    """兼容属性 status_banner 保留为 None；状态条实际挂在语音合成小节里。"""
     monkeypatch.setattr(domain_mod, "is_active", lambda fid: True)
     dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="gpt_sovits"))
+    page_widget = _patched_page(monkeypatch, dialog.config)
+    dialog.voice_chat_page = page_widget
     try:
-        page = domain_mod.build_domain(dialog)
+        page = domain_mod.build_domain(dialog, _claim_for(dialog))
         try:
-            assert page.findChild(domain_mod.ServiceStatusBanner) is None
             assert page.status_banner is None
+            assert page.tts_section is not None
+            assert page.asr_section is not None
+            assert page.findChild(domain_mod.ServiceStatusBanner) is not None
         finally:
             page.close()
     finally:
+        page_widget.close()
         dialog.close()
 
 
 def test_no_voice_chat_page_omits_voice_sections(tmp_path, monkeypatch):
-    """没有语音对话页（语音与语音对话都未激活）时，模型与 API 不挂识别/合成小节。"""
+    """没有 AI 页时「模型与 API」域不构造（侧栏隐藏）；没有语音对话页时不挂识别/合成。"""
     dialog = _FakeDialog(voice_chat_config(voice_chat_tts_backend="gpt_sovits"))
     dialog.voice_chat_page = None
     try:
         assert settings_model_api.build_domain(dialog, _claim_for(dialog)) is None
+        monkeypatch.setattr(domain_mod, "is_active", lambda fid: False)
+        page = domain_mod.build_domain(dialog, _claim_for(dialog))
+        try:
+            assert page.tts_section is None
+            assert page.asr_section is None
+        finally:
+            page.close()
     finally:
         dialog.close()
 

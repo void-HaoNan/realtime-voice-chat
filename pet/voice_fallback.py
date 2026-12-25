@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 LOCAL_ASR_BACKEND = "qwen3"
@@ -56,6 +57,30 @@ _FAILURE_REASON_HINTS = (
     "失败", "错误", "异常", "超时", "占用", "拒绝", "无法", "未能",
     "崩溃", "退出", "error", "failed", "fail", "timeout", "exception",
 )
+
+#: 显存不足类原因码（GPU 门/回退提示据此换更易懂的文案与标题）
+VRAM_REASON_CODES = frozenset({"free_vram_low", "total_vram_low"})
+
+_VRAM_DETAIL_RE = re.compile(r"（实测(空闲|总显存)\s*(\d+)\s*MiB）")
+
+
+def is_vram_shortage(reason_code: str = "", detail: str = "") -> bool:
+    """是否属于显存不足类提示（原因码或详情文本命中）。"""
+    return str(reason_code or "") in VRAM_REASON_CODES or "显存不足" in str(detail or "")
+
+
+def _friendly_vram_detail(detail: str) -> str:
+    """把「（实测空闲 4210 MiB）」换成更直观的 GB 表达，保留前面不足阈值原样。"""
+    def _to_gb(match):
+        kind, raw = match.group(1), match.group(2)
+        try:
+            gib = float(raw) / 1024.0
+        except (TypeError, ValueError):
+            return match.group(0)
+        label = "当前可用约" if kind == "空闲" else "当前显卡约"
+        return f"（{label} {gib:.1f}GB）"
+
+    return _VRAM_DETAIL_RE.sub(_to_gb, str(detail or ""))
 
 
 @dataclass(frozen=True)
@@ -212,17 +237,29 @@ def _error_candidate(kind: str, error_text: str, backend: str):
     }
 
 
-def _compose_user_message(by_kind: dict, kinds: tuple[str, ...]) -> str:
+def _compose_user_message(by_kind: dict, kinds: tuple[str, ...], *,
+                          vram_shortage: bool = False) -> str:
     asr_detail = by_kind.get(KIND_ASR, {}).get("detail", "")
     tts_detail = by_kind.get(KIND_TTS, {}).get("detail", "")
+    if vram_shortage:
+        asr_detail = _friendly_vram_detail(asr_detail)
+        tts_detail = _friendly_vram_detail(tts_detail)
     if kinds == (KIND_ASR, KIND_TTS) and asr_detail and asr_detail == tts_detail:
         body = f"本地语音识别与本地语音合成不可用：{asr_detail}"
     else:
         lines = []
         for kind in kinds:
             label = "本地语音识别" if kind == KIND_ASR else "本地语音合成"
-            lines.append(f"{label}不可用：{by_kind[kind]['detail']}")
+            detail = asr_detail if kind == KIND_ASR else tts_detail
+            lines.append(f"{label}不可用：{detail}")
         body = "\n".join(lines)
+    if vram_shortage:
+        return (
+            f"{body}\n\n"
+            "通常是游戏、浏览器或剪辑软件占用了显卡。"
+            "关闭部分占用显卡的程序后，点「重试本地」即可；"
+            "也可以先切到豆包云继续使用语音。"
+        )
     return f"{body}\n\n是否切换到豆包云，或重试本地语音服务？"
 
 
@@ -323,12 +360,16 @@ def collect_local_fallback_candidates(
 
     previous_asr = asr_backend or CLOUD_BACKEND
     previous_tts = tts_backend or CLOUD_BACKEND
+    vram_shortage = any(is_vram_shortage(code) for code in reason_codes) or any(
+        is_vram_shortage("", by_kind[kind]["detail"]) for kind in kinds
+    )
     return FallbackPrompt(
         kinds=kinds,
         affected=kinds,
         reason_code=reason_codes[0] if reason_codes else "",
         reasons=tuple(reason_codes),
-        user_message=_compose_user_message(by_kind, kinds),
+        user_message=_compose_user_message(
+            by_kind, kinds, vram_shortage=vram_shortage),
         previous_asr_backend=previous_asr,
         previous_tts_backend=previous_tts,
     )

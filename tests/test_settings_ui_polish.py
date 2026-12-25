@@ -137,7 +137,7 @@ def test_save_button_shows_unsaved_dot(tmp_path, monkeypatch):
         _app().processEvents()
 
 
-def test_form_control_column_is_fixed_width_left_aligned():
+def test_non_switch_control_slot_width_and_right_edges_aligned():
     app = _app()
     host = QWidget()
     host.resize(620, 240)
@@ -153,10 +153,115 @@ def test_form_control_column_is_fixed_width_left_aligned():
     host.show()
     app.processEvents()
     try:
-        x_narrow = row_narrow.control.mapTo(row_narrow, QPoint(0, 0)).x()
-        x_wide = row_wide.control.mapTo(row_wide, QPoint(0, 0)).x()
-        assert x_narrow == x_wide, (x_narrow, x_wide)
+        r_narrow = row_narrow.control.mapTo(row_narrow, QPoint(0, 0)).x() + narrow.width()
+        r_wide = row_wide.control.mapTo(row_wide, QPoint(0, 0)).x() + wide.width()
+        assert r_narrow == r_wide, (r_narrow, r_wide)
+        assert r_narrow == row_narrow.width() - 16, (r_narrow, row_narrow.width())
         assert row_narrow._control_slot.width() == row_wide._control_slot.width() == 220
+    finally:
+        host.close()
+        host.deleteLater()
+        app.processEvents()
+
+
+def test_all_inline_controls_and_help_badges_align_across_types():
+    """开关、数字框、下拉框、按钮、复合框的右缘对齐；? 紧随标题且不随改回默认漂移。"""
+    from PySide6.QtWidgets import QPushButton
+    from pet.settings_widgets import BrowserSpinBox, ToggleSwitch
+
+    app = _app()
+    host = QWidget()
+    host.resize(800, 420)
+    layout = QVBoxLayout(host)
+
+    def action_box():
+        from PySide6.QtWidgets import QHBoxLayout
+
+        box = QWidget(host)
+        h = QHBoxLayout(box)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(8)
+        h.addStretch(1)
+        h.addWidget(QPushButton("清空对话记忆", box))
+        return box
+
+    select = ModernSelect(host, width=280)
+    select.addItem("系统默认（跟随 Windows）", -1)
+    rows = [
+        SettingRow("align_switch", "相同标题", "说明", ToggleSwitch(host), parent=host),
+        SettingRow("align_spin", "相同标题", "说明", BrowserSpinBox(host), parent=host),
+        SettingRow("align_select", "相同标题", "说明", select, parent=host),
+        SettingRow("align_btn_box", "相同标题", "说明", action_box(), parent=host),
+    ]
+    for r in rows:
+        layout.addWidget(r)
+    host.show()
+    app.processEvents()
+    try:
+        right_edges = []
+        help_xs = []
+        for r in rows:
+            pos = r.control.mapTo(r, QPoint(0, 0))
+            right_edges.append(pos.x() + r.control.width())
+            help_xs.append(r.help_button.mapTo(r, QPoint(0, 0)).x())
+            assert r.property("responsiveStacked") is False
+        assert len(set(right_edges)) == 1, right_edges
+        assert right_edges[0] == rows[0].width() - 16, (right_edges[0], rows[0].width())
+        assert len(set(help_xs)) == 1, help_xs
+
+        # 改动标记与「改回默认」出现后，标题与 ? 的位置一动不动
+        label_x_before = rows[0].label.mapTo(rows[0], QPoint(0, 0)).x()
+        for r in rows:
+            r.set_default_state("默认值", can_reset=True)
+        app.processEvents()
+        assert rows[0].label.mapTo(rows[0], QPoint(0, 0)).x() == label_x_before
+        for r, before_x in zip(rows, help_xs):
+            assert r.help_button.mapTo(r, QPoint(0, 0)).x() == before_x
+
+        # ? 紧随标题文字右侧（单行时不被 stretch 推到远处）
+        label_right = rows[0].label.mapTo(rows[0], QPoint(0, 0)).x() + rows[0].label.width()
+        help_left = rows[0].help_button.mapTo(rows[0], QPoint(0, 0)).x()
+        assert 0 <= help_left - label_right <= 10, (help_left, label_right)
+    finally:
+        host.close()
+        host.deleteLater()
+        app.processEvents()
+
+
+def test_voice_chat_behavior_rows_controls_align_in_compact_width(tmp_path):
+    """用户截图场景（约 535px 卡片宽）：语音对话行为行控件右缘全部对齐。"""
+    from pet.config import Config
+    from pet.voice_chat.settings_page import VoiceChatSettingsPage
+
+    app = _app()
+    page = VoiceChatSettingsPage(Config(str(tmp_path)))
+    host = QWidget()
+    host.resize(560, 700)
+    layout = QVBoxLayout(host)
+    widgets = page.behavior_widgets()
+    visible_rows = []
+    for w in widgets:
+        layout.addWidget(w)
+        if isinstance(w, SettingRow):
+            visible_rows.append(w)
+    host.show()
+    app.processEvents()
+    try:
+        inline_rows = [
+            r for r in visible_rows
+            if not r.property("responsiveStacked") and r.isVisible()
+        ]
+        assert len(inline_rows) >= 8
+        right_edges = {
+            r.control.mapTo(r, QPoint(0, 0)).x() + r.control.width()
+            for r in inline_rows
+        }
+        assert len(right_edges) == 1, sorted(right_edges)
+        # 清空对话记忆行内的按钮本身也贴右缘
+        clear_row = page.rows["voice_chat_clear_context"]
+        btn_right = (page.clear_context_btn.mapTo(clear_row, QPoint(0, 0)).x()
+                     + page.clear_context_btn.width())
+        assert btn_right == clear_row.width() - 16, (btn_right, clear_row.width())
     finally:
         host.close()
         host.deleteLater()

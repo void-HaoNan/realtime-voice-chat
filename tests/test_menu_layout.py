@@ -1752,7 +1752,8 @@ def test_settings_domains_use_semantic_sidebar_icons():
     """侧栏域清单是外部契约（深链、搜索跳域、截图脚本都按名称/索引依赖）。
 
     2026-12-17：新增「语音对话」独立域，紧随「语音」（用户指令：一步直达）。
-    图标沿用 ``chat``（它自己的域页是一张语音对话卡，没有专门的麦克风画法）。
+    2026-12-25：统一各域图标语义（功能=四宫格、模型=芯片、记忆=笔记本、语音对话=麦克风、
+    插件=插头），不再多个域共用 chat/template。
     """
     from pet.modern_settings_dialog import SETTINGS_DOMAIN_NAV
 
@@ -1761,15 +1762,15 @@ def test_settings_domains_use_semantic_sidebar_icons():
         ("桌宠", "pet"),
         ("互动", "interaction"),
         ("菜单", "application"),
-        ("功能", "template"),
+        ("功能", "modules"),
         ("AI 与对话", "chat"),
-        ("模型与 API", "chat"),
-        ("记忆", "chat"),
+        ("模型与 API", "chip"),
+        ("记忆", "memory"),
         ("自动化与联动", "automation"),
         ("语音", "sound"),
-        ("语音对话", "chat"),
+        ("语音对话", "mic"),
         ("文件识别", "file"),
-        ("插件", "template"),
+        ("插件", "plugin"),
         ("更新", "update"),
     )
 

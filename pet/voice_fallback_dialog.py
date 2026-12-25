@@ -25,6 +25,9 @@ from PySide6.QtWidgets import (
 log = logging.getLogger(__name__)
 
 DIALOG_TITLE = "本地语音服务不可用"
+VRAM_DIALOG_TITLE = "显存不足，本地语音服务暂不可用"
+
+_VRAM_REASON_CODES = frozenset({"free_vram_low", "total_vram_low"})
 
 _DIALOG_QSS = """
 QDialog#voiceFallbackDialog {
@@ -80,6 +83,24 @@ def _prompt_message(prompt) -> str:
         if text is None:
             text = prompt if isinstance(prompt, str) else ""
     return str(text or "").strip()
+
+
+def _is_vram_prompt(prompt) -> bool:
+    """显存不足类回退提示：标题直接点明原因，而不是泛泛的「服务不可用」。"""
+    if isinstance(prompt, dict):
+        codes = list(prompt.get("reasons") or ()) + [prompt.get("reason_code") or ""]
+        text = prompt.get("user_message") or prompt.get("message") or ""
+    else:
+        codes = list(getattr(prompt, "reasons", ()) or ()) + [
+            getattr(prompt, "reason_code", "") or ""]
+        text = getattr(prompt, "user_message", "") or ""
+    if any(str(code) in _VRAM_REASON_CODES for code in codes):
+        return True
+    return "显存不足" in str(text or "")
+
+
+def _dialog_title(prompt) -> str:
+    return VRAM_DIALOG_TITLE if _is_vram_prompt(prompt) else DIALOG_TITLE
 
 
 class VoiceFallbackDialog(QDialog):
@@ -197,6 +218,12 @@ class VoiceFallbackDialog(QDialog):
 
     def update_prompt(self, prompt):
         self.prompt = prompt
+        title = _dialog_title(prompt)
+        self.setWindowTitle(title)
+        try:
+            self.title_label.setText(title)
+        except Exception:
+            pass
         message = _prompt_message(prompt) or (
             "本地语音服务当前不可用。是否切换到豆包云，或重试本地语音服务？")
         self.message_label.setText(message)

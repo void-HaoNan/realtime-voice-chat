@@ -12,6 +12,7 @@ audio 事件逐片 base64 PCM（2026-12-17 实测，详见 ``DoubaoCloudTts``）
 from __future__ import annotations
 
 import base64
+import http.client
 import ipaddress
 import json
 import struct
@@ -84,6 +85,10 @@ class TtsStream:
         self._closed = False
         self._chunks_closed = False
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def __iter__(self):
         return iter(self._chunks)
 
@@ -120,7 +125,8 @@ class GptSovitsLocalTts:
                  ref_audio: str = "", prompt_text: str = "",
                  text_lang: str = "zh", prompt_lang: str = "zh",
                  speed_factor: float = 1.0, timeout: float = 120.0,
-                 split_method: str = "cut5", fragment_interval: float = 0.15):
+                 split_method: str = "cut5", fragment_interval: float = 0.15,
+                 streaming_mode: int = 2):
         self._url = url.rstrip("/")
         self._ref_audio = ref_audio
         self._prompt_text = prompt_text
@@ -131,6 +137,10 @@ class GptSovitsLocalTts:
         # cut5=标点级切分：首块延迟实测 1208→669ms（2026-12-17 矩阵，长句）
         self._split_method = split_method
         self._fragment_interval = fragment_interval
+        # api_v2 把 bool True 当成 mode 1（`True == 1` → 分段返回）：要等整句合成
+        # 完才回第一包。int 2 = 块级流式（首包实测 0.12–0.41s，mode 1 在 GPU 忙时
+        # 1.3–3.9s），质量中等；int 3 更快但质量更低。默认用 2。
+        self._streaming_mode = streaming_mode
 
     def availability(self) -> str:
         if not self._ref_audio:
@@ -159,7 +169,7 @@ class GptSovitsLocalTts:
             "prompt_text": plan.get("prompt_text", self._prompt_text),
             "prompt_lang": plan.get("prompt_lang", self._prompt_lang),
             "media_type": "wav",
-            "streaming_mode": True,
+            "streaming_mode": plan.get("streaming_mode", self._streaming_mode),
             "speed_factor": plan.get("speed_factor", self._speed),
             "text_split_method": plan.get("split_method", self._split_method),
             "batch_size": 1,
@@ -176,7 +186,15 @@ class GptSovitsLocalTts:
             resp = _open_url(req, self._timeout)
         except (urllib.error.URLError, OSError) as exc:
             raise TtsUnavailable(f"GPT-SoVITS 连接失败：{exc}") from exc
-        header = resp.read(44)
+        try:
+            header = resp.read(44)
+        except Exception as exc:
+            resp.close()
+            raise TtsUnavailable(f"GPT-SoVITS 响应读取失败：{type(exc).__name__}") from exc
+        if len(header) < 44:
+            resp.close()
+            raise TtsUnavailable(
+                f"GPT-SoVITS 响应不完整（仅收到 {len(header)} 字节 WAV 头）")
         try:
             fmt = parse_wav_header(header)
         except ValueError as exc:
@@ -184,20 +202,61 @@ class GptSovitsLocalTts:
             raise TtsUnavailable(f"GPT-SoVITS 响应非 WAV：{exc}") from exc
 
         def _chunks():
+            # GPT-SoVITS 推理异常时，服务端会先发一段 1 秒全零 PCM（np.zeros(16000)）
+            # 再抛异常断开 chunked 流。前导纯零块先扣留（最多 1 秒），若随后异常断流
+            # 则整段丢弃并抛可读 TtsUnavailable，绝不把「失败静音」播给用户或触发上屏。
+            pending_silence: list[bytes] = []
+            pending_bytes = 0
+            max_hold_bytes = max(1, fmt.sample_rate * fmt.channels * (fmt.bits // 8))
+            emitted = False
             try:
                 read = getattr(resp, "read1", None)
                 if not callable(read):
                     read = resp.read
-                while True:
-                    # read1 返回当前可读块即走（read(65536) 会攒满 64KB 才返回）
-                    buf = read(16384)
+                while not stream.closed:
+                    try:
+                        # read1 返回当前可读块即走（read(65536) 会攒满 64KB 才返回）
+                        buf = read(16384)
+                    except (http.client.HTTPException, OSError, ValueError) as exc:
+                        if stream.closed:
+                            return
+                        raise TtsUnavailable(
+                            "GPT-SoVITS 语音流中断（本地服务推理异常或连接提前断开），"
+                            "请重试或检查本地合成服务"
+                        ) from exc
                     if not buf:
+                        for held in pending_silence:
+                            if stream.closed:
+                                return
+                            yield held
+                        pending_silence.clear()
                         break
+                    if not emitted and not any(buf):
+                        pending_silence.append(buf)
+                        pending_bytes += len(buf)
+                        if pending_bytes <= max_hold_bytes:
+                            continue
+                        for held in pending_silence:
+                            if stream.closed:
+                                return
+                            yield held
+                        pending_silence.clear()
+                        emitted = True
+                        continue
+                    for held in pending_silence:
+                        if stream.closed:
+                            return
+                        yield held
+                    pending_silence.clear()
+                    emitted = True
+                    if stream.closed:
+                        return
                     yield buf
             finally:
                 resp.close()
 
-        return TtsStream(fmt, _chunks(), closer=resp.close)
+        stream = TtsStream(fmt, _chunks(), closer=resp.close)
+        return stream
 
 
 class DoubaoCloudTts:
@@ -258,6 +317,8 @@ class DoubaoCloudTts:
         def _chunks():
             try:
                 for raw in resp:
+                    if stream.closed:
+                        return
                     line = raw.decode("utf-8", "replace").strip()
                     if not line:
                         continue
@@ -272,7 +333,15 @@ class DoubaoCloudTts:
                         yield base64.b64decode(evt["audio"])
                     if kind == "final":
                         break
+            except TtsUnavailable:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 主动关流静默，其余包装为 TTS 错误
+                if stream.closed:
+                    return
+                raise TtsUnavailable(
+                    f"豆包 TTS 流中断（{type(exc).__name__}），请稍后重试") from exc
             finally:
                 resp.close()
 
-        return TtsStream(StreamFormat(sample_rate=rate), _chunks(), closer=resp.close)
+        stream = TtsStream(StreamFormat(sample_rate=rate), _chunks(), closer=resp.close)
+        return stream

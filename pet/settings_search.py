@@ -89,7 +89,7 @@ ROW_ALIASES: dict[str, tuple[str, ...]] = {
     "记忆导出": ("chat_memory_manage",),
     "记忆导入": ("chat_memory_manage",),
     "记忆归档": ("chat_memory_manage",),
-    # 2026-12-19 Step 3：语音服务包（本地 ASR/TTS）在「模型与 API」的识别/合成小节里，
+    # 2026-12-19 Step 3：语音服务包（本地 ASR/TTS）在「语音对话」的识别/合成小节里，
     # 行文案写的是「识别引擎 / 合成引擎」，用户会搜「语音包 / 本地模型 / 引擎名」。
     "语音包": ("voice_chat_asr_backend", "voice_chat_tts_backend"),
     "本地语音包": ("voice_chat_asr_backend", "voice_chat_tts_backend"),

@@ -274,8 +274,9 @@ class _AiSettingsPage(QWidget):
         self.clear_vision_key_btn.clicked.connect(self._on_clear_vision_key)
         self.vision_key_box = _key_input_box(
             self.vision_key, self.clear_vision_key_btn, self)
-        # 场景扮演（每宠键）：人设决定「它是谁」，场景卡决定「在哪演」，两组互独立。
-        # 真值走 config.get/set 的每宠路由，不塞进 chat 全局段。
+        # 场景（每宠键，聊天与语音对话共用的唯一场景入口）：人设决定「它是谁」，
+        # 场景卡决定「在哪演」，两组互独立。真值走 config.get/set 的每宠路由，
+        # 不塞进 chat 全局段。
         self.roleplay_enabled = ToggleSwitch()
         self.roleplay_enabled.setChecked(bool(config.get("roleplay_enabled", False)))
         self._roleplay_scene = str(config.get("roleplay_scene") or "")
@@ -399,17 +400,17 @@ class _AiSettingsPage(QWidget):
                 self.prompt, stacked=True,
             ),
         ], self))
-        root.addWidget(SettingsSection("场景扮演", [
+        root.addWidget(SettingsSection("场景", [
             SettingRow(
                 "roleplay_enabled", "场景扮演",
                 "开启后 AI 会演这个场景：动作 + 台词，并且自己带出环境细节、在场其他人的动静和"
                 "场景推进，不再只是你一句我一句。场景卡约定在哪演、现场有谁；人设决定它是谁，"
-                "两组互不影响。",
+                "两组互不影响。聊天和语音对话共用这张场景卡（语音仍按语音规则回应）。",
                 self.roleplay_enabled,
             ),
             SettingRow(
                 "roleplay_scene", "场景卡",
-                "留空则只开启扮演格式，不约束设定。",
+                "留空则只开启扮演格式，不约束设定；聊天和语音对话共用这一张卡。",
                 self.roleplay_scene_btn,
             ),
         ], self))
@@ -1548,7 +1549,7 @@ class RoleplaySceneDialog(QDialog):
 
         intro = QLabel(
             "场景卡决定「在哪演」，人设决定「它是谁」，两组互不影响。"
-            "留空则只开启扮演格式，不约束设定。",
+            "聊天和语音对话共用这一张卡；留空则只开启扮演格式，不约束设定。",
             self,
         )
         intro.setWordWrap(True)

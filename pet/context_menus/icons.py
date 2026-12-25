@@ -535,6 +535,40 @@ def vector_menu_icon(menu: QMenu, name: str, size: int | None = None) -> QIcon:
         painter.drawPath(path)
         painter.drawArc(QRectF(10.0, 5.5, 4.0, 5.0), -60 * 16, 120 * 16)
         painter.drawArc(QRectF(9.0, 3.5, 7.0, 9.0), -60 * 16, 120 * 16)
+    elif name == "mic":
+        # 麦克风：胶囊 + U 形支架 + 底座（「语音对话」域；16 单位单色描边）
+        painter.drawRoundedRect(QRectF(5.7, 1.8, 4.6, 7.2), 2.3, 2.3)
+        painter.drawArc(QRectF(3.4, 4.6, 9.2, 7.2), 200 * 16, 140 * 16)
+        painter.drawLine(QPointF(8.0, 11.8), QPointF(8.0, 14.2))
+        painter.drawLine(QPointF(5.4, 14.2), QPointF(10.6, 14.2))
+    elif name == "chip":
+        # 芯片：方形核心 + 四周引脚（「模型与 API」域）
+        painter.drawRoundedRect(QRectF(4.2, 4.2, 7.6, 7.6), 1.3, 1.3)
+        painter.drawRoundedRect(QRectF(6.4, 6.4, 3.2, 3.2), 0.6, 0.6)
+        for offset in (6.2, 8.0, 9.8):
+            painter.drawLine(QPointF(offset, 1.6), QPointF(offset, 4.2))
+            painter.drawLine(QPointF(offset, 11.8), QPointF(offset, 14.4))
+            painter.drawLine(QPointF(1.6, offset), QPointF(4.2, offset))
+            painter.drawLine(QPointF(11.8, offset), QPointF(14.4, offset))
+    elif name in {"memory", "book"}:
+        # 记忆：笔记本 + 书脊 + 两行条目（「记忆」域）
+        painter.drawRoundedRect(QRectF(2.4, 1.8, 11.2, 12.4), 1.4, 1.4)
+        painter.drawLine(QPointF(5.4, 2.0), QPointF(5.4, 14.0))
+        painter.drawLine(QPointF(7.6, 5.2), QPointF(11.2, 5.2))
+        painter.drawLine(QPointF(7.6, 8.0), QPointF(11.2, 8.0))
+        painter.drawLine(QPointF(7.6, 10.8), QPointF(9.8, 10.8))
+    elif name == "modules":
+        # 功能模块：四宫格圆角块（「功能」域；与 application 的四点区分开）
+        for x in (2.2, 8.5):
+            for y in (2.2, 8.5):
+                painter.drawRoundedRect(QRectF(x, y, 5.3, 5.3), 1.2, 1.2)
+    elif name == "plugin":
+        # 插件：插头（两脚 + 插头体 + 线缆），与「功能」四宫格区分
+        painter.drawLine(QPointF(6.0, 1.8), QPointF(6.0, 4.4))
+        painter.drawLine(QPointF(10.0, 1.8), QPointF(10.0, 4.4))
+        painter.drawRoundedRect(QRectF(4.2, 4.4, 7.6, 5.0), 1.6, 1.6)
+        painter.drawLine(QPointF(8.0, 9.4), QPointF(8.0, 12.2))
+        painter.drawLine(QPointF(8.0, 12.2), QPointF(11.8, 12.2))
     elif name == "exit":
         painter.drawLine(QPointF(3.0, 3.0), QPointF(13.0, 13.0)); painter.drawLine(QPointF(13.0, 3.0), QPointF(3.0, 13.0))
     else:

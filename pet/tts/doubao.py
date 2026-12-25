@@ -14,7 +14,7 @@ body: {"user":{"uid":…},"req_params":{"text":…,"speaker":"<2.0 音色>",
 `55000000`＝音色与 resource 不匹配（2.0 音色名字里带 `uranus`）。
 
 「API Key」与语音对话共用同一把（钥匙串 ref ``voice_chat/doubao_key``），在
-「模型与 API → 语音合成」里配置（火山控制台「豆包语音 → API Key 管理」生成的那串 UUID）。
+「语音对话 → 语音合成」里配置（火山控制台「豆包语音 → API Key 管理」生成的那串 UUID）。
 上面这些（接口地址、资源号、错误码、控制台路径）只留在这里：设置页只写人话，
 技术细节一律不上界面（机主原话：「现在语音界面的各种信息太复杂了」）。
 
@@ -45,11 +45,11 @@ LABEL = "豆包语音 2.0（与语音对话共用 Key）"
 ENDPOINT = "https://openspeech.bytedance.com/api/v3/tts/unidirectional/sse"
 RESOURCE_ID = "seed-tts-2.0"
 SAMPLE_RATE = 24000
-#: 与语音对话共用同一把豆包 Key（「模型与 API → 语音合成」）
+#: 与语音对话共用同一把豆包 Key（「语音对话 → 语音合成」）
 SECRET_REF = "voice_chat/doubao_key"
 AVAILABILITY_CODE = "doubao_key_missing"
 MISSING_MESSAGE = (
-    "豆包的 API Key 没配：在「模型与 API → 语音合成」里配置（与语音对话共用，"
+    "豆包的 API Key 没配：在「语音对话 → 语音合成」里配置（与语音对话共用，"
     "只存系统钥匙串，不写进配置文件）。"
 )
 TIMEOUT_S = 60
@@ -73,7 +73,7 @@ class DoubaoTtsProvider(TtsProvider):
     fields = (
         TtsField(
             "api_key", "voice_chat_doubao_key", "API Key",
-            "在「模型与 API → 语音合成」配置",
+            "在「语音对话 → 语音合成」配置",
             kind="secret", default="", secret_ref=SECRET_REF,
         ),
     )

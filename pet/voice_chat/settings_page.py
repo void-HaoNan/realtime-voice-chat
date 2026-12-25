@@ -10,6 +10,12 @@
     voice_chat_input_device / _output_device
     voice_chat_endpoint_short_ms / _endpoint_long_ms / _endpoint_rms
     voice_chat_context_turns / _context_chars
+    voice_chat_wake_word_enabled / _wake_word / _scene_assist_enabled
+    voice_chat_style_prompt（语音口语风格提示词，可编辑）
+
+场景设定（在哪演、身边有谁）统一由「AI 与对话 → 场景」的场景卡承载，聊天与语音
+共用同一份；旧版 ``voice_chat_scene_prompt`` 已下线（不再有界面入口），仅在没有
+场景卡时由语音工厂作为旧配置兼容回退读取。
 
 云密钥不进 config：走 ``pet.tts_secrets``（secret_ref ``voice_chat/doubao_key``，钥匙串
 service ``dsh-pet-standalone``）。输入框只做一次性投递，保存后立即清空、从不回显已存的
@@ -19,8 +25,8 @@ service ``dsh-pet-standalone``）。输入框只做一次性投递，保存后�
 行为键（由「语音对话」域调用）；``apply_asr_to_config()`` 写识别服务键（归语音对话模块，
 仅其激活时由对话框写回）；``apply_tts_to_config()`` 写合成服务键与豆包密钥（语音报时与
 语音对话共享，页面存在即写回）；``apply_to_config()`` 只写行为键。
-人设提示词与模型 API Key 分别归「AI 与对话 · 人设」和「模型与 API · 对话模型」，本页
-不再有重复入口。
+人设提示词与模型 API Key 分别归「AI 与对话 · 人设」和「模型与 API · 对话模型」，
+场景卡归「AI 与对话 · 场景」，本页不再有重复入口。
 
 设备枚举：输入走 ``mic.MicSource.devices()``（winmm waveIn）；输出走
 ``sound_winmm.default_api().output_devices()``（winmm waveOutGetCapsW）。
@@ -59,6 +65,7 @@ from realtime_voice_chat.language_options import (
     tts_language_hint,
     tts_language_options,
 )
+from realtime_voice_chat.service import VOICE_STYLE_SUFFIX
 
 from .. import tts_secrets
 from ..settings_widgets import (
@@ -250,6 +257,18 @@ class VoiceChatSettingsPage(QWidget):
         self.enabled_check = ToggleSwitch(self)
         self.interrupt_check = ToggleSwitch(self)
         self.bubble_check = ToggleSwitch(self)
+        # ---- 唤醒与旁听（语音场景理解，2026-12-25）----
+        self.wake_enabled_check = ToggleSwitch(self)
+        self.wake_enabled_check.toggled.connect(self._refresh_dependencies)
+        self.wake_word_edit = QLineEdit(self)
+        self.wake_word_edit.setPlaceholderText("留空使用桌宠名字")
+        self.scene_assist_check = ToggleSwitch(self)
+        # ---- 语音风格（2026-12-25 用户指令：写入人设/系统提示词的内容都要可编辑；
+        # 2026-12-26 收口：场景设定统一归「AI 与对话 → 场景」的场景卡，本页只留口语风格）----
+        self.style_prompt_edit = QPlainTextEdit(self)
+        self.style_prompt_edit.setMinimumSize(320, 80)
+        self.style_prompt_edit.setMaximumHeight(160)
+        self.style_prompt_edit.setPlaceholderText("留空使用内置的语音口语风格")
         self.clear_context_btn = QPushButton("清空对话记忆", self)
         self.clear_context_btn.setObjectName("voiceChatClearContext")
         self.clear_context_btn.setToolTip("清空已保存的语音对话上下文（正在运行的语音对话会立即同步）")
@@ -261,8 +280,9 @@ class VoiceChatSettingsPage(QWidget):
         clear_context_layout = QHBoxLayout(clear_context_box)
         clear_context_layout.setContentsMargins(0, 0, 0, 0)
         clear_context_layout.setSpacing(8)
-        clear_context_layout.addWidget(self.clear_context_btn)
+        # 按钮放盒尾（最右），状态文案放左侧弹性区：整行控件右对齐时按钮右缘与开关/下拉框齐平。
         clear_context_layout.addWidget(self.clear_context_status, 1)
+        clear_context_layout.addWidget(self.clear_context_btn, 0)
         self.pet_volume_spin = BrowserSpinBox(self)
         self.pet_volume_spin.setRange(0, 100)
         self.pet_volume_spin.setSuffix(" %")
@@ -400,14 +420,17 @@ class VoiceChatSettingsPage(QWidget):
         self._section("基础设置", behavior)
         for row in (
             self._row("voice_chat_enabled", "启用语音对话",
-                      "对着麦克风说话，桌宠用语音回你。", self.enabled_check),
+                      "打开后立刻生效：对着麦克风说话，桌宠用语音回你。要彻底停用整个模块"
+                      "（重启后不再加载语音服务），在「功能」页关闭「语音对话」。",
+                      self.enabled_check),
             self._row("voice_chat_interrupt_enabled", "允许插话打断",
                       "桌宠朗读时你开口，它立刻停下来听。保存后生效（正在进行的语音对话会重新接入）。",
                       self.interrupt_check),
             self._row("voice_chat_bubble_enabled", "回复气泡",
                       "朗读的同时在头顶显示文字。", self.bubble_check),
             self._row("pet_volume", "桌宠音量",
-                      "点击与碰撞音、语音对话共用的总音量；报时与朗读仍由「语音」页单独控制。",
+                      "桌宠的总音量：点击、碰撞等音效与语音对话都按这个系数缩放；"
+                      "报时与朗读在「语音」页单独调。",
                       self.pet_volume_spin),
             self._row("voice_chat_context_turns", "上下文轮数",
                       "语音对话记住最近多少轮问答；越大越连贯，也越占用生成时间。",
@@ -418,6 +441,32 @@ class VoiceChatSettingsPage(QWidget):
             self._row(VOICE_CONTEXT_CLEAR_ROW_KEY, "清空对话记忆",
                       "清空已保存的语音对话上下文；运行中的语音对话会立即同步，下次开启从空白开始。",
                       clear_context_box),
+        ):
+            self._mount(row, behavior)
+
+        self._section("唤醒与旁听", behavior)
+        for row in (
+            self._row("voice_chat_wake_word_enabled", "只叫名字才回应",
+                      "开启后，先叫它的名字才回应，没叫名字的话当没听见；关闭后说什么都会回应。",
+                      self.wake_enabled_check),
+            self._row("voice_chat_wake_word", "唤醒词",
+                      "叫这个词才唤醒；留空用桌宠当前的名字。",
+                      self.wake_word_edit),
+            self._row("voice_chat_scene_assist_enabled", "旁听时给提示",
+                      "你在跟别人或别的助手说话时，它不抢话，只在确实有用时用一句很短的话"
+                      "补充知识点或提醒；不打断你。",
+                      self.scene_assist_check),
+        ):
+            self._mount(row, behavior)
+
+        # 场景卡是聊天与语音共用的唯一场景入口，本页不再重复放场景提示词；
+        # 这里只留语音口语风格（语气/句式/长度，不与人设重复）。
+        self._section("语音风格", behavior)
+        for row in (
+            self._row("voice_chat_style_prompt", "语音口语风格",
+                      "只影响语音对话的语气、句式和长度；人设和场景卡分别在「人设」「场景」里改"
+                      "（聊天与语音共用）。可直接编辑，留空或保持默认用内置内容。",
+                      self.style_prompt_edit, stacked=True),
         ):
             self._mount(row, behavior)
 
@@ -445,7 +494,7 @@ class VoiceChatSettingsPage(QWidget):
         ):
             self._mount(row, behavior)
 
-        # ---- 模型/服务行（由「模型与 API」域认领；这里保留供独立构造/测试）----
+        # ---- 模型/服务行（由「语音对话」域认领装配；这里保留供独立构造/测试）----
         self._section("语音识别", model)
         for row in (
             self._row("voice_chat_asr_backend", "识别引擎",
@@ -666,6 +715,8 @@ class VoiceChatSettingsPage(QWidget):
             tts_language_options(tts_backend), tts_language_hint(tts_backend))
         self._set_row_visible(
             "voice_chat_doubao_key", cloud_tts or asr_backend == "doubao_cloud")
+        self._set_row_visible(
+            "voice_chat_wake_word", self.wake_enabled_check.isChecked())
         self.tts_backend_changed.emit(tts_backend)
         if asr_backend != self._last_asr_backend:
             self._last_asr_backend = asr_backend
@@ -724,6 +775,20 @@ class VoiceChatSettingsPage(QWidget):
             return "已保存"
         return "没能保存上（只在本进程内存，重启就没了）"
 
+    def _pet_display_name(self) -> str:
+        """当前桌宠显示名（唤醒词留空时的默认叫法）；取不到返回空串。"""
+        config = self.config
+        if config is None:
+            return ""
+        try:
+            char_id = str(config.get("character", "") or "").strip()
+            resolver = getattr(config, "character_display_name", None)
+            if char_id and callable(resolver):
+                return str(resolver(char_id) or char_id).strip()
+        except Exception:  # noqa: BLE001 - 测试替身/无目录时保持占位文案
+            return ""
+        return ""
+
     # ------------------------------------------------------------ 设备清单
     def _reload_device_select(
         self, select: ModernSelect, devices: list[tuple[int, str]], current: int
@@ -750,6 +815,21 @@ class VoiceChatSettingsPage(QWidget):
             clean_flag(get("voice_chat_interrupt_enabled", DEFAULT_INTERRUPT), DEFAULT_INTERRUPT))
         self.bubble_check.setChecked(
             clean_flag(get("voice_chat_bubble_enabled", DEFAULT_BUBBLE), DEFAULT_BUBBLE))
+        self.wake_enabled_check.setChecked(
+            clean_flag(get("voice_chat_wake_word_enabled", False), False))
+        self.wake_word_edit.setText(clean_text(get("voice_chat_wake_word", "")))
+        self.scene_assist_check.setChecked(
+            clean_flag(get("voice_chat_scene_assist_enabled", True), True))
+        self.style_prompt_edit.setPlainText(
+            clean_text(get("voice_chat_style_prompt", "")) or VOICE_STYLE_SUFFIX)
+        pet_name = self._pet_display_name()
+        if pet_name:
+            self.wake_word_edit.setPlaceholderText(f"留空使用桌宠名字（{pet_name}）")
+            hint = f"叫这个词才唤醒；留空用桌宠当前的名字（{pet_name}）。"
+            row = self.rows.get("voice_chat_wake_word")
+            if row is not None:
+                row.hint_label.setText(hint)
+                row.hint_label.setToolTip(hint)
         self.pet_volume_spin.setValue(
             clean_int(get("pet_volume", DEFAULT_PET_VOLUME), DEFAULT_PET_VOLUME, PET_VOLUME_RANGE))
 
@@ -883,6 +963,13 @@ class VoiceChatSettingsPage(QWidget):
         set_value("voice_chat_endpoint_rms", self.endpoint_rms_spin.value())
         set_value("voice_chat_context_turns", self.context_turns_spin.value())
         set_value("voice_chat_context_chars", self.context_chars_spin.value())
+        set_value("voice_chat_wake_word_enabled", self.wake_enabled_check.isChecked())
+        set_value("voice_chat_wake_word", self.wake_word_edit.text().strip())
+        set_value("voice_chat_scene_assist_enabled", self.scene_assist_check.isChecked())
+        # 语音口语风格：与内置默认一致时归一成空串（= 继续用内置默认，避免改名/升级后文本过期）
+        style_text = self.style_prompt_edit.toPlainText().strip()
+        set_value("voice_chat_style_prompt",
+                  "" if style_text == VOICE_STYLE_SUFFIX.strip() else style_text)
 
     # ------------------------------------------------------------ 凭据
     def _apply_secret_field(self, edit: QLineEdit, ref: str, title: str) -> None:

@@ -83,6 +83,8 @@ def make_service(**kwargs):
     chat = FakeChat()
     tts = FakeTts()
     player = RecPlayer()
+    # 本文件聚焦记忆召回注入的旧消息形状；语音场景契约由 test_voice_scene 覆盖。
+    kwargs.setdefault("scene_understanding", False)
     svc = VoiceChatService(
         chat_service=chat, provider_config=object(),
         tts=tts, player=player, asr_key="", **kwargs)

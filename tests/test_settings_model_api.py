@@ -59,7 +59,7 @@ def _row(dialog, key):
     return row
 
 
-def test_model_api_domain_sits_after_ai_and_contains_six_sections(tmp_path, monkeypatch):
+def test_model_api_domain_sits_after_ai_and_contains_four_sections(tmp_path, monkeypatch):
     dialog = _dialog(tmp_path, monkeypatch)
     try:
         labels = [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())]
@@ -80,8 +80,9 @@ def test_model_api_domain_sits_after_ai_and_contains_six_sections(tmp_path, monk
                     label = widget.findChild(QLabel, "sectionTitle")
                     if label is not None:
                         titles.append(label.text())
+        # 语音识别/语音合成已迁到「语音对话」域，模型与 API 只保留对话模型四节
         assert titles == [
-            "对话模型", "深度思考与联网", "视觉能力", "生成参数（高级）", "语音识别", "语音合成",
+            "对话模型", "深度思考与联网", "视觉能力", "生成参数（高级）",
         ]
 
         model_section = _section(dialog, "模型与 API", "对话模型")
@@ -94,22 +95,41 @@ def test_model_api_domain_sits_after_ai_and_contains_six_sections(tmp_path, monk
         generation = _section(dialog, "模型与 API", "生成参数（高级）")
         assert generation.advanced is True
         assert generation.isAncestorOf(_row(dialog, "timeout"))
+        assert page.findChild(QLabel, "asrLocalGuide") is None
+        assert page.findChild(QLabel, "ttsLocalGuide") is None
+        assert page.findChild(QWidget, "servicePackCard") is None
+    finally:
+        dialog.close()
+        _qapp().processEvents()
 
-        asr = _section(dialog, "模型与 API", "语音识别")
+
+def test_voice_chat_domain_contains_asr_and_tts_sections(tmp_path, monkeypatch):
+    """语音识别/语音合成小节迁入「语音对话」域：行、状态条、组件卡都在这里。"""
+    dialog = _dialog(tmp_path, monkeypatch)
+    try:
+        voice_page = _page(dialog, "语音对话")
+        model_page = _page(dialog, "模型与 API")
+        asr = _section(dialog, "语音对话", "语音识别")
         for key in ("voice_chat_asr_backend", "voice_chat_asr_url", "voice_chat_asr_language",
                     "voice_chat_asr_service_dir", "voice_chat_asr_autostart",
                     "voice_chat_asr_model_dir", "voice_chat_asr_device"):
-            assert asr.isAncestorOf(_row(dialog, key)), key
+            row = _row(dialog, key)
+            assert asr.isAncestorOf(row), key
+            assert voice_page.isAncestorOf(row), key
+            assert not model_page.isAncestorOf(row), key
         assert asr.findChild(QWidget, "localAsrServiceStatus") is not None
 
-        tts = _section(dialog, "模型与 API", "语音合成")
+        tts = _section(dialog, "语音对话", "语音合成")
         for key in ("voice_chat_tts_backend", "voice_chat_tts_voice", "voice_chat_tts_url",
                     "voice_chat_tts_autostart", "voice_chat_tts_service_dir",
                     "voice_chat_tts_ref_audio", "voice_chat_tts_ref_text",
                     "voice_chat_tts_language", "voice_chat_tts_model_gpt",
                     "voice_chat_tts_model_sovits", "voice_chat_hw_recommend",
                     "voice_chat_doubao_key"):
-            assert tts.isAncestorOf(_row(dialog, key)), key
+            row = _row(dialog, key)
+            assert tts.isAncestorOf(row), key
+            assert voice_page.isAncestorOf(row), key
+            assert not model_page.isAncestorOf(row), key
         from pet.settings_voice_chat_domain import ServiceStatusBanner
         from pet.voice_component_ui import VoiceComponentStatus
 
@@ -127,40 +147,47 @@ def test_model_api_domain_sits_after_ai_and_contains_six_sections(tmp_path, monk
             assert nested[0].advanced is True
             assert nested[0].card.isHidden() is True
         # 旧长段说明已移除，改由行内「?」承载短说明
-        assert page.findChild(QLabel, "asrLocalGuide") is None
-        assert page.findChild(QLabel, "ttsLocalGuide") is None
-        assert page.findChild(QWidget, "servicePackCard") is None
+        assert voice_page.findChild(QLabel, "asrLocalGuide") is None
+        assert voice_page.findChild(QLabel, "ttsLocalGuide") is None
+        assert voice_page.findChild(QWidget, "servicePackCard") is None
     finally:
         dialog.close()
         _qapp().processEvents()
 
 
-def test_voice_chat_domain_only_holds_behavior_rows(tmp_path, monkeypatch):
+def test_voice_chat_domain_holds_behavior_and_voice_service_rows(tmp_path, monkeypatch):
     dialog = _dialog(tmp_path, monkeypatch)
     try:
         voice_domain = _page(dialog, "语音对话")
         model_domain = _page(dialog, "模型与 API")
         ai_domain = _page(dialog, "AI 与对话")
         for key in ("voice_chat_enabled", "voice_chat_interrupt_enabled", "pet_volume",
-                    "voice_chat_input_device", "voice_chat_endpoint_short_ms"):
+                    "voice_chat_input_device", "voice_chat_endpoint_short_ms",
+                    "voice_chat_wake_word_enabled", "voice_chat_wake_word",
+                    "voice_chat_scene_assist_enabled"):
             row = _row(dialog, key)
             assert voice_domain.isAncestorOf(row), key
         for key in ("voice_chat_asr_backend", "voice_chat_asr_service_dir",
                     "voice_chat_tts_backend", "voice_chat_tts_url",
                     "voice_chat_doubao_key", "voice_chat_hw_recommend"):
             row = _row(dialog, key)
-            assert model_domain.isAncestorOf(row), key
-            assert not voice_domain.isAncestorOf(row), key
+            assert voice_domain.isAncestorOf(row), key
+            assert not model_domain.isAncestorOf(row), key
         # 重复入口已移除
         assert dialog.findChild(SettingRow, "settingRow_voice_chat_persona") is None
         assert dialog.findChild(SettingRow, "settingRow_voice_chat_llm_api_key") is None
+        # 场景唯一入口在 AI 域「场景」分区（场景卡），语音域不再有独立的场景提示词行
+        assert dialog.findChild(SettingRow, "settingRow_voice_chat_scene_prompt") is None
+        assert _section(dialog, "AI 与对话", "场景").isAncestorOf(
+            _row(dialog, "roleplay_enabled"))
+        assert _section(dialog, "AI 与对话", "场景").isAncestorOf(
+            _row(dialog, "roleplay_scene"))
         # 人设行在 AI 域「人设」分区
         assert _section(dialog, "AI 与对话", "人设").isAncestorOf(_row(dialog, "system_prompt"))
         assert ai_domain.isAncestorOf(_row(dialog, "system_prompt"))
-        # 行为域不残留旧模型小节标题
         titles = [label.text() for label in voice_domain.findChildren(QLabel)
                   if label.objectName() == "sectionTitle"]
-        assert "语音识别" not in titles and "语音合成" not in titles
+        assert "语音对话" in titles and "语音识别" in titles and "语音合成" in titles
     finally:
         dialog.close()
         _qapp().processEvents()
@@ -179,10 +206,11 @@ def test_ai_domain_keeps_behavior_sections(tmp_path, monkeypatch):
                 if label is not None:
                     titles.append(label.text())
         assert titles == [
-            "人设", "场景扮演", "系统通知", "助手回复朗读", "对话窗口",
+            "人设", "场景", "系统通知", "助手回复朗读", "对话窗口",
         ]
-        for key in ("system_prompt", "roleplay_enabled", "system_notifications_enabled",
-                    "chat_reply_voice_enabled", "chat_ui_style"):
+        for key in ("system_prompt", "roleplay_enabled", "roleplay_scene",
+                    "system_notifications_enabled", "chat_reply_voice_enabled",
+                    "chat_ui_style"):
             assert page.isAncestorOf(_row(dialog, key)), key
     finally:
         dialog.close()
@@ -215,11 +243,9 @@ def test_no_chat_bundle_constructs_and_omits_chat_model_section(tmp_path, monkey
     dialog = _dialog(tmp_path, monkeypatch, include_ai=False)
     try:
         assert dialog.ai_page is None
-        model_page = _page(dialog, "模型与 API")
-        assert model_page is not None
-        titles = [label.text() for label in model_page.findChildren(QLabel)
-                  if label.objectName() == "sectionTitle"]
-        assert "对话模型" not in titles
+        # 没有 AI 页 → 模型域没有可挂小节 → 整个侧栏域隐藏
+        labels = [dialog.sidebar.item(i).text() for i in range(dialog.sidebar.count())]
+        assert "模型与 API" not in labels
         assert "待分类（开发期）" not in [label.text() for label in dialog.findChildren(QLabel)]
     finally:
         dialog.close()

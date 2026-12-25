@@ -7,7 +7,7 @@
     voice_chime_custom_quotes_zh / voice_chime_custom_quotes_en /
     voice_chime_tts_fallback
 
-**语音引擎不再在本页重复配置**：报时/提醒与语音对话共用「模型与 API → 语音合成」
+**语音引擎不再在本页重复配置**：报时/提醒与语音对话共用「语音对话 → 语音合成」
 的引擎（豆包云或本地 GPT-SoVITS）与豆包 API Key。本页只保留一个「去配置」入口，
 发 ``open_tts_settings_requested`` 信号交给对话框跳转。
 
@@ -47,11 +47,11 @@ from ..voice_chime import (
 
 
 class VoiceChimeSettingsPage(QWidget):
-    """自含语音报时设置页（仅行为开关；引擎配置在「模型与 API → 语音合成」）。"""
+    """自含语音报时设置页（仅行为开关；引擎配置在「语音对话 → 语音合成」）。"""
 
     # 用户点击「试听」时发出（payload: 当前试听文案，空串表示按当前时间组装）
     preview_requested = Signal(str)
-    # 用户点击「去配置」时发出（对话框据此跳到「模型与 API → 语音合成」）
+    # 用户点击「去配置」时发出（对话框据此跳到「语音对话 → 语音合成」）
     open_tts_settings_requested = Signal()
 
     def __init__(self, config, parent: QWidget | None = None):
@@ -75,7 +75,7 @@ class VoiceChimeSettingsPage(QWidget):
 
         # ---- 合成引擎（跳转到共享设置）----
         self.engine_info_btn = QPushButton("去配置", self)
-        self.engine_info_btn.setToolTip("打开「模型与 API → 语音合成」配置豆包 Key 或本地 GPT-SoVITS")
+        self.engine_info_btn.setToolTip("打开「语音对话 → 语音合成」配置豆包 Key 或本地 GPT-SoVITS")
         self.engine_info_btn.clicked.connect(self.open_tts_settings_requested.emit)
 
         self.fallback_check = ToggleSwitch(self)
@@ -145,7 +145,7 @@ class VoiceChimeSettingsPage(QWidget):
                     SettingRow(
                         "voice_chime_engine_info",
                         "语音引擎",
-                        "报时/提醒与语音对话共用「模型与 API → 语音合成」的引擎（豆包云或本地语音）。",
+                        "报时/提醒与语音对话共用「语音对话 → 语音合成」的引擎（豆包云或本地语音）。",
                         self.engine_info_btn,
                     ),
                     SettingRow(

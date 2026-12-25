@@ -164,6 +164,142 @@ def test_stream_player_without_handle_never_raises():
     assert api.volumes == []
 
 
+def test_stream_player_aligns_odd_chunks_before_scaling():
+    """TTS 流块长可能是奇数（半个 16-bit 样本）：缩放前必须跨 write 拼帧。
+
+    2026-12-24 爆音根因：GPT-SoVITS 流式 read1 会吐出 8185/903/9095 字节的奇数块；
+    满音量直通时 waveOut 把相邻 buffer 字节接起来还能拼回样本，但 <100% 时每块
+    独立进 ``scale_pcm16``，尾部半个样本被丢掉，下一块字节相位整体错开一字节，
+    缩放结果变成响亮噪声。修复后任意切块在 50% 下都应等于「整段直接缩放」。
+    """
+    import array
+
+    from realtime_voice_chat.player import StreamPlayer
+
+    pcm = array.array("h", [400 * i - 8000 for i in range(40)]).tobytes()
+    chunks, pos = [], 0
+    for size in (5, 1, 7, 3, 11, 6, 4, 3, 9, 2):  # 奇偶混合，模拟任意分块边界
+        chunks.append(pcm[pos:pos + size])
+        pos += size
+    chunks.append(pcm[pos:])
+
+    api = FakeWinmmApi()
+    player = StreamPlayer(api=api)
+    player.open(32000)
+    player.set_volume(50)
+    for chunk in chunks:
+        player.write(chunk)
+    got = b"".join(data for _handle, data in api.writes)
+    out = array.array("h")
+    out.frombytes(got)
+    expected = [value // 2 for value in array.array("h", pcm)]
+    assert list(out) == expected, "50% 缩放必须与整段缩放逐样本一致（不允许字节错位）"
+
+    # 满音量同样跨块拼帧：不丢字节、不改变原始字节流
+    api_full = FakeWinmmApi()
+    full = StreamPlayer(api=api_full)
+    full.open(32000)
+    for chunk in chunks:
+        full.write(chunk)
+    assert b"".join(data for _h, data in api_full.writes) == pcm
+
+
+def test_stream_player_reset_drops_carried_half_sample():
+    """reset 截断后下一段是新流：残留的半个样本必须丢弃，不能污染新流首样本。"""
+    import array
+
+    from realtime_voice_chat.player import StreamPlayer
+
+    pcm = array.array("h", [1000, 2000, 3000, 4000]).tobytes()
+    api = FakeWinmmApi()
+    player = StreamPlayer(api=api)
+    player.open(32000)
+    player.set_volume(50)
+    player.write(pcm[:5])       # 残留 1 字节在 carry
+    player.reset()              # 打断/换句：丢弃残字节
+    player.write(pcm[:4])       # 新流从帧边界开始
+    got = array.array("h")
+    got.frombytes(api.writes[-1][1])
+    assert list(got) == [500, 1000], "新流首样本必须按原相位缩放（而不是接上旧残字节）"
+
+
+def test_stream_player_aligns_stereo_frames_when_scaling():
+    """立体声帧长 4 字节：奇数分块同样要按帧对齐（不能只按 2 字节对齐）。"""
+    import array
+
+    from realtime_voice_chat.player import StreamPlayer
+
+    pcm = array.array("h", [1000, -1000, 2000, -2000, 3000, -3000]).tobytes()
+    api = FakeWinmmApi()
+    player = StreamPlayer(api=api)
+    player.open(48000, 2, 16)
+    player.set_volume(50)
+    for chunk in (pcm[:3], pcm[3:7], pcm[7:]):
+        player.write(chunk)
+    got = array.array("h")
+    got.frombytes(b"".join(data for _h, data in api.writes))
+    assert list(got) == [500, -500, 1000, -1000, 1500, -1500]
+
+
+def test_stream_player_begin_stream_isolates_sentences():
+    """句与句是独立的流：上一句总字节为奇数时残留的半样本不能污染下一句。
+
+    2026-12-24 第二次爆音根因：只做「跨 write 拼帧」还不够——单句总字节可能是奇数
+    （TTS 尾部截断半个样本），残留字节留在 carry 里，下一句首块被接上残字节后整句
+    错开一字节，缩放后变成噪声。每句开始写入前调用 ``begin_stream()`` 丢弃残字节。
+    """
+    import array
+
+    from realtime_voice_chat.player import StreamPlayer
+
+    sentence1 = array.array("h", [3000, -3000, 4000, -4000, 5000]).tobytes() + b"\x2a"
+    sentence2 = array.array("h", [2000, -2000, 6000, -6000]).tobytes()
+    api = FakeWinmmApi()
+    player = StreamPlayer(api=api)
+    player.open(32000)
+    player.set_volume(75)
+
+    for chunk in (sentence1[:3], sentence1[3:8], sentence1[8:]):
+        player.write(chunk)
+    first_writes = len(api.writes)
+    player.begin_stream()  # 下一句 TTS 开始
+    for chunk in (sentence2[:3], sentence2[3:]):
+        player.write(chunk)
+    got = array.array("h")
+    got.frombytes(b"".join(data for _h, data in api.writes[first_writes:]))
+    assert list(got) == [1500, -1500, 4500, -4500], "下一句必须从帧边界重新对齐"
+
+
+def test_pcm_gain_stage_alignment_volume_change_and_bit_depth():
+    """PcmGainStage 纯逻辑：carry 始终小于一帧；中途改音量不错位；非 16-bit 透传。"""
+    import array
+
+    from realtime_voice_chat.player import PcmGainStage
+
+    stage = PcmGainStage(channels=1, bits=16, volume=100)
+    assert stage.block_align == 2
+    pcm = array.array("h", [4000, -4000, 8000, -8000]).tobytes()
+    out = stage.process(pcm[:3])           # 3 字节：2 字节整帧 + 1 字节 carry
+    assert len(out) == 2 and stage.carry_bytes == 1
+    stage.set_volume(50)                   # 中途改音量：carry 是未缩放原始字节
+    out += stage.process(pcm[3:])
+    assert stage.carry_bytes == 0
+    got = array.array("h")
+    got.frombytes(out)
+    # 第一个样本按 100% 写出，其余按 50% 缩放（相位不变）
+    assert list(got) == [4000, -2000, 4000, -4000]
+
+    # 立体声 4 字节帧：carry 最多 3 字节，凑齐一帧才消费（这里音量 0 = 静音不写出）
+    stereo = PcmGainStage(channels=2, bits=16, volume=0)
+    stereo.process(b"\x01\x02\x03")
+    assert stereo.carry_bytes == 3
+    assert stereo.process(b"\x04") == b"" and stereo.carry_bytes == 0
+
+    # 非 16-bit：不缩放原样透传（不冒字节错位的风险）
+    eight = PcmGainStage(channels=1, bits=8, volume=50)
+    assert eight.process(b"\x10\x20\x30\x40") == b"\x10\x20\x30\x40"
+
+
 # ---------------------------------------------------------------- 服务透传
 
 

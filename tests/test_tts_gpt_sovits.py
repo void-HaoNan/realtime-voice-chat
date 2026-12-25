@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import urllib.error
+import wave
 from pathlib import Path
 
 import pytest
@@ -14,10 +17,13 @@ from pet.tts import gpt_sovits
 
 
 class _FakeResponse:
-    def __init__(self, payload: bytes) -> None:
-        self._payload = payload
+    def __init__(self, payload: bytes | None = None, *, read_error: Exception | None = None) -> None:
+        self._payload = payload or b""
+        self._read_error = read_error
 
     def read(self) -> bytes:
+        if self._read_error is not None:
+            raise self._read_error
         return self._payload
 
     def __enter__(self):
@@ -27,8 +33,25 @@ class _FakeResponse:
         return False
 
 
+def _make_wav_bytes(pcm: bytes, *, rate: int = 32000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
 def _wav_bytes() -> bytes:
-    return b"RIFF" + (36).to_bytes(4, "little") + b"WAVEfmt " + b"\x00" * 24
+    # 非静音真实 PCM 采样，供正常合成断言完整字节落盘
+    pcm = (b"\x01\x20\xfe\xdf" * 800)
+    return _make_wav_bytes(pcm, rate=32000)
+
+
+def _silent_fallback_wav_bytes() -> bytes:
+    # GPT-SoVITS TTS.run 异常分支固定产出 16000 采样全零 + 16000Hz 头
+    return _make_wav_bytes(b"\x00" * 32000, rate=16000)
 
 
 def test_provider_contract_basics():
@@ -167,6 +190,59 @@ def test_synth_wraps_connection_error_in_chinese_message(tmp_path, monkeypatch):
         gpt_sovits.PROVIDER.synth("文本", plan, tmp_path / "out.wav")
     assert exc.value.code == gpt_sovits.AVAILABILITY_CODE
     assert "GPT-SoVITS 连接失败" in str(exc.value)
+
+
+def test_synth_silent_fallback_wav_triggers_one_retry_and_recovers(tmp_path, monkeypatch):
+    """GPT-SoVITS 推理异常时返回 200 + 1 秒全零静音 WAV：必须重试一次且绝不落盘静音文件。"""
+    payloads = [
+        _FakeResponse(_silent_fallback_wav_bytes()),
+        _FakeResponse(_wav_bytes()),
+    ]
+    calls: list = []
+
+    def fake_open(request, timeout=None):
+        calls.append(request)
+        return payloads.pop(0)
+
+    monkeypatch.setattr(gpt_sovits, "_open", fake_open)
+    out = tmp_path / "chime.wav"
+    plan = gpt_sovits.PROVIDER.plan({"ref_audio": "C:/ref.wav"})
+    gpt_sovits.PROVIDER.synth("现在是上午九点整。", plan, out)
+
+    assert len(calls) == 2
+    assert out.read_bytes() == _wav_bytes()
+
+
+def test_synth_persistent_silent_fallback_never_written_or_cached(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        gpt_sovits, "_open",
+        lambda request, timeout=None: _FakeResponse(_silent_fallback_wav_bytes()),
+    )
+    out = tmp_path / "chime.wav"
+    plan = gpt_sovits.PROVIDER.plan({"ref_audio": "C:/ref.wav"})
+    with pytest.raises(gpt_sovits.TtsUnavailable) as exc:
+        gpt_sovits.PROVIDER.synth("文本", plan, out)
+    assert exc.value.code == gpt_sovits.AVAILABILITY_CODE
+    assert "音频" in str(exc.value) or "合成失败" in str(exc.value)
+    assert not out.exists()
+
+
+def test_synth_incomplete_read_retried_once_then_raises_chinese(tmp_path, monkeypatch):
+    calls: list = []
+
+    def fake_open(request, timeout=None):
+        calls.append(1)
+        return _FakeResponse(read_error=http.client.IncompleteRead(b""))
+
+    monkeypatch.setattr(gpt_sovits, "_open", fake_open)
+    out = tmp_path / "chime.wav"
+    plan = gpt_sovits.PROVIDER.plan({"ref_audio": "C:/ref.wav"})
+    with pytest.raises(gpt_sovits.TtsUnavailable) as exc:
+        gpt_sovits.PROVIDER.synth("文本", plan, out)
+    assert exc.value.code == gpt_sovits.AVAILABILITY_CODE
+    assert len(calls) == 2
+    assert "GPT-SoVITS" in str(exc.value)
+    assert not out.exists()
 
 
 def test_provider_uses_loopback_proxy_bypass_opener():

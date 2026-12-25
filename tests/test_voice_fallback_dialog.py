@@ -88,6 +88,29 @@ def test_later_button_calls_callback_and_closes():
         QApplication.processEvents()
 
 
+def test_vram_shortage_prompt_uses_vram_title():
+    prompt = FallbackPrompt(
+        kinds=("tts",),
+        affected=("tts",),
+        reason_code="gpu_gate",
+        user_message="本地语音合成不可用：NVIDIA 空闲显存不足 5GB（当前可用约 4.0GB）",
+        previous_asr_backend="doubao_cloud",
+        previous_tts_backend="gpt_sovits",
+    )
+    dialog = vfd.VoiceFallbackDialog(prompt)
+    try:
+        assert dialog.windowTitle() == vfd.VRAM_DIALOG_TITLE
+        assert dialog.title_label.text() == vfd.VRAM_DIALOG_TITLE
+        assert "显存不足" in dialog.title_label.text()
+        # 更新为普通失败提示时标题回到通用标题
+        dialog.update_prompt(_prompt())
+        assert dialog.windowTitle() == vfd.DIALOG_TITLE
+        assert dialog.title_label.text() == vfd.DIALOG_TITLE
+    finally:
+        dialog.deleteLater()
+        QApplication.processEvents()
+
+
 def test_none_callbacks_are_safe_and_update_prompt_refreshes_text():
     dialog = vfd.VoiceFallbackDialog(_prompt("旧文案"))
     try:

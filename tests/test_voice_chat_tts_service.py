@@ -8,10 +8,12 @@ import pytest
 import json
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 
-from realtime_voice_chat.tts_service import GptSovitsServiceManager
+from realtime_voice_chat.tts_service import GptSovitsServiceManager, _default_popen
 
 URL = "http://127.0.0.1:9880"
 
@@ -143,8 +145,46 @@ def test_ensure_running_spawns_then_reports_running_owned(tmp_path):
     assert cmd == [str(service_dir / "runtime" / "python.exe"),
                    "api_v2.py", "-a", "127.0.0.1", "-p", "9880"]
     assert kwargs["cwd"] == str(service_dir)
+    assert kwargs["env"]["CUDAGraph"] == "0"
     if os.name == "nt":
         assert kwargs["creationflags"] == 0x08000000  # CREATE_NO_WINDOW
+
+
+def test_spawn_disables_cuda_graph_without_mutating_parent_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDAGraph", "1")
+    monkeypatch.setenv("DSH_TTS_ENV_SENTINEL", "keep-me")
+    service_dir = make_service_dir(tmp_path)
+    started = {"value": False}
+    popen = FakePopen(on_start=lambda: started.update(value=True))
+    manager = make_manager(tmp_path, service_dir, probe=lambda: started["value"], popen=popen)
+
+    manager.ensure_running()
+    wait_state(manager, "running")
+
+    env = popen.calls[0][1]["env"]
+    assert env["CUDAGraph"] == "0"
+    assert env["DSH_TTS_ENV_SENTINEL"] == "keep-me"
+    assert os.environ["CUDAGraph"] == "1"
+    assert os.environ["DSH_TTS_ENV_SENTINEL"] == "keep-me"
+
+
+def test_default_popen_writes_server_output_to_log_file(tmp_path):
+    log_file = tmp_path / "logs" / "voice-tts-server.log"
+    cmd = [
+        sys.executable, "-c",
+        "import sys; sys.stdout.write('stdout-line\\n'); sys.stderr.write('traceback-line\\n')",
+    ]
+    proc = _default_popen(cmd, cwd=str(tmp_path), log_path=str(log_file))
+    assert proc.wait(timeout=15) == 0
+    deadline = time.monotonic() + 3.0
+    content = ""
+    while time.monotonic() < deadline:
+        content = log_file.read_text(encoding="utf-8", errors="replace") if log_file.exists() else ""
+        if "stdout-line" in content and "traceback-line" in content:
+            break
+        time.sleep(0.02)
+    assert "stdout-line" in content
+    assert "traceback-line" in content
 
 
 def test_reentry_while_starting_is_noop(tmp_path):

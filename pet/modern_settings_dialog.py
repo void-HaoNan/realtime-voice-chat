@@ -854,7 +854,8 @@ class ModernSettingsDialog(QDialog):
             self.voice_chime_page.preview_requested.connect(self._on_voice_chime_preview)
             open_tts = getattr(self.voice_chime_page, "open_tts_settings_requested", None)
             if open_tts is not None:
-                open_tts.connect(lambda: self.select_page("模型与 API"))
+                # 合成配置已迁入「语音对话」域（2026-12-25）
+                open_tts.connect(lambda: self.select_page("语音对话"))
 
         # 节日提醒设置页（行在 _rebuild_domain_navigation 中拾入「语音」总域）
         # 模块未激活：整页不构造（不挂载、不写回；「语音」域只剩语音报时组）
@@ -864,7 +865,7 @@ class ModernSettingsDialog(QDialog):
 
             self.festival_page = FestivalSettingsPage(self.config, self)
 
-        # 语音对话设置页（行为行进独立「语音对话」域，模型/服务行进「模型与 API」域）
+        # 语音对话设置页（行为行 + 识别/合成小节都在独立「语音对话」域）
         # 模块未激活时：语音（报时）激活也要构造本页——报时共用同一套合成配置；
         # 两者都未激活时整页不构造（语音对话域只留「启用语音对话」开关）。
         self.voice_chat_page = None
@@ -1878,7 +1879,8 @@ class ModernSettingsDialog(QDialog):
             ai_sections = page_content(
                 [
                     ("人设", claim("system_prompt")),
-                    ("场景扮演", claim("roleplay_enabled", "roleplay_scene")),
+                    # 场景唯一入口：场景扮演开关 + 场景卡（聊天与语音对话共用）
+                    ("场景", claim("roleplay_enabled", "roleplay_scene")),
                     ("系统通知", claim("system_notifications_enabled")),
                     # 回复朗读依赖语音模块（共用其音频通道）：语音未激活时不挂出
                     *([("助手回复朗读", chat_reply_voice_rows)]
@@ -1909,16 +1911,21 @@ class ModernSettingsDialog(QDialog):
             if self.voice_chime_page is not None else []
         )
         claimed.update(voice_chime_rows)
-        # 「模型与 API」域：认领 AI 页的模型/思考/视觉/生成参数行 + 语音对话页的识别/合成
-        # 服务行，集中装配成六节；必须赶在下面把语音对话页剩余行整表登记之前跑。
+        # 「模型与 API」域：认领 AI 页的模型/思考/视觉/生成参数行（语音识别/合成
+        # 已迁入「语音对话」域，见 settings_voice_chat_domain）。
         model_api = settings_model_api.build_domain(self, claim)
         # 「记忆」独立域（2026-12-19 Q6 A）：四行仍由 _AiSettingsPage 构造，本域认领装配；
         # include_ai=False 时 ai_page 不存在、行也缺席，build_domain 返回 None（侧栏隐藏）。
         memory_domain = settings_memory_domain.build_domain(self, claim)
-        # 语音对话的行同样在这里登记：搬进独立「语音对话」域之前它们属于本页，
-        # 不登记就会掉进「待分类（开发期）」；被「模型与 API」域认领走的行已不在页内。
+        # 「语音对话」独立域（2026-12-17 用户指令改版；2026-12-25 识别/合成迁入）：
+        # 激活态挂行为行 + 语音识别 + 语音合成，未激活态只有启用开关（报时激活时保留
+        # 合成小节）。内容本体在本模块（行数预算原因），行必须经 claim 认领防掉
+        # 「待分类」。必须赶在下面把语音对话页剩余行整表登记之前跑。
+        self.voice_chat_domain = settings_voice_chat_domain.build_domain(self, claim)
+        # 语音对话页里仍未被认领的行（如未激活态的识别行）整表登记，避免掉进「待分类」。
         voice_chat_rows = (
-            list(self.voice_chat_page.findChildren(SettingRow))
+            [row for row in self.voice_chat_page.findChildren(SettingRow)
+             if row not in claimed]
             if self.voice_chat_page is not None else []
         )
         claimed.update(voice_chat_rows)
@@ -2018,10 +2025,8 @@ class ModernSettingsDialog(QDialog):
         # 行在本模块构建（settings_file_interpret，行数预算原因），不走 claim。
         file_interpret = settings_file_interpret.build_file_interpret_page(self)
 
-        # 「语音对话」独立域（2026-12-17 用户指令改版）：激活态挂语音对话页的全部行
-        # （从「语音」域迁出），未激活态只有「启用语音对话」开关。内容本体在本模块
-        # （行数预算原因），行已在上方 claim（防掉「待分类」）。
-        self.voice_chat_domain = settings_voice_chat_domain.build_domain(self)
+        # 「语音对话」独立域已在上方（模型/记忆域之后）构造并认领了识别/合成行；
+        # 这里不再重建（重建会重复挂载同一批 SettingRow）。
 
         # 「功能」域（2026-10-21 新增）：功能模块的启用/停用卡片，内容本体在
         # pet/settings_features.py（行数预算原因，本文件只留接线）。staged 语义：

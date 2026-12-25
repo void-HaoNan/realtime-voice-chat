@@ -122,6 +122,8 @@ def make_service(**kwargs):
     chat = FakeChat()
     tts = kwargs.pop("tts", None) or FakeTts()
     player = kwargs.pop("player", None) or RecPlayer()
+    # 本文件聚焦时间/语言注入的旧消息形状；语音场景契约由 test_voice_scene 覆盖。
+    kwargs.setdefault("scene_understanding", False)
     svc = VoiceChatService(
         chat_service=chat, provider_config=object(), tts=tts,
         player=player, asr_key="", log=lambda *_a, **_k: None, **kwargs)

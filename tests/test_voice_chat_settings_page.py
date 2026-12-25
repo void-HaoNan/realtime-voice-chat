@@ -439,6 +439,8 @@ def test_behavior_widgets_excludes_model_rows_and_old_section_headers(make_page)
               and w.objectName() == "sectionTitle"]
     assert "语音识别" not in titles and "语音合成" not in titles
     assert "基础设置" in titles and "断句与灵敏度" in titles
+    # 场景设定收口到「AI 与对话 → 场景」：本页只留语音风格，不再有「提示词」小节
+    assert "语音风格" in titles and "提示词" not in titles
     assert len(page.domain_widgets()) >= len(behavior)
 
 
@@ -686,3 +688,28 @@ def test_apply_split_model_and_behavior_keys(make_page):
     assert "voice_chat_asr_url" not in cfg4.data, "apply_to_config 不再写识别键"
     assert "voice_chat_tts_voice" not in cfg4.data, "apply_to_config 不再写合成键"
     page.close()
+
+
+def test_voice_scene_prompt_row_removed_and_style_prompt_stays_editable(make_page):
+    """场景设定收口到「AI 与对话 → 场景」场景卡：本页不再有场景提示词入口，只留口语风格。"""
+    from realtime_voice_chat.service import VOICE_STYLE_SUFFIX
+
+    page, cfg = make_page()
+    assert "voice_chat_scene_prompt" not in page.rows
+    assert not hasattr(page, "scene_prompt_edit")
+    assert "voice_chat_style_prompt" in page.rows
+    assert page.style_prompt_edit.toPlainText().strip() == VOICE_STYLE_SUFFIX.strip()
+    # 未改动直接保存：归一成空串（继续用内置默认）；不再写旧的场景提示词键
+    page.apply_behavior_to_config()
+    assert cfg.data["voice_chat_style_prompt"] == ""
+    assert "voice_chat_scene_prompt" not in [key for key, _ in cfg.writes]
+
+    page.style_prompt_edit.setPlainText("说话简短一点。")
+    page.apply_behavior_to_config()
+    assert cfg.data["voice_chat_style_prompt"] == "说话简短一点。"
+
+    # 回读：用户编辑后的文本原样回到编辑框
+    page2, _ = make_page({"voice_chat_style_prompt": "自定义风格"})
+    assert page2.style_prompt_edit.toPlainText() == "自定义风格"
+    page.close()
+    page2.close()

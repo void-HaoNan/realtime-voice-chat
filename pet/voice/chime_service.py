@@ -12,7 +12,7 @@
 - 合成在后台线程跑 ``pet/tts`` 注册表里的 provider（豆包云 SSE / 本地 GPT-SoVITS
   HTTP），完成后经 QObject 信号（queued）桥回 GUI 线程，用 QMediaPlayer +
   QAudioOutput 播放；
-- 合成后端与语音对话共用「模型与 API → 语音合成」配置（``voice_chat_tts_*``）与
+- 合成后端与语音对话共用「语音对话 → 语音合成」配置（``voice_chat_tts_*``）与
   豆包 Key（钥匙串 ``voice_chat/doubao_key``）；
 - 音频缓存于 config.dir/voice_chime_cache，按“文本+provider flavor”哈希
   去重，同句不重复合成；
@@ -179,7 +179,7 @@ DOUBAO_KEY_MISSING = tts.doubao.AVAILABILITY_CODE
 GPT_SOVITS_UNAVAILABLE = tts.gpt_sovits.AVAILABILITY_CODE
 _MISSING_CODES = frozenset({DOUBAO_KEY_MISSING, GPT_SOVITS_UNAVAILABLE})
 _FALLBACK_MISSING_MESSAGE = (
-    "语音合成服务不可用：请在「模型与 API → 语音合成」配置豆包 API Key "
+    "语音合成服务不可用：请在「语音对话 → 语音合成」配置豆包 API Key "
     "或本地 GPT-SoVITS。"
 )
 

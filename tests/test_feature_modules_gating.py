@@ -1881,11 +1881,14 @@ _VOICE_BEHAVIOR_KEYS = frozenset({
     "pet_volume", "voice_chat_input_device", "voice_chat_output_device",
     "voice_chat_endpoint_short_ms", "voice_chat_endpoint_long_ms", "voice_chat_endpoint_rms",
     "voice_chat_context_turns", "voice_chat_context_chars",
+    "voice_chat_wake_word_enabled", "voice_chat_wake_word",
+    "voice_chat_scene_assist_enabled",
+    "voice_chat_style_prompt",
 })
 
 
 def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypatch):
-    """激活态：「语音对话」域只挂 12 行行为行；识别/合成服务行归「模型与 API」域。"""
+    """激活态：「语音对话」域挂行为行 + 语音识别 + 语音合成小节；模型与 API 只剩对话模型。"""
     from pet.modern_settings_dialog import SettingRow
 
     _freeze_with_voice_chat()
@@ -1899,18 +1902,19 @@ def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypa
         voice_page = _domain_page(dlg, "语音")
         model_page = _domain_page(dlg, "模型与 API")
         rows = _voice_chat_domain_rows(dlg)
-        assert len(rows) == 12, [row.objectName() for row in rows]
+        keys = set(_voice_chat_domain_keys(dlg))
+        assert _VOICE_BEHAVIOR_KEYS <= keys, sorted(_VOICE_BEHAVIOR_KEYS - keys)
         for row in rows:
             assert page.isAncestorOf(row), row.objectName()
             assert not voice_page.isAncestorOf(row), row.objectName()
-        # 模型/服务行不在行为域，全部落在「模型与 API」域
+        # 识别/合成服务行已迁入「语音对话」域，不在「模型与 API」域
         for key in ("voice_chat_asr_backend", "voice_chat_asr_service_dir",
                     "voice_chat_tts_backend", "voice_chat_tts_url",
                     "voice_chat_doubao_key", "voice_chat_hw_recommend"):
             row = dlg.findChild(SettingRow, f"settingRow_{key}")
             assert row is not None, key
-            assert model_page.isAncestorOf(row), key
-            assert not page.isAncestorOf(row), key
+            assert page.isAncestorOf(row), key
+            assert not model_page.isAncestorOf(row), key
         # 旧重复入口不再存在
         assert dlg.findChild(SettingRow, "settingRow_voice_chat_persona") is None
         assert dlg.findChild(SettingRow, "settingRow_voice_chat_llm_api_key") is None
@@ -1923,31 +1927,33 @@ def test_voice_chat_rows_move_to_their_own_domain_when_active(tmp_path, monkeypa
         assert "语音对话" not in voice_titles, voice_titles
         assert "语音报时" in voice_titles, voice_titles
         assert "待分类（开发期）" not in [label.text() for label in dlg.findChildren(QLabel)]
-        # 行为域里不再残留「语音识别 / 语音合成」小节标题
+        # 行为域里包含语音识别/语音合成小节
         behavior_titles = [
             label.text() for label in page.findChildren(QLabel)
             if label.objectName() == "sectionTitle"
         ]
-        assert "语音识别" not in behavior_titles and "语音合成" not in behavior_titles
-        # 依赖显隐随行搬家仍成立：默认云后端下本地合成参数行保持收起
-        hidden = [row.objectName() for row in rows if row.isHidden()]
-        assert hidden == [], hidden
-        # 保存写回行为键（模型键由模型与 API 域写回）
+        assert "语音识别" in behavior_titles and "语音合成" in behavior_titles
+        # 依赖显隐随行搬家仍成立：唤醒词行在开关关闭时收起，其余行为行可见
+        behavior_rows = [r for r in rows if r.objectName()[len("settingRow_"):] in _VOICE_BEHAVIOR_KEYS]
+        hidden = [row.objectName() for row in behavior_rows if row.isHidden()]
+        assert hidden == ["settingRow_voice_chat_wake_word"], hidden
+        # 保存写回行为键与识别/合成键
         writes = _write_keys(dlg, monkeypatch)
         assert dlg._write_config()
         written = set(writes)
         assert _VOICE_BEHAVIOR_KEYS <= written
         assert "voice_chat_tts_url" in written
+        assert "voice_chat_asr_backend" in written
     finally:
         dlg.close()
         app.processEvents()
 
 
 def test_voice_chat_domain_inactive_shows_only_the_activate_row(tmp_path, monkeypatch):
-    """未激活：域页只有「启用语音对话」一行；保存 0 个 voice_chat 行为键、不碰激活集。
+    """未激活：域页只有「启用语音对话」一行 + 报时共用合成小节；保存 0 个 voice_chat 行为键。
 
-    语音（报时）仍激活时页面照常构造（共用合成配置），模型/服务键归「模型与 API」域
-    写回；行为键一个都不写。
+    语音（报时）仍激活时页面照常构造（共用合成配置），合成键由语音对话域写回；
+    识别分区不挂出；行为键一个都不写。
     """
     from pet.modern_settings_dialog import SettingRow
 
@@ -1956,14 +1962,23 @@ def test_voice_chat_domain_inactive_shows_only_the_activate_row(tmp_path, monkey
     try:
         assert dlg.voice_chat_page is not None, "语音激活时构造页面以提供共享合成配置"
         assert "语音对话" in _sidebar_labels(dlg)
-        assert _voice_chat_domain_keys(dlg) == ["voice_chat_activate"]
-        row = _voice_chat_domain_rows(dlg)[0]
+        keys = _voice_chat_domain_keys(dlg)
+        assert "voice_chat_activate" in keys
+        # 只开语音报时：合成小节挂出（与报时共享），识别小节不挂出
+        assert "voice_chat_tts_backend" in keys and "voice_chat_tts_url" in keys
+        assert "voice_chat_asr_backend" not in keys
+        assert not (_VOICE_BEHAVIOR_KEYS & set(keys))
+        activate_rows = [
+            r for r in _voice_chat_domain_rows(dlg)
+            if r.objectName() == "settingRow_voice_chat_activate"
+        ]
+        assert len(activate_rows) == 1
+        row = activate_rows[0]
         assert row.label.text() == "启用语音对话"
         assert "重启" in row.hint_label.text()
         model_page = _domain_page(dlg, "模型与 API")
         assert model_page is not None
-        assert model_page.findChild(SettingRow, "settingRow_voice_chat_tts_backend") is not None
-        # 识别分区只归语音对话模块：行照常认领（仍在对话框里），但不挂出
+        assert model_page.findChild(SettingRow, "settingRow_voice_chat_tts_backend") is None
         assert model_page.findChild(SettingRow, "settingRow_voice_chat_asr_backend") is None
         assert dlg.findChild(SettingRow, "settingRow_voice_chat_asr_backend") is not None
         # 行键不是配置键：默认值标记链（「行键即顶层键」回落）不会把它当 config 键

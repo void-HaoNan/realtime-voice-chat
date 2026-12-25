@@ -353,7 +353,7 @@ def format_component_summary(statuses) -> tuple[str, str]:
         parts.append("检查异常：" + "、".join(errors))
     if not parts:
         return ("本地语音组件：尚未检查", "可在「模型与 API」查看并安装本地语音组件。")
-    hint = ("可在「模型与 API → 语音识别 / 语音合成」查看或安装；"
+    hint = ("可在「语音对话 → 语音识别 / 语音合成」查看或安装；"
             "服务是否正在运行见上方状态条。")
     return ("本地语音组件：" + "；".join(parts), hint)
 

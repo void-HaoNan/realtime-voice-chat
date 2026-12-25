@@ -20,7 +20,7 @@
 > **报时后端怎么选**：报时没有自己的后端键。合成后端跟随语音对话的共享键
 > `voice_chat_tts_backend`（`gpt_sovits` → 本地，其余 → 豆包云，见
 > `pet/voice_chime.py::_resolve_backend`）；报时设置页只有一行「语音引擎」+「去配置」
-> 深链（跳到「模型与 API → 语音合成」），**没有后端下拉**。因此新 provider 不会因为
+> 深链（跳到「语音对话 → 语音合成」），**没有后端下拉**。因此新 provider 不会因为
 > 注册就出现在报时里：`Config` 把 `voice_chat_tts_backend` 归一到
 > `VOICE_CHAT_TTS_BACKENDS`，要接入新后端必须同时改 `pet/config.py` 的
 > `VOICE_CHAT_TTS_BACKENDS` 与 `pet/voice_chime.py::_resolve_backend`。
@@ -43,7 +43,7 @@ class MyTtsProvider(TtsProvider):
     label = "某家 TTS（需 Key）"      # 展示名（诊断与提示里用）
     is_fallback = False              # True = 别人失败时可回退到它
     availability_code = "mytts-key-missing"   # 不可用原因码（见第 3 步）
-    unavailable_message = "某家 TTS 未配置 API Key：去「模型与 API → 语音合成」配置"
+    unavailable_message = "某家 TTS 未配置 API Key：去「语音对话 → 语音合成」配置"
 
     fields = (
         TtsField("voice", "voice_chime_mytts_voice", "音色",

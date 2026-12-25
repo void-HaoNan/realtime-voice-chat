@@ -454,5 +454,46 @@ def test_disabling_voice_chat_stops_owned_local_asr(tmp_path, monkeypatch):
     assert manager.stopped == 1
 
 
+def test_restart_orchestrator_dismisses_previous_toast_instead_of_leaking(tmp_path, monkeypatch):
+    """重试/重启编排器时先收掉旧气泡，不能再出现两只且旧气泡残留。"""
+    shell, cfg = _bare_shell(tmp_path, monkeypatch)
+    _voice_startup_env(monkeypatch)
+    monkeypatch.setattr(
+        tts_secrets, "get",
+        lambda ref: "key" if ref in ("provider/openai-main", "voice_chat/doubao_key") else "",
+    )
+    cfg.set("voice_chat_enabled", True)
+    cfg.set("voice_chat_tts_backend", "doubao_cloud")
+    old_toast = _FakeToast()
+    old_orch = _FakeOrch()
+    shell._startup_toast = old_toast
+    shell._startup_orchestrator = old_orch
+    shell._toast_windows = [old_toast]
+    shell._prune_toasts = lambda: None
+    shell._startup_notify = lambda *args: None
+    shell._startup_dismiss = lambda: None
+    shell._open_voice_chat_settings = lambda: None
+
+    shell._start_voice_startup_orchestrator()
+
+    assert old_orch.stops == 1
+    assert old_toast.dismissed == 1, "旧启动气泡必须被收起"
+    assert old_toast not in shell._toast_windows, "旧气泡必须从通知栈移除"
+    assert shell._startup_toast is None, "新气泡由下一次 notify 重建，不应残留旧引用"
+
+
+def test_dismiss_timer_bound_to_old_toast_does_not_close_new_toast(tmp_path, monkeypatch):
+    shell, _cfg = _bare_shell(tmp_path, monkeypatch)
+    old_toast = _FakeToast()
+    new_toast = _FakeToast()
+    shell._startup_toast = new_toast
+    shell._prune_toasts = lambda: None
+
+    shell._startup_dismiss_now(expected_toast=old_toast)
+
+    assert new_toast.dismissed == 0
+    assert shell._startup_toast is new_toast
+
+
 # 纯逻辑核心层（无 Qt）：快门禁 pytest -m core（2026-12-18 分层）
 pytestmark = pytest.mark.core

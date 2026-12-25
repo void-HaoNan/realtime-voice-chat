@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""「模型与 API」域 · 语音识别小节顶部的本地识别服务状态条。
+"""「语音对话」域 · 语音识别小节顶部的本地识别服务状态条。
 
 设置页是只读观察者：本地识别服务由主进程按 ``voice_chat_asr_*`` 配置起停，这里通过
 ``realtime_voice_chat.asr_service.LocalAsrServiceManager``（惰性导入，模块缺席时降级为

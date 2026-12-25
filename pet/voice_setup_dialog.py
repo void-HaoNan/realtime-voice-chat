@@ -304,7 +304,7 @@ def collect_voice_setup_issues(
         issues.append({
             "id": "doubao_key",
             "title": "缺少豆包云密钥",
-            "reason": f"当前使用豆包云{joined}，需要在「模型与 API → 语音合成」里填写豆包云 API Key。",
+            "reason": f"当前使用豆包云{joined}，需要在「语音对话 → 语音合成」里填写豆包云 API Key。",
             "settings_page": "models",
             "actions": [
                 ("去「模型与 API」填写",

@@ -30,12 +30,37 @@ _TERMINATE_WAIT_S = 5.0
 _STOP_JOIN_TIMEOUT_S = 0.5
 
 
-def _default_popen(cmd, **kwargs):
-    """默认 Popen 包装：_stdio 全 DEVNULL，避免隐藏控制台的管道被写满卡死。"""
+SERVER_LOG_FILE_NAME = "voice-tts-server.log"
+
+
+def server_log_file_path(status_path: str) -> str:
+    """本地合成服务日志路径：与状态文件同目录（``voice-tts-server.log``）。"""
+    base = os.path.dirname(os.path.abspath(status_path or SERVER_LOG_FILE_NAME))
+    return os.path.join(base, SERVER_LOG_FILE_NAME)
+
+
+def _default_popen(cmd, log_path=None, **kwargs):
+    """默认 Popen 包装：stdout/stderr 落文件日志（防管道写满且保留服务端 traceback）。
+
+    文件句柄只在 Popen 创建期间在父进程持有：子进程创建时已继承句柄，返回后父进程
+    立即关闭自己的句柄即可，Windows/POSIX 都不影响子进程继续写日志，也避免句柄泄漏。
+    """
     kwargs.setdefault("stdin", subprocess.DEVNULL)
-    kwargs.setdefault("stdout", subprocess.DEVNULL)
-    kwargs.setdefault("stderr", subprocess.DEVNULL)
-    return subprocess.Popen(cmd, **kwargs)
+    log_handle = None
+    if log_path:
+        parent = os.path.dirname(os.path.abspath(log_path))
+        os.makedirs(parent, exist_ok=True)
+        log_handle = open(log_path, "ab", buffering=0)
+        kwargs["stdout"] = log_handle
+        kwargs["stderr"] = log_handle
+    else:
+        kwargs.setdefault("stdout", subprocess.DEVNULL)
+        kwargs.setdefault("stderr", subprocess.DEVNULL)
+    try:
+        return subprocess.Popen(cmd, **kwargs)
+    finally:
+        if log_handle is not None:
+            log_handle.close()
 
 
 def _split_host_port(url: str) -> tuple[str, int | None]:
@@ -70,10 +95,13 @@ class GptSovitsServiceManager:
 
     def __init__(self, *, service_dir: str, url: str, status_path: str, log=print,
                  popen=None, probe=None, ready_timeout_s: float = 180.0,
-                 poll_interval_s: float = 1.0, adopt=None):
+                 poll_interval_s: float = 1.0, adopt=None, server_log_path=None):
         self._service_dir = str(service_dir or "")
         self._url = str(url or "").rstrip("/")
         self._status_path = str(status_path or "")
+        self._server_log_path = str(
+            server_log_path
+            or (server_log_file_path(self._status_path) if self._status_path else ""))
         self._log = log
         self._popen = popen or _default_popen
         # 宿主注入的进程收养钩子（如 Windows Job Object：父进程被强杀时内核连带结束子进程）
@@ -264,11 +292,23 @@ class GptSovitsServiceManager:
             if cancel.wait(min(self._poll_interval_s, remaining)):
                 return  # 同上：stop_owned 终止
 
+    @property
+    def server_log_path(self) -> str:
+        return self._server_log_path
+
     def _spawn(self):
         cmd = [self._python_exe(), "api_v2.py", "-a", self._host, "-p", str(self._port)]
-        kwargs = {"cwd": self._service_dir}
+        env = dict(os.environ)
+        # 本机整合包默认开 CUDA Graph 捕获；一旦捕获期异常（如并发/显存抖动），
+        # PyTorch CUDA caching allocator 会卡在 captures_underway 内部断言上，进程后续
+        # 所有推理都报 INTERNAL ASSERT，客户端表现为静音包 + IncompleteRead 永久失败。
+        # 关闭 CUDA Graph 走普通 PyTorch 推理，延迟同样稳定且不会毒化进程。
+        env["CUDAGraph"] = "0"
+        kwargs = {"cwd": self._service_dir, "env": env}
         if os.name == "nt":
             kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if self._server_log_path and self._popen is _default_popen:
+            kwargs["log_path"] = self._server_log_path
         self._log(f"启动 GPT-SoVITS 服务：{' '.join(cmd)}（cwd={self._service_dir}）")
         proc = self._popen(cmd, **kwargs)
         if self._adopt is not None:

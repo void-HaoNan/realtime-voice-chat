@@ -13,7 +13,7 @@
 - 台词/歌词轮换：每天把库洗成一套新排列（按日期确定性洗牌），日内按序取用；
 - 自定义台词/歌词解析（留空回退内置库）；
 - 合成后端由 ``pet/tts`` 注册表提供：豆包云（doubao）或本地 GPT-SoVITS
-  （gpt_sovits），与语音对话共用「模型与 API → 语音合成」配置。
+  （gpt_sovits），与语音对话共用「语音对话 → 语音合成」配置。
 """
 
 from __future__ import annotations

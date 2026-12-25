@@ -49,26 +49,39 @@ from .endpoint import (
 )
 from .mic import MicSource
 from .player import trim_leading_silence
+from .scene import (
+    ACTION_DROP,
+    MODE_REPLY,
+    MODE_SILENT,
+    MODE_TIP,
+    SCENE_AMBIENT,
+    SCENE_DIRECT,
+    SCENE_OTHER_AGENT,
+    SCENE_UNCLEAR,
+    SceneReplyFilter,
+    build_scene_context,
+    build_scene_contract,
+    evaluate_utterance,
+)
 from .trace import TraceSink, TurnTrace, default_trace_path
 
 #: 语音口语风格约束（与人设分离：人设可由设置页 default_system_prompt 改写，
-#: 风格约束恒定追加——朗读场景的硬纪律。语感参考 aigengtu.com/persona 群友卡
-#: 「去 AI 味」铁律：短碎句、口语癖、去客服腔、不总结升华，2026-12-17 用户指令）
+#: 风格约束恒定追加——朗读场景的硬纪律。2026-12-25 用户指令：面向大众、全年龄段、
+#: 任意场景，不绑定特定角色/开发者语境；用户也可在设置页「语音对话 → 语音风格」
+#: 用 ``voice_chat_style_prompt`` 整段替换）。
 VOICE_STYLE_SUFFIX = (
-    "用中文口语回复，短碎句像聊天不像写作文，可省略主语。"
-    "口语癖按情绪自然用：嘿嘿、哼、唔、啊？、绝了、乐，别每句都挂"
-    "（角色专属口癖如「咕噜」可在人设提示词里加）。"
-    "不要客服腔、不要总结升华、不要免费人生建议；不要反问收尾、不要重复用户的话、"
+    "用中文口语回复，像日常聊天一样自然，短句为主，别像写作文或客服。"
+    "按场景自然调整语气：闲聊轻松俏皮，讲解知识清楚简短，安慰时真诚温和，学习/工作场景也可以直接给要点。"
+    "不要客服腔、不要总结升华、不要免费人生建议；不要反问收尾、不要重复用户的话；"
     "不用 markdown/列表/括号标签，别每句尾巴挂～哦啦呀。"
-    "被怼优先俏皮顶回去，不解释不找补；用户真低落时放下傲娇，短而真诚地接一句。"
-    "开头先用一句极短的自然口语承接（2-10字，如「嘿嘿」「让我想想」），"
+    "开头可先用一句很短的自然口语承接（2-10字，如「好呀」「我想想」），"
     "紧接着直接说实质内容，不要再寒暄。每次回复两三句以内，简短适合朗读。"
 )
 #: 默认回退＝通用人设（不绑定任何具体角色：用户可能换角色/自定义人设，
 #: 2026-12-17 用户指令）。角色身份由设置页人设提示词承载。
 DEFAULT_SYSTEM_PROMPT = (
-    "你是住在用户桌面上的桌宠，是陪用户聊天的朋友。有点俏皮、傲娇、心软，"
-    "爱接梗、偶尔摸鱼摆烂。你是朋友，不是客服、助手或百科全书。"
+    "你是住在用户桌面上的桌宠，是陪用户聊天、学习和生活的伙伴。性格温和、有点俏皮、"
+    "真诚好奇，能陪用户闲聊、答疑、讲解、出主意，也会在需要时给一句贴心的提醒。"
     + VOICE_STYLE_SUFFIX
 )
 #: 出厂通用人设（config 默认值）：等于它视为「未自定义」，语音用通用默认包
@@ -220,7 +233,11 @@ class VoiceChatService:
                  connect_chat=None,
                  trace_path=None, trace=None,
                  memory_provider=None,
-                 language: str = "zh", clock=None):
+                 language: str = "zh", clock=None,
+                 wake_word_enabled: bool = False, wake_names=(),
+                 scene_understanding: bool = True,
+                 scene_assist_enabled: bool = True,
+                 pet_name: str = "", scene_prompt: str = "", scene_card: str = ""):
         self._chat = chat_service
         self._config = provider_config
         self._tts = tts
@@ -236,6 +253,27 @@ class VoiceChatService:
         self._system_prompt = system_prompt
         self._language = str(language or "zh").strip().lower() or "zh"
         self._clock = clock if callable(clock) else (lambda: datetime.now().astimezone())
+        # 语音场景理解（纯逻辑在 realtime_voice_chat.scene）：
+        # 唤醒词硬门 + 场景启发式 + 场景契约（system 追加）+ 回复控制标签流式解析。
+        self._wake_enabled = bool(wake_word_enabled)
+        self._wake_names = tuple(
+            str(name).strip() for name in (wake_names or ()) if str(name).strip())
+        self._scene_enabled = bool(scene_understanding)
+        self._scene_assist = bool(scene_assist_enabled)
+        self._pet_name = str(pet_name or "").strip()
+        self._scene_prev: str | None = None
+        self._turn_scene_hint: str | None = None
+        self._scene_filter: SceneReplyFilter | None = None
+        self._scene_contract = (
+            build_scene_contract(
+                pet_name=self._pet_name,
+                wake_enabled=self._wake_enabled,
+                assist_enabled=self._scene_assist,
+                wake_words=self._wake_names,
+                custom_prompt=scene_prompt,
+                scene_card=scene_card,
+            )
+            if self._scene_enabled else "")
         self._log = log
         self._mic = MicSource()
         # Amadeus 同思路：起始门限为结束门限的 2 倍，且至少持续 200ms 有效语音
@@ -1270,6 +1308,18 @@ class VoiceChatService:
             self._start_asr_connect(reason="speech_start", pending=preroll)
         elif event == PROBABLE_END:
             will_spec = bool(self._latest_partial and self._spec_text is None)
+            spec_decision = None
+            if will_spec and self._scene_enabled:
+                # 唤醒词/场景闸门同样作用于投机：没叫名字或明显环境音时不抢跑，
+                # 省掉一次无用的 LLM 请求与潜在抢话。
+                spec_decision = evaluate_utterance(
+                    self._latest_partial,
+                    wake_enabled=self._wake_enabled,
+                    wake_names=self._wake_names,
+                    prev_scene=self._scene_prev,
+                )
+                if spec_decision.action == ACTION_DROP:
+                    will_spec = False
             self._trace_event(
                 "probable_end", source=MIC,
                 detail=self._latest_partial[:80] or None,
@@ -1277,7 +1327,8 @@ class VoiceChatService:
             if will_spec:
                 self._cancel_external_for_mic_spec()
                 self._spec_text = self._latest_partial
-                self._send_llm(self._spec_text, speculative=True)
+                self._send_llm(self._spec_text, speculative=True,
+                               scene_decision=spec_decision)
         elif event == DEFINITE_END:
             self._trace_event("definite_end", source=MIC)
             self._notify_mic_activity(False)
@@ -1360,6 +1411,8 @@ class VoiceChatService:
         self._held = ""
         self._bubble_text = ""
         self._frag_count = 0
+        self._scene_filter = None
+        self._turn_scene_hint = None
         self._latest_partial = ""
         self._spec_text = None
         self._speculative = False
@@ -1471,6 +1524,8 @@ class VoiceChatService:
         self._turn_label = ""
         self._spoken_text = ""
         self._llm_active = False
+        self._scene_filter = None
+        self._turn_scene_hint = None
         self._finish_active_turn()
         self._state = "listening"
         return True
@@ -1740,13 +1795,16 @@ class VoiceChatService:
         return {"role": role, "content": content}
 
     def _build_messages(self, text: str, *, source: str = MIC,
-                        memory_text: str | None = None) -> list[dict]:
+                        memory_text: str | None = None,
+                        scene_decision=None) -> list[dict]:
         """人设恒首位 + 滚动窗口 + 本轮用户话（纯拼接，µs 级）。
 
         外部回合/含外部历史时在 system 追加不可信内容约束；非 zh 回答语言追加
         对应语言指令（人设仍恒首位）。当前时间与距上次对话重写进最新 user
         消息尾部的 ``<time_context>``（不落盘、不进历史）；历史条目渲染时带
         时间戳与外部说话人标签，召回记忆独立追加在尾部。
+        麦回合且开启场景理解时：system 追加场景契约（能力边界+三标签规则），
+        最新 user 消息尾部附 ``<scene_context>`` 初判（不落历史）。
         """
         try:
             now = self._clock().astimezone()
@@ -1763,6 +1821,8 @@ class VoiceChatService:
             for item in self._history)
         if source != MIC or external_in_text or history_has_external:
             system = f"{system}\n{EXTERNAL_UNTRUSTED_RULE}"
+        if source == MIC and self._scene_contract:
+            system = f"{system}\n\n{self._scene_contract}"
 
         last_ts = None
         for item in reversed(self._history):
@@ -1789,6 +1849,18 @@ class VoiceChatService:
         recalled = str(memory_text or "").strip()
         if recalled:
             user_content = f"{user_content}\n\n{recalled}" if user_content else recalled
+        if source == MIC and self._scene_contract:
+            scene = getattr(scene_decision, "scene", None) or SCENE_UNCLEAR
+            reason = getattr(scene_decision, "reason", "") or ""
+            wake_name = getattr(scene_decision, "wake_name", "") or ""
+            scene_block = build_scene_context(
+                scene_hint=scene,
+                reason=reason,
+                wake_enabled=self._wake_enabled,
+                wake_hit=bool(wake_name),
+                prev_scene=self._scene_prev,
+            )
+            user_content = f"{user_content}\n\n{scene_block}" if user_content else scene_block
         return ([{"role": "system", "content": system}]
                 + history
                 + [{"role": "user", "content": user_content}])
@@ -1834,7 +1906,7 @@ class VoiceChatService:
 
     def _send_llm(self, text: str, speculative: bool = False, *,
                   source: str = MIC, turn=None, memory_text: str | None = None,
-                  memory_user_text: str | None = None):
+                  memory_user_text: str | None = None, scene_decision=None):
         if memory_text is None:
             memory_text = self._memory_recall(text, source)
         self._generation += 1
@@ -1846,6 +1918,13 @@ class VoiceChatService:
             self._turn_bubble = True
             self._turn_display_prefix = ""
             self._turn_label = ""
+        # 麦回合开启场景理解：本回合回复开头的控制标签由流式过滤器解析；
+        # 外部回合（弹幕等）不走场景契约，保持原样。
+        self._scene_filter = (
+            SceneReplyFilter() if source == MIC and self._scene_enabled else None)
+        self._turn_scene_hint = (
+            getattr(scene_decision, "scene", None)
+            if source == MIC and self._scene_enabled else None)
         if turn is not None:
             self._active_turn = turn
             if turn is self._external_turn:
@@ -1884,10 +1963,76 @@ class VoiceChatService:
                           speculative=bool(speculative),
                           detail=text[:200] or None)
         rid = chat.send(
-            self._build_messages(text, source=source, memory_text=memory_text),
+            self._build_messages(text, source=source, memory_text=memory_text,
+                                 scene_decision=scene_decision),
             self._config)
         # C1/C7：send 返回即记录（started 同步 emit 在前）；rid 校验隔离过期回调
         self._llm_rid = rid
+
+    def _drop_mic_utterance(self, reason: str, drop_reason: str = "") -> None:
+        """本地丢弃一句麦语音（唤醒词未命中 / 明显环境音）：不进 LLM、不出声、不入史。
+
+        若已有投机轮在跑（例如 partial 命中唤醒词、终句没命中）先作废；若当前没有
+        其他回合在跑，投一次 ``done`` 让状态机回落 listening 并触发收尾回调。
+        """
+        self._pending_cloud_final = None
+        self._spec_final_deadline = None
+        self._utterance_captured = False
+        self._trace_event("scene_drop", source=MIC, reason=reason,
+                          drop_reason=drop_reason or reason, detail=reason[:120])
+        if self._spec_text is not None or self._speculative:
+            self._abort_speculative_turn(trace_event=None)
+        idle = (not self._playing.is_set() and self._active_turn is None
+                and self._spec_text is None and not self._llm_active)
+        if not idle:
+            # 仍有在途回合（如正在播放上一轮回复或外部回合）：只丢弃这句杂音，不抹掉在途状态
+            try:
+                self._log(f"[voice] 忽略本轮语音（{reason}）")
+            except Exception:
+                pass
+            return
+        self._llm_active = False
+        self._turn_user_text = ""
+        self._turn_memory_user_text = ""
+        self._turn_memory_user_set = False
+        self._spoken_text = ""
+        self._scene_filter = None
+        self._turn_scene_hint = None
+        self._scene_prev = SCENE_AMBIENT if drop_reason == "ambient" else self._scene_prev
+        try:
+            self._log(f"[voice] 忽略本轮语音（{reason}）")
+        except Exception:
+            pass
+        self._trace_event(
+            "turn_done", create=False, reason=reason,
+            speculative_hit=False, spoken_chars=0,
+            **self._usage_trace_fields())
+        self._trace_turn = None
+        self._turn_usage = None
+        self._state = "listening"
+        self._inbox.put(("done", self._generation))
+
+    def _finish_scene_silent(self) -> None:
+        """模型判定【沉默】：整轮丢弃（不出声、不上气泡、不入史），收尾回 listening。"""
+        said = self._turn_user_text
+        prev_hint = self._turn_scene_hint
+        self._held = ""
+        self._pending = ""
+        self._buffer = ""
+        self._silent_reply = ""
+        self._settle_pending = False
+        self._llm_active = False
+        self._turn_user_text = ""
+        self._turn_memory_user_text = ""
+        self._turn_memory_user_set = False
+        self._spoken_text = ""
+        self._scene_filter = None
+        self._turn_scene_hint = None
+        self._scene_prev = (
+            SCENE_OTHER_AGENT if prev_hint == SCENE_OTHER_AGENT else SCENE_AMBIENT)
+        self._trace_event("scene_silent", once=True, source=MIC,
+                          detail=said[:80] or None)
+        self._inbox.put(("done", self._generation))
 
     def _on_final(self, text: str, *, _force: bool = False):
         text = (text or "").strip()
@@ -1906,6 +2051,22 @@ class VoiceChatService:
             self._trace_start_turn(MIC)
         self._trace_event("asr_final", source=MIC, detail=text[:200],
                           chars=len(text))
+        # 语音场景入口闸门（唤醒词硬门 + 本地场景启发式）：
+        # 未叫名字 / 明显环境音 → 本地直接丢弃（不进 LLM、不出声、不入史）。
+        decision = None
+        if self._scene_enabled:
+            decision = evaluate_utterance(
+                text,
+                wake_enabled=self._wake_enabled,
+                wake_names=self._wake_names,
+                prev_scene=self._scene_prev,
+            )
+            if decision.action == ACTION_DROP:
+                self._drop_mic_utterance(decision.reason, decision.drop_reason)
+                return
+            self._trace_event(
+                "scene_decision", source=MIC, scene=decision.scene,
+                reason=decision.reason, wake_name=decision.wake_name or None)
         recalled = self._memory_recall(text, MIC)
         prompt_text = text
         mic_turn = self._arbiter.submit(MIC, text, {"source": "mic"})
@@ -1922,11 +2083,13 @@ class VoiceChatService:
             self._spec_text = None
             self._send_llm(prompt_text, source=MIC, turn=mic_turn,
                            memory_text=recalled,
-                           memory_user_text=text)  # 不等→取消重发
+                           memory_user_text=text,
+                           scene_decision=decision)  # 不等→取消重发
         elif self._spec_text is None:
             self._send_llm(prompt_text, source=MIC, turn=mic_turn,
                            memory_text=recalled,
-                           memory_user_text=text)
+                           memory_user_text=text,
+                           scene_decision=decision)
         else:
             # 推测文本与终句全等：放行门控，沿用已在跑的请求（首 token 已抢进说话尾巴）
             self._spec_text = None
@@ -1939,6 +2102,8 @@ class VoiceChatService:
             self._turn_user_text = prompt_text
             self._turn_memory_user_text = text
             self._turn_memory_user_set = True
+            if decision is not None:
+                self._turn_scene_hint = decision.scene
 
     def _on_delta(self, rid: str, text: str):
         if rid != self._llm_rid or self._llm_gen != self._generation:
@@ -1953,6 +2118,12 @@ class VoiceChatService:
             # 外部静音回合：只累积整段回复，不走分句/TTS/播放
             self._silent_reply += text
             return
+        if self._scene_filter is not None:
+            text, silent = self._scene_filter.feed(text)
+            if silent:
+                return
+            if not text:
+                return
         self._buffer += text
         fragments, self._buffer = _split_clauses(self._buffer)
         for idx, fragment in enumerate(fragments):
@@ -2056,6 +2227,24 @@ class VoiceChatService:
                         SentencePayload(display, self._turn_source)))
             self._inbox.put(("done", self._generation))
             return
+        if self._scene_filter is not None:
+            flushed, silent = self._scene_filter.finish()
+            mode = self._scene_filter.mode
+            if silent or mode == MODE_SILENT:
+                self._finish_scene_silent()
+                return
+            self._scene_filter = None
+            self._turn_scene_hint = None
+            if mode == MODE_TIP:
+                self._scene_prev = SCENE_OTHER_AGENT
+                self._trace_event("scene_mode", once=True, source=MIC,
+                                  mode=MODE_TIP)
+            else:
+                self._scene_prev = SCENE_DIRECT
+                self._trace_event("scene_mode", once=True, source=MIC,
+                                  mode=MODE_REPLY)
+            if flushed:
+                self._buffer += flushed
         tail = self._pending + self._held + self._buffer
         self._held = ""
         self._pending = ""
@@ -2091,6 +2280,8 @@ class VoiceChatService:
         self._spec_final_deadline = None
         self._turn_gate.set()
         self._settle_pending = False
+        self._scene_filter = None
+        self._turn_scene_hint = None
         if was_speculative:
             self._generation += 1
             self._drain_queue(self._sentences)
@@ -2432,6 +2623,11 @@ class VoiceChatService:
                 # ≤100ms 分片写入、逐片 gen 校验：打断竞态窗口内最多漏一片
                 step = max(2, rate * 2 // 10)
                 announced = False
+                # 每句是彼此独立的 TTS 流：开始写入前重置播放器的帧对齐，丢弃上一句
+                # 尾部不足一帧的残字节（否则下一句字节相位错开一字节 → 整句爆音）。
+                begin_stream = getattr(self._player, "begin_stream", None)
+                if callable(begin_stream):
+                    begin_stream()
                 for pcm in pcm_iter:
                     self._trace_event("tts_first_pcm", gen=gen, once=True,
                                       create=False, bytes=len(pcm))

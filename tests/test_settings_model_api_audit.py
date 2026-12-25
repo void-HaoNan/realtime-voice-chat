@@ -41,6 +41,14 @@ def _dialog(tmp_path, monkeypatch, *, config=None, width=800, height=560):
     return dialog
 
 
+def _select_domain(dialog, title):
+    for index in range(dialog.sidebar.count()):
+        if dialog.sidebar.item(index).text() == title:
+            dialog.sidebar.setCurrentRow(index)
+            break
+    _app().processEvents()
+
+
 def test_chat_model_section_uses_wizard_form_rows(tmp_path, monkeypatch):
     dialog = _dialog(tmp_path, monkeypatch)
     try:
@@ -133,7 +141,7 @@ def test_add_provider_from_wizard_template_and_live_label(tmp_path, monkeypatch)
         _app().processEvents()
 
 
-def test_installed_components_show_installed_in_model_page(tmp_path, monkeypatch):
+def test_installed_components_show_installed_in_voice_chat_page(tmp_path, monkeypatch):
     # GPT-SoVITS 指向带 api_v2.py + runtime/python.exe 的目录 → 应显示已安装
     gpt_dir = tmp_path / "GPT-SoVITS"
     (gpt_dir / "runtime").mkdir(parents=True)
@@ -153,6 +161,8 @@ def test_installed_components_show_installed_in_model_page(tmp_path, monkeypatch
                                            if backend == "whisper" else None))
     dialog = _dialog(tmp_path, monkeypatch, config=cfg)
     try:
+        # 识别/合成小节已迁到「语音对话」域，切到该页再看可见性
+        _select_domain(dialog, "语音对话")
         asr_card = dialog.local_asr_component
         tts_card = dialog.tts_component
         assert asr_card.isVisible() is True
@@ -170,6 +180,7 @@ def test_installed_components_show_installed_in_model_page(tmp_path, monkeypatch
 def test_component_cards_follow_backend_switches(tmp_path, monkeypatch):
     dialog = _dialog(tmp_path, monkeypatch)
     try:
+        _select_domain(dialog, "语音对话")
         page = dialog.voice_chat_page
         asr_card = dialog.local_asr_component
         tts_card = dialog.tts_component

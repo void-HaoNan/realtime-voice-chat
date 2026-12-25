@@ -960,7 +960,7 @@ class OnboardingWizard(QDialog):
         self.asr_later_radio = QRadioButton("稍后配置", page)
         self.asr_later_radio.setObjectName("onboardingVoiceLaterRadio")
         self.asr_later_radio.setToolTip(
-            "先保留当前语音输入设置，稍后在 设置 → 模型与 API 修改")
+            "先保留当前语音输入设置，稍后在 设置 → 语音对话 修改")
         self._asr_radio_group.addButton(self.asr_later_radio)
         later_row = QHBoxLayout()
         later_row.setContentsMargins(0, 2, 0, 0)
@@ -1155,7 +1155,7 @@ class OnboardingWizard(QDialog):
         self.tts_later_radio = QRadioButton("稍后配置", page)
         self.tts_later_radio.setObjectName("onboardingVoiceLaterRadio")
         self.tts_later_radio.setToolTip(
-            "先保留当前语音合成设置，稍后在 设置 → 模型与 API 修改")
+            "先保留当前语音合成设置，稍后在 设置 → 语音对话 修改")
         self._tts_radio_group.addButton(self.tts_later_radio)
 
         tts_options = QFrame(page)
@@ -2680,7 +2680,7 @@ class OnboardingWizard(QDialog):
                     lines.append("说明：安装包尚未发布，仅保存选择。")
                 else:
                     lines.append(f"语音输入：本地识别（{engine}，尚未下载识别组件）")
-                    lines.append("说明：尚未下载识别组件，可在 设置 → 模型与 API 下载。")
+                    lines.append("说明：尚未下载识别组件，可在 设置 → 语音对话 下载。")
             if self._asr_failed_note:
                 lines.append(f"说明：语音包未完成安装（{self._asr_failed_note}）。")
         else:
@@ -2716,7 +2716,7 @@ class OnboardingWizard(QDialog):
                     lines.append("说明：安装包尚未发布，仅保存选择。")
                 else:
                     lines.append("语音合成：本地合成（GPT-SoVITS，尚未下载合成组件）")
-                    lines.append("说明：尚未下载合成组件，可在 设置 → 模型与 API 下载。")
+                    lines.append("说明：尚未下载合成组件，可在 设置 → 语音对话 下载。")
             if not self.tts_ref_audio_edit.text().strip():
                 lines.append("⚠ 尚未填写参考音频")
             if not self.tts_ref_text_edit.text().strip():

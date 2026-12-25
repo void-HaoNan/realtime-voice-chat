@@ -8,16 +8,19 @@
 **两态（同一个侧栏域，内容互斥）**：
 
 - 激活态（``feature_activation.is_active("voice_chat")``）：域页 = 语音对话页的**行为行**
-  （``SettingsSection("语音对话", rows)``，与「语音报时」同一套压平装配；识别/合成服务行
-  归「模型与 API」域，由 ``voice_chat_page.behavior_widgets()`` 只取行为侧单元）。
-  行从 ``VoiceChatSettingsPage`` 搬进本域后，页自己的 ``_refresh_dependencies`` 仍按行对象
-  ``setVisible``——搬家不改显隐状态。
+  （``SettingsSection("语音对话", rows)``，与「语音报时」同一套压平装配）+ **语音识别**
+  小节 + **语音合成**小节（2026-12-25 从「模型与 API」域迁入：两套服务是语音能力的
+  直接组成部分，用户在这里一步配齐）。小节内容（状态条 / 本地组件卡 / 高级折叠）
+  由本模块的 ``_build_asr_section`` / ``_build_tts_section`` 装配；行对象仍由
+  ``VoiceChatSettingsPage`` 创建（搬家不改控件与保存链）。
 - 未激活态：域页**只有一行**「启用语音对话」开关 + 重启生效说明，不放别的设置行
-  （没激活的模块不摆半套设置：看着能用、点下去全不生效才是误导）。
+  （没激活的模块不摆半套设置：看着能用、点下去全不生效才是误导）。例外：只激活
+  「语音报时」时 ``voice_chat_page`` 仍会构造（报时共用同一套合成配置），此时域页
+  保留**语音合成**小节供报时配置音色/引擎，不显示语音识别与行为行。
 
 **写回**：激活态调 ``voice_chat_page.apply_behavior_to_config()``（只写行为键；识别服务键
 由对话框按模块归属调 ``apply_asr_to_config()``、合成服务键调 ``apply_tts_to_config()``
-写回「模型与 API」域；云密钥进钥匙串不进 config）。未激活态**不直接写 config**：``feature_activation`` 的「下次启动」
+写回；云密钥进钥匙串不进 config）。未激活态**不直接写 config**：``feature_activation`` 的「下次启动」
 集在整个设置窗里只有一份真值——功能页的 staged pending 集（``settings_features``），
 本域只是那个开关的第二个界面：拨这里的开关立刻改功能页的 pending（卡片同步），落盘由
 功能页的统一写回（``FeaturesPage.write_to_config``）完成——同一套语义：只加/删
@@ -33,9 +36,9 @@
 只走本模块的 :func:`write_to_config`（对话框不按行键泛写），所以它永远不会被当配置键
 写盘（``tests/test_feature_modules_gating.py`` 的「不写回」用例盯着这一点）。
 
-**激活态页顶的本地合成服务状态行**（2026-12-17，蓝图 §3.85）：2026-12-18 起移到
-「模型与 API · 语音合成」小节顶部（``pet/settings_model_api.py``）；本模块仍导出
-``ServiceStatusBanner`` 类供该域与测试使用，本域不再挂载它。设置是独立进程，
+**激活态页顶的本地合成服务状态行**（2026-12-17，蓝图 §3.85）：2026-12-25 起识别/合成
+小节连同状态条一起从「模型与 API」域迁入本域（状态条挂在「语音合成」小节顶部，由
+``_build_tts_section`` 装配）。设置是独立进程，
 本地 GPT-SoVITS 由主进程起停，所以这里只是**只读观察窗**——读主进程写的
 ``voice-tts-service.json``（state/pid/owned/url/reason/updated_at）+ 现场 TCP 探测
 （0.5s 超时），每 2 秒刷新一次，且**只在状态行真正可见时跑**：切到别的域或关窗就
@@ -59,8 +62,10 @@ from urllib.parse import urlparse
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
+from .asr_status_banner import LocalAsrStatusBanner
 from .feature_activation import is_active, pending_enabled
 from .settings_widgets import SettingRow, SettingsSection, ToggleSwitch, lock_label_height
+from .voice_component_ui import VoiceComponentStatus
 
 #: 未激活态那一行的行键（**不是配置键**，见模块文档）。
 ACTIVATE_ROW_KEY = "voice_chat_activate"
@@ -103,7 +108,7 @@ STATUS_HINTS = {
     "running_external": "这个服务是你自己启动的，桌宠只使用它，不会替你关掉。",
     "starting": "桌宠刚在后台启动 GPT-SoVITS，模型加载完就能合成，不需要操作。",
     "stopped": "打开语音对话时桌宠会自动启动它；也可以先自己启动 GPT-SoVITS。",
-    "failed": "看服务目录里的启动日志，改好后重新打开语音对话再试一次。",
+    "failed": "详细错误已写入本地合成服务日志（悬停本行查看日志路径），重启语音对话可再试。",
     "no_dir": "在「语音对话」的设置里填好服务目录，桌宠才能替你启动它。",
 }
 
@@ -165,7 +170,7 @@ def friendly_failure_reason(reason) -> str:
     if not text:
         return "未知原因"
     if "Traceback" in text or "Error" in text or "Exception" in text:
-        return "程序没能启动，请查看服务目录里的日志"
+        return "程序没能启动，详细错误已写入本地合成服务日志"
     text = _CONFIG_KEY_RE.sub("对应设置项", text)
     text = text.replace("提取台", "其他软件")
     text = " ".join(text.split())
@@ -291,9 +296,12 @@ class ServiceStatusBanner(QWidget):
         self.hint_label.setText(hint)
         self.status_label.setToolTip(text)
         self.hint_label.setToolTip(hint)
+        from realtime_voice_chat.tts_service import server_log_file_path
+
         self.setToolTip(
             f"服务地址：{self._url()}\n"
-            f"状态文件：{self._state_path}（主进程写，这里只读）"
+            f"状态文件：{self._state_path}（主进程写，这里只读）\n"
+            f"服务日志：{server_log_file_path(str(self._state_path))}"
         )
 
     def _start_probe(self) -> None:
@@ -328,27 +336,243 @@ class ServiceStatusBanner(QWidget):
         self._stop()
 
 
-class VoiceChatDomain(QWidget):
-    """「语音对话」域页：激活态挂语音对话页的行，未激活态只挂启用开关。"""
+# ---------------------------------------------------------------- 识别/合成小节装配
+#: 语音识别：主视线只留引擎与语言；服务/目录类低频项收进折叠。
+ASR_PRIMARY_ROW_KEYS = ("voice_chat_asr_backend", "voice_chat_asr_language")
+ASR_EXTRA_ROW_KEYS = (
+    "voice_chat_asr_url",
+    "voice_chat_asr_service_dir",
+    "voice_chat_asr_autostart",
+    "voice_chat_asr_model_dir",
+    "voice_chat_asr_device",
+)
+ASR_ROW_KEYS = ASR_PRIMARY_ROW_KEYS + ASR_EXTRA_ROW_KEYS
 
-    def __init__(self, dialog):
+#: 语音合成：主视线留引擎、语言、音色/云密钥、参考音频与权重、显卡探测。
+TTS_PRIMARY_ROW_KEYS = (
+    "voice_chat_tts_backend",
+    "voice_chat_tts_language",
+    "voice_chat_tts_voice",
+    "voice_chat_doubao_key",
+    "voice_chat_tts_ref_audio",
+    "voice_chat_tts_ref_text",
+    "voice_chat_tts_model_gpt",
+    "voice_chat_tts_model_sovits",
+    "voice_chat_hw_recommend",
+)
+TTS_EXTRA_ROW_KEYS = (
+    "voice_chat_tts_url",
+    "voice_chat_tts_autostart",
+    "voice_chat_tts_service_dir",
+)
+TTS_ROW_KEYS = TTS_PRIMARY_ROW_KEYS + TTS_EXTRA_ROW_KEYS
+
+#: 后端 → voice_components 组件 id（云端后端没有本地组件卡）。
+ASR_COMPONENT_BY_BACKEND = {"whisper": "asr-whisper", "qwen3": "asr-qwen3"}
+TTS_COMPONENT_BY_BACKEND = {"gpt_sovits": "tts-gpt-sovits"}
+
+ASR_EXTRA_DESCRIPTION = "服务地址、目录与识别设备；默认即可用，一般不用改。"
+TTS_EXTRA_DESCRIPTION = "服务地址、安装目录与随桌宠启停；默认即可用。"
+
+
+def _mount_banner(section: SettingsSection, banner: QWidget) -> None:
+    """把状态条插到小节标题/描述之后、设置卡片之前（小节顶部）。"""
+    layout = section.layout()
+    if layout is not None:
+        layout.insertWidget(2, banner)
+
+
+def _mount_after_banner(section: SettingsSection, widget: QWidget) -> None:
+    layout = section.layout()
+    if layout is not None:
+        layout.insertWidget(3, widget)
+
+
+def _component_for_backend(kind: str, backend) -> str:
+    key = str(backend or "").strip().lower()
+    if kind == "asr":
+        return ASR_COMPONENT_BY_BACKEND.get(key, "")
+    return TTS_COMPONENT_BY_BACKEND.get(key, "")
+
+
+def _backend_value(dialog, page, select_attr: str, config_key: str, default: str) -> str:
+    backend = default
+    config = getattr(dialog, "config", None)
+    if config is not None:
+        try:
+            backend = str(config.get(config_key) or backend)
+        except Exception:  # noqa: BLE001 - 读配置失败按默认后端
+            backend = default
+    select = getattr(page, select_attr, None)
+    if select is not None:
+        backend = str(select.currentData() or backend)
+    return backend
+
+
+def _build_asr_section(host: QWidget, dialog, claim) -> QWidget | None:
+    """语音识别小节（激活态挂出；未激活也认领行防掉「待分类」）。"""
+    page = getattr(dialog, "voice_chat_page", None)
+    if page is None:
+        return None
+    # 行照常 claim（防掉「待分类」并保有控件），但识别分区只归语音对话模块：
+    # 只开「语音报时」时不挂出，也不写回识别键。
+    primary_rows = claim(*ASR_PRIMARY_ROW_KEYS)
+    extra_rows = claim(*ASR_EXTRA_ROW_KEYS)
+    if not primary_rows or not is_active(FEATURE_ID):
+        return None
+    section = SettingsSection("语音识别", primary_rows, host)
+    banner = LocalAsrStatusBanner(dialog.config, parent=section)
+    _mount_banner(section, banner)
+    component = VoiceComponentStatus(dialog.config, "asr", parent=section)
+    _mount_after_banner(section, component)
+    extra_section = None
+    if extra_rows:
+        extra_section = SettingsSection(
+            "本地识别服务（高级）", extra_rows, section, advanced=True,
+            description=ASR_EXTRA_DESCRIPTION)
+        layout = section.layout()
+        if layout is not None:
+            layout.addWidget(extra_section)
+
+    def _sync(backend=None):
+        if backend is None:
+            backend = _backend_value(
+                dialog, page, "asr_backend_select", "voice_chat_asr_backend", "whisper")
+        local = str(backend or "").strip().lower() != "doubao_cloud"
+        if local:
+            was_visible = banner.isVisible()
+            banner.setVisible(True)
+            if was_visible:
+                banner.refresh()
+        else:
+            banner.setVisible(False)
+        cid = _component_for_backend("asr", backend)
+        if cid:
+            component.setVisible(True)
+            if component.component_id != cid:
+                component.set_component_id(cid)
+            else:
+                component.refresh()
+        else:
+            component.setVisible(False)
+        section.card.refresh_separators()
+        if extra_section is not None:
+            extra_section.card.refresh_separators()
+
+    _sync()
+    signal = getattr(page, "asr_backend_changed", None)
+    if signal is not None:
+        signal.connect(lambda value: _sync(value))
+    dialog.local_asr_banner = banner
+    dialog.local_asr_component = component
+    return section
+
+
+def _build_tts_section(host: QWidget, dialog, claim) -> QWidget | None:
+    """语音合成小节（语音对话与语音报时共用合成配置；页面存在即挂出）。"""
+    page = getattr(dialog, "voice_chat_page", None)
+    if page is None:
+        return None
+    primary_rows = claim(*TTS_PRIMARY_ROW_KEYS)
+    extra_rows = claim(*TTS_EXTRA_ROW_KEYS)
+    if not primary_rows:
+        return None
+    section = SettingsSection("语音合成", primary_rows, host)
+    banner = ServiceStatusBanner(dialog.config, parent=section)
+    _mount_banner(section, banner)
+    component = VoiceComponentStatus(dialog.config, "tts", parent=section)
+    _mount_after_banner(section, component)
+    extra_section = None
+    if extra_rows:
+        extra_section = SettingsSection(
+            "本地合成服务（高级）", extra_rows, section, advanced=True,
+            description=TTS_EXTRA_DESCRIPTION)
+        layout = section.layout()
+        if layout is not None:
+            layout.addWidget(extra_section)
+
+    def _sync(backend=None):
+        if backend is None:
+            backend = _backend_value(
+                dialog, page, "tts_backend_select", "voice_chat_tts_backend", "doubao_cloud")
+        local = str(backend or "doubao_cloud") == "gpt_sovits"
+        banner.setVisible(local)
+        cid = _component_for_backend("tts", backend)
+        if cid:
+            component.setVisible(True)
+            if component.component_id != cid:
+                component.set_component_id(cid)
+            else:
+                component.refresh()
+        else:
+            component.setVisible(False)
+        section.card.refresh_separators()
+        if extra_section is not None:
+            extra_section.card.refresh_separators()
+
+    def _apply_install_updates(updates):
+        # 安装完成后的配置更新：有对应输入框就回填输入框（随「保存并退出」落盘），
+        # 没有输入框的键直接写入当前 Config。
+        edits = {"voice_chat_tts_service_dir": getattr(page, "tts_service_dir_edit", None)}
+        for key, value in (updates or {}).items():
+            edit = edits.get(key)
+            if edit is not None:
+                edit.setText(str(value or ""))
+                continue
+            try:
+                dialog.config.set(key, value)
+            except Exception:  # noqa: BLE001 - 回填失败不影响安装结果
+                pass
+
+    component.installed.connect(_apply_install_updates)
+    _sync()
+    signal = getattr(page, "tts_backend_changed", None)
+    if signal is not None:
+        signal.connect(lambda value: _sync(value))
+    dialog.tts_status_banner = banner
+    dialog.tts_component = component
+    return section
+
+
+class VoiceChatDomain(QWidget):
+    """「语音对话」域页：行为行 + 语音识别 + 语音合成；未激活态只挂启用开关（+报时共用合成）。"""
+
+    def __init__(self, dialog, claim=None):
         super().__init__(dialog)
         self.setObjectName("settingsDomainVoiceChat")
         self._dialog = dialog
         self._active = is_active(FEATURE_ID)
+        self._claim = claim if callable(claim) else _fallback_claim(dialog)
         #: 未激活态的启用行（激活态为 ``None``）。
         self.activate_row: SettingRow | None = None
         self.activate_toggle: ToggleSwitch | None = None
-        #: 本地合成服务状态行已移到「模型与 API · 语音合成」；属性保留兼容。
+        #: 兼容属性：状态条现挂在「语音合成」小节顶部（不再是域页直属）。
         self.status_banner: ServiceStatusBanner | None = None
+        self.asr_section: QWidget | None = None
+        self.tts_section: QWidget | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(18)
+        # 先构造识别/合成小节（无论激活与否都认领行，防掉「待分类」）；顺序不能反：
+        # claim 是一次性认领，先认领行为行会把识别/合成行也吞掉，小节就挂不出来。
+        asr_section = _build_asr_section(self, dialog, self._claim)
+        tts_section = _build_tts_section(self, dialog, self._claim)
+        # 行为行也必须经 claim 登记（激活态会挂进本域，未激活态留在页里不挂出——
+        # 不登记会掉进「待分类（开发期）」）。
+        page = getattr(dialog, "voice_chat_page", None)
+        if page is not None:
+            self._claim(*list(getattr(page, "rows", {}) or {}))
+        self.asr_section = asr_section
+        self.tts_section = tts_section
         if self._active:
             rows = self._page_widgets()
             if rows:
                 layout.addWidget(SettingsSection(SECTION_TITLE, rows, self))
+            if asr_section is not None:
+                layout.addWidget(asr_section)
+            if tts_section is not None:
+                layout.addWidget(tts_section)
         else:
             self.activate_toggle = ToggleSwitch(self)
             # 初值取**盘上的「下次启动」集**（不是本次运行快照）：设置进程必须反映待
@@ -358,6 +582,9 @@ class VoiceChatDomain(QWidget):
                 ACTIVATE_ROW_KEY, ACTIVATE_LABEL, ACTIVATE_HINT, self.activate_toggle
             )
             layout.addWidget(SettingsSection(SECTION_TITLE, [self.activate_row], self))
+            # 只开「语音报时」时：合成配置与报时共用，仍需在这里可配。
+            if tts_section is not None:
+                layout.addWidget(tts_section)
         layout.addStretch(1)
 
     def bind_features_page(self, page) -> None:
@@ -411,9 +638,25 @@ class VoiceChatDomain(QWidget):
                 page.apply_to_config()
 
 
-def build_domain(dialog) -> QWidget:
-    """构造「语音对话」域页内容（由设置对话框调用；保存走对话框的统一写回）。"""
-    return VoiceChatDomain(dialog)
+def _fallback_claim(dialog):
+    """独立构造（无对话框 claim）时的兜底认领：直接按行键在 dialog 里找 SettingRow。"""
+    def claim(*keys):
+        rows = []
+        for key in keys:
+            row = dialog.findChild(SettingRow, f"settingRow_{key}")
+            if row is not None:
+                rows.append(row)
+        return rows
+    return claim
+
+
+def build_domain(dialog, claim=None) -> QWidget:
+    """构造「语音对话」域页内容（由设置对话框调用；保存走对话框的统一写回）。
+
+    ``claim`` 是对话框 ``_rebuild_domain_navigation`` 的认领函数：识别/合成行要从
+    ``VoiceChatSettingsPage`` 搬进本域，必须经它登记（防掉「待分类」）。
+    """
+    return VoiceChatDomain(dialog, claim)
 
 
 def write_to_config(dialog, config) -> None:

@@ -103,6 +103,24 @@ def test_ai_context_closure_and_persona_for_roleplay():
         "roleplay_enabled": True, "roleplay_scene": "雨夜", "roleplay_cast": "阿澈"}
 
 
+def test_scene_card_text_shared_by_chat_and_voice():
+    """统一场景卡文本：仅开启场景扮演且填了场景/人物时生成，未开启返回空串。"""
+    off = FakeConfig(
+        SimpleNamespace(enabled=False, active_config=None),
+        data={"roleplay_enabled": False, "roleplay_scene": "雨夜", "roleplay_cast": "阿澈"})
+    assert ctx_mod.scene_card_text(off) == ""
+
+    on = FakeConfig(
+        SimpleNamespace(enabled=False, active_config=None),
+        data={"roleplay_enabled": True, "roleplay_scene": "雨夜", "roleplay_cast": "阿澈"})
+    assert ctx_mod.scene_card_text(on) == "【场景卡】\n场景：雨夜\n在场人物：\n阿澈"
+
+    empty = FakeConfig(
+        SimpleNamespace(enabled=False, active_config=None),
+        data={"roleplay_enabled": True, "roleplay_scene": "", "roleplay_cast": ""})
+    assert ctx_mod.scene_card_text(empty) == ""
+
+
 def test_provider_and_persona_fingerprints_track_shared_api(monkeypatch):
     settings = _settings()
     keys = {"provider/openai-main": "sk-a"}
